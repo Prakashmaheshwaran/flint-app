@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.ManagedActivityResultLauncher
@@ -139,8 +140,15 @@ import com.flint.peakfocus.core.data.BlocklistStore
 import com.flint.peakfocus.core.datastore.FlintPreferences
 import com.flint.peakfocus.core.model.BlockRule
 import com.flint.peakfocus.core.model.SafetyFloor
+import com.flint.peakfocus.core.nfc.NfcTagDescription
+import com.flint.peakfocus.core.nfc.NfcTriggerCoordinator
+import com.flint.peakfocus.core.nfc.message
 import com.flint.peakfocus.feature.blocklist.BlocklistScreen
+import com.flint.peakfocus.feature.blocklist.NfcSessionStarter
 import com.flint.peakfocus.feature.blocklist.TimerScreen
+import com.flint.peakfocus.feature.nfc.NfcForegroundReader
+import com.flint.peakfocus.feature.nfc.NfcTagsScreen
+import com.flint.peakfocus.feature.nfc.readFlintTag
 import com.flint.peakfocus.feature.onboarding.AccessibilityConsentScreen
 import com.flint.peakfocus.feature.onboarding.SetupGuidance
 import com.flint.peakfocus.feature.onboarding.SetupPlan
@@ -154,13 +162,15 @@ import com.flint.peakfocus.permissions.UsageAccess
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 /** One launchable app for the quick block list: identity plus a small pre-decoded icon. */
 data class AppEntry(val packageName: String, val label: String, val icon: ImageBitmap? = null)
 
 /** Screens pushed over the tabs. */
-private enum class Detail { QuickBlock, Account }
+private enum class Detail { QuickBlock, Account, Nfc }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -194,6 +204,20 @@ private fun FlintApp() {
     var health by remember { mutableStateOf(PermissionHealthChecker.check(context)) }
     val store = remember { BlocklistStore(context) }
     var blockedCount by remember { mutableStateOf(store.blockedPackages.size) }
+    // NFC composition root. One coordinator serves both the app-wide foreground trigger and the
+    // NFC screen's explicit scan, so every entry point shares one debounce and one safety pathway.
+    val nfcRegistry = remember(context) { FlintPreferences.nfcTags(context) }
+    val nfcScope = rememberCoroutineScope()
+    val nfcGroups: suspend () -> List<com.flint.peakfocus.core.model.AppGroup> = {
+        FlintPreferences.groups(context).groups.first()
+    }
+    val nfcCoordinator = remember(context) {
+        NfcTriggerCoordinator(
+            registry = nfcRegistry,
+            groups = nfcGroups,
+            session = NfcSessionStarter.create(context),
+        )
+    }
     // One read-only per-target reader for App/Site detail (lane C, #177). Floor identities come
     // from a live detector's gate; without one, only Flint itself and the static floor are known.
     val readerScope = rememberCoroutineScope()
@@ -291,6 +315,24 @@ private fun FlintApp() {
             Stage.Tabs -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                 val systemBars = WindowInsets.systemBars.asPaddingValues()
                 val plan = remember(health) { SetupGuidance.plan(health) }
+                // App-wide foreground trigger: a registered sticker starts its routine anywhere in
+                // the app, not only on the NFC screen. Foreground-only by construction, because
+                // reader mode only exists while this Activity is resumed. The NFC screen takes the
+                // reader over while it is open; the arbiter makes that hand-off order-independent.
+                NfcForegroundReader(
+                    owner = "app",
+                    active = detail != Detail.Nfc,
+                    onTag = { tag ->
+                        val reading = readFlintTag(tag)
+                        // Foreign tags are ignored silently: only a Flint record is an attempt.
+                        if (reading is NfcTagDescription.NfcTagReading.Recognised) {
+                            nfcScope.launch {
+                                val outcome = nfcCoordinator.onTagPayload(reading.payload)
+                                Toast.makeText(context, outcome.message(), Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                )
                 Scaffold(
                     contentWindowInsets = WindowInsets.safeDrawing,
                     bottomBar = {
@@ -327,12 +369,34 @@ private fun FlintApp() {
                                     setupLabel = plan.nextStep?.ctaLabel,
                                     onSetup = { plan.nextStep?.let(onSetupStep) },
                                 )
-                                FlintTabGlyph.Rules -> BlocklistScreen(
-                                    quickBlockSummary = if (blockedCount == 0) "Apps blocked whenever Flint is on"
-                                    else "$blockedCount ${if (blockedCount == 1) "app" else "apps"} always blocked",
-                                    onQuickBlock = { detail = Detail.QuickBlock },
-                                    targetProtection = targetProtection,
-                                )
+                                FlintTabGlyph.Rules -> {
+                                    // D-07: NFC session→group context is loaded once per entry, off
+                                    // the rows, so recomposition never re-reads storage.
+                                    val nfcUiContext = LocalContext.current
+                                    var nfcContextIds by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+                                    var nfcGroupNames by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+                                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                                        nfcContextIds = try {
+                                            FlintPreferences.nfcSessionContext(nfcUiContext).snapshot()
+                                        } catch (unavailable: Exception) {
+                                            emptyMap()
+                                        }
+                                        nfcGroupNames = try {
+                                            FlintPreferences.groups(nfcUiContext).groups.first()
+                                                .associate { it.id to it.name }
+                                        } catch (unavailable: Exception) {
+                                            emptyMap()
+                                        }
+                                    }
+                                    BlocklistScreen(
+                                        quickBlockSummary = if (blockedCount == 0) "Apps blocked whenever Flint is on"
+                                        else "$blockedCount ${if (blockedCount == 1) "app" else "apps"} always blocked",
+                                        onQuickBlock = { detail = Detail.QuickBlock },
+                                        targetProtection = targetProtection,
+                                        nfcContextGroupIds = nfcContextIds,
+                                        groupNameById = { id -> nfcGroupNames[id] },
+                                    )
+                                }
                                 FlintTabGlyph.Insights -> StatsScreen(Modifier.fillMaxSize())
                                 FlintTabGlyph.You -> SettingsScreen(
                                     Modifier.fillMaxSize(),
@@ -340,6 +404,10 @@ private fun FlintApp() {
                                     onAccount = if (BuildConfig.DEBUG) {
                                         { detail = Detail.Account }
                                     } else null,
+                                    // S1 keeps the entry reachable even on devices without NFC so the
+                                    // honest "no NFC hardware" state is reachable and testable.
+                                    // Hiding it when Unsupported is a later-stage decision.
+                                    onNfc = { detail = Detail.Nfc },
                                 )
                             }
                         }
@@ -362,6 +430,15 @@ private fun FlintApp() {
                                 onChanged = { blockedCount = store.blockedPackages.size },
                             )
                             Detail.Account -> ConnectedDevelopmentScreen(
+                                onBack = { detail = null },
+                                modifier = Modifier.fillMaxSize().padding(systemBars),
+                            )
+                            Detail.Nfc -> NfcTagsScreen(
+                                registry = nfcRegistry,
+                                groupsProvider = nfcGroups,
+                                onPayload = { payload ->
+                                    nfcCoordinator.onTagPayload(payload).message()
+                                },
                                 onBack = { detail = null },
                                 modifier = Modifier.fillMaxSize().padding(systemBars),
                             )

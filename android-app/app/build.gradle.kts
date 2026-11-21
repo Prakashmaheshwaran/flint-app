@@ -112,6 +112,7 @@ dependencies {
     implementation(project(":feature:feature-blocklist"))
     implementation(project(":feature:feature-stats"))
     implementation(project(":feature:feature-settings"))
+    implementation(project(":feature:feature-nfc"))
     debugImplementation(project(":feature:feature-connected"))
 
     implementation(libs.androidx.core.ktx)

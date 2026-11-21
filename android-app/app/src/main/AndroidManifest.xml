@@ -18,6 +18,12 @@
     <!-- Request battery-optimization exemption (OEM survival) -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- NFC tag scanning (foreground reader mode only). Normal, install-time; no runtime prompt.
+         required="false" keeps Flint installable on devices without NFC. No NFC intent filters:
+         reader mode needs no exported component, which keeps the forged-intent surface at zero. -->
+    <uses-permission android:name="android.permission.NFC" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
+
     <!-- Enumerate launchable apps for the blocklist picker. Play-friendly; avoids QUERY_ALL_PACKAGES. -->
     <queries>
         <intent>

@@ -84,6 +84,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     onEnableAccessibility: () -> Unit,
     onAccount: (() -> Unit)? = null,
+    onNfc: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var health by remember { mutableStateOf(PermissionHealthChecker.check(context)) }
@@ -115,6 +116,7 @@ fun SettingsScreen(
                 exitsSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
                 nowMillis = System.currentTimeMillis(),
                 onAccount = onAccount,
+                onNfc = onNfc,
                 onOpenLegal = openLegal,
                 onOpenHelp = {
                     // Help states website coverage "now": take a fresh snapshot as it opens.
@@ -150,6 +152,7 @@ internal fun SettingsContent(
     onFix: (PermissionKind) -> Unit,
     modifier: Modifier = Modifier,
     onAccount: (() -> Unit)? = null,
+    onNfc: (() -> Unit)? = null,
     onOpenLegal: (LegalDocument) -> Unit = {},
     onOpenHelp: () -> Unit = {},
 ) {
@@ -165,6 +168,12 @@ internal fun SettingsContent(
             if (onAccount != null) {
                 OutlinedButton(onClick = onAccount, modifier = Modifier.fillMaxWidth()) {
                     Text("Connected sandbox (debug)")
+                }
+                Spacer(Modifier.height(FlintSpacing.md))
+            }
+            if (onNfc != null) {
+                OutlinedButton(onClick = onNfc, modifier = Modifier.fillMaxWidth()) {
+                    Text("NFC tags")
                 }
                 Spacer(Modifier.height(FlintSpacing.md))
             }

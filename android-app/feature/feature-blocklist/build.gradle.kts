@@ -26,6 +26,7 @@ dependencies {
     implementation(project(":core:core-common"))
     implementation(project(":core:core-model"))
     implementation(project(":core:core-datastore"))
+    implementation(project(":core:core-nfc"))   // NFC session-start port
     implementation(project(":core:core-history"))
     implementation(project(":blocking:blocking-engine"))
     implementation(project(":blocking:blocking-overlay")) // read-only per-target protection (C6)

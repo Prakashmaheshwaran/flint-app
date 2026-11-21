@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
+import com.flint.peakfocus.core.nfc.NfcTagRegistry
 
 /**
  * Production entry point for the DataStore-backed stores. Lives in its own file so the
@@ -41,6 +42,12 @@ object FlintPreferences {
 
     fun groups(context: Context): GroupsStore =
         DataStoreGroupsStore(context.applicationContext.flintPreferencesDataStore)
+
+    fun nfcTags(context: Context): NfcTagRegistry =
+        DataStoreNfcTagStore(context.applicationContext.flintPreferencesDataStore)
+
+    fun nfcSessionContext(context: Context): NfcSessionContextStore =
+        NfcSessionContextStore(context.applicationContext.flintPreferencesDataStore)
 
     fun limits(context: Context): LimitsStore =
         EditorMigratingLimitsStore(context.applicationContext.flintPreferencesDataStore)

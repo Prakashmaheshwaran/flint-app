@@ -62,6 +62,9 @@ struct SettingsView: View {
                         NavigationLink { FocusFilterView() } label: {
                             FlintRow(title: "Shortcuts and Focus modes", subtitle: "Start and stop with a system Focus", chevron: true)
                         }
+                        NavigationLink { NfcTagsView() } label: {
+                            FlintRow(title: "NFC tags", subtitle: "Start a focus session from your own stickers", chevron: true)
+                        }
                         NavigationLink { HelpView() } label: {
                             FlintRow(title: String(localized: "How Flint works"),
                                      subtitle: String(localized: "Strictness, Emergency Pass and limits"), chevron: true)

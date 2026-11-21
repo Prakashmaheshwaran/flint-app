@@ -28,6 +28,7 @@ if (providers.gradleProperty("flintE2E").orNull == "true") include(":e2e")
 
 // core — model + shared utilities + theme tokens + persistence
 include(":core:core-model")
+include(":core:core-nfc")                     // NFC capability, foreground reader lifecycle, payload contract
 include(":core:core-common")
 include(":core:core-data")
 include(":core:core-datastore")               // Jetpack DataStore: observable user preferences
@@ -49,4 +50,5 @@ include(":feature:feature-blocklist")         // pick apps/sites, schedules, lim
 include(":feature:feature-stats")             // screen-time reports from UsageStatsManager
 include(":feature:feature-blockscreen")       // shared branded "blocked" lock UI
 include(":feature:feature-settings")          // battery exemption, OEM auto-start, re-enable prompts
+include(":feature:feature-nfc")               // NFC scanning surface (foreground only)
 include(":feature:feature-connected")         // optional account and group service client

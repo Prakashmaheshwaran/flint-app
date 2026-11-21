@@ -173,6 +173,10 @@ fun BlocklistScreen(
     onQuickBlock: (() -> Unit)? = null,
     /** Lane C's read-only per-target reader; Apps and sites is shown only when supplied. */
     targetProtection: TargetProtectionReader? = null,
+    /** D-07: session id → app-group id, for NFC sessions only. Empty keeps rendering unchanged. */
+    nfcContextGroupIds: Map<String, String> = emptyMap(),
+    /** D-07: current group name by id; a missing id degrades to alias-only. */
+    groupNameById: (String) -> String? = { null },
 ) {
     val context = LocalContext.current
     val blocklistViewModel: BlocklistViewModel =
@@ -238,6 +242,8 @@ fun BlocklistScreen(
                 is BlocklistDestination.Overview -> BlocklistOverview(
                     rulesState = rulesState,
                     limitsState = limitsState,
+                    nfcContextGroupIds = nfcContextGroupIds,
+                    groupNameById = groupNameById,
                     onNewRule = {
                         destination = BlocklistDestination.EditRule(null, visit = ++editorVisits)
                     },
@@ -396,6 +402,9 @@ private fun BlocklistOverview(
     saveResult: String? = null,
     commitmentState: EditorCommitmentState? = null,
     onDismissMigrationNotice: () -> Unit = {},
+    /** D-07: session id → app-group id and current group names. Empty keeps rows unchanged. */
+    nfcContextGroupIds: Map<String, String> = emptyMap(),
+    groupNameById: (String) -> String? = { null },
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -493,6 +502,8 @@ private fun BlocklistOverview(
                 RuleCard(
                     rule = rule,
                     status = ruleStatuses[rule.id],
+                    nfcContextGroupIds = nfcContextGroupIds,
+                    groupNameById = groupNameById,
                     onClick = { onEditRule(rule.id) },
                     onToggle = { enabled ->
                         if (enabled) haptics.toggleOn() else haptics.toggleOff()
@@ -728,6 +739,8 @@ private fun RuleCard(
     onClick: () -> Unit,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    nfcContextGroupIds: Map<String, String> = emptyMap(),
+    groupNameById: (String) -> String? = { null },
 ) {
     // Disabled rules drop to the lowest surface + muted title so the Switch state reads at
     // a glance even before the thumb position registers; the colors ease so toggling reads
@@ -753,13 +766,24 @@ private fun RuleCard(
     FlintCard(modifier = modifier, onClick = onClick, containerColor = containerColor) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
+                val nfcLabels = com.flint.peakfocus.core.nfc.NfcSessionDisplay
+                    .labels(rule.name, nfcContextGroupIds[rule.id], groupNameById)
                 Text(
-                    text = rule.name,
+                    text = nfcLabels.primary,
                     style = MaterialTheme.typography.titleMedium,
                     color = titleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                nfcLabels.secondaryText?.let { secondary ->
+                    Text(
+                        text = secondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Spacer(Modifier.height(FlintSpacing.xs))
                 Text(
                     text = targetsSummary(rule.targets),
