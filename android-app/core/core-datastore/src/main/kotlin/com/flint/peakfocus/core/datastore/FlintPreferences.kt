@@ -43,6 +43,13 @@ object FlintPreferences {
     fun groups(context: Context): GroupsStore =
         DataStoreGroupsStore(context.applicationContext.flintPreferencesDataStore)
 
+    fun modes(context: Context, runtimeSurfaces: Set<String>): ModeStore =
+        DataStoreModeStore(
+            context.applicationContext.flintPreferencesDataStore,
+            context.packageName,
+            runtimeSurfaces,
+        )
+
     fun nfcTags(context: Context): NfcTagRegistry =
         DataStoreNfcTagStore(context.applicationContext.flintPreferencesDataStore)
 

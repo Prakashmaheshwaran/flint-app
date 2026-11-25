@@ -11,6 +11,10 @@ import com.flint.peakfocus.core.model.TimeLimit
 import com.flint.peakfocus.core.model.FocusSnapshot
 import com.flint.peakfocus.core.model.FocusMutation
 import com.flint.peakfocus.core.model.StorageState
+import com.flint.peakfocus.core.mode.Mode
+import com.flint.peakfocus.core.mode.ModeError
+import com.flint.peakfocus.core.mode.ModeProtectedApps
+import com.flint.peakfocus.core.mode.ModeValidation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -99,6 +103,30 @@ class InMemoryGroupsStore(initial: List<AppGroup> = emptyList()) : GroupsStore {
 
     override suspend fun delete(groupId: String) {
         state.update { current -> current.filterNot { it.id == groupId } }
+    }
+}
+
+class InMemoryModeStore(
+    initial: List<Mode> = emptyList(),
+    private val protectedPackages: Set<String> = emptySet(),
+) : ModeStore {
+
+    private val state = MutableStateFlow(initial)
+
+    override val modes: Flow<List<Mode>> = state.asStateFlow()
+
+    override suspend fun upsert(mode: Mode): ModeError? {
+        val error = ModeValidation.validate(mode, protectedPackages)
+        if (error != null) return error
+        state.update { current -> current.filterNot { it.id == mode.id } + mode }
+        return null
+    }
+
+    override suspend fun delete(modeId: String): Boolean {
+        val target = state.value.firstOrNull { it.id == modeId } ?: return false
+        if (!target.canDelete) return false
+        state.update { current -> current.filterNot { it.id == modeId } }
+        return true
     }
 }
 

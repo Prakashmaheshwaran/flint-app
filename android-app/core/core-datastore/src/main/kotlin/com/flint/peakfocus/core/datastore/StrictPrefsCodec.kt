@@ -2,6 +2,12 @@ package com.flint.peakfocus.core.datastore
 
 import androidx.datastore.preferences.core.Preferences
 import com.flint.peakfocus.core.model.*
+import com.flint.peakfocus.core.mode.Mode
+import com.flint.peakfocus.core.mode.ModeBreakLevel
+import com.flint.peakfocus.core.mode.ModeGlyph
+import com.flint.peakfocus.core.mode.ModeKind
+import com.flint.peakfocus.core.mode.ModeValidation
+import com.flint.peakfocus.core.mode.MODE_TEMPLATES
 import java.time.ZoneId
 
 /**
@@ -83,6 +89,44 @@ internal object StrictPrefsCodec {
             atom(f[0], true); atom(f[1]); targets(f[2], f[3])
         }
         return PrefsCodec.decodeGroups(encoded).also { check(it.map { g -> g.id }.distinct().size == it.size) }
+    }
+
+    fun modes(encoded: String): List<Mode> {
+        rows(encoded).forEach { row ->
+            val f = row.split('|')
+            if (f.size > PrefsCodec.MODE_FIELDS) future()
+            check(f.size == PrefsCodec.MODE_FIELDS)
+            atom(f[0], true); atom(f[1], true)
+            val id = PrefsCodec.unescape(f[0])
+            if (ModeValidation.nameError(PrefsCodec.unescape(f[1])) != null) corrupt()
+            if (ModeGlyph.entries.none { it.name == f[2] }) future()
+            val duration = f[3].toIntOrNull() ?: corrupt()
+            check(duration in Mode.MIN_DURATION_MINUTES..Mode.MAX_DURATION_MINUTES)
+            check(duration % Mode.DURATION_STEP_MINUTES == 0)
+            if (ModeBreakLevel.entries.none { it.name == f[4] }) future()
+            val allowListMode = f[5].toBooleanStrictOrNull() ?: corrupt()
+            if (allowListMode) future()
+            targets(f[6], f[7])
+            val kind = ModeKind.entries.firstOrNull { it.name == f[8] } ?: future()
+            atom(f[9])
+            val templateId = PrefsCodec.unescape(f[9])
+            when (kind) {
+                ModeKind.CUSTOM -> {
+                    check(MODE_TEMPLATES.none { it.modeId == id })
+                    if (templateId.isNotEmpty()) {
+                        check(MODE_TEMPLATES.any { it.templateId == templateId })
+                    }
+                }
+                ModeKind.BUILT_IN -> {
+                    check(templateId.isNotEmpty())
+                    val template = MODE_TEMPLATES.firstOrNull { it.templateId == templateId } ?: corrupt()
+                    check(template.modeId == id)
+                }
+            }
+        }
+        return PrefsCodec.decodeModes(encoded).also { result ->
+            check(result.map { it.id }.distinct().size == result.size)
+        }
     }
 
     private fun limits(encoded: String, size: Int) {

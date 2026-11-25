@@ -11,6 +11,10 @@ import com.flint.peakfocus.core.model.DomainRef
 import com.flint.peakfocus.core.model.OpenLimit
 import com.flint.peakfocus.core.model.Schedule
 import com.flint.peakfocus.core.model.TimeLimit
+import com.flint.peakfocus.core.mode.Mode
+import com.flint.peakfocus.core.mode.ModeBreakLevel
+import com.flint.peakfocus.core.mode.ModeGlyph
+import com.flint.peakfocus.core.mode.ModeKind
 
 /**
  * String codec for the typed models kept in Preferences DataStore.
@@ -36,6 +40,8 @@ internal object PrefsCodec {
 
     /** Sentinel for "no expiry" (permanent rule) in the expiresAt field. */
     private const val NO_EXPIRY = -1L
+
+    internal const val MODE_FIELDS = 10
 
     // MARK: atoms
 
@@ -155,6 +161,60 @@ internal object PrefsCodec {
             val domains = f[3].split(ITEM).filter { it.isNotEmpty() }
                 .map { DomainRef(unescape(it)) }.toSet()
             AppGroup(id = id, name = unescape(f[1]), apps = apps, domains = domains)
+        }
+
+    // MARK: Mode - id|name|glyph|duration|breakLevel|allowListMode|apps|domains|kind|templateId
+
+    fun encodeModes(modes: List<Mode>): String =
+        modes.joinToString(RECORD) { mode ->
+            val apps = mode.targets.apps.joinToString(ITEM) { app ->
+                escape(app.packageName) + SUB + escape(app.label.orEmpty())
+            }
+            val domains = mode.targets.domains.joinToString(ITEM) { escape(it.domain) }
+            listOf(
+                escape(mode.id),
+                escape(mode.name),
+                mode.glyph.name,
+                mode.durationMinutes.toString(),
+                mode.breakLevel.name,
+                mode.targets.allowListMode.toString(),
+                apps,
+                domains,
+                mode.kind.name,
+                escape(mode.templateId.orEmpty()),
+            ).joinToString(FIELD)
+        }
+
+    fun decodeModes(encoded: String): List<Mode> =
+        encoded.split(RECORD).filter { it.isNotBlank() }.mapNotNull { line ->
+            val f = line.split(FIELD)
+            if (f.size != MODE_FIELDS) return@mapNotNull null
+            val id = unescape(f[0])
+            if (id.isEmpty()) return@mapNotNull null
+            val glyph = ModeGlyph.entries.firstOrNull { it.name == f[2] } ?: return@mapNotNull null
+            val duration = f[3].toIntOrNull() ?: return@mapNotNull null
+            val breakLevel = ModeBreakLevel.entries.firstOrNull { it.name == f[4] } ?: return@mapNotNull null
+            val allowListMode = f[5].toBooleanStrictOrNull() ?: return@mapNotNull null
+            val apps = f[6].split(ITEM).filter { it.isNotEmpty() }.map { item ->
+                val sub = item.split(SUB)
+                AppRef(
+                    packageName = unescape(sub[0]),
+                    label = sub.getOrNull(1)?.let(::unescape)?.takeIf { it.isNotEmpty() },
+                )
+            }.toSet()
+            val domains = f[7].split(ITEM).filter { it.isNotEmpty() }
+                .map { DomainRef(unescape(it)) }.toSet()
+            val kind = ModeKind.entries.firstOrNull { it.name == f[8] } ?: return@mapNotNull null
+            Mode(
+                id = id,
+                name = unescape(f[1]),
+                glyph = glyph,
+                targets = BlockTargets(apps = apps, domains = domains, allowListMode = allowListMode),
+                durationMinutes = duration,
+                breakLevel = breakLevel,
+                kind = kind,
+                templateId = unescape(f[9]).takeIf { it.isNotEmpty() },
+            )
         }
 
     // MARK: limits — one record per package

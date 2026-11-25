@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.map
 internal object PrefsKeys {
     val BLOCK_RULES = stringPreferencesKey("block_rules_v1")
     val APP_GROUPS = stringPreferencesKey("app_groups_v1")
+    val MODES = stringPreferencesKey("modes_v1")
     val NFC_TAGS = stringPreferencesKey("nfc_tags_v1")
     val NFC_SESSION_CONTEXT = stringPreferencesKey("nfc_session_context_v1")
     val TIME_LIMITS = stringPreferencesKey("time_limits_v1")

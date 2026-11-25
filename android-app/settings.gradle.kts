@@ -28,6 +28,7 @@ if (providers.gradleProperty("flintE2E").orNull == "true") include(":e2e")
 
 // core — model + shared utilities + theme tokens + persistence
 include(":core:core-model")
+include(":core:core-mode")                    // focus modes, built-in templates, recommendations
 include(":core:core-nfc")                     // NFC capability, foreground reader lifecycle, payload contract
 include(":core:core-common")
 include(":core:core-data")
