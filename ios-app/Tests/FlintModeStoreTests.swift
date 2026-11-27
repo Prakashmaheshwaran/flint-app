@@ -1556,7 +1556,7 @@ final class FlintModeStoreTests: XCTestCase {
             replaceItem: { _, _ in },
             moveItem: { _, _ in },
             syncDirectory: { _ in },
-            removeItem: { _ in try? FileManager.default.removeItem(at: $0) }
+            removeItem: { url in try? FileManager.default.removeItem(at: url) }
         )
         let store = FlintModeStore(fileURL: fileURL, fileSystem: failing)
         XCTAssertThrowsError(try store.delete(id: custom.id, nowMs: 20)) { error in
@@ -1582,7 +1582,7 @@ final class FlintModeStoreTests: XCTestCase {
             replaceItem: { _, _ in },
             moveItem: { _, _ in },
             syncDirectory: { _ in },
-            removeItem: { _ in try? FileManager.default.removeItem(at: $0) }
+            removeItem: { url in try? FileManager.default.removeItem(at: url) }
         )
         let store = FlintModeStore(fileURL: fileURL, fileSystem: failing)
         XCTAssertThrowsError(try store.seedMissingBuiltIns(nowMs: 1)) { error in
