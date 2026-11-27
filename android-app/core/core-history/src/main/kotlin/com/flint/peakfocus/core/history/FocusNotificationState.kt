@@ -33,6 +33,7 @@ class FocusNotificationState(private val file: File) : FocusCompletionDeliverySt
 
     private suspend fun <T> locked(block: (MutableMap<String, Long>) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
+            require(AtomicFileReplace.recover(file)) { "Notification state recovery pending" }
             require(!file.exists() || file.length() <= 2 * 1024 * 1024) { "Notification state exceeds safety bound" }
             val fields = if (file.exists()) FlatJson.decode(file.readText(Charsets.UTF_8)).mapValues { (key, value) ->
                 require(key == "v" || key.startsWith("d:") || key.startsWith("s:"))
@@ -47,8 +48,11 @@ class FocusNotificationState(private val file: File) : FocusCompletionDeliverySt
         val temp = File(file.parentFile, file.name + ".tmp")
         try {
             FileOutputStream(temp).use { it.write(bytes); it.flush(); it.fd.sync() }
-            check(temp.renameTo(file))
-        } finally { temp.delete() }
+            // minSdk 23: stage, verify and only then replace the live file.
+            AtomicFileReplace.replace(temp, file)
+        } finally {
+            temp.delete()
+        }
     }
     private companion object { val mutex = Mutex() }
 }
