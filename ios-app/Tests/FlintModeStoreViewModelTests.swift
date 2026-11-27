@@ -190,7 +190,7 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         _ = try store.seedMissingBuiltIns(nowMs: 10)
 
         final class Gate: @unchecked Sendable {
-            let started = DispatchSemaphore(value: 0)
+            let started = XCTestExpectation(description: "loadStateAndChanges started")
             let allow = DispatchSemaphore(value: 0)
         }
         let gate = Gate()
@@ -201,15 +201,14 @@ final class FlintModeStoreViewModelTests: XCTestCase {
             autoStart: false,
             loadStateAndChanges: {
                 let snapshot = store.loadStateAndChanges()
-                gate.started.signal()
+                gate.started.fulfill()
                 _ = gate.allow.wait(timeout: .now() + 2.0)
                 return snapshot
             }
         )
 
         vm.start()
-        let started = await Task.detached { gate.started.wait(timeout: .now() + 2.0) == .success }.value
-        XCTAssertTrue(started, "atomic snapshot/load did not start")
+        await fulfillment(of: [gate.started], timeout: 2.0)
 
         // Mutation commits after atomic snapshot+subscription registration but before consumer applies snapshot.
         let custom = sampleCustomMode(id: "mode.custom.00000000-0000-0000-0000-0000000000e1", updatedAtMs: 20)
