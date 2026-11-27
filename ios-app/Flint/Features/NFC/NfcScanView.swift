@@ -157,3 +157,4 @@ private struct NfcScanResultView: View {
         }
     }
 }
+}
