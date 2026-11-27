@@ -47,7 +47,7 @@ struct NfcTagsView: View {
                     .accessibilityIdentifier("nfc.tags.scan")
                 }
 
-                if let scannedToken = scannedToken {
+                if scannedToken != nil {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Register this tag").flintRowTitle()
                         Text("Name it, pick the focus it should start, then save. The sticker keeps its token.")
@@ -90,9 +90,9 @@ struct NfcTagsView: View {
                         .padding(.top, 24)
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(registrations.indices, content: { index in
-                            NfcTagRow(registration: registrations[index])
-                        })
+                        ForEach(registrations, id: \.tokenHex) { registration in
+                            NfcTagRow(registration: registration)
+                        }
                     }
                     .padding(.top, 20)
                 }
@@ -300,7 +300,7 @@ private struct NfcTagDetailView: View {
     }
 
     private func load() {
-        guard let registry = FlintNfcRegistry() else { return }
+        guard FlintNfcRegistry() != nil else { return }
         groups = FlintGroupStore()?.loadAppGroups() ?? []
     }
 
@@ -331,7 +331,7 @@ private struct NfcTagDetailView: View {
 
     private func remove() {
         guard let registry = FlintNfcRegistry() else { return }
-        _ = registry.remove(registration.tokenHex)
+        _ = registry.remove(tokenHex: registration.tokenHex)
         dismiss()
     }
 }

@@ -24,6 +24,7 @@ public enum NfcAvailability: Equatable {
 }
 
 /// The reader-session lifecycle state for the scan screen.
+@MainActor
 public final class NfcScanModel: NSObject, ObservableObject {
 
     public enum State: Equatable {
@@ -38,19 +39,19 @@ public final class NfcScanModel: NSObject, ObservableObject {
     /// unreadable payloads; the fail-closed path never records a token).
     @Published public private(set) var scannedTokenHex: String?
 
-    public static let shared = NfcScanModel()
+    public nonisolated static let shared = NfcScanModel()
 
     private static let scanTimeoutNanoseconds: UInt64 = 60_000_000_000
 
-    private let registry: FlintNfcRegistry?
-    private let groups: () -> [FlintAppGroup]
-    private let session: FlintNfcSessionStartPort
-    private let coordinator: FlintNfcTriggerCoordinator?
+    private nonisolated let registry: FlintNfcRegistry?
+    private nonisolated let groups: () -> [FlintAppGroup]
+    private nonisolated let session: FlintNfcSessionStartPort
+    private nonisolated let coordinator: FlintNfcTriggerCoordinator?
 
     private var nfcSession: NFCNDEFReaderSession?
     private var timeoutTask: Task<Void, Never>?
 
-    public override init() {
+    nonisolated public override init() {
         let groups = { FlintGroupStore()?.loadAppGroups() ?? [] }
         let session = FlintNfcSessionStarter()
         let registry = FlintNfcRegistry()
@@ -113,11 +114,11 @@ public final class NfcScanModel: NSObject, ObservableObject {
 
     private func startTimeout() {
         timeoutTask?.cancel()
-        timeoutTask = Task { [weak self] in
+        timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: Self.scanTimeoutNanoseconds)
             guard !Task.isCancelled else { return }
-            // The timeout task is not actor-bound; state is only ever touched on the main queue.
-            DispatchQueue.main.async { self?.cancel() }
+            // Session state is MainActor-isolated; timeout returns via the same actor.
+            self?.cancel()
         }
     }
 
@@ -145,21 +146,28 @@ public final class NfcScanModel: NSObject, ObservableObject {
 
 extension NfcScanModel: NFCNDEFReaderSessionDelegate {
 
-    public func readerSession(_ session: NFCNDEFReaderSession, didDetectNDEFs messages: [NFCNDEFMessage]) {
-        let handled = messages.contains { handle(message: $0) }
-        if !handled {
-            // A tag with no Flint MIME is refused explicitly, never silently ignored and never
-            // treated as a success.
-            outcome = .refusedMalformed
+    // NFCNDEFReaderSession is created with queue: .main, so delegate callbacks arrive on the main
+    // queue. MainActor.assumeIsolated is safe under that invariant and satisfies Swift 6's
+    // nonisolated ObjC protocol requirement without changing scan behavior.
+    nonisolated public func readerSession(_ session: NFCNDEFReaderSession, didDetectNDEFs messages: [NFCNDEFMessage]) {
+        MainActor.assumeIsolated {
+            let handled = messages.contains { handle(message: $0) }
+            if !handled {
+                // A tag with no Flint MIME is refused explicitly, never silently ignored and never
+                // treated as a success.
+                outcome = .refusedMalformed
+            }
+            session.invalidate()
+            self.nfcSession = nil
+            state = .ready
         }
-        session.invalidate()
-        self.nfcSession = nil
-        state = .ready
     }
 
-    public func readerSession(_ session: NFCNDEFReaderSession, didInvalidateWithError error: Error) {
-        // Cancellation, timeout or reader error: never a success.
-        if self.nfcSession === session { self.nfcSession = nil }
-        state = .ready
+    nonisolated public func readerSession(_ session: NFCNDEFReaderSession, didInvalidateWithError error: Error) {
+        MainActor.assumeIsolated {
+            // Cancellation, timeout or reader error: never a success.
+            if self.nfcSession === session { self.nfcSession = nil }
+            state = .ready
+        }
     }
 }
