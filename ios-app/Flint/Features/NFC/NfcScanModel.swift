@@ -39,19 +39,20 @@ public final class NfcScanModel: NSObject, ObservableObject {
     /// unreadable payloads; the fail-closed path never records a token).
     @Published public private(set) var scannedTokenHex: String?
 
-    public nonisolated static let shared = NfcScanModel()
+    @MainActor
+    public static let shared = NfcScanModel()
 
     private static let scanTimeoutNanoseconds: UInt64 = 60_000_000_000
 
-    private nonisolated let registry: FlintNfcRegistry?
-    private nonisolated let groups: () -> [FlintAppGroup]
-    private nonisolated let session: FlintNfcSessionStartPort
-    private nonisolated let coordinator: FlintNfcTriggerCoordinator?
+    private let registry: FlintNfcRegistry?
+    private let groups: () -> [FlintAppGroup]
+    private let session: FlintNfcSessionStartPort
+    private let coordinator: FlintNfcTriggerCoordinator?
 
     private var nfcSession: NFCNDEFReaderSession?
     private var timeoutTask: Task<Void, Never>?
 
-    nonisolated public override init() {
+    public override init() {
         let groups = { FlintGroupStore()?.loadAppGroups() ?? [] }
         let session = FlintNfcSessionStarter()
         let registry = FlintNfcRegistry()

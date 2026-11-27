@@ -6,7 +6,12 @@ import FlintCore
 /// trigger outcome. Explicit states: unavailable / ready / scanning / success(alias) / refusal.
 struct NfcScanView: View {
 
-    @ObservedObject private var scanModel = NfcScanModel.shared
+    @ObservedObject private var scanModel: NfcScanModel
+
+    @MainActor
+    init() {
+        _scanModel = ObservedObject(wrappedValue: NfcScanModel.shared)
+    }
 
     var body: some View {
         ScrollView {

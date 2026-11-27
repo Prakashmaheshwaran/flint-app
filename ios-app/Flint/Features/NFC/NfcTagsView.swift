@@ -7,7 +7,12 @@ import FlintCore
 /// suite — tags are never synced across devices (the registries are device-local by design).
 struct NfcTagsView: View {
 
-    @ObservedObject private var scanModel = NfcScanModel.shared
+    @ObservedObject private var scanModel: NfcScanModel
+
+    @MainActor
+    init() {
+        _scanModel = ObservedObject(wrappedValue: NfcScanModel.shared)
+    }
     @State private var registrations: [FlintNfcRegistration] = []
     @State private var groups: [FlintAppGroup] = []
     @State private var scannedToken: String?
