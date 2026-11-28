@@ -181,7 +181,7 @@ final class FlintProtectionRecoverySafetyTests: XCTestCase {
             let clock = FlintClock(now: { fixedNow }, monotonic: { 1_000 }, bootSessionID: { "boot" }, calendar: { utcCalendar })
             let env = FlintRuleReloadEnvironment(defaults: defaults, center: center,
                 clearStore: { _ in XCTFail("no removal or invalid selection") }, applyOpenShield: { _ in XCTFail(); return false },
-                record: { _, value in report = value }, existingWebStores: { false }, clock: clock)
+                record: { _, value in report = value }, clock: clock, existingWebStores: { false })
             let controller = FlintSchedulesController(environment: env)
             defaults.set(try JSONEncoder().encode([original]), forKey: FlintDesiredRules.Key.schedules.rawValue)
             XCTAssertTrue(controller.reload().isEmpty)
