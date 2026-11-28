@@ -53,7 +53,7 @@ final class FlintNfcRegistryTests: XCTestCase {
         }
 
         let registration = makeRegistration()
-        try registry.add(registration)
+        _ = try registry.add(registration)
 
         let loaded = try registry.get(tokenHex: registration.tokenHex)
         XCTAssertEqual(loaded, registration)
@@ -67,7 +67,7 @@ final class FlintNfcRegistryTests: XCTestCase {
         }
 
         let original = makeRegistration(targetGroupId: "group-a")
-        try registry.add(original)
+        _ = try registry.add(original)
         let replacement = makeRegistration(targetGroupId: "group-b")
         _ = try registry.reassign(tokenHex: original.tokenHex, replacement: replacement)
 
@@ -87,7 +87,7 @@ final class FlintNfcRegistryTests: XCTestCase {
         }
 
         let registration = makeRegistration(enabled: true)
-        try registry.add(registration)
+        _ = try registry.add(registration)
         _ = try registry.setEnabled(tokenHex: registration.tokenHex, enabled: false)
 
         guard let reopened = FlintNfcRegistry(suiteName: suiteName) else {
@@ -105,7 +105,7 @@ final class FlintNfcRegistryTests: XCTestCase {
         }
 
         let registration = makeRegistration()
-        try registry.add(registration)
+        _ = try registry.add(registration)
         XCTAssertTrue(registry.remove(tokenHex: registration.tokenHex))
 
         guard let reopened = FlintNfcRegistry(suiteName: suiteName) else {
@@ -135,7 +135,7 @@ final class FlintNfcRegistryTests: XCTestCase {
         }
 
         let registration = makeRegistration()
-        try registryA.add(registration)
+        _ = try registryA.add(registration)
 
         let loadedA = try registryA.get(tokenHex: registration.tokenHex)
         let loadedB = try registryB.get(tokenHex: registration.tokenHex)

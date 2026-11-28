@@ -81,7 +81,7 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         vm.start()
 
         let ok = await waitForState(vm) {
-            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtIns.count }
+            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtInTemplates.count }
             return false
         }
         XCTAssertTrue(ok, "expected ready built-ins, got \(vm.state)")
@@ -95,13 +95,15 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         let corruptStore = FlintModeStore(fileURL: corruptURL)
         let corruptVM = FlintModeStoreViewModel(store: corruptStore, autoStart: false)
         corruptVM.start()
-        XCTAssertTrue(await waitForState(corruptVM) { $0 == .corrupt })
+        let corruptOk = await waitForState(corruptVM) { $0 == .corrupt }
+        XCTAssertTrue(corruptOk, "expected corrupt, got \(corruptVM.state)")
         corruptVM.stop()
 
         let unavailableStore = FlintModeStore(fileURL: nil)
         let unavailableVM = FlintModeStoreViewModel(store: unavailableStore, autoStart: false)
         unavailableVM.start()
-        XCTAssertTrue(await waitForState(unavailableVM) { $0 == .unavailable })
+        let unavailableOk = await waitForState(unavailableVM) { $0 == .unavailable }
+        XCTAssertTrue(unavailableOk, "expected unavailable, got \(unavailableVM.state)")
         unavailableVM.stop()
     }
 
@@ -109,26 +111,30 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         let store = try makeStore()
         let vm = FlintModeStoreViewModel(store: store, autoStart: false)
         vm.start()
-        XCTAssertTrue(await waitForState(vm) { $0 == .missing })
+        let missingOk = await waitForState(vm) { $0 == .missing }
+        XCTAssertTrue(missingOk, "expected missing, got \(vm.state)")
 
         _ = try store.seedMissingBuiltIns(nowMs: 10)
-        XCTAssertTrue(await waitForState(vm) {
-            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtIns.count }
+        let seededOk = await waitForState(vm) {
+            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtInTemplates.count }
             return false
-        })
+        }
+        XCTAssertTrue(seededOk, "expected seeded built-ins, got \(vm.state)")
 
         let custom = sampleCustomMode(updatedAtMs: 20)
         try store.upsert(custom)
-        XCTAssertTrue(await waitForState(vm) {
+        let upsertedOk = await waitForState(vm) {
             if case .ready(let modes) = $0 { return modes.contains(where: { $0.id == custom.id }) }
             return false
-        })
+        }
+        XCTAssertTrue(upsertedOk, "expected upserted custom mode, got \(vm.state)")
 
         try store.delete(id: custom.id, nowMs: 30)
-        XCTAssertTrue(await waitForState(vm) {
+        let deletedOk = await waitForState(vm) {
             if case .ready(let modes) = $0 { return !modes.contains(where: { $0.id == custom.id }) }
             return false
-        })
+        }
+        XCTAssertTrue(deletedOk, "expected deleted custom mode, got \(vm.state)")
 
         vm.stop()
     }
@@ -138,10 +144,11 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         _ = try store.seedMissingBuiltIns(nowMs: 10)
         let vm = FlintModeStoreViewModel(store: store, autoStart: false)
         vm.start()
-        XCTAssertTrue(await waitForState(vm) {
-            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtIns.count }
+        let readyOk = await waitForState(vm) {
+            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtInTemplates.count }
             return false
-        })
+        }
+        XCTAssertTrue(readyOk, "expected ready built-ins, got \(vm.state)")
 
         vm.stop()
         let custom = sampleCustomMode(id: "mode.custom.00000000-0000-0000-0000-0000000000c1", updatedAtMs: 20)
@@ -160,10 +167,11 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         _ = try store.seedMissingBuiltIns(nowMs: 10)
         let vm = FlintModeStoreViewModel(store: store, autoStart: false)
         vm.start()
-        XCTAssertTrue(await waitForState(vm) {
+        let initialReadyOk = await waitForState(vm) {
             if case .ready = $0 { return true }
             return false
-        })
+        }
+        XCTAssertTrue(initialReadyOk, "expected ready, got \(vm.state)")
 
         vm.stop()
         let custom = sampleCustomMode(id: "mode.custom.00000000-0000-0000-0000-0000000000d1", updatedAtMs: 20)
@@ -171,17 +179,19 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 200_000_000)
 
         vm.start()
-        XCTAssertTrue(await waitForState(vm) {
+        let restartedOk = await waitForState(vm) {
             if case .ready(let modes) = $0 { return modes.contains(where: { $0.id == custom.id }) }
             return false
-        })
+        }
+        XCTAssertTrue(restartedOk, "expected restarted ready with custom mode, got \(vm.state)")
 
         let custom2 = sampleCustomMode(id: "mode.custom.00000000-0000-0000-0000-0000000000d2", updatedAtMs: 30)
         try store.upsert(custom2)
-        XCTAssertTrue(await waitForState(vm) {
+        let secondUpsertOk = await waitForState(vm) {
             if case .ready(let modes) = $0 { return modes.contains(where: { $0.id == custom2.id }) }
             return false
-        })
+        }
+        XCTAssertTrue(secondUpsertOk, "expected second custom mode, got \(vm.state)")
         vm.stop()
     }
 
@@ -235,7 +245,8 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         let store = try makeStore()
         let vm = FlintModeStoreViewModel(store: store, autoStart: false)
         vm.start()
-        XCTAssertTrue(await waitForState(vm) { $0 == .missing })
+        let missingOk = await waitForState(vm) { $0 == .missing }
+        XCTAssertTrue(missingOk, "expected missing, got \(vm.state)")
 
         _ = try store.seedMissingBuiltIns(nowMs: 10)
         for i in 0..<8 {
@@ -250,15 +261,13 @@ final class FlintModeStoreViewModelTests: XCTestCase {
         let ok = await waitForState(vm) {
             if case .ready(let modes) = $0 {
                 let customCount = modes.filter { $0.id.hasPrefix("mode.custom.") }.count
-                return customCount == 8 && modes.count == FlintMode.builtIns.count + 8
+                return customCount == 8 && modes.count == FlintMode.builtInTemplates.count + 8
             }
             return false
         }
         XCTAssertTrue(ok, "expected converged state, got \(vm.state)")
         vm.stop()
     }
-}
-
 
     func testInitialLoadEmptyReadyState() async throws {
         let store = try makeStore()
@@ -281,10 +290,11 @@ final class FlintModeStoreViewModelTests: XCTestCase {
 
         let vm = FlintModeStoreViewModel(store: store)
         let ok = await waitForState(vm) {
-            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtIns.count }
+            if case .ready(let modes) = $0 { return modes.count == FlintMode.builtInTemplates.count }
             return false
         }
         XCTAssertTrue(ok, "expected autoStart to load ready state, got \(vm.state)")
         vm.stop()
     }
+}
 

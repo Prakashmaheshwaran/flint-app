@@ -618,8 +618,18 @@ final class FlintModeStoreTests: XCTestCase {
         XCTAssertEqual(loaded.kind, .builtIn)
         XCTAssertEqual(loaded.templateId, "study")
 
-        var wrongTemplate = builtIn
-        wrongTemplate.templateId = "work"
+        let wrongTemplate = FlintMode(
+            id: builtIn.id,
+            name: builtIn.name,
+            durationMinutes: builtIn.durationMinutes,
+            appGroupId: builtIn.appGroupId,
+            breakLevel: builtIn.breakLevel,
+            kind: builtIn.kind,
+            templateId: "work",
+            createdAtMs: builtIn.createdAtMs,
+            updatedAtMs: builtIn.updatedAtMs,
+            schemaVersion: builtIn.schemaVersion
+        )
         XCTAssertThrowsError(try store.upsert(wrongTemplate)) { error in
             XCTAssertEqual(error as? FlintModeStoreError, .validationFailed)
         }
@@ -2019,7 +2029,9 @@ final class FlintModeStoreTests: XCTestCase {
                 group.leave()
             }
         }
-        group.wait()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            group.notify(queue: .global()) { cont.resume() }
+        }
         XCTAssertTrue(errors.get().isEmpty, "errors: \(errors.get())")
 
         let received = await collectTask.value

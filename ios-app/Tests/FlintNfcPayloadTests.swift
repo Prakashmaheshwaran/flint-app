@@ -30,7 +30,10 @@ final class FlintNfcPayloadTests: XCTestCase {
             ("00112233445566778899aabbccddeeff", "0100112233445566778899aabbccddeeff00ce"),
         ]
         for vector in vectors {
-            let token = FlintNfcPayload.token(fromHex: vector.tokenHex)
+            guard let token = FlintNfcPayload.token(fromHex: vector.tokenHex) else {
+                XCTFail("Invalid token hex in shared vector: \(vector.tokenHex)")
+                continue
+            }
             let payload = FlintNfcPayload.encode(token: token)
             XCTAssertEqual(FlintNfcPayload.hex(payload ?? Data()), vector.payloadHex)
         }
@@ -92,11 +95,12 @@ final class FlintNfcPayloadTests: XCTestCase {
             return
         }
         let stub = StubSessionStart()
+        let group = makeGroup()
         let coordinator = FlintNfcTriggerCoordinator(
-            registry: registry, groups: { [makeGroup()] }, session: stub, nowMs: { 0 })
-        try? registry.add(FlintNfcRegistration(tokenHex: "000102030405060708090a0b0c0d0e0f",
-                                                alias: "Bedtime", targetGroupId: "group-target",
-                                                durationMinutes: 25, breakLevel: .easy, enabled: false))
+            registry: registry, groups: { [group] }, session: stub, nowMs: { 0 })
+        _ = try? registry.add(FlintNfcRegistration(tokenHex: "000102030405060708090a0b0c0d0e0f",
+                                                    alias: "Bedtime", targetGroupId: "group-target",
+                                                    durationMinutes: 25, breakLevel: .easy, enabled: false))
         let outcome = coordinator.handle(payload: hexData("01000102030405060708090a0b0c0d0e0f00ea"))
         XCTAssertEqual(outcome, .noOpDisabled)
         XCTAssertEqual(stub.startedCount, 0, "a disabled tag must never reach the session port")
@@ -109,8 +113,9 @@ final class FlintNfcPayloadTests: XCTestCase {
             return
         }
         let stub = StubSessionStart()
+        let group = makeGroup()
         let coordinator = FlintNfcTriggerCoordinator(
-            registry: registry, groups: { [makeGroup()] }, session: stub, nowMs: { 0 })
+            registry: registry, groups: { [group] }, session: stub, nowMs: { 0 })
         let outcome = coordinator.handle(payload: Data([0x00, 0x01, 0x02]))
         XCTAssertEqual(outcome, .refusedMalformed)
         XCTAssertEqual(stub.startedCount, 0)
@@ -122,12 +127,13 @@ final class FlintNfcPayloadTests: XCTestCase {
             XCTFail("Could not open the NFC registry suite")
             return
         }
-        try? registry.add(FlintNfcRegistration(tokenHex: "000102030405060708090a0b0c0d0e0f",
-                                                alias: "Bedtime", targetGroupId: "group-target",
-                                                durationMinutes: 25, breakLevel: .easy))
+        _ = try? registry.add(FlintNfcRegistration(tokenHex: "000102030405060708090a0b0c0d0e0f",
+                                                    alias: "Bedtime", targetGroupId: "group-target",
+                                                    durationMinutes: 25, breakLevel: .easy))
         let debounce = FlintNfcDebounce(windowMs: 2_000)
+        let group = makeGroup()
         let coordinator = FlintNfcTriggerCoordinator(
-            registry: registry, groups: { [makeGroup()] }, session: StubSessionStart(), debounce: debounce, nowMs: { 0 })
+            registry: registry, groups: { [group] }, session: StubSessionStart(), debounce: debounce, nowMs: { 0 })
         let payload = hexData("01000102030405060708090a0b0c0d0e0f00ea")
         // First tap records the attempt (empty selection here), the retap inside the window is a duplicate.
         XCTAssertEqual(coordinator.handle(payload: payload), .refusedEmptySelection)
