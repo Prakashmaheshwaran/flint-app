@@ -175,9 +175,13 @@ final class FlintProtectionRecoverySafetyTests: XCTestCase {
             let center = FakeActivityCenter()
             center.held[.init(original.monitorName)] = activity(original.monitorName)
             var report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [])
+            var utcCalendar = Calendar(identifier: .gregorian)
+            utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            let fixedNow = Date(timeIntervalSince1970: 1_795_845_600) // 2026-11-28T06:00:00Z, outside 09:00-17:00 window
+            let clock = FlintClock(now: { fixedNow }, monotonic: { 1_000 }, bootSessionID: { "boot" }, calendar: { utcCalendar })
             let env = FlintRuleReloadEnvironment(defaults: defaults, center: center,
                 clearStore: { _ in XCTFail("no removal or invalid selection") }, applyOpenShield: { _ in XCTFail(); return false },
-                record: { _, value in report = value }, existingWebStores: { false })
+                record: { _, value in report = value }, existingWebStores: { false }, clock: clock)
             let controller = FlintSchedulesController(environment: env)
             defaults.set(try JSONEncoder().encode([original]), forKey: FlintDesiredRules.Key.schedules.rawValue)
             XCTAssertTrue(controller.reload().isEmpty)
