@@ -1,5 +1,6 @@
 import XCTest
 import FamilyControls
+import ManagedSettings
 @testable import FlintCore
 
 /// The iOS NFC behaviour: the shared payload codec against the shared fixture vectors, the CRC-8
