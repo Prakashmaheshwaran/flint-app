@@ -729,6 +729,7 @@ final class FlintModeStoreTests: XCTestCase {
 
     func testCustomModesSurviveSeeding() throws {
         let store = try makeStore()
+        _ = try store.seedMissingBuiltIns(nowMs: 0)
         let custom = sampleCustomMode()
         try store.upsert(custom)
         _ = try store.seedMissingBuiltIns(nowMs: 10)

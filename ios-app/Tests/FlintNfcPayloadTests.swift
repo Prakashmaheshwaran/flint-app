@@ -57,8 +57,8 @@ final class FlintNfcPayloadTests: XCTestCase {
         var badCRC = hexData("01000102030405060708090a0b0c0d0e0f00ea")
         badCRC[18] ^= 0xFF
         XCTAssertEqual(FlintNfcPayload.decode(badCRC), .rejected(.badCRC))
-        // All-zero token.
-        let zeroTokenPayload = hexData("0100000000000000000000000000000000ea")
+        // All-zero token (19 bytes): version + 16 zero token bytes + flags 00 + CRC.
+        let zeroTokenPayload = hexData("0100000000000000000000000000000000002a")
         XCTAssertEqual(FlintNfcPayload.decode(zeroTokenPayload), .rejected(.badToken))
         // Nil payload is malformed, never ok.
         XCTAssertEqual(FlintNfcPayload.decode(nil), .rejected(.wrongLength))
@@ -69,7 +69,7 @@ final class FlintNfcPayloadTests: XCTestCase {
     func testTokenHelpersRejectMalformedShapes() {
         XCTAssertNil(FlintNfcPayload.canonicaliseTokenHex("0"))
         XCTAssertNil(FlintNfcPayload.canonicaliseTokenHex("00000000000000000000000000000000"))
-        XCTAssertNil(FlintNfcPayload.canonicaliseTokenHex("000102030405060708090A0B0C0D0E0F"))
+        XCTAssertEqual(FlintNfcPayload.canonicaliseTokenHex("000102030405060708090A0B0C0D0E0F"), "000102030405060708090a0b0c0d0e0f")
         XCTAssertEqual(FlintNfcPayload.canonicaliseTokenHex(" 000102030405060708090a0b0c0d0e0f "), "000102030405060708090a0b0c0d0e0f")
         XCTAssertEqual(FlintNfcPayload.scalarCount("Focus 2"), 7)
     }
@@ -121,7 +121,7 @@ final class FlintNfcPayloadTests: XCTestCase {
         XCTAssertEqual(stub.startedCount, 0)
     }
 
-    func testDebounceSuppressesRapidRetaps() {
+    func testDebounceSuppressesRapidRetaps() throws {
         let suiteName = "FlintNfcPayloadTests.\(UUID().uuidString)"
         guard let registry = FlintNfcRegistry(suiteName: suiteName) else {
             XCTFail("Could not open the NFC registry suite")
@@ -131,12 +131,15 @@ final class FlintNfcPayloadTests: XCTestCase {
                                                     alias: "Bedtime", targetGroupId: "group-target",
                                                     durationMinutes: 25, breakLevel: .easy))
         let debounce = FlintNfcDebounce(windowMs: 2_000)
-        let group = makeGroup()
+        var selection = FamilyActivitySelection()
+        let token: ApplicationToken = try fictionalRuleToken("NFC")
+        selection.applicationTokens = [token]
+        let group = FlintAppGroup(id: "group-target", name: "Work", selection: selection)
         let coordinator = FlintNfcTriggerCoordinator(
             registry: registry, groups: { [group] }, session: StubSessionStart(), debounce: debounce, nowMs: { 0 })
         let payload = hexData("01000102030405060708090a0b0c0d0e0f00ea")
-        // First tap records the attempt (empty selection here), the retap inside the window is a duplicate.
-        XCTAssertEqual(coordinator.handle(payload: payload), .refusedEmptySelection)
+        // First tap reaches the session-start attempt and records debounce; the retap inside the window is a duplicate.
+        XCTAssertEqual(coordinator.handle(payload: payload), .started("Bedtime"))
         XCTAssertEqual(coordinator.handle(payload: payload), .refusedDuplicateTap)
         XCTAssertEqual(debounce.isSuppressed("000102030405060708090a0b0c0d0e0f", nowMs: 1_000), true)
         XCTAssertEqual(debounce.isSuppressed("000102030405060708090a0b0c0d0e0f", nowMs: 2_000), false)

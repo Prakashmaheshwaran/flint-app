@@ -105,7 +105,8 @@ public final class FlintNfcRegistry {
     private let defaults: UserDefaults
 
     public init?(suiteName: String = FlintNfcRegistry.appGroupSuiteName) {
-        guard let defaults = UserDefaults(suiteName: suiteName) else { return nil }
+        guard !suiteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let defaults = UserDefaults(suiteName: suiteName) else { return nil }
         self.suiteName = suiteName
         self.defaults = defaults
     }

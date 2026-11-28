@@ -121,6 +121,7 @@ final class FlintNfcRegistryTests: XCTestCase {
     /// documented failure signal (nil = suite unavailable) rather than constructing a broken registry.
     func testEmptySuiteNameReturnsNil() {
         XCTAssertNil(FlintNfcRegistry(suiteName: ""))
+        XCTAssertNil(FlintNfcRegistry(suiteName: "   "))
     }
 
     /// 6. Two different suites are isolated: a record written in suite A is not visible in suite B.
