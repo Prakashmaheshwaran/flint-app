@@ -18,7 +18,7 @@ espresso = "3.7.0"
 robolectric = "4.17"
 # 24.0.1 is the last Auth release whose Kotlin metadata (2.1) matches the pinned
 # Kotlin 2.1 compiler; 24.2.0+ ships 2.3+ metadata and fails the debug sandbox build.
-firebaseAuth = "24.0.1"
+firebaseAuth = "25.0.0"
 
 [libraries]
 android-desugar-jdk = { group = "com.android.tools", name = "desugar_jdk_libs", version.ref = "desugar" }
