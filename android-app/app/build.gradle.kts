@@ -140,5 +140,5 @@ dependencies {
     testImplementation(libs.androidx.datastore.preferences)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.robolectric)
-    testImplementation("org.json:json:20231013")
+    testImplementation("org.json:json:20260814")
 }
