@@ -285,6 +285,17 @@ private fun StreakRecoveryCard(summary: FocusSummary?) {
     val enforcementIntact = remember(now, protection, enforcementReady) {
         enforcementReady && FocusHistoryBridge.recoveryGuard(context).isEnforcementIntact()
     }
+    // Terminal for today: a process-generation change or a durable enforcement latch.
+    // This is separate from Path A being unavailable right now.
+    val challengeInterrupted = remember(now, protection) {
+        if (protection == null) {
+            false
+        } else {
+            FocusHistoryBridge.recoveryGuard(context).let {
+                it.hasForeignWatchGeneration() || it.isLatchedBroken()
+            }
+        }
+    }
     val ui = streakRecoveryUi(
         summary = summary,
         events = snapshot.events,
@@ -295,6 +306,7 @@ private fun StreakRecoveryCard(summary: FocusSummary?) {
         enforcementIntact = enforcementIntact,
         recoveryFloorAt = snapshot.recoveryFloorAt,
         enforcementReady = enforcementReady,
+        challengeInterrupted = challengeInterrupted,
     )
     val uiOffer = ui as? StreakRecoveryUi.Offer
     val recoveryState = remember { RecoveryCommitState() }
