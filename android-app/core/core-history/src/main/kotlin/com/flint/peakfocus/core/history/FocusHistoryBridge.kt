@@ -3,6 +3,7 @@ package com.flint.peakfocus.core.history
 import android.content.Context
 import com.flint.peakfocus.core.datastore.FlintPreferences
 import com.flint.peakfocus.core.datastore.ProtectionClock
+import com.flint.peakfocus.core.datastore.ruleCauseKey
 import com.flint.peakfocus.core.model.AccessClockStamp
 import com.flint.peakfocus.core.model.ActiveRulesHolder
 import com.flint.peakfocus.core.model.BlockRule
@@ -110,6 +111,7 @@ object FocusHistoryBridge {
         atMillis: Long = System.currentTimeMillis(),
         zone: ZoneId = ZoneId.systemDefault(),
         stamp: AccessClockStamp = AccessClockStamp(atMillis, atMillis, "no-runtime"),
+        zoneForRule: (BlockRule) -> ZoneId = { zone },
     ): EstablishedProtection? {
         // Exactly the engine's per-rule gate (runtime evaluation first, then schedule/expiry).
         val effectiveIds = RecoveryProtectionSelection.effectiveRuleIds(rules, stamp, zone)
@@ -120,8 +122,12 @@ object FocusHistoryBridge {
         return EstablishedProtection(
             packages = packages,
             allowListMode = allowListMode,
-            // Durable fields only: the projected expiry of the enforcement view is not used.
-            definitionFingerprint = StreakRecoveryProtection.definitionFingerprint(effective),
+            // The complete permanent configuration eligible at the instant, from durable
+            // fields only: a projected occurrence expiry is never used, and a rule added later
+            // that would have enforced then changes this digest.
+            definitionFingerprint = RecoveryProtectionSelection.completeDefinitionFingerprint(
+                rawRules, atMillis, zone, zoneForRule,
+            ),
             ruleIds = effectiveIds.toList(),
         )
     }
@@ -146,8 +152,14 @@ object FocusHistoryBridge {
         val day = Instant.ofEpochMilli(stamp.wallEpochMs).atZone(zone).toLocalDate()
         // A stale offer across midnight must not be frozen under the next day's stamp.
         if (challenge.recoveryDay != day || challenge.missedDay != day.minusDays(1)) return null
+        // The engine evaluates each configured rule in its saved occurrence zone.
+        val savedZones = view.projected.mapNotNull { rule ->
+            rule.runtime?.zoneId?.let { id -> runCatching { ZoneId.of(id) }.getOrNull() }
+                ?.let { rule.id to it }
+        }.toMap()
         val established = establishedProtection(
-            view.projected, view.raw, stamp.wallEpochMs, zone, stamp,
+            view.projected, view.durable, stamp.wallEpochMs, zone, stamp,
+            zoneForRule = { savedZones[it.id] ?: zone },
         ) ?: return null
         return RecoveryBindingSelection(stamp, established)
     }
@@ -192,7 +204,7 @@ object FocusHistoryBridge {
             ?: return@withContext RecoveryBindingResult(null, Thread.currentThread().name)
         val profile = bindRecoveryProtection(
             context, challenge, selection.stamp.wallEpochMs,
-            requireNotNull(view).projected, view.raw, selection.stamp,
+            requireNotNull(view).projected, view.durable, selection.stamp,
         )
         RecoveryBindingResult(profile, Thread.currentThread().name)
     }
@@ -245,7 +257,18 @@ object FocusHistoryBridge {
         // recorded at bind, so this never consults today's runtime evaluation, and a normal
         // schedule boundary cannot change the answer.
         val raw = runCatching { rawRules(context) }.getOrNull()
-        val definitionsReady = raw != null
+        // Saved occurrence zones live in the durable editor sidecar, not in the rule rows.
+        // Unreadable state fails closed rather than guessing the device zone.
+        val savedZones = runCatching {
+            when (val state = FlintPreferences.editorCommitments(context.applicationContext)
+                .state.first { it !is StorageState.Loading }) {
+                is StorageState.Ready -> state.value.causes
+                    .filterKeys { it.startsWith("rule:") }
+                    .mapValues { (_, cause) -> cause.zoneId }
+                else -> null
+            }
+        }.getOrNull()
+        val definitionsReady = raw != null && savedZones != null
         // A legacy profile has no digest or ids, so it cannot prove continuity and fails closed
         // like a foreign watch generation.
         val definitionMismatch = protection != null && definitionsReady &&
@@ -255,6 +278,14 @@ object FocusHistoryBridge {
                 protection.fingerprint,
                 protection.allowListMode,
                 raw!!,
+                // Evaluate the candidate definitions at the original freeze instant.
+                protection.frozenAt,
+                zone,
+                zoneForRule = { rule ->
+                    savedZones?.get(ruleCauseKey(rule.id))
+                        ?.let { id -> runCatching { ZoneId.of(id) }.getOrNull() }
+                        ?: zone
+                },
             )
         return StreakRecoveryCommitter.tryCommit(
             store = store(context),

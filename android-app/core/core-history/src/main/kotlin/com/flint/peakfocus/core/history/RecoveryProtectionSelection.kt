@@ -59,6 +59,44 @@ object RecoveryProtectionSelection {
         StreakRecoveryProtection.definitionFingerprint(rawRules.filter { it.id in effectiveIds })
 
     /**
+     * Permanent rules whose *definition* enforces at [atMillis] (schedule and expiry only, no
+     * live runtime state). This is reproducible from durable storage at any later time, so it
+     * can represent the complete permanent configuration as it stood at the freeze instant.
+     */
+    fun definitionActiveIds(
+        durableRules: List<BlockRule>,
+        atMillis: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+        /**
+         * Saved occurrence zone per rule. The engine evaluates a configured rule's schedule in
+         * its saved zone ([RuleRuntime.zoneId]); only rules without runtime state fall back to
+         * the device zone. Callers pass the durable editor zone map.
+         */
+        zoneForRule: (BlockRule) -> ZoneId = { zone },
+    ): Set<String> {
+        val engine = BlockDecisionEngine()
+        return durableRules.asSequence()
+            .filter { !it.id.startsWith(BlockRule.SESSION_ID_PREFIX) }
+            .filter { it.enabled && engine.isEnforcingAt(it, atMillis, zoneForRule(it)) }
+            .mapTo(linkedSetOf()) { it.id }
+    }
+
+    /**
+     * Digest of the complete permanent configuration eligible at [atMillis]: every rule that
+     * would enforce then, with all its durable enforcement fields. Adding, deleting or editing
+     * such a rule changes it; an inactive rule or a later schedule boundary does not.
+     */
+    fun completeDefinitionFingerprint(
+        durableRules: List<BlockRule>,
+        atMillis: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+        zoneForRule: (BlockRule) -> ZoneId = { zone },
+    ): String {
+        val ids = definitionActiveIds(durableRules, atMillis, zone, zoneForRule)
+        return StreakRecoveryProtection.definitionFingerprint(durableRules.filter { it.id in ids })
+    }
+
+    /**
      * The durable definitions still describe the frozen challenge: every frozen rule exists,
      * its definition digest matches, and its targets still produce the frozen policy. An empty
      * stored digest (legacy profile) never matches.
@@ -68,14 +106,19 @@ object RecoveryProtectionSelection {
         storedDefinitionFingerprint: String,
         storedPolicyFingerprint: String,
         storedAllowListMode: Boolean,
-        rawRules: List<BlockRule>,
+        durableRules: List<BlockRule>,
+        atMillis: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+        zoneForRule: (BlockRule) -> ZoneId = { zone },
     ): Boolean {
         if (storedRuleIds.isEmpty() || storedDefinitionFingerprint.isEmpty()) return false
-        val byId = rawRules.associateBy { it.id }
+        // The complete configuration eligible at the original instant, not today's set.
+        if (completeDefinitionFingerprint(durableRules, atMillis, zone, zoneForRule) != storedDefinitionFingerprint) {
+            return false
+        }
+        val byId = durableRules.associateBy { it.id }
         if (storedRuleIds.any { it !in byId }) return false
-        val selected = storedRuleIds.mapNotNull { byId[it] }
-        if (definitionFingerprint(rawRules, storedRuleIds.toSet()) != storedDefinitionFingerprint) return false
-        val (packages, allowListMode) = policy(selected)
+        val (packages, allowListMode) = policy(storedRuleIds.mapNotNull { byId[it] })
         return allowListMode == storedAllowListMode &&
             StreakRecoveryProtection.fingerprint(packages, allowListMode) == storedPolicyFingerprint
     }

@@ -47,9 +47,25 @@ class DataStoreEditorCommitmentStore(
         dataStore.edit { prefs -> prepare(prefs, clockAtCommit?.invoke() ?: now, checkpointQuota = false) }
     }
 
-    override suspend fun reconcileRules(now: AccessClockStamp): List<BlockRule> = transact(now) { prefs, now ->
+    override suspend fun reconcileRules(now: AccessClockStamp): List<BlockRule> =
+        publishRules(now).enforcement
+
+    override suspend fun publishRules(now: AccessClockStamp): RulesPublication = transact(now) { prefs, now ->
         val state = prepare(prefs, now, checkpointQuota = false)
-        RuleClockProjection.project(editorRulesWithRuntime(prefs.editorRules(), state, now), now)
+        // The persisted templates, captured before RuleClockProjection overwrites occurrence
+        // expiry on the enforcement copy.
+        val durable = prefs.editorRules()
+        val enforcement = RuleClockProjection.project(editorRulesWithRuntime(durable, state, now), now)
+        RulesPublication(durable, enforcement, revisionOf(durable, state))
+    }
+
+    /** Content identity of the editor state, for tracing one publication; never a clock value. */
+    private fun revisionOf(rules: List<BlockRule>, state: EditorCommitmentState): String = buildString {
+        rules.sortedBy { it.id }.forEach { append(it.id).append(':').append(it.expiresAtEpochMs).append(';') }
+        state.causes.toSortedMap().forEach { (key, cause) ->
+            append(key).append('=').append(cause.occurrenceId).append(';')
+        }
+        append(state.timeline?.wallEpochMs)
     }
 
     override suspend fun guardSessionClock(now: AccessClockStamp, shift: ClockShift): Unit = transact(now) { prefs, now ->

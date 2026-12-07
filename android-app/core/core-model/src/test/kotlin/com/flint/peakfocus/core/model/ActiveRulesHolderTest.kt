@@ -41,7 +41,7 @@ class ActiveRulesHolderTest {
 
         val view = (ActiveRulesHolder.dataStoreView() as StorageState.Ready).value
 
-        assertEquals(raw, view.raw)
+        assertEquals(raw, view.durable)
         assertEquals(listOf("projected-1000"), view.projected.map { it.name })
         assertEquals(stamp, view.at)
         assertEquals("one clock sample for the whole view", 1, clockCalls)
@@ -64,9 +64,30 @@ class ActiveRulesHolderTest {
 
         // The snapshot was captured once before projecting; a reentrant publication cannot
         // mix a newer raw list with an older projection (or vice versa).
-        assertEquals(listOf("first"), view.raw.map { it.id })
+        assertEquals(listOf("first"), view.durable.map { it.id })
         assertEquals(listOf("first"), view.projected.map { it.id })
         assertEquals(listOf("second"), ActiveRulesHolder.rules.map { it.id })
+    }
+
+    @Test
+    fun publishEditionKeepsDurableAndEnforcementViewsSeparate() {
+        val stamp = AccessClockStamp(1_000L, 500L, "boot")
+        ActiveRulesHolder.configureProjection(
+            { rules, _ -> rules.map { it.copy(expiresAtEpochMs = 9_999L) } },
+            { stamp },
+        )
+        val durable = listOf(rule("ds"))
+        val enforcement = listOf(rule("ds").copy(expiresAtEpochMs = 9_999L))
+
+        ActiveRulesHolder.publishEdition(
+            ActiveRulesHolder.SOURCE_DATASTORE, durable, enforcement, "rev-1",
+        )
+
+        val view = (ActiveRulesHolder.dataStoreView() as StorageState.Ready).value
+        assertEquals("the durable view is never the projected expiry", null, view.durable.single().expiresAtEpochMs)
+        assertEquals(9_999L, view.projected.single().expiresAtEpochMs)
+        assertEquals("rev-1", view.revision)
+        assertEquals(stamp, view.at)
     }
 
     @Test

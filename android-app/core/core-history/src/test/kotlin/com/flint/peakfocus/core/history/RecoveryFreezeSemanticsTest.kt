@@ -59,6 +59,20 @@ class RecoveryFreezeSemanticsTest {
     private fun freeze(rules: List<BlockRule>, atMillis: Long): FocusHistoryBridge.EstablishedProtection =
         requireNotNull(FocusHistoryBridge.establishedProtection(rules, atMillis = atMillis, zone = zone))
 
+    private fun matches(
+        view: FocusHistoryBridge.EstablishedProtection,
+        rules: List<BlockRule>,
+        atMillis: Long = at(12),
+    ): Boolean = RecoveryProtectionSelection.matches(
+        view.ruleIds,
+        view.definitionFingerprint,
+        StreakRecoveryProtection.fingerprint(view.packages, view.allowListMode),
+        view.allowListMode,
+        rules,
+        atMillis,
+        zone,
+    )
+
     @Test fun blockOnlyRulesUnionIntoABlockList() {
         val (packages, allowList) = FocusHistoryBridge.establishedProtectionPackages(
             listOf(rule("a", setOf("com.social")), rule("b", setOf("com.video"))),
@@ -319,13 +333,13 @@ class RecoveryFreezeSemanticsTest {
         val definition = RecoveryProtectionSelection.definitionFingerprint(raw, ids)
         val (packages, allow) = RecoveryProtectionSelection.policy(raw)
         val policy = StreakRecoveryProtection.fingerprint(packages, allow)
-        assertTrue(RecoveryProtectionSelection.matches(ids, definition, policy, allow, raw))
+        assertTrue(RecoveryProtectionSelection.matches(ids, definition, policy, allow, raw, at(12), zone))
         assertFalse("a legacy empty digest cannot match",
-            RecoveryProtectionSelection.matches(ids, "", policy, allow, raw))
+            RecoveryProtectionSelection.matches(ids, "", policy, allow, raw, at(12), zone))
         assertFalse("a changed target must not match",
-            RecoveryProtectionSelection.matches(ids, definition, policy, allow, listOf(rule("a", setOf("com.b")))))
+            RecoveryProtectionSelection.matches(ids, definition, policy, allow, listOf(rule("a", setOf("com.b"))), at(12), zone))
         assertFalse("a missing frozen rule must not match",
-            RecoveryProtectionSelection.matches(emptySet(), definition, policy, allow, raw))
+            RecoveryProtectionSelection.matches(emptySet(), definition, policy, allow, raw, at(12), zone))
     }
 
     // ---- temporary session rules ---------------------------------------------------------
@@ -361,7 +375,7 @@ class RecoveryFreezeSemanticsTest {
 
     @Test fun aMissingProjectionStampDeclinesTheBind() {
         val r = rule("a", setOf("com.a"))
-        val view = ActiveRulesHolder.DataStoreView(raw = listOf(r), projected = listOf(r), at = null)
+        val view = ActiveRulesHolder.DataStoreView(durable = listOf(r), projected = listOf(r), at = null)
         assertNull(FocusHistoryBridge.recoveryBindingSelection(view, challengeFor(day)))
     }
 
@@ -403,11 +417,102 @@ class RecoveryFreezeSemanticsTest {
         // is unchanged because the session rule was never part of it.
         assertTrue(RecoveryProtectionSelection.matches(
             view.ruleIds, view.definitionFingerprint, policy, view.allowListMode,
-            listOf(permanent, session),
+            listOf(permanent, session), at(12), zone,
         ))
         assertTrue(RecoveryProtectionSelection.matches(
             view.ruleIds, view.definitionFingerprint, policy, view.allowListMode,
-            listOf(permanent),
+            listOf(permanent), at(12), zone,
         ))
+    }
+
+    // ---- durable configuration: D1 projected expiry / D2 newly added rules --------------
+
+    @Test fun projectedOccurrenceExpiryIsNotDurableState() {
+        val durable = rule("daily", setOf("com.social"), schedule = Schedule(emptySet(), 0, 23 * 60 + 59))
+        val projected = durable.copy(expiresAtEpochMs = at(18)) // what RuleClockProjection would add
+        val view = freeze(listOf(durable), at(12))
+        assertTrue("no durable definition changed", matches(view, listOf(durable)))
+        // Proof the source matters: if the projected list were used as durable input, the
+        // digest would change with the occurrence end and falsely invalidate the challenge.
+        assertNotEquals(
+            RecoveryProtectionSelection.completeDefinitionFingerprint(listOf(durable), at(12), zone),
+            RecoveryProtectionSelection.completeDefinitionFingerprint(listOf(projected), at(12), zone),
+        )
+    }
+
+    @Test fun addingAnAlwaysOnRuleInvalidatesTheCompleteConfiguration() {
+        val instagram = rule("instagram", setOf("com.instagram"))
+        val view = freeze(listOf(instagram), at(12))
+        val youtube = rule("youtube", setOf("com.youtube"))
+        assertTrue(matches(view, listOf(instagram)))
+        assertFalse("a new always-on rule must invalidate", matches(view, listOf(instagram, youtube)))
+    }
+
+    @Test fun aNewRuleActiveAtTheFreezeInstantIsDetected() {
+        val base = rule("base", setOf("com.base"))
+        val view = freeze(listOf(base), at(12))
+        val noonRule = rule("noon", setOf("com.noon"), schedule = Schedule(emptySet(), 11 * 60, 13 * 60))
+        assertFalse(matches(view, listOf(base, noonRule), atMillis = at(12)))
+    }
+
+    @Test fun aNewRuleInactiveAtTheFreezeInstantDoesNotInvalidateWhenActiveLater() {
+        val base = rule("base", setOf("com.base"))
+        val view = freeze(listOf(base), at(12))
+        val evening = rule("evening", setOf("com.evening"), schedule = Schedule(emptySet(), 20 * 60, 22 * 60))
+        assertTrue("inactive at the freeze instant", matches(view, listOf(base, evening), atMillis = at(12)))
+        // Control: the same rule is active at 21:00, proving the schedule is real.
+        assertFalse(matches(view, listOf(base, evening), atMillis = at(21)))
+    }
+
+    @Test fun anUnchangedSleepRuleCrossingItsBoundaryRemainsValid() {
+        val social = rule("social", setOf("com.social"))
+        val sleep = sleep(setOf("com.music"))
+        val view = freeze(listOf(social, sleep), at(6, 50))
+        assertTrue(matches(view, listOf(social, sleep), atMillis = at(6, 50)))
+        // Commit later, after the 07:00 boundary, still evaluates the original instant.
+        assertTrue(matches(view, listOf(social, sleep), atMillis = at(6, 50)))
+    }
+
+    @Test fun editingSleepIsDetectedWhenItChangesTheFreezePolicy() {
+        val social = rule("social", setOf("com.social"))
+        val view = freeze(listOf(social, sleep(setOf("com.music"))), at(23))
+        assertFalse(matches(view, listOf(social, sleep(setOf("com.podcasts"))), atMillis = at(23)))
+    }
+
+    @Test fun aNewlyAddedRuleIsEvaluatedInItsSavedZoneAtTheFreezeInstant() {
+        // 16:00 UTC is 01:00 in Tokyo. The 00:00-02:00 window is active only in the saved zone.
+        val instant = LocalDate.of(2026, 12, 7).atTime(16, 0)
+            .atZone(ZoneId.of("UTC")).toInstant().toEpochMilli()
+        val tokyo = ZoneId.of("Asia/Tokyo")
+        val utc = ZoneId.of("UTC")
+        val base = rule("base", setOf("com.base"))
+        val zoned = rule("zoned", setOf("com.zoned"), schedule = Schedule(emptySet(), 0, 2 * 60))
+
+        val view = requireNotNull(
+            FocusHistoryBridge.establishedProtection(
+                listOf(base), atMillis = instant, zone = utc, zoneForRule = { utc },
+            ),
+        )
+        assertTrue(matches(view, listOf(base), atMillis = instant))
+        // The same added rule is missed when its saved zone is ignored...
+        assertTrue(matches(view, listOf(base, zoned), atMillis = instant))
+        // ...and detected when the durable saved zone is used, as the engine does.
+        assertFalse(
+            RecoveryProtectionSelection.matches(
+                view.ruleIds, view.definitionFingerprint,
+                StreakRecoveryProtection.fingerprint(view.packages, view.allowListMode),
+                view.allowListMode, listOf(base, zoned), instant, utc,
+                zoneForRule = { if (it.id == "zoned") tokyo else utc },
+            ),
+        )
+        assertTrue(RecoveryProtectionSelection.definitionActiveIds(listOf(zoned), instant, utc) { tokyo }.contains("zoned"))
+        assertTrue(RecoveryProtectionSelection.definitionActiveIds(listOf(zoned), instant, utc) { utc }.isEmpty())
+    }
+
+    @Test fun deletingAPreviouslyEffectiveRuleIsDetected() {
+        val a = rule("a", setOf("com.a"))
+        val b = rule("b", setOf("com.b"))
+        val view = freeze(listOf(a, b), at(12))
+        assertFalse(matches(view, listOf(a)))
     }
 }

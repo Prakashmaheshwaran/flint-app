@@ -28,7 +28,14 @@ object ActiveRulesHolder {
 
     private val contributions = LinkedHashMap<String, List<BlockRule>>()
 
-    private data class Snapshot(val rules: List<BlockRule>, val dataStoreState: StorageState<List<BlockRule>>)
+    private data class Snapshot(
+        val rules: List<BlockRule>,
+        val dataStoreState: StorageState<List<BlockRule>>,
+        /** Persisted templates for the DataStore source (no runtime, no projected expiry). */
+        val dataStoreDurable: List<BlockRule> = emptyList(),
+        /** Content identity of the publication that produced [dataStoreDurable]. */
+        val dataStoreRevision: String = "",
+    )
     @Volatile private var snapshot = Snapshot(emptyList(), StorageState.Loading)
 
     @Volatile private var projection: (List<BlockRule>) -> List<BlockRule> = { it }
@@ -62,10 +69,13 @@ object ActiveRulesHolder {
      * two revisions of the same rule id.
      */
     data class DataStoreView(
-        val raw: List<BlockRule>,
+        /** Persisted rule templates exactly as stored. */
+        val durable: List<BlockRule>,
         val projected: List<BlockRule>,
         /** Stamp used for [projected]; null when no explicit-stamp projection is installed. */
         val at: AccessClockStamp?,
+        /** Content identity of the publication that produced both views. */
+        val revision: String = "",
     )
 
     fun dataStoreView(): StorageState<DataStoreView> {
@@ -76,11 +86,15 @@ object ActiveRulesHolder {
             is StorageState.Ready -> {
                 val at = projectionClock()
                 val explicit = projectionAt
+                // Project the durable templates from this same capture, never the separately
+                // held enforcement list.
+                val durable = current.dataStoreDurable
                 StorageState.Ready(
                     DataStoreView(
-                        raw = state.value,
-                        projected = explicit?.invoke(state.value, at) ?: projection(state.value),
+                        durable = durable,
+                        projected = explicit?.invoke(durable, at) ?: projection(durable),
                         at = at.takeIf { explicit != null },
+                        revision = current.dataStoreRevision,
                     ),
                 )
             }
@@ -141,10 +155,39 @@ object ActiveRulesHolder {
             if (rules.isEmpty()) contributions.remove(source) else contributions[source] = rules
             val known = knownOrder.flatMap { contributions[it].orEmpty() }
             val rest = contributions.entries.filter { it.key !in knownOrder }.flatMap { it.value }
-            snapshot = Snapshot(known + rest, dataStoreState)
+            snapshot = Snapshot(
+                known + rest,
+                dataStoreState,
+                dataStoreDurable = if (source == SOURCE_DATASTORE) rules else snapshot.dataStoreDurable,
+                dataStoreRevision = if (source == SOURCE_DATASTORE) "" else snapshot.dataStoreRevision,
+            )
             snapshot != previous
         }
         // No observer runs under the publication lock (including observers that publish).
+        if (changed) listeners.forEach { runCatching(it) }
+    }
+
+    /**
+     * Publish both views of one editor transaction atomically: the durable templates and the
+     * runtime-bearing enforcement rules, plus their content identity. Used by ActiveRulesBridge
+     * so [dataStoreView] never mixes two revisions.
+     */
+    fun publishEdition(source: String, durable: List<BlockRule>, enforcement: List<BlockRule>, revision: String) {
+        val durableCopy = durable.toList()
+        val enforcementCopy = enforcement.toList()
+        val changed = synchronized(contributions) {
+            val previous = snapshot
+            if (enforcementCopy.isEmpty()) contributions.remove(source) else contributions[source] = enforcementCopy
+            val known = knownOrder.flatMap { contributions[it].orEmpty() }
+            val rest = contributions.entries.filter { it.key !in knownOrder }.flatMap { it.value }
+            snapshot = Snapshot(
+                rules = known + rest,
+                dataStoreState = if (source == SOURCE_DATASTORE) StorageState.Ready(enforcementCopy) else snapshot.dataStoreState,
+                dataStoreDurable = if (source == SOURCE_DATASTORE) durableCopy else snapshot.dataStoreDurable,
+                dataStoreRevision = if (source == SOURCE_DATASTORE) revision else snapshot.dataStoreRevision,
+            )
+            snapshot != previous
+        }
         if (changed) listeners.forEach { runCatching(it) }
     }
 }
