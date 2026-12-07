@@ -61,8 +61,19 @@ object FocusHistoryBridge {
     fun enforcementReady(): Boolean = enforcementProbe()
 
     /**
-     * Established protection = enabled permanent (non-session) block rules. History does not
-     * retain pre-miss package lists, so this is the smallest defensible freeze source.
+     * Established protection = enabled permanent (non-session) rules, combined with their
+     * actual blocking semantics. History does not retain pre-miss package lists, so this is
+     * the smallest defensible freeze source.
+     *
+     * A block-list rule blocks its own apps; an allow-list rule blocks everything except its
+     * apps. The combined policy therefore is:
+     * - no allow-list rule: the union of blocked apps, represented as a block list;
+     * - any allow-list rule: the intersection of every allow list, minus every explicitly
+     *   blocked app, represented as one allow list.
+     *
+     * An empty result means the policy cannot be represented by a valid Timer (an empty
+     * allow list would block Flint's own recovery surface), so callers decline to bind
+     * rather than invert the user's exceptions.
      */
     fun establishedProtectionPackages(
         rules: List<BlockRule> = when (val state = ActiveRulesHolder.dataStoreState) {
@@ -72,9 +83,16 @@ object FocusHistoryBridge {
     ): Pair<List<String>, Boolean> {
         val permanent = rules.filter { it.enabled && !it.id.startsWith(BlockRule.SESSION_ID_PREFIX) }
         if (permanent.isEmpty()) return emptyList<String>() to false
-        val allowListOnly = permanent.all { it.targets.allowListMode }
-        val packages = permanent.flatMap { rule -> rule.targets.apps.map { it.packageName } }
-        return packages to allowListOnly
+        val allowRules = permanent.filter { it.targets.allowListMode }
+        val blocked = permanent.filterNot { it.targets.allowListMode }
+            .flatMapTo(mutableSetOf()) { rule -> rule.targets.apps.map { it.packageName } }
+        if (allowRules.isEmpty()) return blocked.toList() to false
+        val allowed = allowRules
+            .map { rule -> rule.targets.apps.mapTo(mutableSetOf()) { it.packageName } }
+            .reduce { acc, next -> acc.apply { retainAll(next) } }
+        allowed.removeAll(blocked)
+        // Empty cannot be represented: an allow-list Timer with no apps would block everything.
+        return allowed.toList() to true
     }
 
     /** Result of an off-main bind; [threadName] exists so tests can prove the IO hop. */
