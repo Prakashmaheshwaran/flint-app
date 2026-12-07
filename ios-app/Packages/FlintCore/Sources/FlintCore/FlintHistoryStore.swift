@@ -1045,7 +1045,10 @@ public final class FlintHistorySink: FlintSessionEventSink, @unchecked Sendable 
         // original wall end (or this reader's clock) can discard an accepted transition
         // after a clock rollback, including one committed by another process.
         var record = FlintHistoryEvent(event)
-        if case .started = event, record.grant == nil {
+        // Only block-list starts can earn recovery credit. An Allow List session keeps its
+        // own selection available and never enforces the frozen block list, so stamping it
+        // with that block list's fingerprint would credit time it did not protect.
+        if case let .started(session, _, _) = event, record.grant == nil, !session.isAllowList {
             record.grant = Self.recoveryGrant()
         }
         // Durable ingress precedes return in every process. Expiration can skip later

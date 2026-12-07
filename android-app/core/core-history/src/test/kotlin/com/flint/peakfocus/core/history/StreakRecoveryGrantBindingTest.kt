@@ -16,7 +16,7 @@ import org.junit.Test
  *
  * [HistoryReconciler] is the only production writer of `started` rows, and recovery credit
  * accepts nothing but a matching `started.grant`. These tests therefore drive the reconciler
- * itself — no hand-built grant — so a regression in that wiring fails here instead of silently
+ * itself â€” no hand-built grant â€” so a regression in that wiring fails here instead of silently
  * making every challenge unsatisfiable.
  */
 class StreakRecoveryGrantBindingTest {
@@ -74,7 +74,7 @@ class StreakRecoveryGrantBindingTest {
         val store = openStore(clock)
         store.load()
         clock.nowMs = now
-        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { fingerprint })
+        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { _ -> fingerprint })
         reconciler.observe(listOf(HistoryRule("session-granted", "Focus timer", "easy", now + 40 * 60_000L)))
 
         val started = store.snapshots.value.events.single { it.knownType == HistoryEventType.STARTED }
@@ -91,7 +91,7 @@ class StreakRecoveryGrantBindingTest {
         val store = openStore(clock)
         store.load()
         clock.nowMs = now
-        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { null })
+        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { _ -> null })
         reconciler.observe(listOf(HistoryRule("session-plain", "Focus timer", "easy", now + 40 * 60_000L)))
 
         val started = store.snapshots.value.events.single { it.knownType == HistoryEventType.STARTED }
@@ -117,7 +117,7 @@ class StreakRecoveryGrantBindingTest {
 
         val start = at(today)
         val end = start + 40 * 60_000L
-        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { fingerprint })
+        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { _ -> fingerprint })
         reconciler.observe(listOf(HistoryRule("session-today", "Focus timer", "easy", end)))
         // The session runs to its planned end, then the terminal arrives from the normal path.
         clock.nowMs = end
@@ -156,7 +156,7 @@ class StreakRecoveryGrantBindingTest {
         store.load()
         clock.nowMs = now
         val other = StreakRecoveryProtection.fingerprint(listOf("com.example.other"), false)
-        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { other })
+        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { _ -> other })
         reconciler.observe(listOf(HistoryRule("session-other", "Focus timer", "easy", now + 40 * 60_000L)))
 
         val started = store.snapshots.value.events.single { it.knownType == HistoryEventType.STARTED }
@@ -165,5 +165,34 @@ class StreakRecoveryGrantBindingTest {
             StreakRecoveryProtection.qualifyingSessionIds(store.snapshots.value.events, fingerprint)
                 .isEmpty(),
         )
+    }
+
+    /**
+     * The grant is decided per started session from that session's own accepted targets. A
+     * Timer that shielded something other than the frozen selection must not inherit credit
+     * from an unrelated enabled rule (Devin review: inactive schedules qualified recovery).
+     */
+    @Test fun grantIsDecidedPerSessionTargetsNotOnceForEveryStarted() = runBlocking {
+        val now = at(today)
+        val clock = MutableClock(now - 40L * 24 * 60 * 60 * 1000, zone)
+        val store = openStore(clock)
+        store.load()
+        clock.nowMs = now
+        val other = StreakRecoveryProtection.fingerprint(listOf("com.example.other"), false)
+        val reconciler = HistoryReconciler(store, clock, zone = { zone }, recoveryGrant = { rule ->
+            rule.protectionFingerprint?.takeIf { it == fingerprint }
+        })
+        reconciler.observe(listOf(
+            HistoryRule("session-frozen", "Focus timer", "easy", now + 40 * 60_000L,
+                protectionFingerprint = fingerprint),
+            HistoryRule("session-other", "Focus timer", "easy", now + 40 * 60_000L,
+                protectionFingerprint = other),
+        ))
+
+        val grants = store.snapshots.value.events
+            .filter { it.knownType == HistoryEventType.STARTED }
+            .associate { it.session to it.grant }
+        assertEquals(fingerprint, grants["session-frozen"])
+        assertNull(grants["session-other"])
     }
 }

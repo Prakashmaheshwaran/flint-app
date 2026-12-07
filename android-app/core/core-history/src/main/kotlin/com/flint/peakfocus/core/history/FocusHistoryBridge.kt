@@ -225,18 +225,15 @@ object FocusHistoryBridge {
         val store = store(app)
         val observer = HistoryReconciler(store, authoritativeSnapshot = {
             historyRulesSnapshot(ActiveRulesHolder.dataStoreState)
-        }, recoveryGrant = {
+        }, recoveryGrant = { rule ->
             // A challenge only credits sessions that started under the frozen selection. The
-            // freeze must still be live for today AND the established protection must still
-            // match its fingerprint; otherwise the start is recorded without a grant.
+            // freeze must still be live for today AND this session's own accepted targets must
+            // match its fingerprint; otherwise the start is recorded without a grant. Enabled
+            // permanent rules are not evidence: a scheduled rule outside its window enforces
+            // nothing while the Timer runs.
             val freeze = activeRecoveryProtection(app, LocalDate.now())
-            if (freeze == null) {
-                null
-            } else {
-                val (packages, allowList) = establishedProtectionPackages()
-                freeze.fingerprint.takeIf {
-                    StreakRecoveryProtection.matches(packages, allowList, freeze.fingerprint)
-                }
+            freeze?.fingerprint?.takeIf { frozen ->
+                frozen.isNotBlank() && frozen == rule.protectionFingerprint
             }
         }).also { reconciler = it }
         observedEvents = HistoryObservedQueue(scope, HistoryObservedWriter(store)::record)

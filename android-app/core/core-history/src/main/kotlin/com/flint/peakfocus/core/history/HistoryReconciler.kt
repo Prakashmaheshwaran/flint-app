@@ -27,6 +27,12 @@ data class HistoryRule(
      * Null when the chain has finished or the rule has no plan.
      */
     val phaseIndex: Int? = null,
+    /**
+     * Opaque fingerprint of this session's accepted targets, stamped on its `started` row so
+     * recovery credit is bound to what this session actually shielded - not to whatever the
+     * enabled permanent rules happen to contain.
+     */
+    val protectionFingerprint: String? = null,
 ) {
     internal fun isActiveAt(now: Long): Boolean = ownerActive ?: (plannedEnd == null || plannedEnd > now)
 }
@@ -45,12 +51,13 @@ class HistoryReconciler(
     // stale after clear, a clock edit, or the owner's natural terminal transition.
     private val authoritativeSnapshot: (() -> HistoryRulesSnapshot)? = null,
     /**
-     * Recovery-challenge binding. While a freeze is active and the established protection still
-     * matches it, this returns the frozen fingerprint, which is stamped on each session's
-     * `started.grant`. That durable row is the only evidence recovery credit accepts, so a
-     * picker edit after the session began cannot retroactively qualify the time.
+     * Recovery-challenge binding for one session. While a freeze is active and this session's
+     * own accepted targets match it, this returns the frozen fingerprint, which is stamped on
+     * the session's `started.grant`. That durable row is the only evidence recovery credit
+     * accepts, so a picker edit after the session began cannot retroactively qualify the time,
+     * and a session that shielded different targets earns nothing.
      */
-    private val recoveryGrant: () -> String? = { null },
+    private val recoveryGrant: (HistoryRule) -> String? = { null },
 ) {
     private var firstSuccessfulSnapshot = true
     private val observationMutex = Mutex()
@@ -114,7 +121,7 @@ class HistoryReconciler(
                     val native = rule.id.startsWith("session-timer-")
                     val timestamp = if (native) rule.id.removePrefix("session-timer-v2-").removePrefix("session-timer-").substringBefore('-').toLongOrNull() else null
                     val start = timestamp?.takeIf { it > 1_500_000_000_000L && (rule.plannedEnd == null || it < rule.plannedEnd) } ?: now
-                    events += event(HistoryEventType.STARTED, rule.id, start).copy(
+                    events += event(HistoryEventType.STARTED, rule.id, start, grant = recoveryGrant(rule)).copy(
                         plannedEnd = rule.plannedEnd, tier = rule.tier, name = rule.name.take(64),
                         rounds = rule.rounds,
                         source = when {
@@ -189,14 +196,14 @@ class HistoryReconciler(
         }.forEach { id -> pendingEarlyEnds.putIfAbsent(id, now) }
     }
 
-    private fun event(type: HistoryEventType, id: String, at: Long) =
+    private fun event(type: HistoryEventType, id: String, at: Long, grant: String? = null) =
         HistoryEvent(
             type = type.wireName,
             session = id,
             at = at,
             tz = zone().id,
             // Only a start records the protection it began under; terminal rows never carry it.
-            grant = if (type == HistoryEventType.STARTED) recoveryGrant() else null,
+            grant = if (type == HistoryEventType.STARTED) grant else null,
         )
 
     private companion object {

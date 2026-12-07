@@ -531,10 +531,12 @@ class FlintAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // The system has interrupted this service's feedback, so it can no longer prove that
-        // enforcement is live. Fail closed immediately; a later onServiceConnected re-arms it.
+        // An interrupt stops feedback; it does not unbind the service, and another
+        // onServiceConnected is not guaranteed. Invalidate the enforcement proof (recovery
+        // must fail closed) but keep detection and blocking armed: releasing them here left
+        // the service enabled in Settings while nothing was enforced until a reconnect.
         ServiceLiveness.onDisconnected()
-        releaseDetection()
+        android.util.Log.w("FlintBoot", "accessibility feedback interrupted; detection kept armed")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
