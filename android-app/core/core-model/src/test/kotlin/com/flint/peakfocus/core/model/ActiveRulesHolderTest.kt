@@ -25,6 +25,48 @@ class ActiveRulesHolderTest {
         ActiveRulesHolder.publish(ActiveRulesHolder.SOURCE_LEGACY, emptyList())
         ActiveRulesHolder.publish(ActiveRulesHolder.SOURCE_DATASTORE, emptyList())
         ActiveRulesHolder.publish("future-source", emptyList())
+        ActiveRulesHolder.configureProjection { it }
+    }
+
+    @Test
+    fun dataStoreViewUsesOneSnapshotAndOneStamp() {
+        var clockCalls = 0
+        val stamp = AccessClockStamp(1_000L, 500L, "boot")
+        ActiveRulesHolder.configureProjection(
+            { rules, at -> rules.map { it.copy(name = "projected-${at.wallEpochMs}") } },
+            { clockCalls++; stamp },
+        )
+        val raw = listOf(rule("ds"))
+        ActiveRulesHolder.publishState(ActiveRulesHolder.SOURCE_DATASTORE, StorageState.Ready(raw))
+
+        val view = (ActiveRulesHolder.dataStoreView() as StorageState.Ready).value
+
+        assertEquals(raw, view.raw)
+        assertEquals(listOf("projected-1000"), view.projected.map { it.name })
+        assertEquals(stamp, view.at)
+        assertEquals("one clock sample for the whole view", 1, clockCalls)
+    }
+
+    @Test
+    fun dataStoreViewIgnoresAPublicationDuringProjection() {
+        ActiveRulesHolder.configureProjection(
+            { rules, _ ->
+                if (rules.any { it.id == "first" }) {
+                    ActiveRulesHolder.publish(ActiveRulesHolder.SOURCE_DATASTORE, listOf(rule("second")))
+                }
+                rules
+            },
+            { AccessClockStamp(10L, 10L, "boot") },
+        )
+        ActiveRulesHolder.publish(ActiveRulesHolder.SOURCE_DATASTORE, listOf(rule("first")))
+
+        val view = (ActiveRulesHolder.dataStoreView() as StorageState.Ready).value
+
+        // The snapshot was captured once before projecting; a reentrant publication cannot
+        // mix a newer raw list with an older projection (or vice versa).
+        assertEquals(listOf("first"), view.raw.map { it.id })
+        assertEquals(listOf("first"), view.projected.map { it.id })
+        assertEquals(listOf("second"), ActiveRulesHolder.rules.map { it.id })
     }
 
     @Test

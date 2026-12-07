@@ -142,6 +142,8 @@ class RecoveryChallengeGuardStore(
         missedDay: LocalDate,
         frozenAt: Long,
         healthyNow: Boolean = true,
+        definitionFingerprint: String = "",
+        definitionRuleIds: List<String> = emptyList(),
     ): StreakRecoveryProtection.BoundProfile? {
         val existing = current()
         if (existing != null && existing.recoveryDay == recoveryDay) return existing
@@ -161,6 +163,8 @@ class RecoveryChallengeGuardStore(
             missedDay = missedDay,
             frozenAt = frozenAt,
             challengeId = UUID.randomUUID().toString(),
+            definitionFingerprint = definitionFingerprint,
+            definitionRuleIds = definitionRuleIds,
         ) ?: return null
         storedWatchGeneration = watchGeneration
         writeProfile(bound)
@@ -198,6 +202,8 @@ class RecoveryChallengeGuardStore(
                 missedDay = LocalDate.parse(json["missedDay"] as String),
                 frozenAt = json["frozenAt"] as Long,
                 challengeId = json["challengeId"] as? String ?: "",
+                definitionFingerprint = json["definitionFingerprint"] as? String ?: "",
+                definitionRuleIds = (json["definitionRuleIds"] as? List<*>)?.mapNotNull { it as? String }.orEmpty(),
             )
             storedWatchGeneration = json["watchGeneration"] as? String
             // Legacy sidecars carried only a boolean latch inside the profile.
@@ -248,6 +254,8 @@ class RecoveryChallengeGuardStore(
                 "frozenAt" to profile.frozenAt,
                 "packages" to profile.packageNames,
                 "challengeId" to profile.challengeId,
+                "definitionFingerprint" to profile.definitionFingerprint,
+                "definitionRuleIds" to profile.definitionRuleIds,
                 "watchGeneration" to storedWatchGeneration,
                 // Legacy readers only understand the boolean.
                 "enforcementBroken" to (latch?.challengeId == profile.challengeId ||

@@ -32,9 +32,60 @@ object ActiveRulesHolder {
     @Volatile private var snapshot = Snapshot(emptyList(), StorageState.Loading)
 
     @Volatile private var projection: (List<BlockRule>) -> List<BlockRule> = { it }
+    /** Projection that accepts an explicit clock stamp, so one view uses one stamp. */
+    @Volatile private var projectionAt: ((List<BlockRule>, AccessClockStamp) -> List<BlockRule>)? = null
+    @Volatile private var projectionClock: () -> AccessClockStamp = { AccessClockStamp(0L, 0L, "") }
 
     /** Installed once by the app before publishing editor rules; core-model owns no clock. */
-    fun configureProjection(project: (List<BlockRule>) -> List<BlockRule>) { projection = project }
+    fun configureProjection(project: (List<BlockRule>) -> List<BlockRule>) {
+        projection = project
+        projectionAt = null
+    }
+
+    /**
+     * Same contract with a caller-owned clock: [dataStoreView] then projects with exactly one
+     * captured stamp. Production installs this from ActiveRulesBridge.
+     */
+    fun configureProjection(
+        projectAt: (List<BlockRule>, AccessClockStamp) -> List<BlockRule>,
+        clock: () -> AccessClockStamp,
+    ) {
+        projectionAt = projectAt
+        projectionClock = clock
+        projection = { rules -> projectAt(rules, clock()) }
+    }
+
+    /**
+     * One immutable read of the DataStore contribution: the raw durable rules and their clock
+     * projection, both derived from the same captured snapshot and (when configured) the same
+     * stamp. Callers that mix a separate projected read with a separate storage read can observe
+     * two revisions of the same rule id.
+     */
+    data class DataStoreView(
+        val raw: List<BlockRule>,
+        val projected: List<BlockRule>,
+        /** Stamp used for [projected]; null when no explicit-stamp projection is installed. */
+        val at: AccessClockStamp?,
+    )
+
+    fun dataStoreView(): StorageState<DataStoreView> {
+        val current = snapshot // exactly one capture of the atomic publication
+        return when (val state = current.dataStoreState) {
+            StorageState.Loading -> StorageState.Loading
+            is StorageState.Unavailable -> StorageState.Unavailable(state.reason)
+            is StorageState.Ready -> {
+                val at = projectionClock()
+                val explicit = projectionAt
+                StorageState.Ready(
+                    DataStoreView(
+                        raw = state.value,
+                        projected = explicit?.invoke(state.value, at) ?: projection(state.value),
+                        at = at.takeIf { explicit != null },
+                    ),
+                )
+            }
+        }
+    }
 
     val dataStoreState: StorageState<List<BlockRule>> get() = when (val state = snapshot.dataStoreState) {
         is StorageState.Ready -> StorageState.Ready(projection(state.value))

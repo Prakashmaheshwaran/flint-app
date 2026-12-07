@@ -51,21 +51,7 @@ class BlockDecisionEngine {
         var strictest: BlockRule? = null
         var strictestReason = ""
         for (rule in activeRules) {
-            if (!rule.enabled) continue
-            val occurrence = rule.runtime?.evaluation
-            if (occurrence != null) {
-                if (!occurrence.active) continue
-            } else {
-                if (rule.isExpired(nowEpochMs)) continue
-                val schedule = rule.schedule
-                // A dated one-time window is evaluated at its instant: minutes-of-day and weekday
-                // cannot describe it, and reading it as a weekly pattern would make it repeat.
-                // An unknown clock cannot prove it inactive, so it is skipped fail-closed there.
-                if (schedule?.date != null) {
-                    if (nowEpochMs < 0 ||
-                        ScheduleOccurrences.containing(schedule, ZoneId.systemDefault(), nowEpochMs) == null) continue
-                } else if (!scheduleActive(schedule, nowMinutesOfDay, weekday)) continue
-            }
+            if (!isEnforcing(rule, nowEpochMs, ZoneId.systemDefault(), nowMinutesOfDay, weekday)) continue
             val targets = rule.targets
 
             val reason = when {
@@ -88,6 +74,59 @@ class BlockDecisionEngine {
             }
         }
         return strictest?.let { Verdict.Block(it.id, strictestReason) } ?: Verdict.Allow
+    }
+
+    /**
+     * Per-rule enforcement gate used by [decide]: a live runtime evaluation wins when present,
+     * otherwise schedule and expiry. Callers holding the same projected rule list as the engine
+     * get exactly the engine's answer, including Pomodoro rests, `stopAtOccurrenceEnd` and the
+     * saved occurrence zone.
+     */
+    fun isEnforcing(
+        rule: BlockRule,
+        nowEpochMs: Long,
+        zone: ZoneId,
+        nowMinutesOfDay: Int,
+        weekday: Int,
+    ): Boolean {
+        if (!rule.enabled) return false
+        val occurrence = rule.runtime?.evaluation
+        if (occurrence != null) return occurrence.active
+        return scheduleEnforcesAt(rule, nowEpochMs, zone, nowMinutesOfDay, weekday)
+    }
+
+    /**
+     * Whether [rule]'s schedule and expiry enforce at one instant, using the same semantics as
+     * [decide]: expiry, dated one-time windows through [ScheduleOccurrences], weekly windows
+     * through [scheduleActive]. Runtime occurrence evaluation is deliberately not consulted -
+     * callers evaluate a *stored* instant (a recovery freeze), so the answer must depend only
+     * on the rule definition and that instant.
+     */
+    fun isEnforcingAt(rule: BlockRule, atMs: Long, zone: ZoneId = ZoneId.systemDefault()): Boolean {
+        if (!rule.enabled || atMs < 0) return false
+        val local = java.time.Instant.ofEpochMilli(atMs).atZone(zone)
+        return scheduleEnforcesAt(
+            rule, atMs, zone, local.hour * 60 + local.minute, local.dayOfWeek.value,
+        )
+    }
+
+    /** Shared schedule/expiry gate for [decide] and [isEnforcingAt]. */
+    private fun scheduleEnforcesAt(
+        rule: BlockRule,
+        nowEpochMs: Long,
+        zone: ZoneId,
+        nowMinutesOfDay: Int,
+        weekday: Int,
+    ): Boolean {
+        if (rule.isExpired(nowEpochMs)) return false
+        val schedule = rule.schedule ?: return true
+        // A dated one-time window is evaluated at its instant: minutes-of-day and weekday
+        // cannot describe it, and reading it as a weekly pattern would make it repeat.
+        // An unknown clock cannot prove it inactive, so it is skipped fail-closed there.
+        if (schedule.date != null) {
+            return nowEpochMs >= 0 && ScheduleOccurrences.containing(schedule, zone, nowEpochMs) != null
+        }
+        return scheduleActive(schedule, nowMinutesOfDay, weekday)
     }
 
     /** Higher tier, then latest/unknown end, then stable rule ID; input order is irrelevant. */

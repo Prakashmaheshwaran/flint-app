@@ -100,4 +100,43 @@ class RecoveryChallengeGuardStoreTest {
         val reopened = RecoveryChallengeGuardStore(dir)
         assertEquals(listOf("com.android.chrome"), reopened.current()!!.packageNames)
     }
+
+    @Test fun definitionFingerprintAndRuleIdsRoundTrip() {
+        val dir = createTempDirectory("flint-guard-definition").toFile()
+        RecoveryChallengeGuardStore(dir).ensureFrozen(
+            packageNames = listOf("com.android.chrome"),
+            allowListMode = false,
+            recoveryDay = day,
+            missedDay = missed,
+            frozenAt = 1_795_000_000_000L,
+            definitionFingerprint = "definition-digest",
+            definitionRuleIds = listOf("rule-a", "rule-b"),
+        )
+        val reopened = RecoveryChallengeGuardStore(dir).current()!!
+        assertEquals("definition-digest", reopened.definitionFingerprint)
+        assertEquals(listOf("rule-a", "rule-b"), reopened.definitionRuleIds)
+    }
+
+    @Test fun legacyProfileWithoutDefinitionFieldsReadsEmpty() {
+        val dir = createTempDirectory("flint-guard-legacy-definition").toFile()
+        val fingerprint = StreakRecoveryProtection.fingerprint(listOf("com.android.chrome"), false)
+        // A pre-upgrade sidecar: none of the definition fields exist.
+        java.io.File(dir, "recovery-challenge.v1.json").writeText(
+            """{"v":1,"fingerprint":"$fingerprint","allowListMode":false,""" +
+                """"recoveryDay":"2026-11-20","missedDay":"2026-11-19","frozenAt":123,""" +
+                """"packages":["com.android.chrome"]}""",
+        )
+        val profile = RecoveryChallengeGuardStore(dir).current()!!
+        assertEquals("", profile.definitionFingerprint)
+        assertTrue(profile.definitionRuleIds.isEmpty())
+        // An empty legacy digest can never be treated as a valid definition match.
+        assertFalse(StreakRecoveryProtection.definitionMatches(profile.definitionFingerprint, "anything"))
+    }
+
+    @Test fun definitionMatchesRequiresANonEmptyStoredDigest() {
+        assertTrue(StreakRecoveryProtection.definitionMatches("abc", "abc"))
+        assertFalse(StreakRecoveryProtection.definitionMatches("", "abc"))
+        assertFalse(StreakRecoveryProtection.definitionMatches("abc", "def"))
+        assertFalse(StreakRecoveryProtection.definitionMatches("abc", "abc", selectionReady = false))
+    }
 }

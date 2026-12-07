@@ -1,10 +1,14 @@
 package com.flint.peakfocus.core.history
 
 import android.content.Context
+import com.flint.peakfocus.core.datastore.FlintPreferences
+import com.flint.peakfocus.core.datastore.ProtectionClock
+import com.flint.peakfocus.core.model.AccessClockStamp
 import com.flint.peakfocus.core.model.ActiveRulesHolder
 import com.flint.peakfocus.core.model.BlockRule
 import com.flint.peakfocus.core.model.StorageState
 import java.io.File
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -74,26 +79,88 @@ object FocusHistoryBridge {
      * An empty result means the policy cannot be represented by a valid Timer (an empty
      * allow list would block Flint's own recovery surface), so callers decline to bind
      * rather than invert the user's exceptions.
+     *
+     * Only rules enforcing at [atMillis] participate, using the same schedule and expiry
+     * semantics as the blocking engine ([BlockDecisionEngine.isEnforcingAt]). Evaluating the
+     * stored freeze instant at commit makes a schedule boundary crossing harmless while a
+     * genuine definition change still alters the result.
      */
+    data class EstablishedProtection(
+        val packages: List<String>,
+        val allowListMode: Boolean,
+        /** Canonical digest of the durable definitions that actually enforced at the instant. */
+        val definitionFingerprint: String,
+        /** Stable ids of those rules, so later validation does not depend on live runtime state. */
+        val ruleIds: List<String>,
+    )
+
+    /**
+     * @param rules the enforcement view (projected, runtime evaluation attached)
+     * @param rawRules the same rules from the durable store, unprojected
+     * @param stamp the instant both views describe
+     * @return null when the two views disagree about a rule identity (never freeze an
+     *   unproven policy)
+     */
+    fun establishedProtection(
+        rules: List<BlockRule> = when (val state = ActiveRulesHolder.dataStoreState) {
+            is StorageState.Ready -> state.value
+            else -> emptyList()
+        },
+        rawRules: List<BlockRule> = rules,
+        atMillis: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+        stamp: AccessClockStamp = AccessClockStamp(atMillis, atMillis, "no-runtime"),
+    ): EstablishedProtection? {
+        // Exactly the engine's per-rule gate (runtime evaluation first, then schedule/expiry).
+        val effectiveIds = RecoveryProtectionSelection.effectiveRuleIds(rules, stamp, zone)
+        val byId = rawRules.associateBy { it.id }
+        if (effectiveIds.any { it !in byId }) return null
+        val effective = effectiveIds.map { byId.getValue(it) }
+        val (packages, allowListMode) = RecoveryProtectionSelection.policy(effective)
+        return EstablishedProtection(
+            packages = packages,
+            allowListMode = allowListMode,
+            // Durable fields only: the projected expiry of the enforcement view is not used.
+            definitionFingerprint = StreakRecoveryProtection.definitionFingerprint(effective),
+            ruleIds = effectiveIds.toList(),
+        )
+    }
+
+    /** The single stamp and selection a recovery bind may use. */
+    data class RecoveryBindingSelection(
+        val stamp: AccessClockStamp,
+        val established: EstablishedProtection,
+    )
+
+    /**
+     * Pure bind-time decision: require the view's captured stamp, require the challenge's
+     * civil days to correspond to that exact instant, and select enforcement with the same
+     * stamp. Returns null (decline the bind) instead of substituting a new clock sample.
+     */
+    fun recoveryBindingSelection(
+        view: ActiveRulesHolder.DataStoreView?,
+        challenge: StreakRecoveryPolicy.Challenge,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): RecoveryBindingSelection? {
+        val stamp = view?.at ?: return null
+        val day = Instant.ofEpochMilli(stamp.wallEpochMs).atZone(zone).toLocalDate()
+        // A stale offer across midnight must not be frozen under the next day's stamp.
+        if (challenge.recoveryDay != day || challenge.missedDay != day.minusDays(1)) return null
+        val established = establishedProtection(
+            view.projected, view.raw, stamp.wallEpochMs, zone, stamp,
+        ) ?: return null
+        return RecoveryBindingSelection(stamp, established)
+    }
+
     fun establishedProtectionPackages(
         rules: List<BlockRule> = when (val state = ActiveRulesHolder.dataStoreState) {
             is StorageState.Ready -> state.value
             else -> emptyList()
         },
-    ): Pair<List<String>, Boolean> {
-        val permanent = rules.filter { it.enabled && !it.id.startsWith(BlockRule.SESSION_ID_PREFIX) }
-        if (permanent.isEmpty()) return emptyList<String>() to false
-        val allowRules = permanent.filter { it.targets.allowListMode }
-        val blocked = permanent.filterNot { it.targets.allowListMode }
-            .flatMapTo(mutableSetOf()) { rule -> rule.targets.apps.map { it.packageName } }
-        if (allowRules.isEmpty()) return blocked.toList() to false
-        val allowed = allowRules
-            .map { rule -> rule.targets.apps.mapTo(mutableSetOf()) { it.packageName } }
-            .reduce { acc, next -> acc.apply { retainAll(next) } }
-        allowed.removeAll(blocked)
-        // Empty cannot be represented: an allow-list Timer with no apps would block everything.
-        return allowed.toList() to true
-    }
+        atMillis: Long = System.currentTimeMillis(),
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Pair<List<String>, Boolean> = establishedProtection(rules, atMillis = atMillis, zone = zone)
+        ?.let { it.packages to it.allowListMode } ?: (emptyList<String>() to false)
 
     /** Result of an off-main bind; [threadName] exists so tests can prove the IO hop. */
     data class RecoveryBindingResult(
@@ -105,12 +172,28 @@ object FocusHistoryBridge {
      * Bind the recovery freeze away from the UI thread. Composition must never perform this
      * durable write, and callers must not treat a null profile as "challenge ready".
      */
+    /** Durable, unprojected rule templates - never the clock-projected enforcement view. */
+    private suspend fun rawRules(context: Context): List<BlockRule> =
+        FlintPreferences.blockRules(context.applicationContext).rulesOrError.first()
+
     suspend fun bindRecoveryProtectionOnIo(
         context: Context,
         challenge: StreakRecoveryPolicy.Challenge,
-        now: Long = System.currentTimeMillis(),
     ): RecoveryBindingResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val profile = bindRecoveryProtection(context, challenge, now)
+        // One atomic read: raw definitions and the enforcement projection come from the same
+        // captured snapshot, projected with one clock stamp.
+        val view = when (val state = ActiveRulesHolder.dataStoreView()) {
+            is StorageState.Ready -> state.value
+            else -> null
+        }
+        // One captured stamp, used unchanged. A missing stamp declines the bind instead of
+        // sampling a second clock that the projection did not use.
+        val selection = recoveryBindingSelection(view, challenge)
+            ?: return@withContext RecoveryBindingResult(null, Thread.currentThread().name)
+        val profile = bindRecoveryProtection(
+            context, challenge, selection.stamp.wallEpochMs,
+            requireNotNull(view).projected, view.raw, selection.stamp,
+        )
         RecoveryBindingResult(profile, Thread.currentThread().name)
     }
 
@@ -120,17 +203,28 @@ object FocusHistoryBridge {
         challenge: StreakRecoveryPolicy.Challenge,
         now: Long = System.currentTimeMillis(),
         rules: List<BlockRule>? = null,
+        rawRules: List<BlockRule>? = null,
+        stamp: AccessClockStamp? = null,
     ): StreakRecoveryProtection.BoundProfile? {
-        val (packages, allowList) = if (rules != null) establishedProtectionPackages(rules)
-        else establishedProtectionPackages()
+        val projected = rules ?: when (val state = ActiveRulesHolder.dataStoreState) {
+            is StorageState.Ready -> state.value
+            else -> emptyList()
+        }
+        val raw = rawRules ?: projected
+        val established = establishedProtection(
+            projected, raw, now, ZoneId.systemDefault(),
+            stamp ?: AccessClockStamp(now, now, "no-runtime"),
+        ) ?: return null
         return recoveryGuard(context).ensureFrozen(
-            packageNames = packages,
-            allowListMode = allowList,
+            packageNames = established.packages,
+            allowListMode = established.allowListMode,
             recoveryDay = challenge.recoveryDay,
             missedDay = challenge.missedDay,
             frozenAt = now,
             // A new challenge needs fresh independent enforcement, not a Settings string.
             healthyNow = enforcementProbe(),
+            definitionFingerprint = established.definitionFingerprint,
+            definitionRuleIds = established.ruleIds,
         )
     }
 
@@ -147,17 +241,21 @@ object FocusHistoryBridge {
         // started while the freeze was intact.
         val selectionState = ActiveRulesHolder.dataStoreState
         val selectionReady = selectionState is StorageState.Ready
-        val (packages, allowList) = establishedProtectionPackages(
-            when (selectionState) {
-                is StorageState.Ready -> selectionState.value
-                else -> emptyList()
-            },
-        )
-        // A loading/unavailable rules replica is transient; only a successfully read selection that
-        // differs from the frozen fingerprint is the permanent "earns nothing" case.
-        val selectionMismatch = protection != null && selectionReady &&
-            (packages.isEmpty() ||
-                !StreakRecoveryProtection.matches(packages, allowList, protection.fingerprint))
+        // Validate the durable definitions that were frozen for this challenge. Rule ids were
+        // recorded at bind, so this never consults today's runtime evaluation, and a normal
+        // schedule boundary cannot change the answer.
+        val raw = runCatching { rawRules(context) }.getOrNull()
+        val definitionsReady = raw != null
+        // A legacy profile has no digest or ids, so it cannot prove continuity and fails closed
+        // like a foreign watch generation.
+        val definitionMismatch = protection != null && definitionsReady &&
+            !RecoveryProtectionSelection.matches(
+                protection.definitionRuleIds,
+                protection.definitionFingerprint,
+                protection.fingerprint,
+                protection.allowListMode,
+                raw!!,
+            )
         return StreakRecoveryCommitter.tryCommit(
             store = store(context),
             zone = zone,
@@ -167,8 +265,8 @@ object FocusHistoryBridge {
             // latch must be clean. An unready selection is transient; a changed selection is a
             // separate, permanent rejection.
             protectionActive = protectionActive && enforcementProbe() &&
-                guard.isEnforcementIntact() && selectionReady,
-            protectionMatchesSelection = !selectionMismatch,
+                guard.isEnforcementIntact() && selectionReady && definitionsReady,
+            protectionMatchesSelection = !definitionMismatch,
             onCommitted = { protection?.recoveryDay?.let { guard.clearIfDay(it) } },
         )
     }

@@ -43,7 +43,12 @@ object ActiveRulesBridge {
     fun start(context: Context, scope: CoroutineScope) {
         if (!started.compareAndSet(false, true)) return
         val projection = CachedRuleClockProjection(ProtectionClock::now)
-        ActiveRulesHolder.configureProjection(projection::project)
+        // Explicit stamp: ActiveRulesHolder.dataStoreView() must project raw and projected
+        // rules from one snapshot with one clock sample.
+        ActiveRulesHolder.configureProjection(
+            { rules, at -> projection.project(rules, at) },
+            ProtectionClock::now,
+        )
         val appContext = context.applicationContext
         scope.launch {
             val store = FlintPreferences.editorCommitments(appContext)
