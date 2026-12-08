@@ -254,9 +254,10 @@ public enum FlintTimeIntegrity {
         // callers keep their bounded wall fallback. Only a real boot-id change is a reboot.
         let reportedAsClockChange = sameBootKnown || fallbackMismatch
         if skew > discontinuityThreshold { return reportedAsClockChange ? .wallAhead(seconds: skew) : .unverifiable }
-        // A reboot can never make the wall clock look behind, so a mirrored wall time is always a
-        // clock change, including under the fallback identity.
-        if skew < -discontinuityThreshold { return reportedAsClockChange ? .wallBehind(seconds: -skew) : .unverifiable }
+        // A reboot can never make the wall clock look behind (the monotonic guard above already
+        // rules one out), so a mirrored wall time is always a clock change -- even when the boot
+        // identity is absent, mixed, or moved by the very clock change being measured.
+        if skew < -discontinuityThreshold { return .wallBehind(seconds: -skew) }
         return .consistent
     }
 }

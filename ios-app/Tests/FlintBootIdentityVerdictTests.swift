@@ -62,12 +62,22 @@ final class FlintBootIdentityVerdictTests: XCTestCase {
             "a moved wall clock must be reported, not silently downgraded")
     }
 
-    /// A real id on one side and the fallback on the other leaves the boot genuinely unknown.
-    func testMixedIdentityIsUnattributable() {
+    /// A real id on one side and the fallback on the other leaves the boot genuinely unknown, so
+    /// a forward skew could still be an undetected reboot. A backward skew cannot be one.
+    func testMixedIdentityOnlyLeavesAForwardSkewUnattributable() {
         XCTAssertEqual(verdict(secondsElapsed: 20, wallDelta: 3_620, anchoredBoot: "boot-a", currentBoot: "boottime:4600"),
             .unverifiable)
         XCTAssertEqual(verdict(secondsElapsed: 600, wallDelta: 240, anchoredBoot: "boot-a", currentBoot: "boottime:240"),
+            .wallBehind(seconds: 360), "a reboot can never move the wall clock backward")
+    }
+
+    /// With no identity at all, a forward skew may be a reboot, but a backward one is still only
+    /// a clock change: monotonic time already proves the process never restarted.
+    func testAbsentIdentityOnlyReportsABackwardSkew() {
+        XCTAssertEqual(verdict(secondsElapsed: 20, wallDelta: 3_620, anchoredBoot: nil, currentBoot: nil),
             .unverifiable)
+        XCTAssertEqual(verdict(secondsElapsed: 600, wallDelta: 240, anchoredBoot: nil, currentBoot: nil),
+            .wallBehind(seconds: 360))
     }
 
     /// Sessions anchored under the fallback identity keep monotonic remaining across a reboot
