@@ -55,8 +55,14 @@ enum FlintRuleOccurrenceClock {
         // Daily counts preserve the last checkpoint's remaining-to-reset across reboot. No
         // powered-off time or new wall date proves a refill (PC-60). Finite schedules instead
         // use the bounded wall fallback; an already-past saved end is over.
+        // Only a changed *real* boot id proves a reboot. The iOS 27 `boottime:` fallback is
+        // wall-clock derived, so a clock change moves it too; treating that as a reboot would
+        // let a forward jump expire the occurrence early. Keep the trusted timeline then,
+        // exactly as when the identity is missing.
         guard Rule.domain == .schedules, let oldBoot = anchor.bootID,
-              let newBoot = instant.bootID, oldBoot != newBoot else { return anchor.timeline }
+              let newBoot = instant.bootID, oldBoot != newBoot,
+              !oldBoot.hasPrefix(FlintClock.fallbackIDPrefix),
+              !newBoot.hasPrefix(FlintClock.fallbackIDPrefix) else { return anchor.timeline }
         if let window = rule.protection?.occurrence, window.contains(anchor.timeline) {
             let remaining = min(window.end.timeIntervalSince(anchor.timeline),
                                 max(0, window.end.timeIntervalSince(clock.now())))

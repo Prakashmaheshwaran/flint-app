@@ -198,6 +198,23 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
         XCTAssertNil(rule.occurrence(at: h.now, clock: clock))
     }
 
+    func testMovedFallbackBootIdentityIsNotARebootForSchedules() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        _ = h.install(h.schedule(tier: .hardcore))
+        var rule = try XCTUnwrap(h.environment.observedRules(FlintScheduleRule.self)?.first)
+        let anchor = try XCTUnwrap(rule.protection?.timeAnchor)
+        let window = try XCTUnwrap(rule.protection?.occurrence)
+        // iOS 27 denies the real boot UUID, so both identities are wall-derived. A forward
+        // clock change moves the current one without a reboot (monotonic does not advance).
+        rule.protection?.timeAnchor = .init(timeline: anchor.timeline, wall: anchor.wall,
+            monotonic: anchor.monotonic, bootID: "boottime:1000", deviceZoneID: anchor.deviceZoneID)
+        h.boot = "boottime:3700"
+        h.now.addTimeInterval(6 * 3600) // past the saved 17:00 end
+        XCTAssertEqual(FlintRuleOccurrenceClock.date(for: rule, clock: h.clock), anchor.timeline,
+            "a moved wall-derived identity is not proof of a reboot; keep the trusted timeline")
+        XCTAssertEqual(FlintRuleOccurrenceClock.current(for: rule, clock: h.clock), window)
+    }
+
     func testDiagnosticZoneDoesNotInvalidatePolicyAndSubsecondReadsDoNotRewrite() throws {
         let h = try RuleHarness(); defer { h.clean() }
         var rule = h.install(h.schedule(tier: .hardcore))
