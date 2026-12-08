@@ -109,8 +109,18 @@ public struct FlintRemovalGuardPreference: Codable, Equatable, Sendable {
         }
 
         public init?(suiteName: String = FlintGroupStore.appGroupID) {
-            guard let defaults = UserDefaults(suiteName: suiteName) else { return nil }
+            guard let defaults = Self.defaults(forSuite: suiteName) else { return nil }
             self.init(defaults: defaults)
+        }
+
+        /// The App Group suite must be the memoized instance: `flintSynchronize` grants its
+        /// iOS 27 exemption by object identity. A second suite object for the same domain would
+        /// still see the misreported failure. Explicitly named suites keep their own domain.
+        static func defaults(forSuite suiteName: String) -> UserDefaults? {
+            if suiteName == FlintGroupStore.appGroupID, let shared = UserDefaults.flintGroup {
+                return shared
+            }
+            return UserDefaults(suiteName: suiteName)
         }
 
         public init(defaults: UserDefaults) {
