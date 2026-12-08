@@ -396,10 +396,13 @@ class RecoveryFreezeSemanticsTest {
         val stamp = AccessClockStamp(lastMs, 10_000L, "boot")
         val r = rule("a", setOf("com.a"))
         val view = ActiveRulesHolder.DataStoreView(listOf(r), listOf(r), stamp)
+        // Pass the same zone the day was built in: the production caller also derives the
+        // challenge and the selection in one zone. Relying on the host default made this pass
+        // on an Eastern-time machine and fail on the UTC CI runner.
         // The next civil day's offer is stale and must be declined, not frozen under this stamp.
-        assertNull(FocusHistoryBridge.recoveryBindingSelection(view, challengeFor(day.plusDays(1))))
+        assertNull(FocusHistoryBridge.recoveryBindingSelection(view, challengeFor(day.plusDays(1)), zone))
         val selection = requireNotNull(
-            FocusHistoryBridge.recoveryBindingSelection(view, challengeFor(day)),
+            FocusHistoryBridge.recoveryBindingSelection(view, challengeFor(day), zone),
         )
         assertEquals(lastMs, selection.stamp.wallEpochMs)
     }
