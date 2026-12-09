@@ -30,6 +30,19 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      # Robolectric downloads its Android runtime jars from Maven Central on the first test
+      # run. setup-gradle caches Gradle's own caches, not ~/.m2, so a transient Maven Central
+      # 429/5xx used to fail every Robolectric test in a module during setup. The key follows
+      # the Robolectric version (libs.versions.toml) and the module build files that choose the
+      # tested SDKs; the restore-key keeps older jars usable after a non-breaking bump.
+      - name: Cache Robolectric Android runtime jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('android-app/gradle/libs.versions.toml', 'android-app/**/build.gradle.kts', 'android-app/gradle.properties') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
+
       - name: Assemble debug and local-first release APK and AAB
         working-directory: android-app
         run: ./gradlew assembleDebug :app:assembleRelease :app:bundleRelease
@@ -64,7 +77,24 @@ jobs:
       # silently skipped them, making the engine-test gate a false one (review P0-1).
       - name: Unit tests
         working-directory: android-app
-        run: ./gradlew test
+        shell: bash
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            log="$RUNNER_TEMP/unit-tests-$attempt.log"
+            if ./gradlew test 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            # Retry only a transient artifact-download failure (Robolectric fetches its
+            # android-all jars from Maven Central at test runtime). A real test failure,
+            # assertion or compile error still fails the job immediately.
+            if ! grep -Eq 'MavenArtifactFetcher|HTTP response code: (429|5[0-9][0-9])|Could not (GET|HEAD|download)|Connection reset|Read timed out' "$log"; then
+              exit 1
+            fi
+            echo "::warning::Transient dependency download failure (attempt $attempt/3); retrying after backoff."
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Summarize JUnit results
         if: always()

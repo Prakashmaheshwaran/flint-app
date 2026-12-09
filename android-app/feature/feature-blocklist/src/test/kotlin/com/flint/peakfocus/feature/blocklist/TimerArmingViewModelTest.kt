@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.lifecycle.ViewModelStore
 import com.flint.peakfocus.blocking.overlay.ProtectionStatus
 import com.flint.peakfocus.core.datastore.*
+import com.flint.peakfocus.core.history.StreakRecoveryProtection
 import com.flint.peakfocus.core.model.*
 import java.io.IOException
 import kotlinx.coroutines.*
@@ -32,6 +33,7 @@ class TimerArmingViewModelTest {
     private var requests = 0
     private var ids = 0
     private var permissionReads = 0
+    private var recoveryProfile: StreakRecoveryProtection.BoundProfile? = null
     private val health = MutableStateFlow(readyTimerStatus(clock()))
     private class Disk : DataStore<Preferences> {
         private val values = MutableStateFlow(emptyPreferences())
@@ -58,7 +60,7 @@ class TimerArmingViewModelTest {
         loadPermissions = { permissionReads++; permissions }, livePathA = { liveA }, requestEvaluation = {
             requests++
             if (applyFails) throw IOException("detector unavailable")
-        }).also { vm -> owners += ViewModelStore().also { it.put("timer", vm) } }
+        }, recoveryProtection = { recoveryProfile }).also { vm -> owners += ViewModelStore().also { it.put("timer", vm) } }
 
     @Test fun `PC-61 no permissions declines before any Timer write and retains the draft`() = runTest(dispatcher) {
         permissions = TimerPermissions(); liveA = false
@@ -292,5 +294,27 @@ class TimerArmingViewModelTest {
         assertEquals(initial + 1, permissionReads)
         vm.refreshHealth(); runCurrent(); assertEquals(initial + 2, permissionReads)
         vm.setVisible(false)
+    }
+
+    /**
+     * A recovery offer shows only an app count; the Timer must commit the frozen selection so
+     * the session actually shields those apps and earns credit. The per-session grant stays
+     * the backstop if a caller bypasses this lock.
+     */
+    @Test fun `recovery Timer commits the frozen selection instead of the draft`() = runTest(dispatcher) {
+        val today = java.time.LocalDate.of(2026, 12, 6)
+        recoveryProfile = StreakRecoveryProtection.bind(
+            packageNames = listOf("frozen.app"),
+            allowListMode = true,
+            recoveryDay = today,
+            missedDay = today.minusDays(1),
+            frozenAt = 0L,
+        )!!
+        val vm = model(); runCurrent(); vm.selectApps(listOf(app)); vm.selectDuration(5)
+        vm.start(); runCurrent()
+
+        val saved = rules.rules.first().single()
+        assertEquals(setOf("frozen.app"), saved.targets.apps.map { it.packageName }.toSet())
+        assertTrue("the frozen mode must be committed too", saved.targets.allowListMode)
     }
 }
