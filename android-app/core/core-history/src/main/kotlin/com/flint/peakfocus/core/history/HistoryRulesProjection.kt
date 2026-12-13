@@ -30,7 +30,13 @@ fun historyRulesSnapshot(state: StorageState<List<BlockRule>>): HistoryRulesSnap
                     // The phase is part of the observable value: without it a rest→focus
                     // transition looks identical to the previous rest read and
                     // `distinctUntilChanged` would drop the boundary.
-                    phaseIndex = it.runtime?.evaluation?.phase?.index)
+                    phaseIndex = it.runtime?.evaluation?.phase?.index,
+                    // This session's own accepted targets. Recovery credit must be bound to
+                    // what the session shielded, not to every enabled permanent rule.
+                    protectionFingerprint = StreakRecoveryProtection.fingerprint(
+                        it.targets.apps.map { app -> app.packageName },
+                        it.targets.allowListMode,
+                    ))
             }, inactive)
         }
     }

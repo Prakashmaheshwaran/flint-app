@@ -43,7 +43,12 @@ object ActiveRulesBridge {
     fun start(context: Context, scope: CoroutineScope) {
         if (!started.compareAndSet(false, true)) return
         val projection = CachedRuleClockProjection(ProtectionClock::now)
-        ActiveRulesHolder.configureProjection(projection::project)
+        // Explicit stamp: ActiveRulesHolder.dataStoreView() must project raw and projected
+        // rules from one snapshot with one clock sample.
+        ActiveRulesHolder.configureProjection(
+            { rules, at -> projection.project(rules, at) },
+            ProtectionClock::now,
+        )
         val appContext = context.applicationContext
         scope.launch {
             val store = FlintPreferences.editorCommitments(appContext)
@@ -66,12 +71,19 @@ object ActiveRulesBridge {
     internal suspend fun reconcileAndPublish(store: EditorCommitmentStore, now: AccessClockStamp): Long? = publication.withLock {
         try {
             // One edit reconciles queued changes before publishing an adjacent occurrence.
-            val rules = store.reconcileRules(now)
+            // The publication carries persisted templates and enforcement rules from the same
+            // transaction; never label the projected list as durable.
+            val publication = store.publishRules(now)
             val state = store.state.first { it !is StorageState.Loading }
             when (state) {
                 is StorageState.Ready -> {
-                    val nextDelay = nextEditorReconciliationDelay(rules, state.value, now)
-                    ActiveRulesHolder.publishState(ActiveRulesHolder.SOURCE_DATASTORE, StorageState.Ready(rules))
+                    val nextDelay = nextEditorReconciliationDelay(publication.enforcement, state.value, now)
+                    ActiveRulesHolder.publishEdition(
+                        ActiveRulesHolder.SOURCE_DATASTORE,
+                        publication.durable,
+                        publication.enforcement,
+                        publication.revision,
+                    )
                     nextDelay
                 }
                 is StorageState.Unavailable -> {

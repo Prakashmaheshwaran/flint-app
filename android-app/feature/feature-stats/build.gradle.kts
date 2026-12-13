@@ -15,11 +15,14 @@ android {
     compileSdk = 35
     defaultConfig { minSdk = 23 }
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    // Robolectric renders the sessions card and merges core-history resources for the test.
+    testOptions { unitTests { isIncludeAndroidResources = true } }
 }
 
 dependencies {
@@ -27,6 +30,7 @@ dependencies {
     implementation(project(":core:core-model"))
     implementation(project(":core:core-history"))
     implementation(project(":permissions:permissions-special"))
+    coreLibraryDesugaring(libs.android.desugar.jdk)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)
     implementation(libs.androidx.ui.tooling.preview)
@@ -37,4 +41,12 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    // Host Compose test for the Week/Day switch (no emulator; the runner cannot scroll this
+    // card). Debug-only like core-common's Robolectric harness: createComposeRule needs the
+    // debug test-manifest activity, which the release unit-test variant does not merge.
+    testDebugImplementation(platform(libs.androidx.compose.bom))
+    testDebugImplementation(libs.androidx.ui.test.junit4)
+    testDebugImplementation(libs.androidx.junit)
+    testDebugImplementation(libs.robolectric)
+    debugImplementation(libs.androidx.ui.test.manifest)
 }

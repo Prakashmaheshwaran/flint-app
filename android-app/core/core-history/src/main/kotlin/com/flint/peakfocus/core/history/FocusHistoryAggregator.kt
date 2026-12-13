@@ -29,6 +29,11 @@ data class FocusSession(
      * highest planned rest `k` actually observed. A deadline alone proves no round.
      */
     val pomodoroRoundsCompleted: Int = 0,
+    /**
+     * Zone recorded on the accepted terminal event (`HistoryEvent.tz`). Streak attribution
+     * uses the civil day in this zone; null when a legacy/corrupt terminal names no usable zone.
+     */
+    val terminalZone: ZoneId? = null,
 ) {
     val focusedMs: Long get() = FocusHistoryBounds.lowerBound(listOf(this))
 }
@@ -40,6 +45,8 @@ data class FocusDay(
     val endedEarly: Int = 0,
     val inProgress: Boolean = false,
     val unconfirmed: Int = 0,
+    /** A streak_recovered bridge covers this day; it is not a normal completed session. */
+    val recovered: Boolean = false,
 )
 data class FocusSummary(
     val availability: HistoryAvailability,
@@ -48,6 +55,17 @@ data class FocusSummary(
     val streak: Int,
     /** Owner outbox retention lost events; existing intervals/counts are never backfilled. */
     val lifecycleEventsMissing: Boolean = false,
+    /**
+     * Longest consecutive completed-focus-day run in retained history since [historyStart].
+     * Derived only — never a separate persisted counter. Label UI as "Best recorded streak"
+     * because retention/historyStart mean this is not an all-time claim.
+     */
+    val bestRecordedStreak: Int = 0,
+    /**
+     * True when a pruned-history checkpoint exists but failed integrity verification. The value
+     * above is then only the retained-history best and the UI must say so.
+     */
+    val bestCheckpointUnverified: Boolean = false,
 )
 
 object FocusHistoryAggregator {
@@ -83,11 +101,16 @@ object FocusHistoryAggregator {
                 cursor = next
             }
         }
+        // Chart counts keep the device-local presentation policy.
         val completed = sessions.filter { it.outcome == SessionOutcome.COMPLETED }.groupingBy { date(it.end, zone) }.eachCount()
         val ended = sessions.filter { it.outcome in setOf(SessionOutcome.ENDED_EARLY, SessionOutcome.SUPERSEDED) }
             .groupingBy { date(it.end, zone) }.eachCount()
         val unconfirmed = sessions.filter { it.outcome == SessionOutcome.UNCONFIRMED }
             .groupingBy { date(it.end, zone) }.eachCount()
+        val today = date(now, zone)
+        // Recovery bridges are separate events; they contribute a recovered day, never a
+        // fabricated completed session or chart completion.
+        val recovered = StreakRecoveryPolicy.recoveredDays(snapshot.events, zone, startDate)
         val days = generateSequence(from) { it.plusDays(1) }.takeWhile { it <= through }.map { day ->
             if (day < startDate) FocusDay(day, null) else FocusDay(
                 day, if (sessions.any { it.uncertainGaps.isNotEmpty() }) FocusHistoryBounds.lowerBound(sessions,
@@ -96,15 +119,69 @@ object FocusHistoryAggregator {
                 completed[day] ?: 0, ended[day] ?: 0,
                 sessions.any { s -> s.outcome == SessionOutcome.RUNNING && date(s.start, zone) <= day && date(now, zone) >= day },
                 unconfirmed[day] ?: 0,
+                recovered = day in recovered,
             )
         }.toList()
+        // Streak attribution uses the civil day recorded on each terminal event. A completion
+        // recorded in a zone ahead of the device can name tomorrow, so the current streak
+        // anchors on tomorrow only when that day was actually recorded; corrupt or far-future
+        // recorded days are ignored and the usual today/yesterday grace still applies. Best
+        // streak keeps every distinct recorded day, and chart counts above stay device-local.
+        val recordedDays = sessions.asSequence()
+            .filter { it.outcome == SessionOutcome.COMPLETED }
+            .map { session -> recordedDay(session, zone) }
+            .toSet()
+        val streakDays = recordedDays + recovered
+        val tomorrow = today.plusDays(1)
+        val referenceToday = if (tomorrow in streakDays) tomorrow else today
+        val streak = HistoryBestStreak.currentStreak(
+            streakDays, referenceToday, startDate, snapshot.bestCheckpoint,
+        )
+        val best = maxOf(
+            streak,
+            bestRecordedStreak(streakDays, startDate),
+            snapshot.bestCheckpoint.bestWith(streakDays, startDate),
+        )
+        return FocusSummary(availability, sessions, days, streak, bestRecordedStreak = best,
+            bestCheckpointUnverified = snapshot.bestCheckpointUnverified)
+    }
+
+    /**
+     * Current streak: consecutive completed local days ending today, or yesterday when today
+     * has no completion. Zero when neither today nor yesterday is completed. Days before
+     * [historyStart] break the run. Multiple completions on one day count once.
+     *
+     * Completed days are the civil dates recorded on each session's terminal event (`tz`), not
+     * the device's current zone, so changing the device zone cannot move a completion to a
+     * neighbouring day and extend or shorten a streak. The chart's [FocusDay] counts stay
+     * device-local. Callers anchor the current streak on tomorrow only when tomorrow was
+     * recorded; other recorded days are never rewritten.
+     */
+    fun currentStreak(completedDays: Set<LocalDate>, today: LocalDate, historyStart: LocalDate): Int {
+        var cursor = if (today in completedDays) today else today.minusDays(1)
         var streak = 0
-        var streakDay = date(now, zone)
-        if (completed[streakDay] == null) streakDay = streakDay.minusDays(1)
-        while (streakDay >= startDate && (completed[streakDay] ?: 0) > 0) {
-            streak++; streakDay = streakDay.minusDays(1)
+        while (cursor >= historyStart && cursor in completedDays) {
+            streak++
+            cursor = cursor.minusDays(1)
         }
-        return FocusSummary(availability, sessions, days, streak)
+        return streak
+    }
+
+    /** Longest consecutive completed-day run retained since [historyStart]. */
+    fun bestRecordedStreak(completedDays: Set<LocalDate>, historyStart: LocalDate): Int {
+        val sorted = completedDays.filter { it >= historyStart }.sorted()
+        if (sorted.isEmpty()) return 0
+        var best = 1
+        var run = 1
+        for (index in 1 until sorted.size) {
+            if (sorted[index] == sorted[index - 1].plusDays(1)) {
+                run++
+                best = maxOf(best, run)
+            } else {
+                run = 1
+            }
+        }
+        return best
     }
 
     fun sessions(events: List<HistoryEvent>, now: Long, activeSessionIds: Set<String>): List<FocusSession> {
@@ -313,7 +390,8 @@ object FocusHistoryAggregator {
             FocusSession(id, start.name ?: "Focus", start.at, end, plannedEnd, outcome, inferred,
                 intervals, ordinaryBreaks.takeIf { it > 0 },
                 ordered.count { it.knownType == HistoryEventType.OPEN_INTERCEPTED }.takeIf { it > 0 }, terminal != null,
-                uncertainGaps, plannedRounds, completedRounds)
+                uncertainGaps, plannedRounds, completedRounds,
+                terminal?.takeIf { validTerminal }?.let { zoneOrNull(it.tz) })
         }
     }
 
@@ -346,4 +424,13 @@ object FocusHistoryAggregator {
         }
     }
     private fun date(at: Long, zone: ZoneId): LocalDate = Instant.ofEpochMilli(at).atZone(zone).toLocalDate()
+
+    /** Civil day of a completion in the zone recorded on its terminal event. */
+    private fun recordedDay(session: FocusSession, zone: ZoneId): LocalDate {
+        val recorded = session.terminalZone ?: return date(session.end, zone)
+        return Instant.ofEpochMilli(session.end).atZone(recorded).toLocalDate()
+    }
+
+    /** Legacy or corrupt records may name a zone this device cannot resolve. */
+    private fun zoneOrNull(id: String): ZoneId? = runCatching { ZoneId.of(id) }.getOrNull()
 }
