@@ -151,4 +151,17 @@ final class FlintRemovalGuardPreferenceTests: XCTestCase {
         XCTAssertThrowsError(try store.save(Preference()))
         XCTAssertEqual(defaults.object(forKey: Preference.key) as? Bool, true)
     }
+
+    func testDefaultStoreAdoptsTheMemoizedAppGroupInstance() throws {
+        guard let shared = UserDefaults.flintGroup else {
+            throw XCTSkip("test host has no App Group container")
+        }
+        XCTAssertTrue(Preference.Store.defaults(forSuite: FlintGroupStore.appGroupID) === shared,
+            "the iOS 27 flush exemption is granted by identity, so the default store must not open a second suite")
+        let suite = "FlintRemovalGuardPreferenceTests.\(UUID().uuidString)"
+        let explicit = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { explicit.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(Preference.Store.defaults(forSuite: suite) === shared,
+            "an explicitly named suite keeps its own domain")
+    }
 }
