@@ -100,4 +100,31 @@ class RecoveryChallengeGuardStoreTest {
         val reopened = RecoveryChallengeGuardStore(dir)
         assertEquals(listOf("com.android.chrome"), reopened.current()!!.packageNames)
     }
+
+    @Test fun continuityClassificationSeparatesForeignGenerationFromLatch() {
+        val dir = createTempDirectory("flint-guard-continuity").toFile()
+        val store = RecoveryChallengeGuardStore(dir)
+        store.ensureFrozen(
+            packageNames = listOf("com.android.chrome"),
+            allowListMode = false,
+            recoveryDay = day,
+            missedDay = missed,
+            frozenAt = 1_795_000_000_000L,
+        )
+        assertFalse(store.hasForeignWatchGeneration())
+        assertFalse(store.isLatchedBroken())
+        assertTrue(store.isEnforcementIntact())
+
+        // A new store instance models the next process generation reading the same freeze.
+        val nextProcess = RecoveryChallengeGuardStore(dir)
+        assertNotNull(nextProcess.current())
+        assertTrue(nextProcess.hasForeignWatchGeneration())
+        assertFalse(nextProcess.isLatchedBroken())
+        assertFalse(nextProcess.isEnforcementIntact())
+
+        // The latch classification is independent of the generation check.
+        nextProcess.markEnforcementBroken()
+        assertTrue(nextProcess.isLatchedBroken())
+        assertFalse(nextProcess.isEnforcementIntact())
+    }
 }

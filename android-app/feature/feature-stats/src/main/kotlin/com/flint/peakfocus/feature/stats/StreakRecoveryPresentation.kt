@@ -54,6 +54,10 @@ internal object StreakRecoveryCopy {
         "Recovery couldn't be saved. Nothing changed — try again later."
     const val PROTECTION_OFF =
         "Turn accessibility back on to recover a streak. Protection must be live for the whole challenge."
+    /** The challenge was invalidated by process replacement or a durable enforcement latch. */
+    const val CHALLENGE_INTERRUPTED =
+        "This recovery challenge can no longer continue. Your protection session was interrupted. " +
+            "You can try again when a new recovery opportunity becomes available."
 
     fun required(minutes: Int): String = "Focus $minutes minutes today to recover yesterday"
 
@@ -93,6 +97,11 @@ internal fun streakRecoveryUi(
     enforcementIntact: Boolean = true,
     recoveryFloorAt: Long? = null,
     enforcementReady: Boolean = true,
+    /**
+     * The bound challenge cannot continue: its durable latch covers it or its freeze was
+     * stamped by another process generation. Distinct from Path A being unavailable now.
+     */
+    challengeInterrupted: Boolean = false,
 ): StreakRecoveryUi {
     if (summary == null || summary.availability == HistoryAvailability.UNAVAILABLE) {
         return StreakRecoveryUi.Hidden
@@ -145,6 +154,11 @@ internal fun streakRecoveryUi(
                 } else {
                     StreakRecoveryUi.Unavailable("empty_protection", StreakRecoveryCopy.EMPTY_PROTECTION)
                 }
+            } else if (challengeInterrupted) {
+                // The challenge is terminal for today. Do not show progress or ask the user to
+                // re-enable Accessibility: the service may be perfectly healthy and the
+                // challenge still cannot resume in this process generation.
+                StreakRecoveryUi.Unavailable("challenge_interrupted", StreakRecoveryCopy.CHALLENGE_INTERRUPTED)
             } else {
                 // Grant-only progress: sidecar qualifiedSessionIds cannot inflate the UI.
                 val progressMs = StreakRecoveryProtection.focusedMsOnDay(

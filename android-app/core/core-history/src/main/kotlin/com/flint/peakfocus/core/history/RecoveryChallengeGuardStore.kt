@@ -66,6 +66,26 @@ class RecoveryChallengeGuardStore(
     }
 
     /**
+     * Read-only classification for presentation. It mirrors the checks in
+     * [isEnforcementIntact] without changing them: a challenge is interrupted when the durable
+     * latch covers it or when its freeze was stamped by another process generation.
+     */
+    @Synchronized
+    fun isLatchedBroken(): Boolean {
+        val profile = current() ?: return false
+        val latched = latch ?: return false
+        return latched.challengeId == profile.challengeId ||
+            (latched.day != null && latched.day == profile.recoveryDay)
+    }
+
+    /** True when the freeze belongs to a previous process generation. Read-only. */
+    @Synchronized
+    fun hasForeignWatchGeneration(): Boolean {
+        current() ?: return false
+        return storedWatchGeneration != watchGeneration
+    }
+
+    /**
      * Atomic view for the enforcement watcher: which challenge is bound and whether its
      * continuity is intact. Reading the profile and the continuity under one lock avoids a
      * seed race when a bind lands between two watcher samples.
