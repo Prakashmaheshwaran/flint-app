@@ -6,12 +6,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.flint.peakfocus.blocking.resilience.HealthStatus
 import com.flint.peakfocus.core.common.Oem
 import com.flint.peakfocus.core.common.theme.FlintTheme
 import org.junit.Assert.assertEquals
@@ -84,5 +87,31 @@ class SettingsSemanticsTest {
         compose.waitForIdle()
         card.assert(state("Collapsed"))
         assertEquals(0, compose.onAllNodesWithText(guidance.steps.first(), substring = true).fetchSemanticsNodes().size)
+    }
+
+    /**
+     * The Clear History row sits below the tall protection card, so a screenshot or a UI dump
+     * taken at the top of You misses it. Guard the row in the real SettingsContent hierarchy and
+     * prove the entry opens (and Cancel closes) its confirmation dialog.
+     */
+    @Test fun clearHistoryRowIsReachableInSettingsAndOpensItsConfirmation() {
+        compose.setContent {
+            FlintTheme {
+                SettingsContent(
+                    health = HealthStatus(true, true, true, true),
+                    exits = emptyList(),
+                    oemGuidance = OemGuidanceCatalog.forOem(Oem.OTHER),
+                    exitsSupported = false,
+                    nowMillis = 0,
+                    onFix = {},
+                )
+            }
+        }
+        val row = compose.onNodeWithText("Clear focus history")
+        row.assertExists()
+        row.performScrollTo().assertIsDisplayed().performClick()
+        compose.onNodeWithText("Clear focus history?").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Clear focus history?").assertDoesNotExist()
     }
 }

@@ -12,9 +12,11 @@ class CachedRuleClockProjection(private val clock: () -> AccessClockStamp) {
 
     // The projection is pure and cheap; serialize both detector reads so they share one
     // recomputation. At most four immutable lists are retained, never a publication history.
+    fun project(rules: List<BlockRule>): List<BlockRule> = project(rules, clock())
+
+    /** Same cache, but with a caller-supplied stamp so one read uses one clock sample. */
     @Synchronized
-    fun project(rules: List<BlockRule>): List<BlockRule> {
-        val now = clock()
+    fun project(rules: List<BlockRule>, now: AccessClockStamp): List<BlockRule> {
         entries[rules]?.let { cached ->
             val elapsed = trustedElapsedMs(cached.at, now)
             if (elapsed != null && elapsed < MAX_AGE_MS &&

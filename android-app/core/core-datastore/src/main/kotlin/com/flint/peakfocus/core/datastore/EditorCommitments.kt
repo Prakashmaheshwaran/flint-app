@@ -58,6 +58,17 @@ data class EditorCommitmentState(
     val quotaPeriodId: Long? = null,
 )
 
+/**
+ * One reconciled editor transaction. [durable] is exactly what was persisted (no runtime, no
+ * projected occurrence expiry); [enforcement] is the same rules with runtime attached and
+ * [RuleClockProjection] applied; [revision] is a content identity of the editor state.
+ */
+data class RulesPublication(
+    val durable: List<BlockRule>,
+    val enforcement: List<BlockRule>,
+    val revision: String,
+)
+
 sealed interface EditorCommitResult {
     data class Preview(val pending: PendingEditorChange) : EditorCommitResult
     data class Waiting(val pending: PendingEditorChange, val remainingMs: Long) : EditorCommitResult
@@ -99,6 +110,17 @@ interface EditorCommitmentStore {
     suspend fun reconcile(now: AccessClockStamp)
     /** Queued templates are clipped at their old end until the reconciler applies them. */
     suspend fun reconcileRules(now: AccessClockStamp): List<BlockRule>
+
+    /**
+     * Both views of one reconciled editor transaction: the persisted rule definitions
+     * (before any clock projection) and the runtime-bearing enforcement rules projected with
+     * the same [now]. [revision] identifies the editor state that produced them.
+     *
+     * Stores that cannot provide both views atomically must fail closed rather than return a
+     * projected list labelled as durable.
+     */
+    suspend fun publishRules(now: AccessClockStamp): RulesPublication =
+        throw UnsupportedOperationException("This editor store cannot publish durable and enforcement views together")
     /** Re-key finite display estimates from fresh anchored state in one transaction. */
     suspend fun guardSessionClock(now: AccessClockStamp, shift: ClockShift) {
         throw UnsupportedOperationException("Clock guarding requires an atomic editor store")

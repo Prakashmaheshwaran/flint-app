@@ -21,6 +21,8 @@ import com.flint.peakfocus.core.model.StorageState
 import com.flint.peakfocus.blocking.engine.HarderWaitPolicy
 import com.flint.peakfocus.blocking.engine.trustedElapsedMs
 import com.flint.peakfocus.core.datastore.readyValues
+import com.flint.peakfocus.core.history.FocusHistoryBridge
+import com.flint.peakfocus.core.history.StreakRecoveryProtection
 import com.flint.peakfocus.core.model.AppGroup
 import com.flint.peakfocus.core.model.AppRef
 import com.flint.peakfocus.core.model.BlockRule
@@ -65,6 +67,12 @@ internal class TimerViewModel(
     private val diagnostic: (String) -> Unit = {},
     /** Reads one of the user's own saved App Groups for a quick-start pre-fill; never enforcement. */
     private val loadGroup: suspend (String) -> AppGroup? = { null },
+    /**
+     * The active recovery freeze, if any. A recovery Timer must shield exactly the frozen
+     * selection: the offer only shows a count, and a Timer committed with a different draft
+     * would protect different apps and earn no recovery credit.
+     */
+    private val recoveryProtection: () -> StreakRecoveryProtection.BoundProfile? = { null },
 ) : ViewModel() {
     private val state = MutableStateFlow(TimerUiState(nowEpochMs = now()))
     val uiState: StateFlow<TimerUiState> = state.asStateFlow()
@@ -420,7 +428,18 @@ internal class TimerViewModel(
 
     fun start() {
         if (!clockReady || !state.value.canStart) return
-        val draft = state.value.draft.copy(apps = state.value.draft.apps.toSet())
+        // A bound recovery challenge owns the selection: the committed Timer must shield the
+        // frozen apps (and mode), not whatever draft the picker happened to hold. The
+        // per-session grant in history remains the backstop if this is bypassed.
+        val freeze = recoveryProtection()
+        val draft = if (freeze == null || freeze.isEmpty) {
+            state.value.draft.copy(apps = state.value.draft.apps.toSet())
+        } else {
+            state.value.draft.copy(
+                apps = freeze.packageNames.map { AppRef(it) }.toSet(),
+                allowListMode = freeze.allowListMode,
+            )
+        }
         state.update { it.copy(busy = true, error = null, startErrorIsPrerequisite = false, message = null) }
         viewModelScope.launch {
             try {
@@ -661,6 +680,11 @@ internal class TimerViewModel(
                     loadGroup = { id ->
                         FlintPreferences.groups(appContext).groupsState.readyValues(throwOnUnavailable = true)
                             .first().firstOrNull { it.id == id }
+                    },
+                    recoveryProtection = {
+                        val today = java.time.Instant.ofEpochMilli(System.currentTimeMillis())
+                            .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+                        FocusHistoryBridge.activeRecoveryProtection(appContext, today)
                     },
                 ) as T
             }

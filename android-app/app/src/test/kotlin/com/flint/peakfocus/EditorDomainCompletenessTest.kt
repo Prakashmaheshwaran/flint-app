@@ -138,7 +138,9 @@ class EditorDomainCompletenessTest {
         val disk = Disk(); val editor = active(disk)
         val previous = ActiveRulesHolder.dataStoreState
         val cancelled = object : EditorCommitmentStore by editor {
-            override suspend fun reconcileRules(now: AccessClockStamp): List<BlockRule> = throw CancellationException("cancelled")
+            // Publication now goes through publishRules, which must still surface cancellation.
+            override suspend fun publishRules(now: AccessClockStamp): RulesPublication =
+                throw CancellationException("cancelled")
         }
         try { ActiveRulesBridge.reconcileAndPublish(cancelled, now); fail("Cancellation swallowed") }
         catch (_: CancellationException) { }

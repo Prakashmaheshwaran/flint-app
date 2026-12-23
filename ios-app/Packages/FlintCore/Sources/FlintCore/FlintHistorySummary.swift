@@ -17,6 +17,9 @@ public struct FlintHistorySessionSummary: Identifiable, Equatable, Sendable {
     public let uncertainGaps: [FlintUncertainFocusGap]
     /// A Pomodoro chain's planned round count, from its `started` event (F01). nil for other sessions.
     public let plannedRounds: Int?
+    /// Zone recorded on the accepted terminal event. Streak days are bucketed with it so a
+    /// later device-zone change cannot move a completion to another local day.
+    public let recordedTimeZone: TimeZone?
     /// Rounds proven ended: an observed planned rest `k` proves rounds 1…k, and `completed`
     /// proves all of them. A deadline alone never credits a round.
     public let observedRounds: Int
@@ -32,11 +35,12 @@ public struct FlintHistorySessionSummary: Identifiable, Equatable, Sendable {
     public init(id: String, name: String, startedAt: Date, endedAt: Date, outcome: FlintHistoryOutcome,
                 inferred: Bool, route: String?, intervals: [DateInterval],
                 uncertainGaps: [FlintUncertainFocusGap] = [], plannedRounds: Int? = nil,
-                observedRounds: Int = 0) {
+                recordedTimeZone: TimeZone? = nil, observedRounds: Int = 0) {
         self.id = id; self.name = name; self.startedAt = startedAt; self.endedAt = endedAt
         self.outcome = outcome; self.inferred = inferred; self.route = route; self.intervals = intervals
         self.uncertainGaps = uncertainGaps
         self.plannedRounds = plannedRounds
+        self.recordedTimeZone = recordedTimeZone
         self.observedRounds = observedRounds
     }
 }
@@ -50,12 +54,15 @@ public struct FlintHistoryDay: Equatable, Sendable, Identifiable {
     public var endedEarly = 0
     public var inProgress = false
     public var unconfirmed = 0
+    /// A missed day bridged by a durable recovery row. Never a fabricated completion.
+    public var recovered = false
 
     public init(start: Date, focusedSeconds: TimeInterval?, completed: Int = 0, endedEarly: Int = 0,
-                inProgress: Bool = false, unconfirmed: Int = 0) {
+                inProgress: Bool = false, unconfirmed: Int = 0, recovered: Bool = false) {
         self.start = start; self.focusedSeconds = focusedSeconds; self.completed = completed
         self.endedEarly = endedEarly; self.inProgress = inProgress
         self.unconfirmed = unconfirmed
+        self.recovered = recovered
     }
 }
 
@@ -64,11 +71,15 @@ public struct FlintHistorySummary: Sendable {
     public let sessions: [FlintHistorySessionSummary]
     public let days: [FlintHistoryDay]
     public let streak: Int
+    /// Longest consecutive completed-focus-day run retained since historyStart.
+    /// Derived only. UI must label it "Best recorded streak" — not an all-time claim.
+    public let bestRecordedStreak: Int
     public var focusedSeconds: TimeInterval { days.compactMap(\.focusedSeconds).reduce(0, +) }
 
     public init(availability: FlintHistoryAvailability, sessions: [FlintHistorySessionSummary],
-                days: [FlintHistoryDay], streak: Int) {
-        self.availability = availability; self.sessions = sessions; self.days = days; self.streak = streak
+                days: [FlintHistoryDay], streak: Int, bestRecordedStreak: Int = 0) {
+        self.availability = availability; self.sessions = sessions; self.days = days
+        self.streak = streak; self.bestRecordedStreak = bestRecordedStreak
     }
 }
 
@@ -104,14 +115,88 @@ public enum FlintHistoryAggregator {
                 }
             }
         }
-        let completedDays = Set(sessions.filter { $0.outcome == .completed }.map { calendar.startOfDay(for: $0.endedAt) })
-        var cursor = completedDays.contains(today) ? today : calendar.date(byAdding: .day, value: -1, to: today)
+        let recordedDays = Set(sessions.filter { $0.outcome == .completed }.compactMap {
+            committedDay(for: $0.endedAt, timeZone: $0.recordedTimeZone, calendar: calendar)
+        })
+        // A successful recovery bridges exactly one missed day, so recovered days join the streak
+        // day set without inventing a completion. The bridge row's own recorded zone fixes its day.
+        let recoveredDays = StreakRecoveryPolicy.recoveredDays(
+            events: snapshot.events, historyStart: snapshot.historyStart, calendar: calendar)
+        let bearingDays = StreakRecoveryPolicy.streakDays(completed: recordedDays,
+                                                          recovered: recoveredDays)
+        // A completion recorded in a zone ahead of the device can name tomorrow. Anchor the
+        // current streak on tomorrow only when that day was actually recorded; corrupt or
+        // far-future recorded days are ignored so the usual today/yesterday grace still
+        // applies, and best streak keeps every distinct recorded day.
+        let referenceToday: Date = {
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: today),
+                  bearingDays.contains(tomorrow) else { return today }
+            return tomorrow
+        }()
+        let streak = currentStreak(completedDays: bearingDays, today: referenceToday,
+                                   historyStart: historyDay, calendar: calendar)
+        let best = max(streak, bestRecordedStreak(completedDays: bearingDays,
+                                                  historyStart: historyDay, calendar: calendar))
+        for index in days.indices {
+            days[index].recovered = recoveredDays.contains(days[index].start)
+        }
+        return .init(availability: snapshot.availability, sessions: sessions, days: days,
+                     streak: streak, bestRecordedStreak: best)
+    }
+
+    /// Current streak: consecutive completed local days ending today, or yesterday when today
+    /// has no completion. Zero when neither today nor yesterday is completed. Days before
+    /// historyStart break the run. Multiple completions on one day count once.
+    ///
+    /// Each completed day is the one recorded on the session's terminal event (`tz`), not the
+    /// device's current zone, so moving the device cannot move a completion to a neighbouring
+    /// day and extend or shorten a streak. The chart's `days` stay device-local. Callers anchor
+    /// the current streak on tomorrow only when tomorrow was recorded; other recorded days are
+    /// never rewritten.
+    ///
+    /// Map a completion to the local day recorded on its terminal event, expressed as a
+    /// day anchor in the current calendar. The recorded zone fixes the day components, so a
+    /// later device-zone change cannot move the completion to a neighbouring day.
+    private static func committedDay(for date: Date, timeZone: TimeZone?,
+                                     calendar: Calendar) -> Date? {
+        guard let timeZone else { return calendar.startOfDay(for: date) }
+        var source = calendar
+        source.timeZone = timeZone
+        let components = source.dateComponents([.year, .month, .day], from: date)
+        return calendar.date(from: components)
+    }
+
+    public static func currentStreak(completedDays: Set<Date>, today: Date, historyStart: Date?,
+                                     calendar: Calendar) -> Int {
+        guard let historyStart else { return 0 }
+        var cursor: Date? = completedDays.contains(today) ? today : calendar.date(byAdding: .day, value: -1, to: today)
         var streak = 0
-        while let day = cursor, let historyDay, day >= historyDay, completedDays.contains(day) {
+        while let day = cursor, day >= historyStart, completedDays.contains(day) {
             streak += 1
             cursor = calendar.date(byAdding: .day, value: -1, to: day)
         }
-        return .init(availability: snapshot.availability, sessions: sessions, days: days, streak: streak)
+        return streak
+    }
+
+    /// Longest consecutive completed-day run retained since historyStart.
+    public static func bestRecordedStreak(completedDays: Set<Date>, historyStart: Date?,
+                                          calendar: Calendar) -> Int {
+        guard let historyStart else { return 0 }
+        let sorted = completedDays.filter { $0 >= historyStart }.sorted()
+        guard !sorted.isEmpty else { return 0 }
+        var best = 1
+        var run = 1
+        for index in 1..<sorted.count {
+            let previous = sorted[index - 1]
+            let expected = calendar.date(byAdding: .day, value: 1, to: previous)
+            if sorted[index] == expected {
+                run += 1
+                best = max(best, run)
+            } else {
+                run = 1
+            }
+        }
+        return best
     }
 
     public static func sessionSummaries(_ records: [FlintHistoryEvent], activeSessionID: String?,
@@ -362,10 +447,13 @@ public enum FlintHistoryAggregator {
             } else {
                 observedRounds = min(lastObservedRest, plannedRounds ?? lastObservedRest)
             }
+            let recordedZone = validTerminal
+                ? terminal.flatMap { TimeZone(identifier: $0.tz) }
+                : nil
             return .init(id: id, name: start.name ?? "Focus", startedAt: start.date, endedAt: end,
                          outcome: outcome, inferred: inferred, route: route, intervals: intervals,
                          uncertainGaps: uncertainGaps, plannedRounds: plannedRounds,
-                         observedRounds: observedRounds)
+                         recordedTimeZone: recordedZone, observedRounds: observedRounds)
         }.sorted { $0.startedAt == $1.startedAt ? $0.id < $1.id : $0.startedAt < $1.startedAt }
     }
 
