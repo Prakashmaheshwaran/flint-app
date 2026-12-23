@@ -205,6 +205,10 @@ object FocusHistoryBridge {
         val profile = bindRecoveryProtection(
             context, challenge, selection.stamp.wallEpochMs,
             requireNotNull(view).projected, view.durable, selection.stamp,
+            // Freeze the selection's policy verbatim: recomputing it in the device zone would
+            // re-evaluate saved occurrence zones differently and could deny recovery for an
+            // unchanged schedule.
+            established = selection.established,
         )
         RecoveryBindingResult(profile, Thread.currentThread().name)
     }
@@ -217,26 +221,31 @@ object FocusHistoryBridge {
         rules: List<BlockRule>? = null,
         rawRules: List<BlockRule>? = null,
         stamp: AccessClockStamp? = null,
+        /** The bind-time selection's policy; when supplied it is frozen verbatim. */
+        established: EstablishedProtection? = null,
     ): StreakRecoveryProtection.BoundProfile? {
         val projected = rules ?: when (val state = ActiveRulesHolder.dataStoreState) {
             is StorageState.Ready -> state.value
             else -> emptyList()
         }
         val raw = rawRules ?: projected
-        val established = establishedProtection(
+        // The caller's selection already evaluated each rule in its saved occurrence zone with
+        // the captured stamp. Recomputing here in the device zone could make an unchanged
+        // schedule look edited and deny recovery, so the selection wins when present.
+        val effective = established ?: establishedProtection(
             projected, raw, now, ZoneId.systemDefault(),
             stamp ?: AccessClockStamp(now, now, "no-runtime"),
         ) ?: return null
         return recoveryGuard(context).ensureFrozen(
-            packageNames = established.packages,
-            allowListMode = established.allowListMode,
+            packageNames = effective.packages,
+            allowListMode = effective.allowListMode,
             recoveryDay = challenge.recoveryDay,
             missedDay = challenge.missedDay,
             frozenAt = now,
             // A new challenge needs fresh independent enforcement, not a Settings string.
             healthyNow = enforcementProbe(),
-            definitionFingerprint = established.definitionFingerprint,
-            definitionRuleIds = established.ruleIds,
+            definitionFingerprint = effective.definitionFingerprint,
+            definitionRuleIds = effective.ruleIds,
         )
     }
 

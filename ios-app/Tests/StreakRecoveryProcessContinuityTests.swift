@@ -299,6 +299,35 @@ final class StreakRecoveryProcessContinuityTests: XCTestCase {
             .rejected(reason: "protection_inactive"))
     }
 
+    /// The commit and presentation day checks must accept a same-civil-day challenge after a
+    /// time-zone change: New York midnight reads as the previous evening in Los Angeles, so
+    /// comparing the instants directly would deny a valid same-day recovery.
+    func testSameCivilDayChallengeMatchesAcrossATimeZoneChange() throws {
+        var losAngeles = Calendar(identifier: .gregorian)
+        losAngeles.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let noonNewYork = calendar.date(byAdding: .hour, value: 12, to: today)!
+        let newYorkDay = calendar.startOfDay(for: noonNewYork)
+        let losAngelesDay = losAngeles.startOfDay(for: noonNewYork)
+        XCTAssertNotEqual(newYorkDay, losAngelesDay, "a zone change moves the start-of-day instant")
+
+        let guardStore = RecoveryChallengeGuardStore(defaults: defaults())
+        let bound = try XCTUnwrap(guardStore.ensureFrozen(
+            fingerprint: fingerprint, applicationCount: 1, allowListMode: false,
+            recoveryDay: newYorkDay, missedDay: newYorkDay.addingTimeInterval(-86_400),
+            frozenAtMs: 0, calendar: calendar))
+        // The same civil day in the new zone is still this challenge...
+        XCTAssertTrue(RecoveryChallengeGuardStore.isSameCivilDay(
+            profile: bound, recoveryDay: losAngelesDay,
+            missedDay: losAngelesDay.addingTimeInterval(-86_400), calendar: losAngeles))
+        // ...whereas the instant comparison this replaced would have rejected it.
+        XCTAssertFalse(losAngeles.isDate(bound.recoveryDay, inSameDayAs: losAngelesDay))
+        // A genuinely different civil day still fails.
+        let nextDay = losAngeles.date(byAdding: .day, value: 1, to: losAngelesDay)!
+        XCTAssertFalse(RecoveryChallengeGuardStore.isSameCivilDay(
+            profile: bound, recoveryDay: nextDay,
+            missedDay: losAngelesDay, calendar: losAngeles))
+    }
+
     /// A genuinely different civil day still binds a fresh, unbroken challenge.
     func testANewCivilDayBindsAFreshUnbrokenChallenge() throws {
         let d = defaults()

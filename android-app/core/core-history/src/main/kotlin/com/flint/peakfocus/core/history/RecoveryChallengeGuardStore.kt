@@ -1,6 +1,7 @@
 package com.flint.peakfocus.core.history
 
 import java.io.File
+import java.io.IOException
 import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -63,6 +64,26 @@ class RecoveryChallengeGuardStore(
             if (latched.day != null && latched.day == profile.recoveryDay) return false
         }
         return storedWatchGeneration == watchGeneration
+    }
+
+    /**
+     * Read-only classification for presentation. It mirrors the checks in
+     * [isEnforcementIntact] without changing them: a challenge is interrupted when the durable
+     * latch covers it or when its freeze was stamped by another process generation.
+     */
+    @Synchronized
+    fun isLatchedBroken(): Boolean {
+        val profile = current() ?: return false
+        val latched = latch ?: return false
+        return latched.challengeId == profile.challengeId ||
+            (latched.day != null && latched.day == profile.recoveryDay)
+    }
+
+    /** True when the freeze belongs to a previous process generation. Read-only. */
+    @Synchronized
+    fun hasForeignWatchGeneration(): Boolean {
+        current() ?: return false
+        return storedWatchGeneration != watchGeneration
     }
 
     /**
@@ -166,8 +187,17 @@ class RecoveryChallengeGuardStore(
             definitionFingerprint = definitionFingerprint,
             definitionRuleIds = definitionRuleIds,
         ) ?: return null
+        val priorWatchGeneration = storedWatchGeneration
         storedWatchGeneration = watchGeneration
-        writeProfile(bound)
+        try {
+            writeProfile(bound)
+        } catch (_: IOException) {
+            // A full or failing disk must not escape the bounded bind retry (and crash the
+            // Insights card): the freeze never became durable, so restore the pre-bind
+            // continuity stamp and report a retryable failure instead of throwing.
+            storedWatchGeneration = priorWatchGeneration
+            return null
+        }
         cached.set(bound)
         return bound
     }

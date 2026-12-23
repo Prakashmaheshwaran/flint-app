@@ -103,7 +103,9 @@ enum StreakRecoveryPresentation {
 
         case .offer(let challenge):
             guard let protection, !protection.isEmpty,
-                  calendar.isDate(protection.recoveryDay, inSameDayAs: challenge.recoveryDay) else {
+                  RecoveryChallengeGuardStore.isSameCivilDay(
+                    profile: protection, recoveryDay: challenge.recoveryDay,
+                    missedDay: challenge.missedDay, calendar: calendar) else {
                 return .unavailable(message: emptyProtection)
             }
             // Grant-only progress: sidecar qualifiedSessionIds cannot inflate the UI.

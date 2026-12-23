@@ -5,6 +5,7 @@ import kotlin.io.path.createTempDirectory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -138,5 +139,51 @@ class RecoveryChallengeGuardStoreTest {
         assertFalse(StreakRecoveryProtection.definitionMatches("", "abc"))
         assertFalse(StreakRecoveryProtection.definitionMatches("abc", "def"))
         assertFalse(StreakRecoveryProtection.definitionMatches("abc", "abc", selectionReady = false))
+    }
+
+    @Test fun continuityClassificationSeparatesForeignGenerationFromLatch() {
+        val dir = createTempDirectory("flint-guard-continuity").toFile()
+        val store = RecoveryChallengeGuardStore(dir)
+        store.ensureFrozen(
+            packageNames = listOf("com.android.chrome"),
+            allowListMode = false,
+            recoveryDay = day,
+            missedDay = missed,
+            frozenAt = 1_795_000_000_000L,
+        )
+        assertFalse(store.hasForeignWatchGeneration())
+        assertFalse(store.isLatchedBroken())
+        assertTrue(store.isEnforcementIntact())
+
+        // A new store instance models the next process generation reading the same freeze.
+        val nextProcess = RecoveryChallengeGuardStore(dir)
+        assertNotNull(nextProcess.current())
+        assertTrue(nextProcess.hasForeignWatchGeneration())
+        assertFalse(nextProcess.isLatchedBroken())
+        assertFalse(nextProcess.isEnforcementIntact())
+
+        // The latch classification is independent of the generation check.
+        nextProcess.markEnforcementBroken()
+        assertTrue(nextProcess.isLatchedBroken())
+        assertFalse(nextProcess.isEnforcementIntact())
+    }
+
+    @Test fun anUnwritableProfileReturnsARetryableFailureInsteadOfThrowing() {
+        // A regular file where the store directory must be makes every atomic write fail with
+        // an IOException — the same failure shape as a full disk.
+        val parent = createTempDirectory("flint-guard-unwritable").toFile()
+        val notADirectory = java.io.File(parent, "occupied")
+        notADirectory.writeText("a regular file stands where the store directory must be")
+        val store = RecoveryChallengeGuardStore(notADirectory)
+        val bound = store.ensureFrozen(
+            packageNames = listOf("com.android.chrome"),
+            allowListMode = false,
+            recoveryDay = day,
+            missedDay = missed,
+            frozenAt = 1_795_000_000_000L,
+        )
+        // The bounded bind retry treats null as retryable; an IOException must never escape.
+        assertNull("an unwritable freeze must fail closed as retryable, not throw", bound)
+        assertNull("a freeze that never reached disk is not bound", store.current())
     }
 }

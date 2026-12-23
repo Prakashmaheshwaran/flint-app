@@ -78,7 +78,8 @@ public final class RecoveryChallengeGuardStore: @unchecked Sendable {
             qualifiedSessionIds: [],
             enforcementBroken: false,
             watchGeneration: processGeneration,
-            recoveryDayKey: dayKey
+            recoveryDayKey: dayKey,
+            missedDayKey: Self.dayKey(missedDay, calendar: calendar)
         )
         saveLocked(fresh)
         return fresh
@@ -102,6 +103,28 @@ public final class RecoveryChallengeGuardStore: @unchecked Sendable {
                                        calendar: Calendar) -> Bool {
         if let stored = profile.recoveryDayKey { return stored == dayKey }
         return calendar.isDate(profile.recoveryDay, inSameDayAs: recoveryDay)
+    }
+
+    /// Civil-day correspondence between a bound profile and a challenge's two days — the same
+    /// rule `ensureFrozen` applies when deciding whether an existing freeze covers a day.
+    ///
+    /// Stored civil-day keys win when present: each was recorded in the zone that produced its
+    /// instant, so a time-zone change between bind and check cannot reject the same civil day
+    /// (New York midnight reads as the previous evening in Los Angeles). Legacy profiles
+    /// without keys fall back to the calendar comparison.
+    public static func isSameCivilDay(profile: StreakRecoveryProtection.BoundProfile,
+                                      recoveryDay: Date,
+                                      missedDay: Date,
+                                      calendar: Calendar) -> Bool {
+        if let stored = profile.recoveryDayKey {
+            guard stored == dayKey(recoveryDay, calendar: calendar) else { return false }
+        } else if !calendar.isDate(profile.recoveryDay, inSameDayAs: recoveryDay) {
+            return false
+        }
+        if let stored = profile.missedDayKey {
+            return stored == dayKey(missedDay, calendar: calendar)
+        }
+        return calendar.isDate(profile.missedDay, inSameDayAs: missedDay)
     }
 
     /// Records that a session started under the frozen selection. Bookkeeping only: the

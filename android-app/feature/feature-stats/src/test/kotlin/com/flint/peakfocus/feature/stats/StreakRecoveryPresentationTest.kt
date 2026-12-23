@@ -261,4 +261,52 @@ class StreakRecoveryPresentationTest {
         assertEquals(false, recoveryInsightsPathALive(false, true, true))
         assertEquals(true, recoveryInsightsPathALive(true, true, true))
     }
+
+    private fun oneMissSummary() = FocusSummary(
+        availability = HistoryAvailability.VALUE,
+        sessions = listOf(session("a", today.minusDays(2), 30)),
+        days = listOf(FocusDay(today, 0)),
+        streak = 0,
+    )
+
+    @Test fun accessibilityUnavailableKeepsItsGuidance() {
+        val ui = streakRecoveryUi(
+            oneMissSummary(), emptyList(), at(today, 18), zone, historyStart,
+            protection = null, locale = locale, enforcementIntact = false, enforcementReady = false,
+        )
+        val unavailable = ui as StreakRecoveryUi.Unavailable
+        assertEquals("protection_off", unavailable.reason)
+        assertEquals(StreakRecoveryCopy.PROTECTION_OFF, unavailable.message)
+    }
+
+    @Test fun processInvalidatedChallengeExplainsThatItCannotContinue() {
+        val ui = streakRecoveryUi(
+            oneMissSummary(), emptyList(), at(today, 18), zone, historyStart, protection, locale,
+            enforcementIntact = false, enforcementReady = true, challengeInterrupted = true,
+        )
+        val unavailable = ui as StreakRecoveryUi.Unavailable
+        assertEquals("challenge_interrupted", unavailable.reason)
+        assertEquals(StreakRecoveryCopy.CHALLENGE_INTERRUPTED, unavailable.message)
+        // Must not send the user to Accessibility (it may already be on) or imply a resume.
+        assertEquals(false, unavailable.message.contains("accessibility", ignoreCase = true))
+        assertEquals(false, unavailable.message.contains("resume", ignoreCase = true))
+    }
+
+    @Test fun latchedChallengeRemainsInvalidated() {
+        val ui = streakRecoveryUi(
+            oneMissSummary(), emptyList(), at(today, 18), zone, historyStart, protection, locale,
+            enforcementIntact = false, enforcementReady = true, challengeInterrupted = true,
+        )
+        assertEquals("challenge_interrupted", (ui as StreakRecoveryUi.Unavailable).reason)
+    }
+
+    @Test fun validUninterruptedChallengeKeepsExistingOffer() {
+        val ui = streakRecoveryUi(
+            oneMissSummary(), emptyList(), at(today, 18), zone, historyStart, protection, locale,
+            enforcementIntact = true, enforcementReady = true, challengeInterrupted = false,
+        ) as StreakRecoveryUi.Offer
+        assertEquals(false, ui.satisfied)
+        assertEquals(true, ui.protectionLocked)
+        assertEquals(StreakRecoveryCopy.progress(0, 40), ui.statusLine)
+    }
 }

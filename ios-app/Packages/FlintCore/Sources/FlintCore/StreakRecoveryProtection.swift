@@ -34,6 +34,9 @@ public enum StreakRecoveryProtection {
         /// A time-zone change on the same day keeps this key, so the broken latch survives;
         /// legacy profiles have no key and fall back to a calendar comparison.
         public var recoveryDayKey: String?
+        /// Civil day (`yyyy-MM-dd`) of the missed day, recorded at bind for the same reason as
+        /// `recoveryDayKey`. `nil` on legacy profiles, which fall back to a calendar comparison.
+        public var missedDayKey: String?
 
         /// Nothing was frozen yet (no fingerprint, or no shielded surface to enforce).
         public var isEmpty: Bool { fingerprint.isEmpty || applicationCount <= 0 }
@@ -41,7 +44,8 @@ public enum StreakRecoveryProtection {
         public init(fingerprint: String, applicationCount: Int, allowListMode: Bool,
                     recoveryDay: Date, missedDay: Date, frozenAtMs: Int64,
                     qualifiedSessionIds: [String] = [], enforcementBroken: Bool = false,
-                    watchGeneration: String? = nil, recoveryDayKey: String? = nil) {
+                    watchGeneration: String? = nil, recoveryDayKey: String? = nil,
+                    missedDayKey: String? = nil) {
             self.fingerprint = fingerprint
             self.applicationCount = applicationCount
             self.allowListMode = allowListMode
@@ -52,6 +56,7 @@ public enum StreakRecoveryProtection {
             self.enforcementBroken = enforcementBroken
             self.watchGeneration = watchGeneration
             self.recoveryDayKey = recoveryDayKey
+            self.missedDayKey = missedDayKey
         }
     }
 

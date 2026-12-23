@@ -477,8 +477,12 @@ public final class FlintHistoryStore: @unchecked Sendable {
             case .offer(let offered):
                 challenge = offered
             }
-            guard calendar.isDate(protection.recoveryDay, inSameDayAs: challenge.recoveryDay),
-                  calendar.isDate(protection.missedDay, inSameDayAs: challenge.missedDay) else {
+            // Same civil day as the guard records it: a stored key per day, so a zone change
+            // between bind and commit (New York midnight reads as the previous evening in
+            // Los Angeles) cannot reject a valid same-day recovery.
+            guard RecoveryChallengeGuardStore.isSameCivilDay(
+                profile: protection, recoveryDay: challenge.recoveryDay,
+                missedDay: challenge.missedDay, calendar: calendar) else {
                 return .rejected(reason: "protection_mismatch")
             }
             // Grant-bound progress. The caller's sidecar ids are deliberately not passed, so a
