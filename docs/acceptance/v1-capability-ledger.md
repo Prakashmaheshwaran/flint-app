@@ -90,7 +90,7 @@ No automated or simulator result establishes physical-device enforcement.
 | F02 Immediate Allow List session | iOS | UNIT-TESTED | #255 adds an Allow List mode to the Start focus session. Its app-only exceptions are frozen with the record, and every shield write (start, reconcile, monitor, crash recovery) dispatches on the recorded mode. Empty/category-only lists are refused before any write. Replacement treats a block/allow mode change as weakening per tier. Ordinary breaks are unavailable for it; Shortcuts/Focus stay block-list. The real `.all(except:)` shield and Phone/default calling/in-call/SOS remain device-pending. | [IM], [IS] | PC-01, PC-24–26, PC-48–50, PC-53 |
 | F02 Immediate Allow List session | Android | UNIT-TESTED | #255 adds a Timer Allow List mode: an app-only inverted `BlockRule` with the same tiers, exit and history as a block-list Timer. Commit refuses an empty allow list and refuses a new one while calling/Home safety is unresolved. Engine tests show a Timer-shaped allow list never shields floor packages or runtime dialer/Home. No hosted E2E; a real shield and custom dialer/Home remain device-pending. | [AM] | PC-01, PC-48–50, PC-53 |
 | F03 App-open PIN | iOS | SIM-VERIFIED | PIN create/relaunch/wrong-PIN/unlock/removal fixtures pass at default/AX5 in exact #223 UI run; #152 exposes minimal recovery without private content. No OS authority or physical VoiceOver proof. | [PIN], [UXFINAL], [BFINAL] | PC-50; recovery must remain reachable |
-| F03 App-open PIN | Android | UNIT-TESTED | [#256](https://github.com/Prakashmaheshwaran/flint-app/pull/256): optional PIN, off by default. It is set, changed and removed from You › App lock; changing or removing needs the current PIN. It is stored as a PBKDF2-HMAC-SHA256 salted hash in app-private storage. Wrong attempts are throttled with a persisted wait from 30 s to a 1 h cap, timed on elapsed time and boot id. A cold-launch and resume gate hides MainActivity content from view, touch and TalkBack. The Recents thumbnail is hidden (API 33+), or the window is secured below API 33. App content is not composed while locked, so no dialog window can stay above the gate. The gate links to a **redacted** Emergency Pass/protection recovery (counts, no commitment names) and to App info, without the PIN. Recovery opened from a block screen still names commitments; that predates this PR and is an owner question. There is no in-app reset; clear storage or uninstall instead. JVM/Robolectric tests pass. A local `flint-test` emulator ran AppPinTest before the review fixes (the extended resume/redaction assertions are hosted-E2E only), and Recents/large-text were checked manually ([evidence](../verification/android-pin-2026-11-11/README.md)). The hosted E2E, physical devices, TalkBack audio and the pre-33 FLAG_SECURE path are unverified. The live Recents tile of a just-left unlocked app is an OS limit. | [#256](https://github.com/Prakashmaheshwaran/flint-app/pull/256), [evidence](../verification/android-pin-2026-11-11/README.md) | PC-50; recovery must remain reachable |
+| F03 App-open PIN | Android | UNIT-TESTED | [#256](https://github.com/Prakashmaheshwaran/flint-app/pull/256): optional PIN, off by default. It is set, changed and removed from You › App lock; changing or removing needs the current PIN. It is stored as a PBKDF2-HMAC-SHA256 salted hash in app-private storage. Wrong attempts are throttled with a persisted wait from 30 s to a 1 h cap, timed on elapsed time and boot id. A cold-launch and resume gate hides MainActivity content from view, touch and TalkBack. The Recents thumbnail is hidden (API 33+), or the window is secured below API 33. App content is not composed while locked, so no dialog window can stay above the gate. The gate links to a **redacted** Emergency Pass/protection recovery (counts, no commitment names) and to App info, without the PIN. Recovery opened from a block screen still names commitments; that predates this PR and is an owner question. There is no in-app reset; clear storage or uninstall instead. JVM/Robolectric tests pass. A local `flint-test` emulator ran AppPinTest before the review fixes (the extended resume/redaction assertions are hosted-E2E only), and Recents/large-text were checked manually ([evidence](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-pin-2026-11-11/README.md)). The hosted E2E, physical devices, TalkBack audio and the pre-33 FLAG_SECURE path are unverified. The live Recents tile of a just-left unlocked app is an OS limit. | [#256](https://github.com/Prakashmaheshwaran/flint-app/pull/256), [evidence](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-pin-2026-11-11/README.md) | PC-50; recovery must remain reachable |
 | F04 Safety-floor hardware acceptance | iOS | DEVICE-PENDING | #218 approved floor scope: reject new empty allow lists; retain legacy ones with attention. Signed-device Phone/default calling app/in-call/SOS under .all(except:) and opaque/all-category shields is a release gate; move to option B if shielding occurs. | [IR], [BFINAL], [DEVICE] | PC-48–52, PC-77 |
 | F04 Safety-floor hardware acceptance | Android | DEVICE-PENDING | Terminal floor is tested before every cause, with #188/#215 unresolved-role/fresh-mount handling. Real default/custom dialer, Home, in-call and OEM permission surfaces remain unverified. | [AS], [CFINAL], [DEVICE] | PC-48–52, PC-77 |
 | F05 Durable history / Today / Complete / Insights | iOS | SIM-VERIFIED | Dated seeded presentation remains fixture evidence. #151/#190/#202/#210/#219 test confirmed vs Unconfirmed, logical clear/end, stable replay IDs and conservative uncertain gaps. [#267](https://github.com/Prakashmaheshwaran/flint-app/pull/267) (merged 2026-11-15) projects typed ordinary-break start/end from the protection-ledger outbox in any process, with receipt-acknowledged stable IDs and host-refresh replay. It also replays a lost pass row, adding a terminal only with owner proof. These are fixture unit tests only; the row stays `SIM-VERIFIED` because no new device presentation was observed. Host-dead hardware history remains open. | [IH], [FTRUTH], [BFINAL] | PC-63–66, PC-70–71, PC-84 |
@@ -156,40 +156,40 @@ not a substitute for a matching capability assertion.
   [fixture captures](../verification/f-ios-history-2026-10-28/README.md),
   [history contract](../architecture/focus-history.md), [source/tests](../../ios-app/Tests/FocusHistoryPresentationTests.swift).
 - <a id="ae"></a>**AE — Android hosted E2E:** [#83](https://github.com/Prakashmaheshwaran/flint-app/pull/83),
-  [suite/boundaries](../verification/android-e2e.md),
+  [suite/boundaries](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-e2e.md),
   [green 5-case run 40779002986](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40779002986).
   The four shield/consent cases and real Timer history case have distinct fixtures and limits.
 - <a id="as"></a>**AS — Android safety floor:** [#93](https://github.com/Prakashmaheshwaran/flint-app/pull/93),
   [#105 guard removal](https://github.com/Prakashmaheshwaran/flint-app/pull/105),
-  [coordinator matrix](../../android-app/blocking/blocking-overlay/src/testDebug/kotlin/com/flint/peakfocus/blocking/overlay/SafetyFloorCoordinatorMatrixTest.kt),
-  [runtime floor](../../android-app/blocking/blocking-overlay/src/main/kotlin/com/flint/peakfocus/blocking/overlay/SafetyFloorGate.kt),
+  [coordinator matrix](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-overlay/src/testDebug/kotlin/com/flint/peakfocus/blocking/overlay/SafetyFloorCoordinatorMatrixTest.kt),
+  [runtime floor](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-overlay/src/main/kotlin/com/flint/peakfocus/blocking/overlay/SafetyFloorGate.kt),
   [CI 40753783076](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40753783076).
 - <a id="ac"></a>**AC — Android continuous evaluation:** [#88](https://github.com/Prakashmaheshwaran/flint-app/pull/88),
   [CI 40776050830](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40776050830),
-  [#146 local emulator evidence](../verification/android-continuous-eval-2026-10-28/README.md).
+  [#146 local emulator evidence](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-continuous-eval-2026-10-28/README.md).
   Path B budget had a +20.608 s first-visible upper bound; cold-start ANR under load is unresolved.
 - <a id="ag"></a>**AG — Android durable grants:** [#84](https://github.com/Prakashmaheshwaran/flint-app/pull/84),
   [#136](https://github.com/Prakashmaheshwaran/flint-app/pull/136),
   [CI 40778888207](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40778888207),
-  [live coordinator](../../android-app/blocking/blocking-overlay/src/main/kotlin/com/flint/peakfocus/blocking/overlay/BlockScreenCoordinator.kt).
+  [live coordinator](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-overlay/src/main/kotlin/com/flint/peakfocus/blocking/overlay/BlockScreenCoordinator.kt).
 - <a id="ap"></a>**AP — Android pure policy:** [#118](https://github.com/Prakashmaheshwaran/flint-app/pull/118),
-  [policy fixtures](../../android-app/blocking/blocking-engine/src/test/kotlin/com/flint/peakfocus/blocking/engine/ProtectionPoliciesTest.kt),
+  [policy fixtures](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-engine/src/test/kotlin/com/flint/peakfocus/blocking/engine/ProtectionPoliciesTest.kt),
   [CI 40768045817](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40768045817).
   This PR explicitly does not wire every live caller.
-- <a id="am"></a>**AM — Android personal model/UI scope:** [model](../../android-app/core/core-model/src/main/kotlin/com/flint/peakfocus/core/model/Models.kt),
-  [draft](../../android-app/feature/feature-blocklist/src/main/kotlin/com/flint/peakfocus/feature/blocklist/RuleDraft.kt),
-  [Timer](../../android-app/feature/feature-blocklist/src/main/kotlin/com/flint/peakfocus/feature/blocklist/TimerScreen.kt),
-  [feature tests](../../android-app/feature/feature-blocklist/src/test/kotlin/com/flint/peakfocus/feature/blocklist/),
-  [manifest](../../android-app/app/src/main/AndroidManifest.xml).
-- <a id="aw"></a>**AW — Android web scope:** [address adapters](../../android-app/blocking/blocking-engine/src/main/kotlin/com/flint/peakfocus/blocking/engine/BrowserAddressBars.kt),
-  [matching tests](../../android-app/blocking/blocking-engine/src/test/kotlin/com/flint/peakfocus/blocking/engine/WebsiteMatchingTest.kt).
+- <a id="am"></a>**AM — Android personal model/UI scope:** [model](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-model/src/main/kotlin/com/flint/peakfocus/core/model/Models.kt),
+  [draft](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/feature/feature-blocklist/src/main/kotlin/com/flint/peakfocus/feature/blocklist/RuleDraft.kt),
+  [Timer](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/feature/feature-blocklist/src/main/kotlin/com/flint/peakfocus/feature/blocklist/TimerScreen.kt),
+  [feature tests](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/feature/feature-blocklist/src/test/kotlin/com/flint/peakfocus/feature/blocklist),
+  [manifest](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/app/src/main/AndroidManifest.xml).
+- <a id="aw"></a>**AW — Android web scope:** [address adapters](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-engine/src/main/kotlin/com/flint/peakfocus/blocking/engine/BrowserAddressBars.kt),
+  [matching tests](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-engine/src/test/kotlin/com/flint/peakfocus/blocking/engine/WebsiteMatchingTest.kt).
 - <a id="ah"></a>**AH — Android history:** [#89](https://github.com/Prakashmaheshwaran/flint-app/pull/89),
   [#95](https://github.com/Prakashmaheshwaran/flint-app/pull/95), [#129](https://github.com/Prakashmaheshwaran/flint-app/pull/129),
   [#125 real Timer run](https://github.com/Prakashmaheshwaran/flint-app/pull/125),
-  [retained E2E/source hashes](../verification/f-android-history-2026-10-28/README.md),
-  [aggregator/tests](../../android-app/core/core-history/src/test/kotlin/com/flint/peakfocus/core/history/FocusHistoryContractTest.kt).
+  [retained E2E/source hashes](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/f-android-history-2026-10-28/README.md),
+  [aggregator/tests](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-history/src/test/kotlin/com/flint/peakfocus/core/history/FocusHistoryContractTest.kt).
 - <a id="an"></a>**AN — Android notification:** [#97](https://github.com/Prakashmaheshwaran/flint-app/pull/97),
-  [history source](../../android-app/core/core-history/src/main/kotlin/com/flint/peakfocus/core/history/),
+  [history source](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-history/src/main/kotlin/com/flint/peakfocus/core/history),
   [CI 40774519151](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40774519151).
 - <a id="ik"></a>**IK — iOS glance/release:** [#127](https://github.com/Prakashmaheshwaran/flint-app/pull/127),
   [CI 40776986262](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40776986262),
@@ -197,13 +197,13 @@ not a substitute for a matching capability assertion.
   [privacy retention](../verification/ios-history-privacy-2026-10-28/release-retention.json).
 - <a id="ak"></a>**AK — Android glance:** [#126](https://github.com/Prakashmaheshwaran/flint-app/pull/126),
   [CI 40778992856](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40778992856),
-  [glance source/tests](../../android-app/app/src/main/kotlin/com/flint/peakfocus/glance/),
+  [glance source/tests](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/app/src/main/kotlin/com/flint/peakfocus/glance),
   [current status API #131](https://github.com/Prakashmaheshwaran/flint-app/pull/131).
 - <a id="il"></a>**IL — iOS legal:** [#260](https://github.com/Prakashmaheshwaran/flint-app/pull/260),
   [legal screens](../../ios-app/Flint/Features/Settings/Legal/), [generator and inventory](../../ios-app/legal/),
   [tests](../../ios-app/Tests/FlintLegalDocumentTests.swift).
 - <a id="al"></a>**AL — Android legal:** [#102](https://github.com/Prakashmaheshwaran/flint-app/pull/102),
-  [legal implementation](../../android-app/feature/feature-settings/src/main/kotlin/com/flint/peakfocus/feature/settings/),
+  [legal implementation](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/feature/feature-settings/src/main/kotlin/com/flint/peakfocus/feature/settings),
   [CI 40759739496](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40759739496).
 - <a id="id"></a>**ID — iOS release:** merged [#71](https://github.com/Prakashmaheshwaran/flint-app/pull/71),
   [#74](https://github.com/Prakashmaheshwaran/flint-app/pull/74), [#77](https://github.com/Prakashmaheshwaran/flint-app/pull/77),
@@ -213,12 +213,12 @@ not a substitute for a matching capability assertion.
   [#86](https://github.com/Prakashmaheshwaran/flint-app/pull/86), [#92](https://github.com/Prakashmaheshwaran/flint-app/pull/92),
   [#103](https://github.com/Prakashmaheshwaran/flint-app/pull/103),
   [installed release run 40768362729](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40768362729),
-  [AAB/signing boundaries](../store/android/README.md).
+  [AAB/signing boundaries](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/store/android/README.md).
 - <a id="scope"></a>**SCOPE:** [v1 build plan](../roadmap/v1-build-plan.md),
   [ADR-012](../architecture/protection-contract.md), [ADR-010/011 debug boundary](../architecture/00-architecture-decisions.md).
 - <a id="device"></a>**DEVICE:** [consolidated runnable plan](device-acceptance-plan.md),
   [iOS detail](../verification/ios-device-acceptance.md),
-  [Android detail](../verification/android-device-acceptance.md).
+  [Android detail](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-device-acceptance.md).
 - <a id="store"></a>**STORE:** [single human submission checklist](../store/README.md).
 
 - <a id="bfinal"></a>**BFINAL — final iOS source integration:** merged
@@ -267,9 +267,9 @@ not a substitute for a matching capability assertion.
   [#153](https://github.com/Prakashmaheshwaran/flint-app/pull/153) website matrix,
   [#201](https://github.com/Prakashmaheshwaran/flint-app/pull/201)/[#207](https://github.com/Prakashmaheshwaran/flint-app/pull/207) Sleep,
   [#213](https://github.com/Prakashmaheshwaran/flint-app/pull/213) mixed-tier end.
-  [Actual coordinator](../../android-app/blocking/blocking-overlay/src/main/kotlin/com/flint/peakfocus/blocking/overlay/BlockScreenCoordinator.kt),
-  [transaction store](../../android-app/core/core-datastore/src/main/kotlin/com/flint/peakfocus/core/datastore/ProtectionTransactionStore.kt),
-  [Timer arm reducer](../../android-app/feature/feature-blocklist/src/main/kotlin/com/flint/peakfocus/feature/blocklist/TimerArming.kt).
+  [Actual coordinator](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-overlay/src/main/kotlin/com/flint/peakfocus/blocking/overlay/BlockScreenCoordinator.kt),
+  [transaction store](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-datastore/src/main/kotlin/com/flint/peakfocus/core/datastore/ProtectionTransactionStore.kt),
+  [Timer arm reducer](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/feature/feature-blocklist/src/main/kotlin/com/flint/peakfocus/feature/blocklist/TimerArming.kt).
   Force-stop unbinds Accessibility: #173 refuses a new protected Timer without a live detector;
   test setup re-enabling the service does not establish force-stop survival.
   Final [#229](https://github.com/Prakashmaheshwaran/flint-app/pull/229) improves refusal presentation.
@@ -277,8 +277,8 @@ not a substitute for a matching capability assertion.
   [unit/build gate](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/41012754941),
   [hosted E2E](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/41012763752),
   [installed release](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/41012763865).
-  [Time usage store](../../android-app/core/core-datastore/src/main/kotlin/com/flint/peakfocus/core/datastore/TimeLimitUsageStore.kt),
-  [shared day accounting](../../android-app/blocking/blocking-engine/src/main/kotlin/com/flint/peakfocus/blocking/engine/TimeLimitDayAccounting.kt)
+  [Time usage store](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-datastore/src/main/kotlin/com/flint/peakfocus/core/datastore/TimeLimitUsageStore.kt),
+  [shared day accounting](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/blocking/blocking-engine/src/main/kotlin/com/flint/peakfocus/blocking/engine/TimeLimitDayAccounting.kt)
   and both detector call sites retain the stricter canonical/legacy budget, saved zone and
   independent OS/elapsed high-waters. Foreground gaps over 30 s are not invented as usage;
   query/boot/clock uncertainty stays visible. The new `time-limit-measurement-unavailable`
@@ -295,10 +295,10 @@ not a substitute for a matching capability assertion.
   [Android variant/build gate](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/41003684769),
   [12-case E2E](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/41003684791).
   [Swift consumer](../../ios-app/Packages/FlintCore/Sources/FlintCore/FlintHistorySummary.swift),
-  [Kotlin consumer](../../android-app/core/core-history/src/main/kotlin/com/flint/peakfocus/core/history/FocusHistoryAggregator.kt).
+  [Kotlin consumer](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-history/src/main/kotlin/com/flint/peakfocus/core/history/FocusHistoryAggregator.kt).
   Missing terminals cannot become completed/streaks; uncertain gaps reduce a conservative bound.
   [#227](https://github.com/Prakashmaheshwaran/flint-app/pull/227), head `95ea865`, adds
-  [terminal arbitration tests](../../android-app/core/core-history/src/test/kotlin/com/flint/peakfocus/core/history/FocusHistoryTerminalArbitrationTest.kt)
+  [terminal arbitration tests](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/core/core-history/src/test/kotlin/com/flint/peakfocus/core/history/FocusHistoryTerminalArbitrationTest.kt)
   and whole-batch owner replay suppression; [hosted E2E](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/41010388963)
   at merge-ref `945d039` has nine raw history captures, all parsed line-by-line with at most
   one terminal per session. The final five-row capture has one completion and one app-ui
@@ -311,7 +311,7 @@ not a substitute for a matching capability assertion.
   ([final head ffaebff installed release smoke](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40972039921));
   [#184](https://github.com/Prakashmaheshwaran/flint-app/pull/184)/[#206](https://github.com/Prakashmaheshwaran/flint-app/pull/206)
   ([head bc4c992 CI](https://github.com/Prakashmaheshwaran/flint-app/actions/runs/40992674646)).
-  [Actual installed widget test](../../android-app/app/src/androidTest/kotlin/com/flint/peakfocus/e2e/GlanceStartupWidgetTest.kt)
+  [Actual installed widget test](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/app/src/androidTest/kotlin/com/flint/peakfocus/e2e/GlanceStartupWidgetTest.kt)
   proves unavailable/Open Flint through a real AppWidgetHost; protected/history/notification
   fixture pixels and shared iOS view previews do not prove live enforcement or hardware delivery.
 - <a id="uxfinal"></a>**UXFINAL — presentation:** merged

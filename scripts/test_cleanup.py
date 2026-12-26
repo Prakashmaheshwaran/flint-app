@@ -31,7 +31,7 @@ SOURCE = Path(__file__).resolve().parent
 OWN = "22222222-2222-2222-2222-222222222222"
 UNOWNED = "11111111-1111-1111-1111-111111111111"
 LEGACY = "33333333-3333-3333-3333-333333333333"
-DEVICE_TOOLS = ("xcrun", "xcodebuild", "xcodegen", "adb", "emulator", "avdmanager", "orca", "ps")
+DEVICE_TOOLS = ("xcrun", "xcodebuild", "xcodegen", "orca", "ps")
 
 
 def bounded(argv, *, env, cwd=None, timeout=15, input=None):
@@ -88,32 +88,15 @@ elif name == "orca":
         print(json.dumps({"ok": True, "result": {"worktrees": [{"path": p} for p in state.get("worktrees", [])]}}))
     else:
         sys.exit(88)
-elif name == "adb":
-    assert args[:1] == ["-s"] and args[1].startswith("emulator-")
-    avd = state["android"].get(args[1])
-    if not avd: sys.exit(1)
-    if args[2:] == ["emu", "avd", "name"]:
-        print(avd + "\nOK")
-    elif args[2:] == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
-        print(state.get('android_boot_id', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))
-    elif args[2:] == ["emu", "kill"]:
-        del state["android"][args[1]]
-        save()
-    else:
-        sys.exit(88)
 elif name == 'ps':
-    if args == ['-axo', 'pid=,pgid=,lstart=,command=']:
-        for process in state['android_processes']:
-            print(process['pid'], process['pgid'], process['start'],
-                  '/fake/sdk/emulator/qemu-system-aarch64 -avd', process['avd'], '-port', process['port'])
-    elif args == ['-p', str(state.get('ios_pid', 601)), '-o', 'lstart=,comm=']:
+    if args == ['-p', str(state.get('ios_pid', 601)), '-o', 'lstart=,comm=']:
         print(state.get('ios_start', 'Tue Oct 27 20:00:00 2026'), state.get('ios_command', '/fake/launchd_sim'))
     elif state.get('helper') and args == ['-p', str(state['helper']['pid']), '-o', 'lstart=,comm=']:
         print(state.get('helper_start', 'Tue Oct 27 20:00:00 2026'), '/fake/orca-helper')
     else:
         sys.exit(88)
 else:
-    sys.exit(88)  # cleanup must not invoke builds, AVD managers, or emulator boot
+    sys.exit(88)  # cleanup must not invoke builds, or emulator boot
 '''
 
 
@@ -126,19 +109,15 @@ class CleanupTests(unittest.TestCase):
         self.bin.mkdir()
         self.home = self.temp / "home"
         self.home.mkdir()
-        self.sdk = self.temp / "sdk"
-        (self.sdk / "platform-tools").mkdir(parents=True)
-        (self.sdk / "emulator").mkdir()
         self.state_file = self.temp / "state.json"
         self.log_file = self.temp / "calls.jsonl"
         self.log_file.touch()
         self.env = {k: v for k, v in os.environ.items()
-                    if not k.startswith(("ORCA_", "CODEX_", "CLAUDE_", "GIT_", "ANDROID_", "FLINT_"))}
+                    if not k.startswith(("ORCA_", "CODEX_", "CLAUDE_", "GIT_", "FLINT_"))}
         self.env.update({"HOME": str(self.home), "PATH": str(self.bin),
                          "XDG_CONFIG_HOME": str(self.home / 'config'),
                          "XDG_CACHE_HOME": str(self.home / 'cache'),
                          "XDG_DATA_HOME": str(self.home / 'data'),
-                         "ANDROID_HOME": str(self.sdk), "ANDROID_SDK_ROOT": str(self.sdk),
                          "ORCA_CLI_COMMAND": str(self.bin / "orca"),
                          "FLINT_STUB_STATE": str(self.state_file), "FLINT_STUB_LOG": str(self.log_file),
                          "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -159,8 +138,6 @@ class CleanupTests(unittest.TestCase):
             shutil.copy2(SOURCE / name, target)
         (self.root / "ios-app").mkdir()
         (self.root / "ios-app/project.yml").write_text("name: Flint\n")
-        (self.root / "android-app").mkdir()
-        (self.root / "android-app/settings.gradle.kts").write_text('rootProject.name = "Flint"\n')
         self.git("init", "-q")
         self.git("add", ".")
         self.git("-c", "user.name=Selftest", "-c", "user.email=test@example.invalid",
@@ -169,12 +146,9 @@ class CleanupTests(unittest.TestCase):
         self.state = {"sims": [{"udid": OWN, "name": self.prefix + "selftest", "state": "Booted"},
                                 {"udid": UNOWNED, "name": "iPhone shared", "state": "Booted"},
                                 {"udid": LEGACY, "name": "flint-review-61", "state": "Shutdown"}],
-                      "unowned": UNOWNED,
-                      "android": {"emulator-5554": "flint-test", "emulator-5556": "flint-opal-reference"}}
+                      "unowned": UNOWNED}
         for device in self.state['sims']:
             device['lastBootedAt'] = '2026-10-27T20:00:00Z'
-        self.state['android_processes'] = [dict(pid=501, pgid=501, start='Tue Oct 27 20:00:00 2026',
-                                                avd='flint-test', port='5554')]
         self.save_state()
 
     def tearDown(self):
@@ -207,16 +181,13 @@ class CleanupTests(unittest.TestCase):
 
     def mutations(self):
         return [c for c in self.calls() if (Path(c[0]).name == "orca" and c[1:3] == ["emulator", "kill"])
-                or (Path(c[0]).name == "xcrun" and len(c) > 2 and c[2] in ("shutdown", "delete"))
-                or (Path(c[0]).name == "adb" and c[-2:] == ["emu", "kill"])]
+                or (Path(c[0]).name == "xcrun" and len(c) > 2 and c[2] in ("shutdown", "delete"))]
 
     def claim(self, platform="ios", ident=OWN, *flags, root=None, session="session-a"):
         # The same regression fixture must exercise the vulnerable base source,
         # whose CLI had no token flag, without failing on argument parsing alone.
         if '--booted' in flags and '--incarnation' in (self.root / 'scripts/clean-worktree.py').read_text():
             observed = ['incarnation', platform, ident]
-            if '--avd' in flags:
-                observed += ['--avd', flags[flags.index('--avd') + 1]]
             token = self.call(*observed, root=root).stdout.strip()
             flags = (*flags, '--incarnation', token)
         self.call("claim", platform, ident, "--session", session, *flags, root=root)
@@ -304,22 +275,6 @@ class CleanupTests(unittest.TestCase):
         self.assertNotEqual(self.call("devices", check=False).returncode, 0)
         self.assertEqual(self.mutations(), [])
 
-    def test_android_avd_data_preserved_and_serial_reuse_rejected(self):
-        data = self.home / ".android/avd/flint-test.avd/userdata.img"
-        data.parent.mkdir(parents=True)
-        data.write_bytes(b"preserve me")
-        self.claim("android", "emulator-5554", "--booted", "--avd", "flint-test")
-        self.state["android"]["emulator-5554"] = "a-different-avd"
-        self.save_state()
-        self.call("devices")
-        self.assertEqual(self.mutations(), [])
-        self.state["android"]["emulator-5554"] = "flint-test"
-        self.save_state()
-        self.call("devices")
-        self.assertTrue(any(c[1:] == ["-s", "emulator-5554", "emu", "kill"] for c in self.mutations()))
-        self.assertTrue(data.exists())
-        self.assertEqual(json.loads(self.state_file.read_text())["android"]["emulator-5556"], "flint-opal-reference")
-
     def test_device_dry_run_keeps_claims_and_devices(self):
         self.claim("ios", OWN, "--created")
         out = self.call("devices", "--dry-run").stdout
@@ -327,7 +282,7 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(len(self.ledger()), 1)
         self.assertEqual(self.mutations(), [])
 
-    def test_clean_removes_native_artifacts_without_gradle_or_shared_caches(self):
+    def test_clean_removes_native_artifacts_without_touching_shared_caches(self):
         paths = ["ios-app/build", "ios-app/DerivedData", "ios-app/Flint.xcodeproj",
                  "ios-app/Packages/FlintCore/.build", "ios-app/Packages/FlintCore/.swiftpm",
                  "ios-app/result.xcresult",
@@ -336,9 +291,9 @@ class CleanupTests(unittest.TestCase):
             path = self.root / name
             path.mkdir(parents=True)
             (path / "artifact").write_bytes(b"build" * 100)
-        config = self.root / "android-app/local.properties"
-        config.write_text("sdk.dir=fixture\n")
-        shared = self.home / ".gradle/caches/keep"
+        config = self.root / "ios-app/private.xcconfig"
+        config.write_text("TEST = fixture\n")
+        shared = self.home / "Library/Caches/keep"
         shared.parent.mkdir(parents=True)
         shared.write_text("keep\n")
         self.call("artifacts")
@@ -395,7 +350,7 @@ class CleanupTests(unittest.TestCase):
 
     def test_archive_targets_env_worktree_from_different_cwd_and_releases_all_sessions(self):
         self.claim("ios", OWN, "--created", session="session-a")
-        self.claim("android", "emulator-5554", "--booted", "--avd", "flint-test", session="session-b")
+        self.claim("ios", UNOWNED, session="session-b")
         (self.root / "ios-app/DerivedData").mkdir()
         env = dict(self.env, ORCA_WORKTREE_PATH=str(self.root), CODEX_THREAD_ID="someone-else")
         result = bounded(["/bin/bash", str(self.root / "scripts/orca/archive.sh")], cwd=self.temp,
@@ -418,7 +373,7 @@ class CleanupTests(unittest.TestCase):
 
     def test_session_queue_is_scoped_and_never_cleans_build_outputs(self):
         self.claim("ios", OWN, "--created", session="session-a")
-        self.claim("android", "emulator-5554", "--avd", "flint-test", session="session-b")
+        self.claim("ios", UNOWNED, session="session-b")
         artifact = self.root / "ios-app/DerivedData"
         artifact.mkdir()
         event = json.dumps({"hook_event_name": "SessionEnd", "cwd": str(self.root), "session_id": "session-a"})
@@ -429,7 +384,7 @@ class CleanupTests(unittest.TestCase):
                 break
             time.sleep(0.03)
         self.assertEqual([e["claimant"] for e in entries], ["session-b"])
-        self.assertFalse(any("emulator-5554" in c for c in self.mutations()))
+        self.assertFalse(any(UNOWNED in c for c in self.mutations()))
         self.assertTrue(artifact.exists())
         log = self.root / ".git/flint-cleanup/session-cleanup.log"
         self.assertIn("RUN", log.read_text())
@@ -482,16 +437,16 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(len(self.ledger()), 1)
 
     def test_h1_dotdot_source_root_cannot_bypass_tracked_protection(self):
-        source = self.root / 'android-app/settings.gradle.kts'
-        result = self.call('artifacts', '--derived-data', 'ios-app/../android-app', check=False)
+        source = self.root / 'ios-app/project.yml'
+        result = self.call('artifacts', '--derived-data', 'ios-app/../ios-app', check=False)
         self.assertTrue(source.exists(), 'tracked source deleted through dot-dot override')
         self.assertNotEqual(result.returncode, 0)
 
     def test_h1_git_alias_and_nondirectory_config_are_preserved(self):
         (self.root / 'git-alias').symlink_to(self.root / '.git', target_is_directory=True)
-        config = self.root / 'android-app/local.properties'
+        config = self.root / 'ios-app/private.xcconfig'
         config.write_text('preserve private configuration')
-        for target in ('git-alias/config', 'android-app/local.properties', '.git', 'ios-app', 'android-app', '.'):
+        for target in ('git-alias/config', 'ios-app/private.xcconfig', '.git', 'ios-app', 'scripts', '.'):
             with self.subTest(target=target):
                 self.assertNotEqual(self.call('artifacts', '--derived-data', target, check=False).returncode, 0)
                 self.assertTrue(config.exists())
@@ -706,16 +661,6 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 self.assertIn(str(quarantine), result.stdout)
                 self.assertTrue(target.exists())
 
-    def test_m2_same_avd_same_serial_restart_does_not_inherit_poweroff(self):
-        self.claim('android', 'emulator-5554', '--booted', '--avd', 'flint-test')
-        self.state['android_processes'][0]['pid'] = 777
-        self.state['android_processes'][0]['start'] = 'Tue Oct 27 21:00:00 2026'
-        # Guest boot_id intentionally unchanged: Quick Boot can restore it.
-        self.save_state()
-        self.call('devices')
-        self.assertEqual(self.mutations(), [], 'new emulator process inherited stale shutdown authority')
-        self.assertIn('emulator-5554', json.loads(self.state_file.read_text())['android'])
-
     def test_m2_ios_reboot_does_not_inherit_poweroff(self):
         self.claim('ios', UNOWNED, '--booted')
         self.state['sims'][1]['lastBootedAt'] = '2026-10-27T21:00:00Z'
@@ -741,33 +686,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.call('devices')
         self.assertEqual([c[2] for c in self.mutations()], ['shutdown', 'delete'])
 
-    def test_m2_unknown_incarnation_and_pid_group_mismatch_fail_closed(self):
+    def test_m2_unknown_incarnation_fail_closed(self):
         self.assertNotEqual(self.call('claim', 'ios', UNOWNED, '--booted', check=False).returncode, 0)
-        for flags in (('--pid', '777'), ('--process-group', '777')):
-            self.assertNotEqual(self.call('incarnation', 'android', 'emulator-5554', '--avd', 'flint-test', *flags,
-                                          check=False).returncode, 0)
-        good = self.call('incarnation', 'android', 'emulator-5554', '--avd', 'flint-test', '--process-group', '501').stdout
-        plain = self.call('incarnation', 'android', 'emulator-5554', '--avd', 'flint-test').stdout
-        self.assertEqual(good, plain)
-        self.assertEqual(self.mutations(), [])
-
-    def test_m2_claim_records_auditable_process_evidence(self):
-        self.claim('android', 'emulator-5554', '--booted', '--avd', 'flint-test')
-        evidence = self.ledger()[0]['incarnation_evidence']
-        self.assertEqual(evidence, dict(platform='android', id='emulator-5554', avd='flint-test',
-                                       kind='emulator-process', pid=501, process_group=501,
-                                       start='Tue Oct 27 20:00:00 2026', boot_id='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))
-
-    def test_m2_rollback_preserves_claimed_or_restarted_device(self):
-        token = self.call('incarnation', 'android', 'emulator-5554', '--avd', 'flint-test').stdout.strip()
-        self.claim('android', 'emulator-5554', '--avd', 'flint-test', session='peer')
-        args = ['rollback', 'android', 'emulator-5554', '--avd', 'flint-test', '--incarnation', token,
-                '--process-group', '501']
-        self.assertNotEqual(self.call(*args, check=False).returncode, 0)
-        self.call('release', 'android', 'emulator-5554', '--session', 'peer')
-        self.state['android_processes'][0]['start'] = 'Tue Oct 27 21:00:00 2026'
-        self.save_state()
-        self.assertNotEqual(self.call(*args, check=False).returncode, 0)
         self.assertEqual(self.mutations(), [])
 
     def test_m2_rollback_only_stops_exact_proven_boot(self):

@@ -19,7 +19,6 @@ agent = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(agent)
 UDID = "11111111-2222-3333-4444-555555555555"
 OTHER_UDID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
-PACKAGE = "system-images;android-35;google_apis;arm64-v8a"
 SPRINGBOARD = ["launchctl", "print", "system/com.apple.SpringBoard"]
 
 FAULTS = r'''
@@ -55,15 +54,6 @@ if name == 'xcrun' and args[:2] == ['simctl', 'launch']:
         print('Simulator device failed to launch app.flint.focus.', file=sys.stderr)
         sys.exit(code)
     print('app.flint.focus: 43212')
-    sys.exit(0)
-if name == 'ps' and args == ['-axo', 'pid=,pgid=,lstart=,command='] and os.environ.get('AVD_BOOTED'):
-    changed = ((os.environ.get('FOLLOWUP_RESTART_AFTER_BUILD') and pathlib.Path('built-android').exists()) or
-               (os.environ.get('FOLLOWUP_RESTART_AFTER_ATTACH') and pathlib.Path('attached').exists()) or
-               (os.environ.get('FOLLOWUP_RESTART_AFTER_INSTALL') and pathlib.Path('installed').exists()))
-    if not (os.environ.get('FOLLOWUP_MISSING_PROCESS') and pathlib.Path('built-android').exists()):
-        pid = '502' if changed and not os.environ.get('FOLLOWUP_REUSE_PID') else '501'
-        start = '02:00:00' if changed else '01:00:00'
-        print(pid + ' ' + pid + ' Tue Oct 27 ' + start + ' 2026 /fake/emulator -avd flint-test -port 5554')
     sys.exit(0)
 '''
 
@@ -123,7 +113,7 @@ class DeviceFollowups(unittest.TestCase):
 
     def test_j1_missing_backend_still_rejects_wrong_or_malformed_identity(self):
         for info in ({"deviceUdid": OTHER_UDID}, {"deviceUdid": [UDID]},
-                     {"deviceUdid": UDID, "backend": "android"},
+                     {"deviceUdid": UDID, "backend": "unexpected"},
                      {"deviceUdid": UDID, "backend": ""},
                      {"deviceUdid": UDID, "helperPid": True}, None, []):
             with self.subTest(info=info):

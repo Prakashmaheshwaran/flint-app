@@ -3,7 +3,7 @@
 **No device results are recorded by this document.** Start every result as `NOT RUN`.
 This is the single runnable order for both platforms; it consolidates
 [lane B's merged iOS details](../verification/ios-device-acceptance.md) and
-[lane C's Android details](../verification/android-device-acceptance.md).
+[lane C's Android details](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-device-acceptance.md).
 Both platform checklists are merged source requirements, not passing runs. This
 2026-10-30 refresh preserves every NOT RUN result; D13 supersedes older Android §7
 wall-clock-following expectations. The 2026-11-11 refresh adds D22–D35 for the feature and

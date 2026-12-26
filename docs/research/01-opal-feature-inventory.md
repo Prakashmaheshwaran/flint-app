@@ -12,7 +12,7 @@
 > **Android evidence update (2026-10-11):** this document retains the earlier planning snapshot.
 > The supplied Opal Android 4.14.0 package contains Open Limits, an emergency pass, managed
 > rules, and other capabilities that contradict some Android absence claims below. See the
-> [dated APKM investigation](05-opal-4.14.0-apkm-analysis.md) for version-bound evidence and
+> [dated APKM investigation](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/research/05-opal-4.14.0-apkm-analysis.md) for version-bound evidence and
 > explicit static/runtime limitations. Earlier pricing and platform claims are not refreshed here.
 
 > Research doc for **Flint — Peak Focus**, a 100% free, open-source alternative to Opal (opal.so / opalapp.com).
@@ -47,7 +47,7 @@ Opal is a screen-time / focus app for iOS (mature) and Android (early, in-develo
 - **Tier** — Opal's pricing tier for the feature: `free`, `paid` (Opal Pro), or `unknown` (not explicitly documented; inferred where noted).
 - **Platform** — `iOS`, `Android`, or `both`.
 - **Flint plan** — always **FREE in Flint** + the technical mechanism: **iOS = Screen Time / Family Controls API**, **Android = AccessibilityService + UsageStatsManager**, **backend = server-side** (sync, accountability, cross-device). The whole point of Flint is that nothing here is paywalled.
-- **Flint status** — where the implementation actually stands (July 2026). Markers: **implemented — verified earlier** (exercised before the most recent merges — Android end-to-end on an emulator, iOS in the Simulator + unit tests; the Simulator cannot grant Family Controls or apply shields, so no iOS row claims proven enforcement — a physical-device pass is still pending across the board); **implemented — verification pending** (merged, but the fresh macOS compile pass and/or Android emulator re-run has not happened yet); **partial** (a subset shipped, gap noted inline); **not yet** (not implemented). Detailed, candid per-platform state: [`ios-app/README.md`](../../ios-app/README.md), [`android-app/README.md`](../../android-app/README.md).
+- **Flint status** — where the implementation actually stands (July 2026). Markers: **implemented — verified earlier** (exercised before the most recent merges — Android end-to-end on an emulator, iOS in the Simulator + unit tests; the Simulator cannot grant Family Controls or apply shields, so no iOS row claims proven enforcement — a physical-device pass is still pending across the board); **implemented — verification pending** (merged, but the fresh macOS compile pass and/or Android emulator re-run has not happened yet); **partial** (a subset shipped, gap noted inline); **not yet** (not implemented). Detailed, candid per-platform state: [`ios-app/README.md`](../../ios-app/README.md), [`android-app/README.md`](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/android-app/README.md).
 
 ---
 

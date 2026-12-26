@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# claim <ios|android> <udid|serial> [--booted --incarnation TOKEN] [--created] [--avd NAME]
+# claim ios <udid> [--booted --incarnation TOKEN] [--created]
 # --booted means THIS worktree started a previously stopped device, not merely
 # attached to an already running one. --created is required for simulator deletion.
-# Android claims require --avd; no command here ever deletes or wipes AVD data.
-# incarnation <ios|android> ID [--avd NAME] [--pid PID|--process-group PGID]
+# incarnation ios ID [--pid PID|--process-group PGID]
 # prints a verified boot token; inability to prove the exact instance fails closed.
 # A token proves identity, not ownership: --booted additionally asserts this
 # invocation successfully booted it. Never infer that from before/after snapshots.

@@ -13,8 +13,7 @@ in the [store checklist](../README.md).
 ## Release claim gate
 
 Every customer-facing field below is **proposed copy, pending validation against
-the final signed Release build**. Lane B owns iOS enforcement acceptance; lane C
-owns Android acceptance before any cross-platform parity claim; lane F owns real
+the final signed Release build**. Lane B owns iOS enforcement acceptance; lane F owns real
 local history and Insights events. Their implementation/CI evidence and signed
 physical-device results must be linked before the owner pastes this package into
 App Store Connect. Merged [ADR-012](../../architecture/protection-contract.md) is
@@ -23,7 +22,7 @@ levels, breaks, overlaps, Open Limits, and Emergency Pass against that contract.
 
 Do not add claims of unbreakable blocking, tamper-proof protection, guaranteed
 background expiry, blocking in every browser, proven sleep/health benefits,
-time saved, streaks, complete history, or iOS/Android parity. A countdown, source
+time saved, streaks, complete history, or cross-platform parity. A countdown, source
 comment, unit test, simulator fixture, or design mockup proves none of these.
 Merged [#91](https://github.com/Prakashmaheshwaran/flint-app/pull/91),
 [#130](https://github.com/Prakashmaheshwaran/flint-app/pull/130) and
@@ -154,8 +153,6 @@ privacy-sensitive; a label does not mean the app has no local data.
   client or analytics, advertising, crash-upload, or account SDK. Re-run the
   inventory against all six archived bundles and linked frameworks after merges;
   absence of a source match alone is not proof of zero runtime network traffic.
-  iOS has no Android-style INTERNET permission switch; do not cite Android's
-  release manifest as iOS privacy evidence.
 - **Selected apps, categories, and websites:**
   [FlintGroupStore](../../../ios-app/Packages/FlintCore/Sources/FlintCore/FlintGroupStore.swift)
   encodes opaque FamilyActivitySelection tokens, rules, limits, and named groups
@@ -325,9 +322,7 @@ No screenshots, preview video, or upload-ready asset set accompanies this draft.
 
 ## Public privacy/support URL plan — lane E dependency
 
-The [canonical policy draft](../../privacy-policy.md) is merged, and Android bundles
-it offline with licenses. It is not a deployed HTTPS URL. iOS currently has a privacy
-note and About link, with no equivalent in-app policy route. Implement accessible
+The [canonical policy draft](../../privacy-policy.md) is bundled offline. Verify accessible
 in-app policy access before submission, in addition to publishing the metadata URL;
 [App Review 5.1.1](https://developer.apple.com/app-store/review/guidelines/#privacy)
 requires privacy information in the app and metadata. That engineering prerequisite

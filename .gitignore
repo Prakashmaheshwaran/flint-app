@@ -23,17 +23,11 @@ ios-app/**/.build/
 *.dSYM.zip
 *.dSYM
 
-# ── Android / Gradle / Kotlin ───────────────────────────
-android-app/.gradle/
-android-app/build/
-android-app/**/build/
-android-app/local.properties
-android-app/keystore.properties
-android-app/captures/
+# Keep local IDE state, packages and signing secrets out of source control.
+local.properties
+keystore.properties
 *.iml
 .idea/
-.kotlin/
-android-app/.cxx/
 *.apk
 *.aab
 # Reference-app archives are local research inputs, not Flint source or release assets.
@@ -41,7 +35,6 @@ android-app/.cxx/
 *.keystore
 *.jks
 *.p12
-!debug.keystore
 
 # ── Editors / misc ──────────────────────────────────────
 .vscode/
@@ -63,6 +56,5 @@ __pycache__/
 # ── Fleet coordination ledger (atomic claims; lives in the main checkout) ──
 .flint-fleet/
 
-# ── Android emulator e2e raw outputs ───────────────
 # Regenerable run outputs; curated evidence lives in docs/verification/.
 artifacts/

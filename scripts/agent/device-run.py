@@ -2,7 +2,7 @@
 """Bounded, exact-identity boot/attach transactions for the native run scripts.
 
 Only an explicit successful boot (iOS), or our own emulator process group
-(Android), plus a verifiable incarnation can grant shutdown rights. Orca's
+(legacy), plus a verifiable incarnation can grant shutdown rights. Orca's
 attach response is identity evidence, never boot or helper ownership evidence.
 """
 import json
@@ -82,10 +82,8 @@ def orca(*args, timeout=3):
     return payload["result"]
 
 
-def incarnation(platform, device, avd=None, group=None):
+def incarnation(platform, device, group=None):
     args = [str(LEDGER), "incarnation", platform, device]
-    if avd:
-        args += ["--avd", avd]
     if group is not None:
         args += ["--process-group", str(group)]
     result = run(args, timeout=5, check=False)
@@ -93,10 +91,8 @@ def incarnation(platform, device, avd=None, group=None):
     return token if result.returncode == 0 and re.fullmatch(r"v1:[0-9a-f]{64}", token) else None
 
 
-def claim(platform, device, avd=None, token=None, group=None, helper_pid=None):
+def claim(platform, device, token=None, group=None, helper_pid=None):
     args = [str(LEDGER), "claim", platform, device]
-    if avd:
-        args += ["--avd", avd]
     if token:
         args += ["--booted", "--incarnation", token]
         if group is not None:
@@ -154,15 +150,13 @@ def ios_state(device):
     return matches[0]["state"]
 
 
-def rollback(platform, device, token, avd=None, group=None):
-    if not token or incarnation(platform, device, avd, group) != token:
+def rollback(platform, device, token, group=None):
+    if not token or incarnation(platform, device, group) != token:
         print(f"Preserved {platform} {device}: no matching boot ownership proof for rollback.", file=sys.stderr)
         return
     # Rollback shares cleanup's claim lock and peer checks. A matching boot
     # token alone cannot authorize powering off a device another worker uses.
     args = [str(LEDGER), "rollback", platform, device, "--incarnation", token]
-    if avd:
-        args += ["--avd", avd]
     if group is not None:
         args += ["--process-group", str(group)]
     run(args, timeout=10)

@@ -1,6 +1,6 @@
 # Flint documentation
 
-**Active platform: iPhone.** Android material below is historical and excluded from release acceptance.
+**Active platform: iPhone.** Historical cross-platform records are retained for provenance. Only iOS evidence counts toward release.
 
 Use the [v1 capability acceptance ledger](acceptance/v1-capability-ledger.md) for current
 merged behavior and evidence, and [ADR-012](architecture/protection-contract.md) for
@@ -14,7 +14,7 @@ that a capability works on hardware.
   [open wind-down findings](acceptance/v1-capability-ledger.md#open-at-v1-wind-down) and hardware/store gates.
 - [Physical-device acceptance](acceptance/device-acceptance-plan.md): one risk-ordered runnable
   checklist, shared result fields and links to platform details. No device pass is claimed.
-- [Store package index](store/README.md): iOS/Android drafts and the single list of human-owned
+- [Store package index](store/README.md): iOS drafts and the single list of human-owned
   signing, hardware, declaration, upload/review and publication steps.
 - [Privacy policy draft](privacy-policy.md): local data and OS-surface inventory; a repository
   document is not a deployed public URL or completed store declaration.
@@ -24,8 +24,6 @@ that a capability works on hardware.
   R2 pass-1 source verdicts; [pass 2](verification/adr-012-redteam-verification-pass2-2026-10-30.md)
   records the later frozen audit. The ledger reconciles subsequent wind-down fixes.
 - [Verification](verification/): dated artifacts with exact source/platform boundaries.
-  [Android hosted E2E](verification/android-e2e.md) and
-  [real Timer history](verification/f-android-history-2026-10-28/README.md) have different scopes.
 
 ## Architecture
 
@@ -34,8 +32,6 @@ that a capability works on hardware.
 - [Protection contract](architecture/protection-contract.md): per-cause tier actions, overlap,
   bounded access, rolling pass, safety floor, time/migration and PC-01–PC-84 requirements.
 - [Focus history](architecture/focus-history.md): event/total/privacy/retention definitions.
-- [Android managed authority](architecture/android-managed-authority.md): dormant foundation;
-  no production managed enforcement is authorized.
 
 ## Historical research and design
 
@@ -43,12 +39,7 @@ Research files preserve their original claims and dates. Their status columns, o
 pricing/omissions and expanded connected scope are not current v1 completion evidence.
 
 - [01 inventory](research/01-opal-feature-inventory.md): capability IDs and original product plan.
-- [02 iOS strategy](research/02-ios-technical-strategy.md) and
-  [03 Android strategy](research/03-android-technical-strategy.md): original implementation research.
+- [02 iOS strategy](research/02-ios-technical-strategy.md)
 - [04 OSS landscape](research/04-oss-landscape.md): dated alternatives research.
-- [05 Opal 4.14.0 package investigation](research/05-opal-4.14.0-apkm-analysis.md): version-bound
-  shipped-artifact evidence; static/runtime limits are explicit.
-- [06 Android parity investigation](research/06-opal-android-parity.md): historical expanded
-  scope and debug milestones, superseded by the local v1 ledger for release acceptance.
 - [Original gap assessment](research/opal-flint-parity-gaps.md): historical semantic/migration gaps.
 - [Design](../design/): brand tokens and Ember & Mist references; design mockups are not runtime proof.

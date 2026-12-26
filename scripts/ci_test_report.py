@@ -81,7 +81,7 @@ def summarize(paths, title):
         label = html.escape(str(path)).replace("|", "&#124;")
         lines.append(f"| {label} | " + " | ".join(map(str, values)) + " |")
     lines += ["| **Total** | " + " | ".join(map(str, total)) + " |", "",
-              "Counts are reported test cases, including separate Gradle variants; "
+              "Counts are reported test cases, including separate configurations; "
               "cached results do not establish fresh execution. "
               "Xcode expected failures are represented as JUnit skips.", ""]
     if not total[0]:

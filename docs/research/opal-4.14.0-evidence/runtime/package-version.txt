@@ -1,3 +1,0 @@
-    versionCode=4014000 minSdk=29 targetSdk=36
-    versionName=4.14.0
-    installerPackageName=com.android.vending

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Offline worktree bootstrap. No Gradle/Xcode build and no device operations.
+# Offline worktree bootstrap. No Xcode build and no device operations.
 set -eu
 FLINT_ENV_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 export FLINT_ENV_ROOT

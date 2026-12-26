@@ -27,8 +27,7 @@ cannot override the identity from the owner's local project configuration.
 version `X.Y.Z`; all six shipping targets inherit it. It must equal the numeric
 core of the eventual repository release tag. `scripts/check-release-version.sh`
 already checks this mapping, including prerelease tags such as `v1.0.0-rc.1`
-mapping to iOS `1.0.0`. It also checks Android's full version name/code and the
-changelog, so a repository release requires coordination with lane E.
+mapping to iOS `1.0.0`. It also checks the changelog.
 
 `CURRENT_PROJECT_VERSION` is a positive integer, shared by the host and all
 embedded extensions. Increment it in a reviewed commit before **every new

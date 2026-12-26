@@ -34,7 +34,7 @@ class WorkspaceSafety(unittest.TestCase):
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
                     "PYTHONDONTWRITEBYTECODE": "1"}
         (self.bin / "python3").symlink_to(sys.executable)
-        for tool in ("xcrun", "xcodebuild", "xcodegen", "adb", "emulator", "orca"):
+        for tool in ("xcrun", "xcodebuild", "xcodegen", "orca"):
             self.script(self.bin / tool, "#!/bin/sh\necho 'unexpected live-tool route' >&2\nexit 91\n")
         self.env["ORCA_CLI_COMMAND"] = str(self.bin / "orca")
 
@@ -47,7 +47,7 @@ class WorkspaceSafety(unittest.TestCase):
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
 
     def probe(self, **extra):
-        return self.run_cmd(["/bin/bash", "-c", '. scripts/flint-env.sh || exit; printf "%s" "$ANDROID_HOME"'],
+        return self.run_cmd(["/bin/bash", "-c", '. scripts/flint-env.sh || exit; printf "%s" "$DEVELOPER_DIR"'],
                             env={**self.env, **extra}, timeout=2)
 
     def test_h3_checkout_metacharacters_are_data(self):
@@ -81,17 +81,16 @@ class WorkspaceSafety(unittest.TestCase):
 
     def test_h3_native_and_selector_argv_are_literal(self):
         record = ('#!' + sys.executable + '\nimport json,os,sys\nfrom pathlib import Path\n'
-                  'Path("record.json").write_text(json.dumps({"argv":sys.argv[1:],"sim":os.environ["IOS_SIM"],"avd":os.environ["AVD"]}))\n')
+                  'Path("record.json").write_text(json.dumps({"argv":sys.argv[1:],"sim":os.environ["IOS_SIM"]}))\n')
         self.script(self.bin / "xcodegen", "#!/bin/sh\nexit 0\n")
         self.script(self.bin / "xcodebuild", record)
         value = 'data `touch injected` $(touch injected) " \' space'
         result = self.run_cmd(["/usr/bin/make", "--no-print-directory", "ios-build"],
-                              env={**self.env, "IOS_DERIVED_DATA": value, "IOS_SIM": value, "AVD": value})
+                              env={**self.env, "IOS_DERIVED_DATA": value, "IOS_SIM": value})
         self.assertEqual(result.returncode, 0, result.stdout)
         record = json.loads((self.root / "record.json").read_text())
         self.assertEqual(record["argv"][record["argv"].index("-derivedDataPath") + 1], value)
         self.assertEqual(record["sim"], value)
-        self.assertEqual(record["avd"], value)
         self.assertFalse((self.root / "injected").exists())
 
     def test_h3_default_recursive_make_executable_is_resolved(self):

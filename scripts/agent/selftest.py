@@ -79,16 +79,14 @@ elif name == 'flint-devices.sh' and args[0] == 'incarnation':
 elif name == 'flint-devices.sh' and args[0] == 'claim':
     entry = {'platform': args[1], 'id': args[2],
              'incarnation': 'v1:' + 'a' * 64}
-    if '--avd' in args:
-        entry['avd'] = args[args.index('--avd') + 1]
     pathlib.Path('fake-claims.json').write_text(json.dumps([entry]))
 elif name == 'flint-devices.sh' and args == ['list', '--json']:
     print(pathlib.Path('fake-claims.json').read_text())
 elif name == 'flint-devices.sh' and args[0] == 'rollback':
     if os.environ.get('PEER_CLAIM'):
-        sys.exit('rollback refused: device/AVD is claimed; preserve peers')
+        sys.exit('rollback refused: device is claimed; preserve peers')
     with open(os.environ['EVENTS'], 'a') as f:
-        command = ['xcrun', ['simctl', 'shutdown', args[2]]] if args[1] == 'ios' else ['adb', ['-s', args[2], 'emu', 'kill']]
+        command = ['xcrun', ['simctl', 'shutdown', args[2]]]
         f.write(json.dumps(command) + '\n')
 elif name == "orca":
     verb = args[1]
@@ -160,15 +158,15 @@ class AgentCommands(unittest.TestCase):
         ledger = self.root / "scripts/flint-devices.sh"
         ledger.unlink(missing_ok=True)
         ledger.symlink_to(self.shim)
-        for name in ("orca", "xcrun", "simctl", "xcodebuild", "xcodegen", "gh", "fake-make", "adb", "emulator", "avdmanager", "ps"):
+        for name in ("orca", "xcrun", "simctl", "xcodebuild", "xcodegen", "gh", "fake-make", "ps"):
             (self.bin / name).symlink_to(self.shim.name)
         self.home = Path(temp).resolve() / 'home'
         self.home.mkdir()
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(('GIT_', 'FLINT_', 'ANDROID_', 'ORCA_', 'XDG_'))
+                    if not key.startswith(('GIT_', 'FLINT_', 'ORCA_', 'XDG_'))
                     and key not in ('MAKEFLAGS', 'MFLAGS', 'MAKELEVEL', 'BASH_ENV', 'ENV', 'ZDOTDIR',
                                     'JAVA_HOME', 'DEVELOPER_DIR', 'XCODE_DEV', 'CODEX_THREAD_ID', 'CLAUDE_SESSION_ID',
-                                    'IOS_DIR', 'IOS_SIM', 'IOS_DERIVED_DATA', 'AVD', 'DRY_RUN', 'CONFIRM',
+                                    'IOS_DIR', 'IOS_SIM', 'IOS_DERIVED_DATA', 'DRY_RUN', 'CONFIRM',
                                     'ORPHAN_PLAN', 'ORPHAN_DIGEST', 'TAG')}
         self.env.update(
             HOME=str(self.home),
@@ -194,16 +192,8 @@ class AgentCommands(unittest.TestCase):
                 {"name": "Other phone", "udid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", "isAvailable": True, "state": "Booted"},
             ]}}),
         )
-        # A merged shared env wrapper may prepend the SDK tools to PATH. Pin those
-        # paths and Orca itself to fakes so this suite cannot reach a real device.
-        sdk = self.root / "fake-sdk"
-        (sdk / "platform-tools").mkdir(parents=True)
-        (sdk / "platform-tools/adb").symlink_to(self.shim)
-        (sdk / 'emulator').mkdir()
-        (sdk / 'emulator/emulator').symlink_to(self.shim)
         (self.home / 'empty-template').mkdir()
         self.env.update(
-            ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk),
             ORCA_CLI_COMMAND=str(self.bin / "orca"),
             ORCA_ROOT_PATH=str(self.root), ORCA_WORKTREE_PATH=str(self.root),
         )

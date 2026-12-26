@@ -2,7 +2,7 @@
 
 Effective date: October 30, 2026
 
-This policy covers the local-only release versions of Flint for iOS and Android.
+This policy covers the local-only release version of Flint for iOS.
 Flint is a personal focus app maintained by the Flint project. Contact the
 maintainers through [Flint support](https://github.com/Prakashmaheshwaran/flint-app/issues).
 
@@ -11,8 +11,8 @@ maintainers through [Flint support](https://github.com/Prakashmaheshwaran/flint-
 Flint does not send your personal data to developer servers or analytics or
 advertising services. It has no accounts or cloud sync. Local system-display
 features and external support choices are described below. You can
-use the app without registering. The Android release does not request network
-access. Experimental developer builds and their local test services are outside
+use the app without registering.
+Experimental developer builds and their local test services are outside
 this policy and are not included in the release app.
 
 Flint saves the rules, app groups, website choices, schedules, limits, protection
@@ -52,34 +52,6 @@ those OS surfaces; review notification and lock-screen settings and remove or di
 displays you do not want. Planned-end reminders use generic text rather than session names.
 No account or developer upload is added by these features.
 
-## Android permissions and local processing
-
-With your Accessibility consent, Flint identifies the app in the foreground and
-reads the address bar in supported browsers to compare the current app or website
-with your rules. URLs are processed locally for that decision; Flint does not
-save or upload a raw browsing-history log. Browser support depends on an
-accessible address bar and can change when browsers update.
-While a website rule is active, Flint also re-reads supported browsers' address bars
-when a page changes within a tab; other apps' page-change signals are ignored without
-reading their content.
-
-After setup, the list of known browsers is on Flint's You health screen. Address-bar
-URLs stay on this device, in memory for blocking; they are not saved as browsing
-history. Websites you add to a rule remain in your rules. Address-bar reading stops when Accessibility is off.
-
-With Usage Access, Flint reads Android's on-device app-usage events and duration
-to calculate local reports and limits and provide app-only fallback detection.
-The app picker reads launchable app names, package identifiers and icons so you
-can choose which apps to include in rules. Selected apps and website domains
-remain in your saved preferences until you change or remove them.
-
-Display-over-other-apps access supports the fallback blocking screen. A
-foreground service and notifications provide background focus functionality and
-visibility; optional battery settings can reduce interruptions. These
-permissions do not send data to Flint. You choose whether to grant special
-access and can revoke it through Android Settings. Declining or revoking access
-can limit related blocking, website or reporting features.
-
 ## iOS Screen Time and local storage
 
 Flint uses Apple's Family Controls, Device Activity and Managed Settings APIs
@@ -106,11 +78,6 @@ Your saved rules and preferences remain on the device until you edit/delete
 them or remove the app's stored data. Counters, temporary access and history
 change or expire according to the feature that uses them. Flint has no server
 copy to restore if local data is lost and no cloud account to delete.
-
-On Android, open Android Settings, select Flint, then use its Storage controls
-to clear app data, or uninstall Flint. Clearing Flint does not erase usage
-records maintained by Android itself. The Android app requests that application
-backup be disabled; device-maker transfer behavior is controlled by the system.
 
 On iOS, use Delete App, rather than Offload App, to remove Flint and its local
 app data. Review Apple's Screen Time and backup settings separately for

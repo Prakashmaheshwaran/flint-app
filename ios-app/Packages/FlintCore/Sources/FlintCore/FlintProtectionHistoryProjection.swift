@@ -17,7 +17,7 @@ public enum FlintProtectionHistoryProjection {
         FlintHistoryStore.shared.append(FlintHistoryEvent(ordinaryBreak: intent, session: session))
     }
 
-    /// `break_ended.reason`. The first four use the wire values Android writes; reboot and
+    /// `break_ended.reason`. The first four use the original wire values; reboot and
     /// carrier failure are iOS-only machine codes. Aggregation does not interpret the reason.
     public static func wireReason(_ reason: FlintBreakEndReason) -> String {
         switch reason {

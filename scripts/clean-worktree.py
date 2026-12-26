@@ -120,7 +120,7 @@ def read_ledger(root):
             if key in keys:
                 raise ValueError("duplicate device")
             keys.add(key)
-            identity = (entry["name"], entry.get("avd"))
+            identity = entry["name"]
             if key[:2] in identities and identities[key[:2]] != identity:
                 raise ValueError("conflicting device identities across claimants")
             identities[key[:2]] = identity
@@ -136,11 +136,6 @@ def validate_entry(root, entry):
             raise ValueError("invalid iOS UDID")
         if entry["created"] and not entry["name"].startswith(prefix(root)):
             raise ValueError("created simulator lacks this worktree's name prefix")
-    elif platform == "android":
-        if not isinstance(ident, str) or not re.fullmatch(r"emulator-[0-9]+", ident):
-            raise ValueError("only Android emulator serials can be claimed")
-        if not isinstance(entry.get("avd"), str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", entry["avd"]):
-            raise ValueError("Android claims require the exact AVD name")
     else:
         raise ValueError("unknown platform")
     if type(entry["created"]) is not bool or type(entry["booted"]) is not bool:
@@ -224,11 +219,6 @@ def sim_devices(root):
         return None
 
 
-def android_avd(root, ident):
-    raw = run(["adb", "-s", ident, "emu", "avd", "name"], root)
-    return raw.splitlines()[0].strip() if raw else None
-
-
 def token_for(value):
     return "v1:" + hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -250,12 +240,10 @@ def helper_incarnation(root, ident, expected_pid=None):
     return {"pid": pid, "start": " ".join(fields[:5]), "command": fields[5]}
 
 
-def observe_incarnation(root, platform, ident, avd=None, device=None, pid=None, process_group=None):
+def observe_incarnation(root, platform, ident, device=None, pid=None, process_group=None):
     """Read an actual boot epoch; absence never authorizes a device mutation.
 
     iOS inventory may omit lastBootedAt on older tools/never-booted devices.
-    Android guest boot_id alone is unsafe because Quick Boot restores it. Bind
-    it to a uniquely identified host emulator PID and process start time too.
     Unrecognizable process arguments deliberately disable automatic shutdown.
     """
     if platform == "ios":
@@ -281,49 +269,16 @@ def observe_incarnation(root, platform, ident, avd=None, device=None, pid=None, 
             return None
         return {"platform": "ios", "id": ident, "kind": "launchd_sim-process",
                 "pid": int(manager.strip()), "start": " ".join(fields[:5])}
-    if not re.fullmatch(r"emulator-[0-9]+", ident) or not avd or android_avd(root, ident) != avd:
-        return None
-    boot_id = run(["adb", "-s", ident, "shell", "cat", "/proc/sys/kernel/random/boot_id"], root)
-    if not boot_id or not re.fullmatch(r"[0-9a-fA-F-]{36}", boot_id.strip()):
-        return None
-    processes = run(["ps", "-axo", "pid=,pgid=,lstart=,command="], root)
-    matches = []
-    for line in (processes or "").splitlines():
-        fields = line.split(None, 7)
-        if len(fields) != 8 or not fields[0].isdigit() or not fields[1].isdigit():
-            continue
-        try:
-            argv = shlex.split(fields[7])
-            executable = Path(argv[0]).name
-            if not (executable == "emulator" or executable.startswith("qemu-system-")):
-                continue
-            exact_avd = argv[argv.index("-avd") + 1]
-            if "-port" in argv:
-                port = argv[argv.index("-port") + 1]
-            else:
-                port = argv[argv.index("-ports") + 1].split(",")[0]
-            if exact_avd == avd and port == ident.removeprefix("emulator-"):
-                matches.append([fields[0], fields[1], " ".join(fields[2:7]), exact_avd, port])
-        except (ValueError, IndexError):
-            continue
-    if len(matches) != 1 or (pid is not None and str(pid) != matches[0][0]):
-        return None
-    if process_group is not None and str(process_group) != matches[0][1]:
-        return None
-    process = matches[0]
-    return {"platform": "android", "id": ident, "avd": avd, "kind": "emulator-process",
-            "pid": int(process[0]), "process_group": int(process[1]), "start": process[2],
-            "boot_id": boot_id.strip()}
 
 
-def incarnation(root, platform, ident, avd=None, device=None, pid=None, process_group=None):
-    evidence = observe_incarnation(root, platform, ident, avd, device, pid, process_group)
+def incarnation(root, platform, ident, device=None, pid=None, process_group=None):
+    evidence = observe_incarnation(root, platform, ident, device, pid, process_group)
     return token_for(evidence) if evidence is not None else None
 
 
 def claim(root, args):
     entry = {"platform": args.platform, "id": args.id, "created": args.created,
-             "booted": args.booted, "avd": args.avd, "name": "",
+             "booted": args.booted, "name": "",
              "claimant": args.session or claimant() or "manual",
              "claimed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     if args.platform == "ios":
@@ -331,9 +286,7 @@ def claim(root, args):
         if devices is None or args.id not in devices:
             raise Unsafe("cannot verify the simulator being claimed")
         entry["name"] = devices[args.id]["name"]
-    elif args.avd != android_avd(root, args.id):
-        raise Unsafe("AVD name does not match the emulator serial")
-    evidence = observe_incarnation(root, args.platform, args.id, args.avd, pid=getattr(args, "pid", None),
+    evidence = observe_incarnation(root, args.platform, args.id, pid=getattr(args, "pid", None),
                                    process_group=getattr(args, "process_group", None))
     observed = token_for(evidence) if evidence is not None else None
     supplied = getattr(args, "incarnation", None)
@@ -353,7 +306,7 @@ def claim(root, args):
         key = (args.platform, args.id, entry["claimant"])
         old = next((e for e in current if (e["platform"], e["id"], e["claimant"]) == key), None)
         if old:
-            if old.get("avd") != entry["avd"] or old["name"] != entry["name"]:
+            if old["name"] != entry["name"]:
                 raise Unsafe("device identity changed; release the stale claim first")
             # Rights never cross a restart, including a same-session reclaim.
             if observed is not None and old.get("incarnation") == observed:
@@ -379,10 +332,9 @@ def rollback(root, args):
     with claims_lock(root):
         claims = read_ledger(root) + siblings(root)
         if any((e["platform"], e["id"]) == (args.platform, args.id)
-               or (args.platform == "android" and e["platform"] == "android" and e["avd"] == args.avd)
                for e in claims):
-            raise Unsafe("rollback refused: device/AVD is claimed; preserve peers")
-        observed = incarnation(root, args.platform, args.id, args.avd, pid=args.pid, process_group=args.process_group)
+            raise Unsafe("rollback refused: device is claimed; preserve peers")
+        observed = incarnation(root, args.platform, args.id, pid=args.pid, process_group=args.process_group)
         if observed is None or observed != args.incarnation:
             raise Unsafe("rollback refused: boot incarnation changed or unavailable")
         if args.platform == "ios":
@@ -391,8 +343,8 @@ def rollback(root, args):
                 raise Unsafe("rollback refused: simulator is not booted")
             command = ["xcrun", "simctl", "shutdown", args.id]
         else:
-            command = ["adb", "-s", args.id, "emu", "kill"]
-        if incarnation(root, args.platform, args.id, args.avd, pid=args.pid,
+            raise Unsafe("unsupported device")
+        if incarnation(root, args.platform, args.id, pid=args.pid,
                        process_group=args.process_group) != args.incarnation:
             raise Unsafe("rollback refused: incarnation changed before action")
         run(command, root, required=True)
@@ -422,7 +374,6 @@ def clean_devices(root, dry_run=False, session=None):
             remaining_here = [e for e in current if e is not entry and session
                               and e["claimant"] != session]
             shared = any((e["platform"], e["id"]) == (platform, ident)
-                         or (platform == "android" and e["platform"] == "android" and e["avd"] == entry["avd"])
                          for e in other + remaining_here)
             if shared:
                 print(f"KEEP shared {platform} {ident}; release only this worktree's claim")
@@ -440,7 +391,7 @@ def clean_devices(root, dry_run=False, session=None):
                     current.remove(entry)
                     write_ledger(root, current)
                 continue
-            observed = incarnation(root, platform, ident, entry.get("avd"))
+            observed = incarnation(root, platform, ident)
             device_matches = (observed is not None and observed == entry.get("incarnation")
                               and entry.get("incarnation_evidence") is not None)
             helper_matches = (entry.get("helper") is not None
@@ -466,13 +417,6 @@ def clean_devices(root, dry_run=False, session=None):
                         commands.append(["xcrun", "simctl", "shutdown", ident])
                     if entry["created"]:
                         commands.append(["xcrun", "simctl", "delete", ident])
-            elif platform == "android" and device_matches:
-                if android_avd(root, ident) != entry["avd"]:
-                    print(f"KEEP {ident}: AVD identity unavailable or changed (expected {entry['avd']})")
-                    continue
-                if entry["booted"]:
-                    # Never avdmanager delete, wipe-data, kill-server, or touch AVD files.
-                    commands.append(["adb", "-s", ident, "emu", "kill"])
             success = True
             shutdown_owned = False
             for command in commands:
@@ -486,7 +430,7 @@ def clean_devices(root, dry_run=False, session=None):
                                                    ("udid", "name", "deviceTypeIdentifier", "dataPath")))
                     verified = (helper_incarnation(root, ident) == entry["helper"] if is_helper else
                                 same_stopped_device if shutdown_owned and is_delete else
-                                incarnation(root, platform, ident, entry.get("avd")) == entry["incarnation"])
+                                incarnation(root, platform, ident) == entry["incarnation"])
                     if not verified:
                         print(f"KEEP {ident}: incarnation changed immediately before action")
                         success = False
@@ -693,7 +637,7 @@ def canonical_artifact(path, root):
     # also avoids silently normalizing away a symlink preceding that component.
     if ".." in path.parts or not path.is_relative_to(root) or path == root:
         raise Unsafe(f"artifact must be a canonical directory inside the worktree: {path}")
-    protected = [root / "ios-app", root / "android-app", root / "scripts",
+    protected = [root / "ios-app", root / "scripts",
                  git_path(root, ".").resolve()]
     common = Path(git(root, "rev-parse", "--git-common-dir"))
     protected.append((root / common).resolve())
@@ -762,7 +706,7 @@ def artifact_paths(root, derived):
         for directory, dirs, _ in os.walk(base, followlinks=False):
             for name in list(dirs):
                 path = Path(directory) / name
-                artifact = (name in {"build", ".build", "DerivedData", ".swiftpm", ".gradle", ".kotlin", ".cxx", ".externalNativeBuild"}
+                artifact = (name in {"build", ".build", "DerivedData", ".swiftpm"}
                             or (top == "ios-app" and name.endswith((".xcodeproj", ".xcworkspace", ".xcresult"))))
                 if artifact:
                     candidates.append(path)
@@ -1038,9 +982,8 @@ def main():
     orphan.add_argument("--allow-legacy-udid", action="append", default=[])
     for mode in ("incarnation", "rollback"):
         boot = sub.add_parser(mode)
-        boot.add_argument("platform", choices=("ios", "android"))
+        boot.add_argument("platform", choices=("ios",))
         boot.add_argument("id")
-        boot.add_argument("--avd")
         boot.add_argument("--pid", type=int)
         boot.add_argument("--process-group", type=int)
         if mode == "rollback":
@@ -1051,13 +994,12 @@ def main():
     sub.add_parser("list").add_argument("--json", action="store_true")
     for mode in ("claim", "release"):
         part = sub.add_parser(mode)
-        part.add_argument("platform", choices=("ios", "android"))
+        part.add_argument("platform", choices=("ios",))
         part.add_argument("id")
         part.add_argument("--session")
         if mode == "claim":
             part.add_argument("--created", action="store_true")
             part.add_argument("--booted", action="store_true")
-            part.add_argument("--avd")
             part.add_argument("--incarnation")
             part.add_argument("--pid", type=int)
             part.add_argument("--process-group", type=int)
@@ -1086,7 +1028,7 @@ def main():
         with claims_lock(root):
             clean_orphans(root, args.confirm, args.plan, args.plan_digest, args.allow_legacy_udid)
     elif args.mode == "incarnation":
-        token = incarnation(root, args.platform, args.id, args.avd, pid=args.pid, process_group=args.process_group)
+        token = incarnation(root, args.platform, args.id, pid=args.pid, process_group=args.process_group)
         if token is None:
             raise Unsafe("cannot verify device boot incarnation")
         print(token)

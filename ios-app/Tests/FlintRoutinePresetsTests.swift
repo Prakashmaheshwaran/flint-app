@@ -86,7 +86,7 @@ final class FlintRoutinePresetsTests: XCTestCase {
     }
 
     func testAlwaysOnPresetAdaptsToTheWidestDailyWindow() {
-        // Android models "always on" as a schedule-less rule; FlintScheduleRule requires a
+        // FlintScheduleRule requires a
         // window (it maps 1:1 onto a repeating DeviceActivitySchedule), so Social detox drafts
         // the widest daily window instead: 00:00–23:59, every day.
         let detox = FlintRoutinePreset.library.first { $0.name == "Social detox" }!

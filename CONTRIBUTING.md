@@ -1,7 +1,7 @@
 # Contributing to Flint
 
 
-Flint targets iPhone. Android development is archived.
+Flint targets iPhone.
 
 ## Before you start
 

@@ -31,7 +31,7 @@ mechanisms:
 - **Android** — no native block API. Blockers compose **AccessibilityService** (real-time
   foreground + URL detection) + **UsageStatsManager** (usage budgets / fallback detection) +
   an **overlay / `GLOBAL_ACTION_HOME`** enforcement layer, kept alive by a foreground service
-  and hardened against OEM battery killers. See [`03-android-technical-strategy.md`](../research/03-android-technical-strategy.md).
+  and hardened against OEM battery killers. See [`03-android-technical-strategy.md`](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/research/03-android-technical-strategy.md).
 
 There is **no shared enforcement layer possible** between the two. This is the single fact
 that dictates the whole architecture.
@@ -174,7 +174,7 @@ capability is enabled per App ID in the developer portal. The iOS identifiers mo
 
 ## ADR-007 — Android app architecture
 
-**Decision.** Follow [`03-android-technical-strategy.md`](../research/03-android-technical-strategy.md):
+**Decision.** Follow [`03-android-technical-strategy.md`](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/research/03-android-technical-strategy.md):
 multi-module Gradle (Kotlin + Compose, single-Activity). Two detection paths
 (**AccessibilityService** primary + **UsageStatsManager** fallback) feed **one pure-Kotlin
 `BlockDecisionEngine`**; enforcement via a11y overlay (preferred) or `SYSTEM_ALERT_WINDOW`
@@ -275,7 +275,7 @@ local app selections. Future managed rules must have separate authority/revision
 they must not be smuggled into the ordinary personal-rule editor. Billing and reward state
 must come from verified provider or server responses, not client switches.
 
-**Evidence and limits.** [The parity ledger](../research/06-opal-android-parity.md) records
+**Evidence and limits.** [The parity ledger](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/research/06-opal-android-parity.md) records
 what is recovered, implemented, unobserved and still required. A working local account/group
 flow does not establish school enforcement, production availability, payment processing or
 complete Opal parity. Provider setup/deployment and any paid or external communication action
@@ -305,7 +305,7 @@ ordinary or emergency grants cannot authorize managed access.
 
 **Current slice.** The local backend implements versioned managed CRUD and snapshots.
 Android authoring/cache/inspection and a pure evaluator are implemented and tested separately
-from enforcement activation; see [the integration evidence](../verification/android-managed-2026-10-11/README.md).
+from enforcement activation; see [the integration evidence](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/verification/android-managed-2026-10-11/README.md).
 A cached snapshot with an unconfirmed post-reboot clock does
 not silently acquire a trusted time or a made-up server lease. Offline/reboot enforcement
 and all-cause arbitration must be explicit before activation is claimed.

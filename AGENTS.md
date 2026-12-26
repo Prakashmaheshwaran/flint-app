@@ -1,7 +1,7 @@
 # Flint contribution rules
 
 ## Repository
-- Flint is a native iPhone app. Android development is archived.
+- Flint is a native iPhone app.
 - Never hand-edit `ios-app/Flint.xcodeproj`; edit `project.yml` and run `make ios-gen`.
 - Preserve existing user changes and inspect the PR/branch graph before consolidation.
 
