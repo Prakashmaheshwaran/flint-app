@@ -19,7 +19,6 @@ body:
       label: Platform
       options:
         - iOS
-        - Android
-        - Both
+        - Repo / build tooling
     validations:
       required: true

@@ -330,8 +330,7 @@ class CleanupTests(unittest.TestCase):
     def test_clean_removes_native_artifacts_without_gradle_or_shared_caches(self):
         paths = ["ios-app/build", "ios-app/DerivedData", "ios-app/Flint.xcodeproj",
                  "ios-app/Packages/FlintCore/.build", "ios-app/Packages/FlintCore/.swiftpm",
-                 "ios-app/result.xcresult", "android-app/.gradle", "android-app/.kotlin",
-                 "android-app/app/.cxx", "android-app/feature/test/build", "android-app/app/build",
+                 "ios-app/result.xcresult",
                  "scripts/__pycache__", ".build"]
         for name in paths:
             path = self.root / name
@@ -357,7 +356,7 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue((outside / "keep").exists())
         (self.root / "ios-app/DerivedData").unlink()
         self.assertNotEqual(self.call("artifacts", "--derived-data", str(outside), check=False).returncode, 0)
-        tracked = self.root / "android-app/module/build/source.txt"
+        tracked = self.root / "ios-app/module/build/source.txt"
         tracked.parent.mkdir(parents=True)
         tracked.write_text("source")
         self.git("add", str(tracked))

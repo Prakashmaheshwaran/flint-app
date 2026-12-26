@@ -90,32 +90,10 @@ elif name == 'flint-devices.sh' and args[0] == 'rollback':
     with open(os.environ['EVENTS'], 'a') as f:
         command = ['xcrun', ['simctl', 'shutdown', args[2]]] if args[1] == 'ios' else ['adb', ['-s', args[2], 'emu', 'kill']]
         f.write(json.dumps(command) + '\n')
-elif name == 'emulator':
-    pathlib.Path('emulator-group').write_text(str(os.getpid()))
-    pathlib.Path('emulator-serial').write_text('emulator-' + args[args.index('-port') + 1])
-    pathlib.Path('emulator-ready').touch()
-    while True:
-        time.sleep(1)
-elif name == "fake-make" and args == ["android"]:
-    p = pathlib.Path("android-app/app/build/outputs/apk/debug/app-debug.apk")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.touch()
-    pathlib.Path('built-android').touch()
 elif name == "orca":
     verb = args[1]
     if verb == "devices":
-        if os.environ.get('DEVICES_JSON_AFTER_ATTACH') and pathlib.Path('attached').exists():
-            print(os.environ['DEVICES_JSON_AFTER_ATTACH'])
-            sys.exit(0)
-        if os.environ.get('DEVICES_JSON'):
-            print(os.environ['DEVICES_JSON'])
-            sys.exit(0)
-        count = sum(1 for line in pathlib.Path(os.environ["EVENTS"]).read_text().splitlines()
-                    if json.loads(line) == ["orca", ["emulator", "devices", "--json"]])
-        booted = count > 1 or os.environ.get("AVD_BOOTED")
-        fixture = 'devices-booted.json' if booted else 'devices-shutdown.json'
-        payload = json.loads((pathlib.Path('scripts/agent/fixtures/orca-android-1.4.241') / fixture).read_text())
-        print(json.dumps(payload))
+        print(json.dumps({"result": []}))
     elif verb == 'attach':
         if os.environ.get('ATTACH_DELAY'):
             time.sleep(float(os.environ['ATTACH_DELAY']))
@@ -127,61 +105,23 @@ elif name == "orca":
             ident = args[2]
             if ident == 'iPhone 17':
                 ident = '11111111-2222-3333-4444-555555555555'
-            if ident == 'flint-test':
-                ident = 'emulator-5554'
-            backend = 'android' if ident.startswith('emulator-') else 'ios'
-            if backend == 'android':
-                payload = json.loads(pathlib.Path('scripts/agent/fixtures/orca-android-1.4.241/attach.json').read_text())
-                payload['result']['info']['deviceUdid'] = os.environ.get('ATTACH_DEVICE', ident)
-                print(json.dumps(payload))
-            else:
+            backend = 'ios'
+            if backend == "ios":
                 print(json.dumps({'ok': True, 'result': {'attached': True, 'info': {
                     'deviceUdid': os.environ.get('ATTACH_DEVICE', ident), 'backend': backend, 'helperPid': 12345}}}))
     elif verb == 'list':
         print(json.dumps({'result': {'running': True, 'pid': 12345, 'device': pathlib.Path('attached').read_text()}}))
     elif verb == 'install':
         pathlib.Path('installed').touch()
-    elif verb == "exec":
-        print(pathlib.Path('scripts/agent/fixtures/orca-android-1.4.241/pidof.json').read_text())
-    elif verb == "logcat":
-        print(pathlib.Path('scripts/agent/fixtures/orca-android-1.4.241/logcat.json').read_text())
     else:
         print(json.dumps({"result": {"device": {"id": "emulator-5554"}}}))
-elif name == "adb":
-    if args == ["devices"]:
-        print("List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice")
-    elif args[2:] == ["emu", "avd", "name"]:
-        ours = pathlib.Path('emulator-serial').read_text() if pathlib.Path('emulator-serial').exists() else 'emulator-5554'
-        value = os.environ.get('ACTUAL_AVD_NAME', 'flint-test' if args[1] == ours else 'other-avd')
-        if os.environ.get('AVD_CHANGED_AFTER_INSTALL') and pathlib.Path('installed').exists():
-            value = 'other-avd'
-        if os.environ.get('AVD_CHANGED_AFTER_BUILD') and pathlib.Path('built-android').exists():
-            value = 'other-avd'
-        print(value + '\nOK')
-    elif args[2:] == ['get-state']:
-        print('device')
-    elif args[2:] == ['shell', 'getprop', 'sys.boot_completed']:
-        print(os.environ.get('BOOT_COMPLETED', '1'))
-    elif args[2:] == ['shell', 'cat', '/proc/sys/kernel/random/boot_id']:
-        print('11111111-2222-3333-4444-555555555555')
-    elif args[2:] == ['emu', 'kill']:
-        pass
-    elif args[2:4] == ["shell", "pidof"]:
-        print("123")
-    elif "logcat" in args:
-        print("app event via adb")
 elif name == 'xcrun' and args[:2] == ['simctl', 'spawn'] and args[-2:] == ['launchctl', 'managerpid']:
     print('43210')
 elif name == 'xcrun' and args[:2] == ['simctl', 'spawn'] and args[3:] == ['launchctl', 'print', 'system/com.apple.SpringBoard']:
     print('state = running\npid = 43211')
 elif name == 'ps':
-    if args == ['-axo', 'pid=,pgid=,lstart=,command=']:
-        if pathlib.Path('emulator-group').exists():
-            group = pathlib.Path('emulator-group').read_text()
-            port = pathlib.Path('emulator-serial').read_text().removeprefix('emulator-')
-            print(group + ' ' + group + ' Tue Oct 27 01:00:00 2026 /fake/emulator -avd flint-test -port ' + port)
-        elif os.environ.get('AVD_BOOTED'):
-            print('501 501 Tue Oct 27 01:00:00 2026 /fake/emulator -avd flint-test -port 5554')
+    if args == ["-axo", "pid=,pgid=,lstart=,command="]:
+        pass
     elif args == ['-p', '43210', '-o', 'lstart=,comm=']:
         print('Tue Oct 27 01:00:00 2026 /fake/launchd_sim')
     elif args == ['-p', '12345', '-o', 'lstart=,comm=']:
@@ -210,7 +150,6 @@ class AgentCommands(unittest.TestCase):
         shutil.copy(ROOT / "Makefile", self.root / "Makefile")
         shutil.copytree(ROOT / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         (self.root / "ios-app").mkdir()
-        (self.root / "android-app").mkdir()
         self.bin = self.root / "fake-bin"
         self.bin.mkdir()
         self.events = self.root / "events.jsonl"
@@ -262,13 +201,6 @@ class AgentCommands(unittest.TestCase):
         (sdk / "platform-tools/adb").symlink_to(self.shim)
         (sdk / 'emulator').mkdir()
         (sdk / 'emulator/emulator').symlink_to(self.shim)
-        self.image = sdk / 'system-images/android-35/google_apis/arm64-v8a'
-        self.image.mkdir(parents=True)
-        (self.image / 'system.img').touch()
-        (self.image / 'package.xml').write_text('<repository><localPackage path="system-images;android-35;google_apis;arm64-v8a"/></repository>')
-        self.avd_config = self.home / '.android/avd/flint-test.avd/config.ini'
-        self.avd_config.parent.mkdir(parents=True)
-        self.avd_config.write_text('AvdId=flint-test\nimage.sysdir.1=system-images/android-35/google_apis/arm64-v8a/\n')
         (self.home / 'empty-template').mkdir()
         self.env.update(
             ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk),
@@ -347,11 +279,9 @@ class AgentCommands(unittest.TestCase):
         scenarios = [
             (["ios-app/Foo.swift"], ["verify-ios"]),
             (["docs/privacy-policy.md"], ["verify-ios"]),
-            (["android-app/Foo.kt"], ["verify-android"]),
             (["scripts/new.sh"], ["selftest"]),
             (["Makefile"], ["selftest"]),
-            (["ios-app/Foo.swift", "android-app/Foo.kt"], ["verify-ios", "verify-android"]),
-            (["ios-app/Foo.swift", "android-app/Foo.kt", "scripts/new.sh"], ["verify-ios", "verify-android", "selftest"]),
+            (["ios-app/Foo.swift", "scripts/new.sh"], ["verify-ios", "selftest"]),
             (["docs/notes.md"], []),
         ]
         for paths, expected in scenarios:
@@ -373,20 +303,19 @@ class AgentCommands(unittest.TestCase):
         self.change("ios-app/committed.swift")
         self.git("add", "ios-app")
         self.git("commit", "-qm", "ios")
-        self.change("android-app/staged.kt")
-        self.git("add", "android-app")
+        self.change("ios-app/staged.swift")
+        self.git("add", "ios-app")
         self.change("scripts/untracked\nfile.sh")
         result = self.gates()
         self.assert_ok(result)
-        for target in ("verify-ios", "verify-android", "selftest"):
+        for target in ("verify-ios", "selftest"):
             self.assertIn(f"PLAN: make {target}", result.stdout)
-        self.git("commit", "-qm", "android")
+        self.git("commit", "-qm", "ios staged")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         (self.root / "ios-app/committed.swift").unlink()
-        self.git("mv", "android-app/staged.kt", "renamed.kt")
+        self.git("mv", "ios-app/staged.swift", "renamed.swift")
         result = self.gates()
         self.assertIn("PLAN: make verify-ios", result.stdout)
-        self.assertIn("PLAN: make verify-android", result.stdout)
 
     def test_gate_preserves_staged_then_reversed_worktree_change(self):
         self.init_repo()
@@ -400,12 +329,12 @@ class AgentCommands(unittest.TestCase):
 
     def test_gate_failures_do_not_skip_remaining_gates(self):
         self.init_repo()
-        for path in ("ios-app/Foo.swift", "android-app/Foo.kt", "scripts/new.sh"):
+        for path in ("ios-app/Foo.swift", "scripts/new.sh"):
             self.change(path)
         result = self.gates(dry=False, FAIL_TARGET="verify-ios")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls("fake-make"), [["verify-ios"], ["verify-android"], ["selftest"]])
-        self.assertIn("ran=3 passed=2 failed=1 skipped=0", result.stdout)
+        self.assertEqual(self.calls("fake-make"), [["verify-ios"], ["selftest"]])
+        self.assertIn("ran=2 passed=1 failed=1 skipped=0", result.stdout)
 
     def test_gate_missing_main_fails_without_running_tools(self):
         self.init_repo()
@@ -456,73 +385,10 @@ class AgentCommands(unittest.TestCase):
                 self.assertEqual(self.calls("xcodebuild"), [])
                 self.assertEqual(self.calls("orca"), [])
 
-    def test_android_run_composes_attach_build_reinstall_launch(self):
-        result = self.make("android-run", "AVD=flint-test")
-        self.assert_ok(result)
-        scope = ["--device", "emulator-5554", "--worktree", f"path:{self.root}", "--json"]
-        serial = (self.root / 'emulator-serial').read_text()
-        scope[1] = serial
-        self.assertEqual(self.calls("orca"), [
-            ["emulator", "devices", "--json"],
-            ["emulator", "attach", serial, "--worktree", f"path:{self.root}", "--json"],
-            ["emulator", "install", str(self.root / "android-app/app/build/outputs/apk/debug/app-debug.apk"), "--reinstall", *scope],
-            ["emulator", "launch", "app.flint.focus", "--activity", "com.flint.peakfocus.MainActivity", *scope],
-        ])
-        self.assertEqual(self.calls("fake-make"), [["android"]])
-        claim, = [a for a in self.calls('flint-devices.sh') if a[0] == 'claim']
-        self.assertEqual(claim[:7], ['claim', 'android', serial, '--avd', 'flint-test', '--booted', '--incarnation'])
-        self.assertEqual(claim[-2:], ['--process-group', (self.root / 'emulator-group').read_text()])
-        self.assertNotIn('--helper-pid', claim)
-        self.assertIn('-no-snapshot-save', self.calls('emulator')[0])
-
-    def test_android_inventory_uses_captured_backend_array(self):
-        sample = (ROOT / 'scripts/agent/fixtures/orca-android-1.4.241/devices-shutdown.json').read_text()
-        result = self.make('android-run', DEVICES_JSON=sample)
-        self.assert_ok(result)
-        self.assertTrue(any(args[1] == 'launch' for args in self.calls('orca')))
-
-    def test_android_unknown_inventory_never_boots_or_attaches(self):
-        for payload in ({'devices': []}, [None], [{'platform': 'android', 'id': 'flint-test',
-                                                 'name': 'flint-test', 'state': 'shutdown'}]):
-            with self.subTest(payload=payload):
-                result = self.make('android-run', DEVICES_JSON=json.dumps({'ok': True, 'result': payload}))
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.calls('emulator'), [])
-                self.assertFalse(any(args[1] in ('attach', 'install', 'launch') for args in self.calls('orca')))
-
-    def test_android_framework_readiness_precedes_attach(self):
-        result = self.make('android-run', AVD_BOOTED='1', BOOT_COMPLETED='0')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('has not completed boot', result.stderr)
-        self.assertFalse(any(args[1] in ('attach', 'install', 'launch') for args in self.calls('orca')))
-        result = self.make('android-run', BOOT_COMPLETED='0', FLINT_AGENT_DEVICE_TIMEOUT='0.2')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(args[1] in ('attach', 'install', 'launch') for args in self.calls('orca')))
-
-    def test_android_failed_attach_preserves_real_json_diagnostic(self):
-        sample = (ROOT / 'scripts/agent/fixtures/orca-android-1.4.241/attach-not-ready.json').read_text()
-        result = self.make('android-run', ATTACH_JSON=sample, ATTACH_RETURN_CODE='1')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('scrcpy server exited before the video stream started', result.stderr)
-        self.assertFalse(any(args[1] in ('install', 'launch') for args in self.calls('orca')))
-
-    def test_android_reused_stream_requires_fresh_android_inventory(self):
-        sample = (ROOT / 'scripts/agent/fixtures/orca-android-1.4.241/attach-reused.json').read_text()
-        self.assert_ok(self.make('android-run', AVD_BOOTED='1', ATTACH_JSON=sample))
-        (self.root / 'events.jsonl').unlink()
-        (self.root / 'attached').unlink()
-        wrong = {'ok': True, 'result': [{'backend': 'ios', 'id': 'emulator-5554',
-                                       'name': 'flint-test', 'state': 'booted'}]}
-        result = self.make('android-run', AVD_BOOTED='1', ATTACH_JSON=sample,
-                           DEVICES_JSON_AFTER_ATTACH=json.dumps(wrong))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(args[1] in ('install', 'launch') for args in self.calls('orca')))
-
     def use_real_ledger(self):
         ledger = self.root / "scripts/flint-devices.sh"
         ledger.unlink()
         shutil.copy(ROOT / "scripts/flint-devices.sh", ledger)
-        (self.root / "android-app/settings.gradle.kts").touch()
         (self.root / "ios-app/project.yml").touch()
         self.init_repo()
         for key in ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID"):
@@ -533,17 +399,6 @@ class AgentCommands(unittest.TestCase):
         result = self.run_cmd(["bash", "scripts/flint-devices.sh", "list", "--json"])
         self.assert_ok(result)
         return json.loads(result.stdout)
-
-    def test_android_serial_claim_uses_real_avd_and_ending_session_identity(self):
-        self.use_real_ledger()
-        result = self.make("android-run", "AVD=emulator-5554", AVD_BOOTED="1")
-        self.assert_ok(result)
-        entry, = self.ledger_entries()
-        self.assertEqual(entry["avd"], "flint-test")
-        self.assertEqual(entry["claimant"], "fixture-claude-session")
-        self.assertFalse(entry["booted"])
-        self.assertFalse(entry["created"])
-        self.assertIsNone(entry['helper'])
 
     def test_ios_real_ledger_inherits_orca_identity_and_only_cold_start_rights(self):
         self.use_real_ledger()
@@ -569,27 +424,6 @@ class AgentCommands(unittest.TestCase):
         self.assertTrue(entry['booted'])
         self.assertEqual(entry['incarnation_evidence']['kind'], 'launchd_sim-process')
         self.assertEqual(entry['helper']['pid'], 12345)
-
-    def test_m1_android_real_ledger_binds_child_group_boot_and_helper(self):
-        self.use_real_ledger()
-        self.assert_ok(self.make('android-run'))
-        entry, = self.ledger_entries()
-        self.assertTrue(entry['booted'])
-        self.assertEqual(entry['incarnation_evidence']['process_group'], int((self.root / 'emulator-group').read_text()))
-        self.assertIsNone(entry['helper'])
-
-    def test_android_running_device_claim_does_not_own_shutdown(self):
-        result = self.make("android-run", AVD_BOOTED="1")
-        self.assert_ok(result)
-        self.assertEqual([args for args in self.calls("flint-devices.sh") if args[0] == 'claim'],
-                         [["claim", "android", "emulator-5554", "--avd", "flint-test"]])
-
-    def test_android_attach_or_build_failure_stops_before_install(self):
-        for failing in ("orca", "fake-make"):
-            with self.subTest(failing=failing):
-                result = self.make("android-run", FAIL_TOOL=failing)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(any(args[1] in ("install", "launch") for args in self.calls("orca")))
 
     def test_m1_ios_other_actor_boots_during_build_gets_use_only_claim(self):
         self.assert_ok(self.make('ios-run', OTHER_ACTOR_BOOTS_DURING_BUILD='1'))
@@ -655,76 +489,6 @@ class AgentCommands(unittest.TestCase):
         self.assertTrue(any(a[0] == 'rollback' for a in self.calls('flint-devices.sh')))
         self.assertFalse(any(a[1] in ('shutdown', 'install', 'launch') for a in self.calls('xcrun')))
 
-    def test_e2e2_missing_image_fails_under_five_seconds_before_device_calls(self):
-        shutil.rmtree(self.image)
-        start = time.monotonic()
-        result = self.make('android-run')
-        self.assertLess(time.monotonic() - start, 5)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('sdkmanager', result.stderr)
-        self.assertIn('system-images;android-35;google_apis;arm64-v8a', result.stderr)
-        self.assertIn('--sdk_root=', result.stderr)
-        self.assertEqual(self.calls('orca'), [])
-        self.assertEqual(self.calls('emulator'), [])
-        self.assertEqual(self.calls('fake-make'), [])
-
-    def test_e2e2_missing_or_invalid_avd_config_prevents_attach(self):
-        self.avd_config.unlink()
-        result = self.make('android-run')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('config.ini', result.stderr)
-        self.assertEqual(self.calls('orca'), [])
-
-    def test_e2e2_image_package_metadata_must_match_resolved_sdk(self):
-        (self.image / 'package.xml').write_text('<localPackage path="system-images;android-34;google_apis;arm64-v8a"/>')
-        result = self.make('android-run')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('missing/incomplete image package', result.stderr)
-        self.assertEqual(self.calls('orca'), [])
-
-    def test_e2e2_image_outside_resolved_sdk_is_rejected(self):
-        self.avd_config.write_text('image.sysdir.1=/tmp/foreign-sdk/system-images/android-35/google_apis/arm64-v8a/\n')
-        result = self.make('android-run')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('under resolved SDK', result.stderr)
-        self.assertEqual(self.calls('orca'), [])
-
-    def test_e2e2_attach_mismatch_rolls_back_only_own_serial(self):
-        result = self.make('android-run', ATTACH_DEVICE='emulator-5998')
-        self.assertNotEqual(result.returncode, 0)
-        serial = (self.root / 'emulator-serial').read_text()
-        self.assertIn(['-s', serial, 'emu', 'kill'], self.calls('adb'))
-        self.assertNotIn(['-s', 'emulator-5998', 'emu', 'kill'], self.calls('adb'))
-        self.assertFalse(any(a[0] == 'claim' for a in self.calls('flint-devices.sh')))
-        self.assertFalse(any(a[1] in ('kill', 'shutdown', 'install', 'launch') for a in self.calls('orca')))
-
-    def test_e2e2_attach_timeout_is_bounded_and_never_installs(self):
-        start = time.monotonic()
-        result = self.make('android-run', AVD_BOOTED='1', ATTACH_DELAY='10', FLINT_AGENT_DEVICE_TIMEOUT='0.1')
-        self.assertLess(time.monotonic() - start, 5)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('timed out', result.stderr)
-        self.assertFalse(any(a[0] == 'claim' for a in self.calls('flint-devices.sh')))
-        self.assertFalse(any(a[1] in ('install', 'launch') for a in self.calls('orca')))
-
-    def test_e2e2_cold_start_without_group_proof_never_claims(self):
-        result = self.make('android-run', NO_INCARNATION='1', FLINT_AGENT_DEVICE_TIMEOUT='0.2')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(a[0] == 'claim' for a in self.calls('flint-devices.sh')))
-        self.assertFalse(any(a[1] == 'attach' for a in self.calls('orca')))
-        self.assertFalse(any(a[-2:] == ['emu', 'kill'] for a in self.calls('adb')))
-
-    def test_e2e2_avd_identity_is_rechecked_after_build_before_install(self):
-        result = self.make('android-run', AVD_BOOTED='1', AVD_CHANGED_AFTER_BUILD='1')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(a[1] in ('install', 'launch') for a in self.calls('orca')))
-
-    def test_e2e2_avd_identity_is_rechecked_before_launch(self):
-        result = self.make('android-run', AVD_BOOTED='1', AVD_CHANGED_AFTER_INSTALL='1')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertTrue(any(a[1] == 'install' for a in self.calls('orca')))
-        self.assertFalse(any(a[1] == 'launch' for a in self.calls('orca')))
-
     def test_m4_caller_home_git_config_and_hooks_are_not_inherited(self):
         caller = self.home / 'caller'
         hooks = caller / 'hooks'
@@ -777,18 +541,6 @@ class AgentCommands(unittest.TestCase):
         self.assert_ok(result)
         self.assertEqual(self.calls("xcrun")[-1], ["simctl", "spawn", "11111111-2222-3333-4444-555555555555", "log", "stream", "--level", "debug", "--style", "compact", "--predicate", 'process == "Flint"'])
         self.assertFalse(any("bootstatus" in args for _, args in self.calls()))
-
-    def test_android_logs_reject_pidless_orca_entries_and_use_scoped_sdk(self):
-        result = self.make("logs-android")
-        self.assert_ok(result)
-        self.assertIn("app event via adb", result.stdout)
-        self.assertIn("Orca logcat omits process IDs", result.stderr)
-        self.assertNotIn('AiAiEcho', result.stdout)
-        self.assertIn(["-s", "emulator-5554", "logcat", "--pid=123", "-d", "-t", "500"], self.calls("adb"))
-        result = self.make("logs-android", FAIL_TOOL="orca", ANDROID_HOME=str(self.root / "absent-sdk"))
-        self.assert_ok(result)
-        self.assertIn("app event via adb", result.stdout)
-        self.assertIn(["-s", "emulator-5554", "logcat", "--pid=123", "-d", "-t", "500"], self.calls("adb"))
 
     def test_read_only_status_and_ancestry_commands(self):
         (self.bin / "git").symlink_to(self.shim.name)

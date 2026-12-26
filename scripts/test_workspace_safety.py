@@ -22,8 +22,6 @@ class WorkspaceSafety(unittest.TestCase):
         self.root.mkdir()
         shutil.copy(SOURCE / "Makefile", self.root / "Makefile")
         shutil.copytree(SOURCE / "scripts", self.root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-        (self.root / "android-app").mkdir()
-        (self.root / "android-app/settings.gradle.kts").touch()
         (self.root / "ios-app").mkdir()
         self.home = self.base / "home"
         self.home.mkdir()
@@ -110,22 +108,6 @@ class WorkspaceSafety(unittest.TestCase):
                 result = self.probe(FLINT_ENV_ROOT=value)
                 self.assertIn(result.returncode, (0, 1), result.stdout)
 
-    def test_l1_unicode_escape_is_decoded_or_rejected(self):
-        (self.root / "android-app/local.properties").write_text("sdk.dir=/SDK\\u0020folder\n")
-        result = self.probe()
-        self.assertTrue((result.returncode == 0 and result.stdout == "/SDK folder") or
-                        (result.returncode != 0 and "unsupported" in result.stdout.lower()), result.stdout)
-
-    def test_l1_setup_rejects_control_characters_without_writing(self):
-        sdk = self.base / "SDK\nfolder"
-        sdk.mkdir()
-        self.script(self.bin / "make", "#!/bin/sh\nexit 0\n")
-        self.script(self.bin / "xcodegen", "#!/bin/sh\nexit 0\n")
-        result = self.run_cmd(["/bin/bash", "scripts/orca/setup.sh"], env={**self.env, "ANDROID_HOME": str(sdk)})
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("control", result.stdout.lower())
-        self.assertFalse((self.root / "android-app/local.properties").exists())
-
     def test_m4_setup_suite_ignores_caller_git_hooks(self):
         hooks = self.base / "hooks"
         hooks.mkdir()
@@ -138,38 +120,9 @@ class WorkspaceSafety(unittest.TestCase):
         self.assertFalse(sentinel.exists(), "caller pre-commit hook executed")
         self.assertEqual(result.returncode, 0, result.stdout)
 
-    def test_l2_zsh_shim_repairs_each_path_independently(self):
-        zsh = shutil.which("zsh")
-        if zsh is None:
-            self.skipTest("zsh not installed; shim regression needs zsh")
-        template = SOURCE / "scripts/flint-zshenv.example"
-        # At the reviewed base the only copy was in the bootstrap report.
-        if template.exists():
-            block = template.read_text()
-        else:
-            report = (SOURCE / "docs/verification/workspace-bootstrap-2026-10-27.md").read_text()
-            start = report.index("# >>> Flint toolchain paths")
-            block = report[start:report.index("```", start)]
-        shim = self.base / "shim"
-        shim.write_text(block)
-        for initial in ("/sdk/platform-tools:/usr/bin:/bin", "/sdk/emulator:/usr/bin:/bin", "/usr/bin:/bin"):
-            result = self.run_cmd([zsh, "-f", "-c", '. "$1"; . "$1"; print -r -- "$PATH"', "zsh", str(shim)],
-                                  env={**self.env, "ANDROID_HOME": "/sdk", "PATH": initial})
-            self.assertEqual(result.returncode, 0, result.stdout)
-            entries = result.stdout.strip().split(":")
-            self.assertEqual(entries.count("/sdk/platform-tools"), 1)
-            self.assertEqual(entries.count("/sdk/emulator"), 1)
-
-    def test_l2_report_detects_each_missing_shell_path(self):
-        result = self.run_cmd(["/bin/bash", "scripts/flint-env-report.sh"],
-                              env={**self.env, "ANDROID_HOME": "/sdk", "PATH": "/sdk/platform-tools:/usr/bin:/bin"})
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("shell PATH lacked /sdk/emulator", result.stdout)
-        self.assertNotIn("shell PATH lacked /sdk/platform-tools", result.stdout)
-
     def test_l3_selftest_does_not_create_bytecode(self):
         # Run the real Make target/runner with tiny suites, avoiding recursion.
-        for name in ("flint-env-selftest.sh", "orca-setup-selftest.sh", "android-verify-selftest.sh", "check-release-version-selftest.sh"):
+        for name in ("flint-env-selftest.sh", "orca-setup-selftest.sh", "check-release-version-selftest.sh"):
             (self.root / "scripts" / name).write_text("exit 0\n")
         (self.root / "scripts/agent/selftest.py").write_text("pass\n")
         for path in (self.root / "scripts").glob("test_*.py"):

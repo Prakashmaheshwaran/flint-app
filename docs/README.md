@@ -1,5 +1,7 @@
 # Flint documentation
 
+**Active platform: iPhone.** Android material below is historical and excluded from release acceptance.
+
 Use the [v1 capability acceptance ledger](acceptance/v1-capability-ledger.md) for current
 merged behavior and evidence, and [ADR-012](architecture/protection-contract.md) for
 the required protection contract. A requirement, model or green build alone is not proof

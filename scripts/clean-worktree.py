@@ -79,7 +79,7 @@ def git(root, *args):
 def checked_root(path):
     root = Path(path).resolve()
     if (not (root / "ios-app/project.yml").is_file()
-            or not (root / "android-app/settings.gradle.kts").is_file()
+            or not (root / "scripts/clean-worktree.py").is_file()
             or Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root):
         raise Unsafe(f"not a Flint checkout root: {root}")
     return root
@@ -757,7 +757,7 @@ def defer_quarantines(base, *, recursive=True):
 
 def artifact_paths(root, derived):
     candidates = []
-    for top in ("ios-app", "android-app"):
+    for top in ("ios-app",):
         base = root / top
         for directory, dirs, _ in os.walk(base, followlinks=False):
             for name in list(dirs):
@@ -768,7 +768,7 @@ def artifact_paths(root, derived):
                     candidates.append(path)
                 if artifact or path.is_symlink() or name in {".git", "node_modules"}:
                     dirs.remove(name)
-    for name in (".build", ".swiftpm", ".kotlin", "android-app/captures"):
+    for name in (".build", ".swiftpm"):
         candidates.append(root / name)
     for directory, dirs, _ in os.walk(root / "scripts", followlinks=False):
         for name in list(dirs):

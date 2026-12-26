@@ -9,34 +9,3 @@ updates:
       actions:
         applies-to: version-updates
         update-types: ["major", "minor", "patch"]
-
-  - package-ecosystem: gradle
-    directory: /android-app
-    schedule:
-      interval: monthly
-    groups:
-      # One combined PR per month for routine library bumps. Majors stay individual
-      # so risky jumps get their own CI verdict and review.
-      android-minor-and-patch:
-        applies-to: version-updates
-        update-types: ["minor", "patch"]
-    ignore:
-      # Deliberate-migration dependencies: auto-bumps broke the build on launch day
-      # (PRs #5, #7, #9 — Compose BOM, Lifecycle, Kotlin). These move together and need
-      # an emulator-verified migration pass, not a blind bump. Patch updates still flow.
-      - dependency-name: "androidx.compose:compose-bom"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      - dependency-name: "androidx.lifecycle:*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      # core-ktx 1.19.x and activity-compose 1.13.x require a newer compileSdk than 35
-      # (individual PRs #11/#14 and grouped PR #18 all failed CI) — same migration bucket.
-      - dependency-name: "androidx.core:*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      - dependency-name: "androidx.activity:*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      # Kotlin toolchain only — deliberately NOT "org.jetbrains.kotlin*", which would
-      # also sweep org.jetbrains.kotlinx (coroutines etc.) that update fine.
-      - dependency-name: "org.jetbrains.kotlin:*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      - dependency-name: "org.jetbrains.kotlin.*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]

@@ -119,12 +119,8 @@ def attach(platform, device, timeout):
     # Reused iOS helpers can omit backend (or return null). Accept only that
     # variant, with an exact UUID independently present in fresh simctl data.
     reused_ios = platform == "ios" and backend is None
-    # Reused Android streams also omit backend in the observed 1.4.241 reply.
-    # A serial alone is insufficient: verify fresh backend inventory and the
-    # SDK's exact, boot-completed AVD identity before accepting this variant.
-    reused_android = platform == "android" and backend is None
     if (result.get("attached") is not True or actual != device
-            or (backend != platform and not (reused_ios or reused_android))):
+            or (backend != platform and not reused_ios)):
         raise ValueError(
             f"Orca attach identity mismatch: expected {platform} {device!r}, "
             f"returned {info.get('backend')!r} {actual!r}. No claim/install/launch. "
@@ -137,12 +133,6 @@ def attach(platform, device, timeout):
     if reused_ios:
         if ios_state(actual) != "Booted":
             raise ValueError(f"Simulator {actual} is not booted; no claim/install/launch")
-    if reused_android:
-        name = avd_name(actual)
-        observed, state = android_device(actual, name)
-        if observed != actual or state != "booted":
-            raise ValueError(f"Android {actual} is not booted; no claim/install/launch")
-        verify_android(actual, name)
     helper_pid = info.get("helperPid")
     if helper_pid is not None and (type(helper_pid) is not int or helper_pid <= 1):
         raise ValueError("Orca attach returned an invalid helper PID; no claim/install/launch")
@@ -255,217 +245,12 @@ def ios(device):
         raise exc
 
 
-def adb_path():
-    return str(Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb")
-
-
-def avd_name(serial):
-    if not re.fullmatch(r"emulator-[0-9]+", serial):
-        raise ValueError(f"Expected an Android emulator serial, got {serial!r}")
-    result = run([adb_path(), "-s", serial, "emu", "avd", "name"], timeout=2)
-    lines = result.stdout.strip().splitlines()
-    if len(lines) != 2 or lines[1].strip() != "OK":
-        raise ValueError(f"Cannot verify AVD identity for {serial}")
-    return lines[0].strip()
-
-
-def properties(path):
-    if path.stat().st_size > 128 * 1024:
-        raise ValueError(f"AVD metadata is too large: {path}")
-    result = {}
-    for line in path.read_text().splitlines():
-        if line.strip() and not line.lstrip().startswith(("#", ";")) and "=" in line:
-            key, value = line.split("=", 1)
-            result[key.strip()] = value.strip()
-    return result
-
-
-def preflight(name):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", ".."):
-        raise ValueError(f"Invalid AVD name {name!r}; use an exact local AVD name")
-    user = Path(os.environ.get("ANDROID_USER_HOME", str(Path.home() / ".android")))
-    emulator_home = Path(os.environ.get("ANDROID_EMULATOR_HOME", str(user)))
-    avds = Path(os.environ.get("ANDROID_AVD_HOME", str(emulator_home / "avd")))
-    pointer = avds / f"{name}.ini"
-    config = avds / f"{name}.avd/config.ini"
-    if pointer.is_file():
-        values = properties(pointer)
-        if values.get("path"):
-            config = Path(values["path"]) / "config.ini"
-        elif values.get("path.rel"):
-            config = user / values["path.rel"] / "config.ini"
-    if not config.is_file():
-        raise ValueError(f"AVD {name!r} has no config.ini at {config}; create or repair it in Android Device Manager")
-    values = properties(config)
-    if values.get("AvdId", name) != name:
-        raise ValueError(f"AVD config identity mismatch for {name!r}: {config}")
-    image = values.get("image.sysdir.1", "").replace("\\", "/")
-    sdk = Path(os.environ["ANDROID_HOME"]).resolve()
-    image_path = (sdk / image).resolve()
-    try:
-        relative = image_path.relative_to(sdk)
-    except ValueError:
-        raise ValueError(f"AVD image.sysdir.1 must name a system image under resolved SDK {sdk}: {image!r}") from None
-    if len(relative.parts) != 4 or relative.parts[0] != "system-images" or not all(
-            re.fullmatch(r"[A-Za-z0-9_.-]+", p) for p in relative.parts[1:]):
-        raise ValueError(f"Invalid image.sysdir.1 in {config}: {image!r}; select an installed system image")
-    package = ";".join(relative.parts)
-    metadata = image_path / "package.xml"
-    valid = False
-    try:
-        if metadata.stat().st_size < 128 * 1024:
-            tree = ET.parse(metadata)
-            valid = any(e.tag.rsplit("}", 1)[-1] == "localPackage" and e.get("path") == package
-                        for e in tree.iter()) and (image_path / "system.img").is_file()
-    except (OSError, ET.ParseError):
-        pass
-    if not valid:
-        sdkmanager = shutil.which("sdkmanager")
-        if sdkmanager:
-            install = shlex.join([str(Path(sdkmanager).absolute()), f"--sdk_root={sdk}", package])
-            remedy = f"Install it with: {install}"
-        else:
-            remedy = ("Install that package for this SDK using Android SDK Manager, or install the "
-                      "Android command-line tools so sdkmanager is executable on PATH "
-                      f"and select this SDK with {shlex.quote(f'--sdk_root={sdk}')}.")
-        raise ValueError(f"AVD {name!r} needs missing/incomplete image package {package!r} under {sdk}. {remedy}")
-
-
-def android_device(selector, name):
-    # Orca 1.4.241 returns result as an array, with backend (not platform).
-    # Keep the captured Android rows in fixtures; reject unknown shapes rather
-    # than interpreting an unverified inventory as permission to boot an AVD.
-    devices = orca("devices")
-    if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
-        raise ValueError("Orca devices returned malformed inventory; no boot/attach/install/launch")
-    matches = [d for d in devices if d.get("backend") == "android"
-               and selector in (d.get("id"), d.get("name"))]
-    if len(matches) != 1:
-        raise ValueError(f"AVD={selector!r} matches {len(matches)} Android devices; use a unique AVD name or serial")
-    device = matches[0]
-    if device.get("name") != name:
-        raise ValueError(f"Android inventory identity mismatch for {selector!r}")
-    state = device.get("state", "").lower()
-    if state not in ("shutdown", "booted"):
-        raise ValueError(f"AVD {name!r} is in state {state!r}; wait for it to settle")
-    return device["id"], state
-
-
-def verify_android(serial, name):
-    if avd_name(serial) != name:
-        raise ValueError(f"Android identity mismatch: expected {serial} / {name!r}; no claim/install/launch")
-    if run([adb_path(), "-s", serial, "get-state"], timeout=2).stdout.strip() != "device":
-        raise ValueError(f"Android emulator {serial} is not ready")
-    # adb becomes available before the framework/display services used by Orca's
-    # scrcpy server. The first live cold boot reached attach too early and failed
-    # with "scrcpy server exited before the video stream started".
-    if run([adb_path(), "-s", serial, "shell", "getprop", "sys.boot_completed"], timeout=2).stdout.strip() != "1":
-        raise ValueError(f"Android emulator {serial} has not completed boot; no attach/install/launch")
-
-
-def verify_android_claim(serial, name, expected):
-    verify_android(serial, name)
-    if not isinstance(expected, str) or not re.fullmatch(r"v1:[0-9a-f]{64}", expected):
-        raise ValueError(f"Missing or invalid Android boot incarnation for {serial}; no install/launch")
-    entries = json.loads(run([str(LEDGER), "list", "--json"], timeout=5).stdout)
-    if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
-        raise ValueError("Invalid device claim ledger; no install/launch")
-    # Includes guest boot ID and host emulator PID, group and start time. Never
-    # replace the pre-build token with a newly claimed/restarted instance.
-    observed = incarnation("android", serial, name)
-    if (not observed or observed != expected
-            or not any(e.get("platform") == "android" and e.get("id") == serial
-                       and e.get("avd") == name and e.get("incarnation") == observed for e in entries)):
-        raise ValueError(f"Android boot incarnation changed or is unavailable for {serial} / {name!r}; "
-                         "ledger/live process mismatch, no further install/launch. Review and rerun explicitly.")
-    return observed
-
-
-def reserve_port():
-    for port in range(5554, 5683, 2):
-        sockets = [socket.socket(), socket.socket()]
-        try:
-            sockets[0].bind(("127.0.0.1", port))
-            sockets[1].bind(("127.0.0.1", port + 1))
-            return port, sockets
-        except OSError:
-            for sock in sockets:
-                sock.close()
-    raise ValueError("No free Android console/adb port pair in 5554..5683")
-
-
-def android(selector):
-    timeout = deadline_setting()
-    name = avd_name(selector) if selector.startswith("emulator-") else selector
-    # No Orca discovery or attach before this fast, entirely local prerequisite check.
-    preflight(name)
-    serial, state = android_device(selector, name)
-    token = None
-    child = None
-    group = None
-    try:
-        if state == "shutdown":
-            emulator = Path(os.environ["ANDROID_HOME"]) / "emulator/emulator"
-            if not os.access(emulator, os.X_OK):
-                raise ValueError(f"Missing emulator executable: {emulator}; install the SDK emulator package")
-            port, reservations = reserve_port()
-            serial = f"emulator-{port}"
-            for sock in reservations:
-                sock.close()
-            # The post-start incarnation check binds serial/AVD to this new group;
-            # a competing process taking the released port never earns our claim.
-            child = subprocess.Popen([str(emulator), "-avd", name, "-port", str(port), "-no-snapshot-save"],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
-            group = child.pid
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                if child.poll() is not None:
-                    raise ValueError(f"Emulator for {name!r} exited during startup ({child.returncode})")
-                try:
-                    verify_android(serial, name)
-                    token = incarnation("android", serial, name, group)
-                    if token:
-                        break
-                except (ValueError, OSError):
-                    pass
-                time.sleep(min(0.2, max(0, deadline - time.monotonic())))
-            if not token:
-                raise ValueError(f"AVD {name!r} startup timed out after {timeout:g}s or boot ownership could not be verified")
-        verify_android(serial, name)
-        # Pin use-only devices too, before attach/claim can race a restart. The
-        # shell must carry this same token across the build, install and launch.
-        used_token = token or incarnation("android", serial, name)
-        if not used_token:
-            raise ValueError(f"Cannot verify Android boot incarnation for {serial}; no claim/install/launch")
-        helper_pid = attach("android", serial, timeout)
-        verify_android(serial, name)
-        claim("android", serial, name, token, group, helper_pid)
-        verify_android_claim(serial, name, used_token)
-        print(f"{serial}\t{name}\t{used_token}")
-    except (ValueError, OSError, KeyError, TypeError) as exc:
-        if token:
-            try:
-                rollback("android", serial, token, name, group)
-            except (ValueError, OSError) as rollback_error:
-                print(f"Rollback deferred: {rollback_error}", file=sys.stderr)
-        elif child is not None and child.poll() is None:
-            # No serial mutation: stop only the still-live child group we started.
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait(timeout=2)
-        raise exc
-
-
 def main():
     try:
         if sys.argv[1] == "ios":
             ios(sys.argv[2])
         elif sys.argv[1] == "ios-launch":
             ios_launch(sys.argv[2], sys.argv[3])
-        elif sys.argv[1] == "android":
-            android(sys.argv[2])
-        elif sys.argv[1] == "verify-android":
-            verify_android_claim(sys.argv[2], sys.argv[3], sys.argv[4])
         else:
             raise ValueError("Unknown device-run operation")
     except (ValueError, OSError, KeyError, TypeError) as exc:
