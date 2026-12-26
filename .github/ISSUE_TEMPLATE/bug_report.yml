@@ -8,7 +8,6 @@ body:
       label: Platform
       options:
         - iOS
-        - Android
         - Repo / build tooling
     validations:
       required: true
@@ -16,7 +15,7 @@ body:
     id: device
     attributes:
       label: Device & OS version
-      placeholder: "e.g. Pixel 8 / Android 15 · iPhone 15 / iOS 18 · Emulator / Simulator"
+      placeholder: "e.g. iPhone 15 / iOS 18 · physical device or simulator"
     validations:
       required: true
   - type: textarea

@@ -10,7 +10,7 @@ import Foundation
 /// Phases run `F1, R1, F2, R2, …, F(rounds)`. The rest after focus round `k` is a long rest when
 /// `longRestEvery` is set and `k % longRestEvery == 0`. The chain ends after the last focus round.
 public struct FlintPomodoroPlan: Codable, Equatable, Sendable {
-    /// Bounds shared with the Android implementation (design §2).
+    /// Duration bounds (design §2).
     public static let focusRange = 5...120
     public static let focusStep = 5
     public static let restRange = 1...60

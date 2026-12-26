@@ -38,8 +38,8 @@ enum FlintLegalBlock: Equatable, Hashable {
     case verbatim(String)
 }
 
-/// The deliberately small Markdown subset the bundled policy and notices use. Android's
-/// `LegalScreen` shows the same paragraphs; anything outside this subset stays literal text
+/// The deliberately small Markdown subset the bundled policy and notices use.
+/// Anything outside this subset stays literal text
 /// instead of being interpreted, so the screen can never fetch or follow a link.
 enum FlintLegalMarkdown {
     /// Splits `source` into blocks: ATX headings (levels 1–3), `-` lists, ``` / ```text fences and
@@ -228,7 +228,7 @@ struct FlintLegalDocument: Equatable {
     }
 }
 
-/// Testable screen state: loading, the parsed document, or Android parity's failure text.
+/// Testable screen state: loading, the parsed document, or a failure message.
 enum FlintLegalDocumentState: Equatable {
     case loading
     case loaded(FlintLegalDocument)

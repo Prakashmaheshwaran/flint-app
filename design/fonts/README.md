@@ -1,6 +1,6 @@
 # Bundled fonts
 
-Both apps bundle the same two families so iPhone and Android render identical type.
+Flint bundles two font families on iPhone.
 
 | Family | Use | Files | Source |
 |---|---|---|---|
@@ -17,6 +17,6 @@ Both are licensed under the SIL Open Font License 1.1 (`*-OFL.txt` here and besi
   are tightened from the CJK 1.16/−0.29 em to the Latin glyph bounds 0.985/−0.26 em, so native
   text gets the design's ~1.2 line height instead of 1.45.
 - **Hanken Grotesk** is instanced from the upstream variable font into static 400/500/600
-  files (Android's `minSdk` 23 predates variable-font axes). Its digits are already tabular.
+  files. Its digits are already tabular.
 
-Copies live in `ios-app/Flint/Resources/Fonts/` and `android-app/core/core-common/src/main/res/font/`.
+Copies live in `ios-app/Flint/Resources/Fonts/`.

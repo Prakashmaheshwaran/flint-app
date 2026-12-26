@@ -9,7 +9,7 @@
 > release is local-first, no-account and without analytics. No physical-device result
 > follows from an old status column.
 
-Assessment date: 2026-10-11. Reference: user-supplied Opal 4.14.0 APKM. This compares static evidence with Flint's current Android implementation; it is not a claim of complete reference-app runtime verification. Detailed Opal evidence and DEX caveats are in [the rules notes](opal-4.14.0-rules-notes.md).
+Assessment date: 2026-10-11. Reference: user-supplied Opal 4.14.0 APKM. This compares static evidence with Flint's current Android implementation; it is not a claim of complete reference-app runtime verification. Detailed Opal evidence and DEX caveats are in [the rules notes](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/research/opal-4.14.0-rules-notes.md).
 
 ## Confirmed semantic gaps
 

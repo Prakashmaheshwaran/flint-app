@@ -9,14 +9,14 @@ import FamilyControls
 /// editor's Save gate keeps a target-less rule unsaveable. Pure data; `draftRule()` is the only
 /// glue.
 ///
-/// The iOS library predates Android's five Opal-inventory templates and intentionally keeps four
+/// The iOS library keeps four
 /// platform-adapted routines. It also has two implementation-specific divergences:
-///  - **Always-on:** Android models "always on while enabled" as a schedule-less rule; every
+///  - **Always-on:** Every
 ///    `FlintScheduleRule` requires a window (each maps 1:1 onto a repeating
 ///    `DeviceActivitySchedule`, which has no "always" form), so `draftRule()` adapts a `nil`
 ///    schedule to the widest daily window, 00:00–23:59. The monitor clears that shield at 23:59
 ///    and re-applies it at 00:00 — the last minute of each day is genuinely uncovered.
-///  - **Copy:** Android's descriptions promise break-level behavior ("breaks take friction",
+///  - **Copy:** Some reference descriptions promise break-level behavior ("breaks take friction",
 ///    "only the weekly Emergency Pass"). On iOS today the strictness tiers gate *session*
 ///    stopping — every schedule shield is a plain hard block and the rule's enable toggle is
 ///    ungated by level — so these descriptions stick to what the drafted rule verifiably does.

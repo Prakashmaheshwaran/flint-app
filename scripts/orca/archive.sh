@@ -21,7 +21,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 printf 'Archive cleanup: target=%s cwd=%s\n' "$FLINT_CLEAN_ROOT" "$PWD"
 # Same operations as make clean-devices + make clean, without needing make,
-# Gradle, Xcode, or a generated project. One 100-second budget stays below 2 min.
+# Xcode, or a generated project. One 100-second budget stays below 2 min.
 python3 "$FLINT_CLEAN_ROOT/scripts/clean-worktree.py" --root "$FLINT_CLEAN_ROOT" --deadline 100 archive \
   --derived-data "${IOS_DERIVED_DATA:-ios-app/DerivedData}" \
   || printf '%s\n' 'Archive cleanup: some resources deferred; removal may continue.'

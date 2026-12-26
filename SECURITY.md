@@ -1,16 +1,14 @@
 # Security Policy
 
 Flint's local blocking engine keeps blocklists and usage data on the device. The optional
-Android connected-service development milestone adds local test accounts, profiles, groups,
+development sandbox supports local test accounts, groups,
 invitations and managed-policy authoring. Those operations send account/membership data and
 explicitly authored managed targets/schedules to the configured local Firebase emulators and
 Flint API; no production service is configured yet. Personal blocklists, usage history and
-installed-app inventories are not uploaded. The client includes no analytics SDK. Connected
-tooling is a debug-only dependency; release APKs contain no connected client or Firebase
-account SDK, and their Settings screen has no account entry.
+installed-app inventories are not uploaded. The client includes no analytics SDK. The iPhone app does not require an account.
 
-A blocker holds privileged OS capabilities (Screen Time on iOS; AccessibilityService + overlay
-on Android), and the account service introduces authentication/authorization boundaries.
+Screen Time and the separate development backend have sensitive permission boundaries.
+
 Security reports are taken seriously.
 
 ## Reporting a vulnerability
@@ -23,7 +21,6 @@ this repository. You should get an initial response within 7 days.
 Especially in scope:
 
 - Bypasses of enforcement Flint claims is non-bypassable (Deep Focus / Hardcore, anti-bypass PIN)
-- Abuse or escalation via the Android AccessibilityService or overlay layer
 - Unrequested transmission of usage, app selections, credentials or account data
 - Missing account/group authorization, reusable or leaked invitation credentials, session
   mix-ups, or direct database access outside the authenticated service

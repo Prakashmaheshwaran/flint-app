@@ -40,7 +40,7 @@ identical to `design/fonts/`.
 
 ## Supported Markdown
 
-`docs/privacy-policy.md` is shared with Android, but the iOS app renders it natively, so
+`docs/privacy-policy.md` is rendered natively in the iOS app, so
 generation fails on anything outside this subset rather than shipping literal markup:
 
 - Blocks are separated by blank lines.

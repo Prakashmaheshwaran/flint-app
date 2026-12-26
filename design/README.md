@@ -29,7 +29,7 @@ Hardcore, anything needing an account.
 
 ## Ember & Mist (previous)
 
-Flint's UI is one dark night palette, identical on iPhone and Android: a night sky, layered
+Flint's UI is one dark night palette, on iPhone: a night sky, layered
 ridges, drifting mist and a single ember. The reference screens are in
 [`ember-mist/`](ember-mist/) (open any `.dc.html` board in a browser for the layout and copy);
 fonts and their licences are in [`fonts/`](fonts/).
@@ -64,7 +64,6 @@ manipulation, no guilt loops.
 ## Where these tokens live in code
 
 - **iOS:** `FlintBrand` in `ios-app/Packages/FlintCore` (colors, shared with the shield extension) and the SwiftUI components in `ios-app/Flint/DesignSystem/`.
-- **Android:** `FlintTheme` / `FlintPalette` and the `FlintKit` components in `android-app/core/core-common`.
 
 > No codegen for v1 — tokens are mirrored by hand. If the set grows, add a generator that emits
-> a Swift `Color` extension and a Kotlin `Color` file from `tokens.json`.
+> a Swift `Color` extension from `tokens.json`.

@@ -9,8 +9,7 @@ import Foundation
 /// blocking app that is the worst failure mode there is — so windows are validated before arming,
 /// and anything that can't arm is surfaced rather than swallowed.
 ///
-/// The wording of the shared cases mirrors Android's `RuleDraftError` so both platforms tell the
-/// user the same thing. `windowTooShort` has no Android counterpart: it is DeviceActivity's floor.
+/// `windowTooShort` enforces DeviceActivity's minimum interval.
 public enum FlintScheduleIssue: String, Equatable, Sendable, CaseIterable {
     /// An endpoint isn't a wall-clock time (hour 0…23, minute 0…59).
     case invalidTime

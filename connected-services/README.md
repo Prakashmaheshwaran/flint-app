@@ -1,6 +1,6 @@
 # Flint local connected services
 
-This milestone provides a real local API backed by Firebase Authentication and Firestore emulators: accounts/profiles, household or school groups, member lists, owner-issued one-use invitations, acceptance, member leave, and owner-authored managed sessions/schedules with complete member snapshots. The Android connected client authenticates with the Auth emulator and sends its ID token to this API. Every API request derives its actor from Firebase Admin `verifyIdToken(token, true)`; clients cannot read or write Firestore directly.
+This milestone provides a real local API backed by Firebase Authentication and Firestore emulators: accounts/profiles, household or school groups, member lists, owner-issued one-use invitations, acceptance, member leave, and owner-authored managed sessions/schedules with complete member snapshots. A development client authenticates with the Auth emulator and sends its ID token to this API. Every API request derives its actor from Firebase Admin `verifyIdToken(token, true)`; clients cannot read or write Firestore directly.
 
 This is an **emulator-only development service**. It has no cloud project, deployment command, real email/SMS delivery, real Google sign-in, billing, managed-rule enforcement, or production push service. The `school` group kind does not itself implement institutional verification or school restrictions. No Opal endpoints, keys, assets, or code are used.
 
@@ -36,7 +36,7 @@ The launcher selects the repository machine's existing Homebrew Java 21 when pre
 | Firestore emulator | `127.0.0.1:8085` |
 | Emulator hub/logging | `127.0.0.1:4400` / `127.0.0.1:4500` |
 
-Firestore uses 8085 because another local service already occupies 8080. Android Emulator can address the host using `10.0.2.2`; a device connected by adb can use explicitly configured `adb reverse`. The API itself binds only `127.0.0.1`. Android API and Auth base URLs must be set consistently. Release builds must not inherit emulator endpoints or cleartext access.
+Firestore uses 8085 because another local service already occupies 8080. The API itself binds only `127.0.0.1`. API and Auth base URLs must be set consistently. Release builds must not inherit emulator endpoints or cleartext access.
 
 Dependencies are pinned in `package.json` and `package-lock.json`. No real Firebase config file or service-account key is required. A fresh synthetic credential exists only in process memory so the SDK never needs ambient account credentials; metadata-server detection is disabled. The launcher rejects conflicting project/emulator environment settings; the API refuses missing emulator variables, non-loopback/different endpoints, a non-`demo-flint` project, credential-file configuration, and `NODE_ENV=production`. There is deliberately no production starter: production needs a separate reviewed configuration, signed-token verification, deployment, and provider setup.
 
@@ -88,7 +88,7 @@ Errors use `{error:{code,message}}`. Statuses include 400 malformed JSON, 401 in
 
 The frozen [managed contract](MANAGED_CONTRACT.md) specifies owner GET/POST/PUT/DELETE routes, validated session and recurrence fields, explicit IANA zones, group/member targeting, per-rule revision conflicts, retained tombstones, and `GET /v1/me/managed-state`. Managed snapshots are complete and actor-bound; consumers must replace their isolated managed state atomically and reject obsolete identity/revision responses. Legacy memberships acquire opaque membership IDs on their first managed read; every later join generates a new ID.
 
-Group-scoped rules target non-owner members. This and the authoring API are explicit Flint policies, not recovered Opal server behavior. The backend stores `unblocks.allowed` but provides no bypass grants or quota. It does not demonstrate Android managed enforcement or DST schedule evaluation. The debug-only Android client supports account/group flows, managed-policy authoring and cached snapshot inspection; none of those policies activates device blocking.
+Group-scoped rules target non-owner members. This and the authoring API are explicit Flint policies, not recovered Opal server behavior. The backend stores `unblocks.allowed` but provides no bypass grants or quota.
 
 ## Stored data and limits
 
@@ -101,6 +101,6 @@ Group-scoped rules target non-owner members. This and the authoring API are expl
 
 Firestore rules deny every direct client operation; the API uses Admin access and checks permissions itself. Member lists expose display names/roles, not other members' account email addresses. Browser-origin requests are rejected; the current consumer is the native client. Development data persists only through the local import/export flow above; test data is ephemeral.
 
-Integration tests exercise real emulators: identity/profile isolation, owner/member/foreign authorization, one-use and concurrent invite acceptance, expiration, leave/replay behavior, direct-Firestore denial, invalid/expired/disabled/deleted/revoked sessions, invalid payloads, body limits, rate limits, managed CRUD/targeting, concurrent revision conflicts, tombstones, membership migration/rejoin, and API-process recreation. They do not prove production Firebase policy, Android UI behavior, or the broader connected feature set.
+Integration tests exercise real emulators: identity/profile isolation, owner/member/foreign authorization, one-use and concurrent invite acceptance, expiration, leave/replay behavior, direct-Firestore denial, invalid/expired/disabled/deleted/revoked sessions, invalid payloads, body limits, rate limits, managed CRUD/targeting, concurrent revision conflicts, tombstones, membership migration/rejoin, and API-process recreation. They do not prove production Firebase policy, or the broader connected feature set.
 
-The upstream evidence and unrecovered server boundaries are in [the connected-contract investigation](../docs/research/opal-4.14.0-connected-contracts.md).
+The upstream evidence and unrecovered server boundaries are in [the connected-contract investigation](https://github.com/Prakashmaheshwaran/flint-app/tree/b3819092ae494ff676458ac9715444866ee9a7b4/docs/research/opal-4.14.0-connected-contracts.md).

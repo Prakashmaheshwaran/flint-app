@@ -46,7 +46,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = [
     ["/bin/bash", "scripts/flint-env-selftest.sh"],
     ["/bin/bash", "scripts/orca-setup-selftest.sh"],
-    ["/bin/bash", "scripts/android-verify-selftest.sh"],
     ["/bin/bash", "scripts/check-release-version-selftest.sh"],
     # Each discovered file gets its own deadline, including the device and
     # watchdog followups. New regression suites cannot silently miss this gate.

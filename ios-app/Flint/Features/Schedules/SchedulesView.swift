@@ -646,7 +646,7 @@ struct ScheduleEditor: View {
         _name = State(initialValue: rule?.name ?? "")
         // Drop days the chips below can't represent (they toggle 1…7 only). A rule decoded from
         // the App Group with a weekday of 8 would otherwise fail validation with no way to fix it:
-        // Save stays disabled and no chip can clear the offending day. Mirrors Android's ruleDraftOf.
+        // Save stays disabled and no chip can clear the offending day.
         _days = State(initialValue: (rule?.schedule.daysOfWeek ?? []).filter(FlintSchedule.weekdayRange.contains))
         _breakLevel = State(initialValue: rule?.breakLevel ?? .easy)
         _allowList = State(initialValue: rule?.allowListMode ?? false)

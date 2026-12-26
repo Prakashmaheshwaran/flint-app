@@ -19,7 +19,6 @@ agent = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(agent)
 UDID = "11111111-2222-3333-4444-555555555555"
 OTHER_UDID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
-PACKAGE = "system-images;android-35;google_apis;arm64-v8a"
 SPRINGBOARD = ["launchctl", "print", "system/com.apple.SpringBoard"]
 
 FAULTS = r'''
@@ -55,15 +54,6 @@ if name == 'xcrun' and args[:2] == ['simctl', 'launch']:
         print('Simulator device failed to launch app.flint.focus.', file=sys.stderr)
         sys.exit(code)
     print('app.flint.focus: 43212')
-    sys.exit(0)
-if name == 'ps' and args == ['-axo', 'pid=,pgid=,lstart=,command='] and os.environ.get('AVD_BOOTED'):
-    changed = ((os.environ.get('FOLLOWUP_RESTART_AFTER_BUILD') and pathlib.Path('built-android').exists()) or
-               (os.environ.get('FOLLOWUP_RESTART_AFTER_ATTACH') and pathlib.Path('attached').exists()) or
-               (os.environ.get('FOLLOWUP_RESTART_AFTER_INSTALL') and pathlib.Path('installed').exists()))
-    if not (os.environ.get('FOLLOWUP_MISSING_PROCESS') and pathlib.Path('built-android').exists()):
-        pid = '502' if changed and not os.environ.get('FOLLOWUP_REUSE_PID') else '501'
-        start = '02:00:00' if changed else '01:00:00'
-        print(pid + ' ' + pid + ' Tue Oct 27 ' + start + ' 2026 /fake/emulator -avd flint-test -port 5554')
     sys.exit(0)
 '''
 
@@ -123,7 +113,7 @@ class DeviceFollowups(unittest.TestCase):
 
     def test_j1_missing_backend_still_rejects_wrong_or_malformed_identity(self):
         for info in ({"deviceUdid": OTHER_UDID}, {"deviceUdid": [UDID]},
-                     {"deviceUdid": UDID, "backend": "android"},
+                     {"deviceUdid": UDID, "backend": "unexpected"},
                      {"deviceUdid": UDID, "backend": ""},
                      {"deviceUdid": UDID, "helperPid": True}, None, []):
             with self.subTest(info=info):
@@ -222,81 +212,6 @@ class DeviceFollowups(unittest.TestCase):
         self.assertEqual(len(self.launches()), 1)
         self.assertIn("SpringBoard readiness timed out", result.stderr)
         self.assertNotIn("Flint launched", result.stdout)
-
-    def test_j3_missing_image_hint_uses_executable_path_and_resolved_sdk(self):
-        shutil.rmtree(self.h.image)
-        sdkmanager = self.h.bin / "sdkmanager"
-        sdkmanager.symlink_to(self.h.shim)
-        result = self.h.make("android-run")
-        self.assertNotEqual(result.returncode, 0)
-        hint = result.stderr.split("Install it with: ", 1)[1].splitlines()[0]
-        self.assertEqual(shlex.split(hint), [str(sdkmanager), f"--sdk_root={Path(self.h.env['ANDROID_HOME']).resolve()}", PACKAGE])
-        self.assertTrue(os.access(shlex.split(hint)[0], os.X_OK))
-        self.assertEqual(self.h.calls("orca"), [])
-        self.assertEqual(self.h.calls("emulator"), [])
-
-    def test_j3_absent_sdkmanager_prints_generic_guidance(self):
-        shutil.rmtree(self.h.image)
-        (self.h.bin / "python3").symlink_to(sys.executable)
-        sdkmanager = self.h.bin / "sdkmanager"
-        sdkmanager.write_text("not executable\n")
-        result = self.h.make("android-run", PATH=f"{self.h.bin}:/usr/bin:/bin")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(PACKAGE, result.stderr)
-        self.assertIn("Android SDK Manager", result.stderr)
-        self.assertIn("sdkmanager", result.stderr)
-        self.assertNotIn("Install it with:", result.stderr)
-        self.assertNotIn("cmdline-tools/latest/bin/sdkmanager", result.stderr)
-        self.assertEqual(self.h.calls("orca"), [])
-
-    def android(self, **env):
-        self.h.use_real_ledger()
-        return self.h.make("android-run", "AVD=emulator-5554", AVD_BOOTED="1", **env)
-
-    def test_android_same_avd_new_pid_after_build_aborts_install(self):
-        result = self.android(FOLLOWUP_RESTART_AFTER_BUILD="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("incarnation", result.stderr)
-        self.assert_no_install_launch("android")
-        entry, = self.h.ledger_entries()
-        self.assertEqual(entry["incarnation_evidence"]["pid"], 501)
-        self.assertFalse(entry["booted"])
-
-    def test_android_restart_during_attach_cannot_replace_selected_incarnation(self):
-        result = self.android(FOLLOWUP_RESTART_AFTER_ATTACH="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("incarnation", result.stderr)
-        self.assert_no_install_launch("android")
-        self.assertEqual(self.h.calls("fake-make"), [])
-        entry, = self.h.ledger_entries()
-        self.assertEqual(entry["incarnation_evidence"]["pid"], 502)
-        self.assertFalse(entry["booted"])
-
-    def test_android_same_pid_new_start_after_build_aborts_install(self):
-        result = self.android(FOLLOWUP_RESTART_AFTER_BUILD="1", FOLLOWUP_REUSE_PID="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("incarnation", result.stderr)
-        self.assert_no_install_launch("android")
-
-    def test_android_same_avd_new_incarnation_after_install_aborts_launch(self):
-        result = self.android(FOLLOWUP_RESTART_AFTER_INSTALL="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("incarnation", result.stderr)
-        self.assertTrue(any(args[1] == "install" for args in self.h.calls("orca")))
-        self.assertFalse(any(args[1] == "launch" for args in self.h.calls("orca")))
-
-    def test_android_missing_process_evidence_aborts_install(self):
-        result = self.android(FOLLOWUP_MISSING_PROCESS="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("incarnation", result.stderr)
-        self.assert_no_install_launch("android")
-
-    def test_android_same_incarnation_runs_with_use_only_rights(self):
-        self.h.assert_ok(self.android())
-        entry, = self.h.ledger_entries()
-        self.assertEqual(entry["incarnation_evidence"]["pid"], 501)
-        self.assertFalse(entry["booted"])
-        self.assertTrue(any(args[1] == "launch" for args in self.h.calls("orca")))
 
 
 if __name__ == "__main__":

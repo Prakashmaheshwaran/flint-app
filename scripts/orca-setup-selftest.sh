@@ -15,11 +15,10 @@ trap 'rm -rf "$WORK"' EXIT
 SEED="$WORK/seed"
 CHECKOUT="$WORK/worktree"
 TEST_HOME="$WORK/home"
-SDK="$TEST_HOME/Library/Android/sdk"
 BIN="$WORK/bin"
-mkdir -p "$SEED/scripts/orca" "$SEED/android-app" "$SEED/ios-app" "$BIN" "$SDK/platform-tools" "$WORK/jdk/bin"
+mkdir -p "$SEED/scripts/orca" "$SEED/ios-app" "$BIN"
 : > "$WORK/tools.log"
-for tool in xcrun xcodebuild adb emulator sdkmanager avdmanager orca; do
+for tool in xcrun xcodebuild orca; do
     cat > "$BIN/$tool" <<'FAKE'
 #!/bin/sh
 printf 'unexpected %s %s\n' "${0##*/}" "$*" >> "$FAKE_TOOL_LOG"
@@ -31,10 +30,8 @@ done
 cp "$ROOT/Makefile" "$SEED/"
 cp "$ROOT/scripts/flint-env.sh" "$ROOT/scripts/flint-shell.sh" "$ROOT/scripts/flint-env-report.sh" "$SEED/scripts/"
 cp "$ROOT/scripts/orca/setup.sh" "$SEED/scripts/orca/"
-: > "$SEED/android-app/settings.gradle.kts"
 : > "$SEED/ios-app/project.yml"
 cat > "$SEED/.gitignore" <<'IGNORE'
-android-app/local.properties
 ios-app/*.xcodeproj/
 IGNORE
 cat > "$BIN/xcodegen" <<'FAKE'
@@ -56,45 +53,25 @@ case "$*" in
     *) echo "Unexpected setup make target: $*" >&2; exit 74 ;;
 esac
 FAKE
-cat > "$SEED/android-app/gradlew" <<'FAKE'
-#!/bin/sh
-echo 'ERROR: setup attempted Gradle' >&2
-exit 73
-FAKE
-chmod +x "$BIN/make" "$BIN/xcodegen" "$BIN/xcodebuild" "$SEED/android-app/gradlew"
+chmod +x "$BIN/make" "$BIN/xcodegen" "$BIN/xcodebuild"
 git -C "$SEED" init -q
 git -C "$SEED" add .
 git -C "$SEED" -c user.name=Selftest -c user.email=selftest@flint.invalid -c commit.gpgsign=false commit -qm fixture
 git -C "$SEED" worktree add -q --detach "$CHECKOUT" HEAD
 run_setup() {
-    env -i HOME="$TEST_HOME" PATH="$BIN:/usr/bin:/bin" JAVA_HOME="$WORK/missing-jdk" \
+    env -i HOME="$TEST_HOME" PATH="$BIN:/usr/bin:/bin" \
         FAKE_TOOL_LOG="$WORK/tools.log" ORCA_CLI_COMMAND="$BIN/orca" \
         DEVELOPER_DIR="$WORK/missing-xcode" ORCA_ROOT_PATH="$SEED" ORCA_WORKTREE_PATH="$CHECKOUT" \
         ORCA_WORKSPACE_NAME=setup-selftest "$@" /bin/bash -e "$CHECKOUT/scripts/orca/setup.sh"
 }
 run_setup > "$WORK/first.log" 2>&1 || { dump_fixture_log "$WORK/first.log"; exit 1; }
 [ -f "$CHECKOUT/ios-app/Flint.xcodeproj/project.pbxproj" ]
-grep -q '^sdk.dir=' "$CHECKOUT/android-app/local.properties"
-cp "$CHECKOUT/android-app/local.properties" "$WORK/original.properties"
 cp "$CHECKOUT/ios-app/Flint.xcodeproj/project.pbxproj" "$WORK/original.pbxproj"
 run_setup > "$WORK/second.log" 2>&1
-cmp "$WORK/original.properties" "$CHECKOUT/android-app/local.properties"
 cmp "$WORK/original.pbxproj" "$CHECKOUT/ios-app/Flint.xcodeproj/project.pbxproj"
-grep -q 'WARNING: JDK missing' "$WORK/first.log"
 grep -q 'WARNING: Xcode missing' "$WORK/first.log"
-printf 'ok - setup twice generates stable project/properties under set -e, with loud missing-tool warnings\n'
+printf 'ok - setup twice generates stable project under set -e, with loud missing-tool warnings\n'
 
-printf '# user-owned settings\nsdk.dir=/custom/sdk\ncustom.flag=retain\n' > "$CHECKOUT/android-app/local.properties"
-cp "$CHECKOUT/android-app/local.properties" "$WORK/custom.properties"
-run_setup ANDROID_HOME="$SDK" > "$WORK/preserve.log" 2>&1
-cmp "$WORK/custom.properties" "$CHECKOUT/android-app/local.properties"
-printf 'ok - an existing local.properties is never overwritten, including an env conflict\n'
-
-rm "$CHECKOUT/android-app/local.properties"
-run_setup ANDROID_HOME="$WORK/missing-sdk" > "$WORK/missing-sdk.log" 2>&1
-[ ! -e "$CHECKOUT/android-app/local.properties" ]
-grep -q 'WARNING: Android SDK missing' "$WORK/missing-sdk.log"
-printf 'ok - missing SDK does not block iOS generation or write a bogus properties file\n'
 
 mv "$BIN/xcodegen" "$BIN/xcodegen.disabled"
 if run_setup > "$WORK/no-xcodegen.log" 2>&1; then

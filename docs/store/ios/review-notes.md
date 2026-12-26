@@ -25,8 +25,6 @@ and #230 all-six SystemBootTime declarations/verifier are merged; signed validat
 - [ ] Lane B's final iOS enforcement changes and acceptance evidence are linked,
   including ADR-012 semantics, Safari lifecycle, monitor failure, permission loss,
   overlap arbitration, bounded Open Limits, and session expiry after host death.
-- [ ] Lane C's Android evidence is linked before any cross-platform parity claim;
-  Android evidence is not a substitute for iOS physical tests.
 - [ ] Lane F's real local-event history/Insights evidence is linked; final UI and
   listing make only supported history/completion/report claims.
 - [ ] Re-inventory [required-reason APIs](privacy-api-inventory.md) in the final signed
