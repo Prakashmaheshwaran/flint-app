@@ -2932,6 +2932,235 @@ extension FlintDelayedBlockTests {
         XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, true)
     }
 
+    func testExitReconcileTransientMonitorOrAuthLossMarksActiveBlockingRuleNeedsRepairAndNeverClaimsHealthyStart() throws {
+        // Subcase A (Trigger path - transient monitor loss during exit reconcile):
+        // Worker B arms `created` (needsRepair == false); Caller A runs 3 stale clears with scopeName
+        // conflicts, then sees `unrelatedActivities` for the 2 registeredActivities() reads inside
+        // reconcileTouchedShieldOnExit() and `allInventory()` thereafter. Must NOT return
+        // `.started(needsRepair: false)` over `shields["flint.db"] == nil`.
+        var envMon = makeEnv()
+        let applyMon = envMon.applyShield
+        var staleClearsMon = 0
+        var monFlickersRemaining = 0
+        var monFlickersApplied = 0
+        var armedIDMon: UUID?
+        envMon.ensureMonitor = { _, _ in false }
+        envMon.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data == nil, staleClearsMon < 3 {
+                staleClearsMon += 1
+                if staleClearsMon == 1 {
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                    armedIDMon = try? self.ledger().peek().get().delayedBlock?.id
+                }
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ExitMonFlicker \(staleClearsMon)" }
+                let ok = applyMon(name, nil)
+                if staleClearsMon == 3 { monFlickersRemaining = 2 }
+                return ok
+            }
+            return applyMon(name, data)
+        }
+        envMon.registeredActivities = {
+            if monFlickersRemaining > 0 {
+                monFlickersRemaining -= 1
+                monFlickersApplied += 1
+                return self.unrelatedActivities
+            }
+            return self.allInventory()
+        }
+        let resultMon = FlintDelayedBlockController(environment: envMon)
+            .trigger(scopeName: "TriggerMonFlicker", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(monFlickersApplied, 2)
+        XCTAssertEqual(resultMon, .failure(.stateUnavailable), "Must fail closed rather than return .started(needsRepair: false) over nil shield")
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        let savedMon = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(savedMon.id, armedIDMon)
+        XCTAssertFalse(savedMon.finished)
+        XCTAssertTrue(savedMon.needsRepair)
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], savedMon.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+
+        // Subcase B (Trigger path - transient auth loss during exit reconcile):
+        // Same setup, except isAuthorizedForEnforcement() returns false during exit reconcile then true.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.exitAuthTrigger.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var envAuth = makeEnv()
+        let applyAuth = envAuth.applyShield
+        var staleClearsAuth = 0
+        var authFlickersRemaining = 0
+        var authFlickersApplied = 0
+        var armedIDAuth: UUID?
+        envAuth.ensureMonitor = { _, _ in false }
+        envAuth.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data == nil, staleClearsAuth < 3 {
+                staleClearsAuth += 1
+                if staleClearsAuth == 1 {
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                    armedIDAuth = try? self.ledger().peek().get().delayedBlock?.id
+                }
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ExitAuthFlicker \(staleClearsAuth)" }
+                let ok = applyAuth(name, nil)
+                if staleClearsAuth == 3 { authFlickersRemaining = 2 }
+                return ok
+            }
+            return applyAuth(name, data)
+        }
+        envAuth.isAuthorizedForEnforcement = {
+            if authFlickersRemaining > 0 {
+                authFlickersRemaining -= 1
+                authFlickersApplied += 1
+                return false
+            }
+            return self.authorizedEnforcement
+        }
+        let resultAuth = FlintDelayedBlockController(environment: envAuth)
+            .trigger(scopeName: "TriggerAuthFlicker", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(authFlickersApplied, 2)
+        XCTAssertEqual(resultAuth, .failure(.stateUnavailable), "Auth flicker during exit clear must fail closed rather than return .started(needsRepair: false)")
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        let savedAuth = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(savedAuth.id, armedIDAuth)
+        XCTAssertFalse(savedAuth.finished)
+        XCTAssertTrue(savedAuth.needsRepair)
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], savedAuth.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+
+        // Subcase C (Standalone reconcile() path - transient monitor loss and auth loss during exit reconcile):
+        // Active enforcing blocking rule must end with needsRepair == true (never needsRepair == false over nil shield).
+        for variant in ["monitor", "auth"] {
+            try? FileManager.default.removeItem(at: directory)
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.exitStandalone.\(variant).\(UUID())")
+            marker = nil
+            shields = [:]
+            registered = [:]
+            _ = try controller().trigger(scopeName: "Standalone-\(variant)", selection: nineAppsSelection(), graceMinutes: 0, blockMinutes: 15).get()
+            let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+            XCTAssertFalse(original.needsRepair)
+            var envS = makeEnv()
+            let applyS = envS.applyShield
+            var conflicts = 0
+            var flickersRemaining = 0
+            var flickersApplied = 0
+            envS.applyShield = { name, data in
+                if name == FlintDelayedBlock.storeName, conflicts < 3 {
+                    conflicts += 1
+                    _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "StandaloneConflict \(conflicts)" }
+                    let ok = applyS(name, data)
+                    if conflicts == 3 { flickersRemaining = 2 }
+                    return ok
+                }
+                return applyS(name, data)
+            }
+            if variant == "monitor" {
+                envS.registeredActivities = {
+                    if flickersRemaining > 0 {
+                        flickersRemaining -= 1
+                        flickersApplied += 1
+                        return self.unrelatedActivities
+                    }
+                    return self.allInventory()
+                }
+            } else {
+                envS.isAuthorizedForEnforcement = {
+                    if flickersRemaining > 0 {
+                        flickersRemaining -= 1
+                        flickersApplied += 1
+                        return false
+                    }
+                    return self.authorizedEnforcement
+                }
+            }
+            let reportS = FlintDelayedBlockController(environment: envS).reconcile()
+            XCTAssertEqual(flickersApplied, 2, "Expected 2 exit \(variant) flickers")
+            XCTAssertNil(shields[FlintDelayedBlock.storeName])
+            XCTAssertTrue(reportS.failures.contains(where: { $0.reason.contains("shield on exit") }))
+            XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, true, "Standalone \(variant) loss must mark needsRepair == true")
+            XCTAssertEqual(controller().reconcile().armed, 1)
+            XCTAssertEqual(shields[FlintDelayedBlock.storeName], original.selectionData)
+            XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+        }
+    }
+
+    func testTriggerMarksReplacedActiveOwnerNeedsRepairWhenExitRestoreFailsAndExitLockIsBusy() throws {
+        // Caller A's stale clear wipes newer owner Block B (id != created.id), fails exit restore
+        // while ledger.lock is held across reconcileTouchedShieldOnExit()'s needsRepair write,
+        // and releases the lock before retireCreated() runs. retireCreated() must mark Block B's
+        // needsRepair == true and return .stateUnavailable (never needsRepair == false over nil shield).
+        var newerSelection = FamilyActivitySelection()
+        newerSelection.applicationTokens = [try fictionalRuleToken("changed-owner-busy-exit")]
+        var blockBID: UUID?
+        var heldFD: Int32?
+        defer { if let fd = heldFD { releaseLedgerLock(fd) } }
+
+        var env = makeEnv()
+        env.ledger = { self.shortLockLedger() }
+        let apply = env.applyShield
+        var staleClears = 0
+        var failedExitRestores = 0
+        var releasedBeforeRetire = false
+        env.ensureMonitor = { _, _ in false }
+        env.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName {
+                if data == nil, staleClears < 3 {
+                    staleClears += 1
+                    if staleClears == 1 {
+                        _ = self.ledger().transaction { state in
+                            state.delayedBlock?.finished = true
+                            state.delayedBlock?.needsRepair = false
+                        }
+                        do {
+                            let startedB = try self.controller()
+                                .trigger(scopeName: "NewerBlockB", selection: newerSelection, graceMinutes: 0, blockMinutes: 15)
+                                .get()
+                            if case let .started(statusB) = startedB { blockBID = statusB.id }
+                        } catch {
+                            XCTFail("Expected newer owner Block B to start: \(error)")
+                        }
+                    } else {
+                        _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "BlockBConflict \(staleClears)" }
+                    }
+                    return apply(name, nil)
+                }
+                if data != nil {
+                    failedExitRestores += 1
+                    if failedExitRestores == 3 {
+                        do { heldFD = try self.holdLedgerLock() }
+                        catch { XCTFail("Expected ledger lock during exit restore failure: \(error)") }
+                    }
+                    return false
+                }
+            }
+            return apply(name, data)
+        }
+        env.recordHealth = { _, _ in
+            if failedExitRestores == 3, let fd = heldFD {
+                self.releaseLedgerLock(fd)
+                heldFD = nil
+                releasedBeforeRetire = true
+            }
+        }
+
+        let result = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "CallerABusyExit", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+
+        XCTAssertEqual(failedExitRestores, 3)
+        XCTAssertTrue(releasedBeforeRetire)
+        XCTAssertEqual(result, .failure(.stateUnavailable))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        let savedB = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(savedB.id, blockBID)
+        XCTAssertFalse(savedB.finished)
+        XCTAssertTrue(savedB.needsRepair, "Changed active owner must be marked needsRepair == true when shield was left unverified")
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], savedB.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+    }
+
     func testTriggerPreservesConcurrentArmAcrossTransientRecheckFailureAndRetiresOnPersistentMonitorLoss() throws {
         // Subcase A (RB-2a transient monitor flicker when report.armed == 0):
         // Caller A exhausts retries while Worker B arms `created` and Caller B observes `.alreadyActive`.

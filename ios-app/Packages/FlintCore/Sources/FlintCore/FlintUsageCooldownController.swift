@@ -1391,6 +1391,7 @@ public final class FlintDelayedBlockController {
         case let .success(.created(created, originalPass)):
             var isSuspended = false
             var shieldUnverified = false
+            var taintedHealthyCreated = false
 
             func isConfirmedInterveningPass(in state: FlintLedgerState, at now: FlintLedgerInstant) -> Bool {
                 let gate = FlintPassRecoveryGate.evaluate(state, at: now)
@@ -1417,6 +1418,15 @@ public final class FlintDelayedBlockController {
             func applyOutcome(_ outcome: ReconcileOutcome) {
                 if outcome.report.suspendedUntil != nil {
                     isSuspended = true
+                }
+                if outcome.taintedHealthyBlockID == created.id {
+                    taintedHealthyCreated = true
+                } else if outcome.committedBlockID == created.id,
+                          outcome.report.armed == 1,
+                          outcome.verifiedShieldWrite,
+                          !outcome.exitShieldUnverified,
+                          !outcome.shieldWriteFailed {
+                    taintedHealthyCreated = false
                 }
                 if outcome.exitShieldUnverified || outcome.shieldWriteFailed {
                     shieldUnverified = true
@@ -1496,6 +1506,14 @@ public final class FlintDelayedBlockController {
                             let passIntervened = isConfirmedInterveningPass(in: state, at: now)
                             let suspendedNow = observedSuspension || passIntervened
                             guard var pending = state.delayedBlock, pending.id == created.id else {
+                                if shieldUnverified,
+                                   var replacement = state.delayedBlock,
+                                   replacement.hasValidStructure,
+                                   !replacement.finished,
+                                   !replacement.needsRepair {
+                                    replacement.needsRepair = true
+                                    state.delayedBlock = replacement
+                                }
                                 return .alreadySettled(suspended: suspendedNow)
                             }
                             guard pending.hasValidStructure else { return .damaged }
@@ -1508,13 +1526,14 @@ public final class FlintDelayedBlockController {
                                 return .unavailable
                             }
                             let pendingRecoveryApp = needsRecoveryApplication(in: state)
-                            if !suspendedNow, !pending.needsRepair, pending.phase(at: now).isActive {
+                            if !suspendedNow, (!pending.needsRepair || taintedHealthyCreated), pending.phase(at: now).isActive {
                                 if pendingRecoveryApp {
                                     return .unavailable
                                 }
-                                if shieldUnverified {
-                                    // A concurrent worker armed this block, but our own shield touch is unverified.
-                                    // Never confirm over an unverified shield and never destroy the live arm.
+                                if shieldUnverified || taintedHealthyCreated {
+                                    // A concurrent worker armed this block, but our own shield touch is unverified
+                                    // or cleared its shield on transient loss. Never confirm over an unverified
+                                    // or cleared shield and never destroy the live arm.
                                     pending.needsRepair = true
                                     state.delayedBlock = pending
                                     return .preserveUncertain
@@ -1691,6 +1710,7 @@ public final class FlintDelayedBlockController {
         let gateUnavailable: Bool
         let committedBlockID: UUID?
         let confirmedNonViable: Bool
+        let taintedHealthyBlockID: UUID?
     }
 
     private static func canRetireExpiredDamaged(_ block: FlintDelayedBlock, at now: FlintLedgerInstant) -> Bool {
@@ -1719,7 +1739,8 @@ public final class FlintDelayedBlockController {
                 exhaustedRetries: false,
                 gateUnavailable: false,
                 committedBlockID: nil,
-                confirmedNonViable: false
+                confirmedNonViable: false,
+                taintedHealthyBlockID: nil
             )
         }
         guard let peekedBlock = initial.delayedBlock else {
@@ -1733,7 +1754,8 @@ public final class FlintDelayedBlockController {
                 exhaustedRetries: false,
                 gateUnavailable: false,
                 committedBlockID: nil,
-                confirmedNonViable: false
+                confirmedNonViable: false,
+                taintedHealthyBlockID: nil
             )
         }
 
@@ -1759,33 +1781,56 @@ public final class FlintDelayedBlockController {
 
         let calendar = env.clock.calendar()
         var touchedShield = false
-        enum DesiredDelayedShield {
-            case preserve, clear, apply(Data)
+        enum DesiredDelayedShield: Equatable {
+            case preserve
+            case clear
+            case unhealthyClear(blockID: UUID?, wasHealthy: Bool)
+            case apply(Data)
         }
         func desiredDelayedShield() -> DesiredDelayedShield {
-            guard env.isAuthorizedForEnforcement() else { return .clear }
+            let authorized = env.isAuthorizedForEnforcement()
             let exitNow = FlintLedgerInstant(clock: env.clock)
-            guard let latest = try? ledger.peek().get() else { return .preserve }
+            guard let latest = try? ledger.peek().get() else {
+                return authorized ? .preserve : .unhealthyClear(blockID: nil, wasHealthy: false)
+            }
             let latestGate = FlintPassRecoveryGate.evaluate(latest, at: exitNow)
-            guard latestGate != .unavailable else { return .preserve }
+            guard latestGate != .unavailable else {
+                return authorized ? .preserve : .unhealthyClear(blockID: nil, wasHealthy: false)
+            }
             guard let latestBlock = latest.delayedBlock else { return .clear }
-            guard latestBlock.hasValidStructure else { return .preserve }
+            guard latestBlock.hasValidStructure else {
+                return authorized ? .preserve : .unhealthyClear(blockID: nil, wasHealthy: false)
+            }
             guard latestGate.permitsApplication else { return .clear }
+            guard latestBlock.shouldShield(at: exitNow, enforcing: true) else { return .clear }
+            guard authorized else {
+                return .unhealthyClear(blockID: latestBlock.id, wasHealthy: !latestBlock.needsRepair)
+            }
             let currentInventory = env.registeredActivities()
-            guard latestBlock.shouldShield(at: exitNow, enforcing: true),
-                  currentInventory.contains(latestBlock.activityName) else {
-                return .clear
+            guard currentInventory.contains(latestBlock.activityName) else {
+                return .unhealthyClear(blockID: latestBlock.id, wasHealthy: !latestBlock.needsRepair)
             }
             return .apply(latestBlock.selectionData)
         }
         enum ExitShieldResult {
             case untouched, verified, unverified
         }
+        struct ExitShieldOutcome {
+            let result: ExitShieldResult
+            let taintedHealthyBlockID: UUID?
+        }
         @discardableResult
-        func reconcileTouchedShieldOnExit() -> ExitShieldResult {
-            guard touchedShield else { return .untouched }
+        func reconcileTouchedShieldOnExit() -> ExitShieldOutcome {
+            guard touchedShield else {
+                return ExitShieldOutcome(result: .untouched, taintedHealthyBlockID: nil)
+            }
             var settled = false
+            var confirmedUnhealthyClear = false
+            var unhealthyBlockID: UUID?
+            var taintedHealthyBlockID: UUID?
             exitLoop: for _ in 0..<3 {
+                confirmedUnhealthyClear = false
+                unhealthyBlockID = nil
                 switch desiredDelayedShield() {
                 case .preserve:
                     // Unreadable ledger, unavailable pass gate, or damaged block:
@@ -1798,6 +1843,31 @@ public final class FlintDelayedBlockController {
                     case .clear:
                         settled = true
                         break exitLoop
+                    case let .unhealthyClear(latestID, latestHealthy):
+                        confirmedUnhealthyClear = true
+                        unhealthyBlockID = latestID
+                        if latestHealthy, let latestID {
+                            taintedHealthyBlockID = latestID
+                        }
+                        continue exitLoop
+                    case .preserve, .apply:
+                        continue exitLoop
+                    }
+                case let .unhealthyClear(blockID, wasHealthy):
+                    // Clear an unverified or unauthorized shield safely, but never count
+                    // clearing an active enforcing blocking rule as verified.
+                    guard env.applyShield(FlintDelayedBlock.storeName, nil) else { continue exitLoop }
+                    switch desiredDelayedShield() {
+                    case .clear:
+                        settled = true
+                        break exitLoop
+                    case let .unhealthyClear(latestID, latestHealthy):
+                        confirmedUnhealthyClear = true
+                        unhealthyBlockID = latestID
+                        if let latestID, latestHealthy || (latestID == blockID && wasHealthy) {
+                            taintedHealthyBlockID = latestID
+                        }
+                        break exitLoop
                     case .preserve, .apply:
                         continue exitLoop
                     }
@@ -1808,7 +1878,7 @@ public final class FlintDelayedBlockController {
                     case let .apply(latestData) where latestData == data:
                         settled = true
                         break exitLoop
-                    case .preserve, .clear, .apply:
+                    case .preserve, .clear, .unhealthyClear, .apply:
                         continue exitLoop
                     }
                 }
@@ -1816,11 +1886,24 @@ public final class FlintDelayedBlockController {
             if !settled {
                 _ = ledger.transaction { state in
                     guard var current = state.delayedBlock, current.hasValidStructure else { return }
+                    if confirmedUnhealthyClear {
+                        if let unhealthyBlockID {
+                            guard current.id == unhealthyBlockID, !current.finished else { return }
+                        } else {
+                            guard !current.finished else { return }
+                        }
+                    }
+                    if confirmedUnhealthyClear && !current.finished && !current.needsRepair {
+                        taintedHealthyBlockID = current.id
+                    }
                     current.needsRepair = true
                     state.delayedBlock = current
                 }
             }
-            return settled ? .verified : .unverified
+            return ExitShieldOutcome(
+                result: settled ? .verified : .unverified,
+                taintedHealthyBlockID: settled ? nil : taintedHealthyBlockID
+            )
         }
         for _ in 0..<3 {
             guard let snapshot = try? ledger.transaction({ state -> FlintLedgerState in
@@ -1838,8 +1921,8 @@ public final class FlintDelayedBlockController {
                 return state
             }).get(), snapshot.delayedBlock?.hasValidStructure != false else {
                 let hadTouched = touchedShield
-                let exitResult = reconcileTouchedShieldOnExit()
-                let exitOK = exitResult != .unverified
+                let exitOutcome = reconcileTouchedShieldOnExit()
+                let exitOK = exitOutcome.result != .unverified
                 var failures: [FlintArmingHealth.Failure] = [
                     .init(activityName: "delayedBlock", reason: "Couldn't save delayed block state.")
                 ]
@@ -1852,19 +1935,20 @@ public final class FlintDelayedBlockController {
                 return ReconcileOutcome(
                     report: report,
                     exitShieldUnverified: !exitOK,
-                    verifiedShieldWrite: exitResult == .verified,
+                    verifiedShieldWrite: exitOutcome.result == .verified,
                     shieldWriteFailed: false,
                     exhaustedRetries: false,
                     gateUnavailable: false,
                     committedBlockID: nil,
-                    confirmedNonViable: false
+                    confirmedNonViable: false,
+                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
                 )
             }
 
             guard let block = snapshot.delayedBlock else {
                 let hadTouched = touchedShield
-                let exitResult = reconcileTouchedShieldOnExit()
-                let exitOK = exitResult != .unverified
+                let exitOutcome = reconcileTouchedShieldOnExit()
+                let exitOK = exitOutcome.result != .unverified
                 let failures: [FlintArmingHealth.Failure] = exitOK ? [] : [
                     .init(activityName: "delayedBlock", reason: "Couldn't verify the delayed block shield on exit.")
                 ]
@@ -1874,12 +1958,13 @@ public final class FlintDelayedBlockController {
                 return ReconcileOutcome(
                     report: report,
                     exitShieldUnverified: !exitOK,
-                    verifiedShieldWrite: exitResult == .verified,
+                    verifiedShieldWrite: exitOutcome.result == .verified,
                     shieldWriteFailed: false,
                     exhaustedRetries: false,
                     gateUnavailable: false,
                     committedBlockID: nil,
-                    confirmedNonViable: false
+                    confirmedNonViable: false,
+                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
                 )
             }
 
@@ -1887,8 +1972,8 @@ public final class FlintDelayedBlockController {
             let gate = FlintPassRecoveryGate.evaluate(snapshot, at: now)
             guard gate != .unavailable else {
                 let hadTouched = touchedShield
-                let exitResult = reconcileTouchedShieldOnExit()
-                let exitOK = exitResult != .unverified
+                let exitOutcome = reconcileTouchedShieldOnExit()
+                let exitOK = exitOutcome.result != .unverified
                 var failures: [FlintArmingHealth.Failure] = [
                     .init(activityName: "delayedBlock", reason: "Emergency Pass gate unavailable.")
                 ]
@@ -1901,12 +1986,13 @@ public final class FlintDelayedBlockController {
                 return ReconcileOutcome(
                     report: report,
                     exitShieldUnverified: !exitOK,
-                    verifiedShieldWrite: exitResult == .verified,
+                    verifiedShieldWrite: exitOutcome.result == .verified,
                     shieldWriteFailed: false,
                     exhaustedRetries: false,
                     gateUnavailable: true,
                     committedBlockID: nil,
-                    confirmedNonViable: false
+                    confirmedNonViable: false,
+                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
                 )
             }
 
@@ -2016,12 +2102,13 @@ public final class FlintDelayedBlockController {
                 exhaustedRetries: false,
                 gateUnavailable: false,
                 committedBlockID: block.id,
-                confirmedNonViable: block.finished || !authorized || (active && !monitorOK)
+                confirmedNonViable: block.finished || !authorized || (active && !monitorOK),
+                taintedHealthyBlockID: nil
             )
         }
 
-        let exitResult = reconcileTouchedShieldOnExit()
-        let exitOK = exitResult != .unverified
+        let exitOutcome = reconcileTouchedShieldOnExit()
+        let exitOK = exitOutcome.result != .unverified
         let fallbackEnabled = (try? ledger.peek().get())?.delayedBlock.map { $0.finished ? 0 : 1 }
             ?? (peekedBlock.finished ? 0 : 1)
         var fallbackFailures: [FlintArmingHealth.Failure] = [
@@ -2036,12 +2123,13 @@ public final class FlintDelayedBlockController {
         return ReconcileOutcome(
             report: fallback,
             exitShieldUnverified: !exitOK,
-            verifiedShieldWrite: exitResult == .verified,
+            verifiedShieldWrite: exitOutcome.result == .verified,
             shieldWriteFailed: false,
             exhaustedRetries: true,
             gateUnavailable: false,
             committedBlockID: nil,
-            confirmedNonViable: false
+            confirmedNonViable: false,
+            taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
         )
     }
 
