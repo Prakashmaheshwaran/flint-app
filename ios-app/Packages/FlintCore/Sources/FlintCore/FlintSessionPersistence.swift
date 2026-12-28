@@ -181,6 +181,9 @@ final class FlintSessionPersistence {
                             try authority.restorePrevious(restored, selection: nil,
                                 retainingAppliedResources: true, at: env.clock.now())
                             state.sessionAuthority = authority
+                            if session.id != restored.id {
+                                state.resetHarder(cause: session.id)
+                            }
                           }) else { return false }
                     if session.monitorName != restored.monitorName {
                         env.registrar.stopMonitoring([session.monitorName]
@@ -195,6 +198,9 @@ final class FlintSessionPersistence {
                               authority.latest?.matches(session) == true else { throw FlintSessionAuthorityError.generationMismatch }
                         try authority.restorePrevious(observed, selection: previousSelection, at: env.clock.now())
                         state.sessionAuthority = authority
+                        if session.id != observed.id {
+                            state.resetHarder(cause: session.id)
+                        }
                       }), case let .success(state) = ledger.peek(),
                       let restored = state.sessionAuthority?.latest else { return false }
                 return finishInstallation(restored, in: store)
@@ -284,9 +290,13 @@ final class FlintSessionPersistence {
     func markApplied(_ session: FlintActiveSession) -> Bool {
         guard let ledger = env.ledger(), case .success = ledger.transaction({ state in
             guard var authority = state.sessionAuthority else { throw FlintSessionAuthorityError.generationMismatch }
+            let previousID = authority.latest?.previousSession?.id
             try authority.checkpoint(session)
             try authority.markApplied(session)
             state.sessionAuthority = authority
+            if let previousID, previousID != session.id {
+                state.resetHarder(cause: previousID)
+            }
         }) else { return false }
         return true
     }

@@ -94,10 +94,11 @@ public final class FlintLimitsController {
             return
         }
         guard let observed = environment.observedRules(FlintLimitRule.self),
-              let all = environment.freezeOccurrences(observed) else {
+              let freeze = environment.freezeOccurrencesResult(observed) else {
             environment.recordState("limits", FlintDesiredRules.unavailable("limits", previous: environment.loadHealth()))
             return
         }
+        let all = freeze.rules
         let plan = Self.armPlan(for: all)
         let requests = plan.arm.map { limit in
             var request = limit.registration(clock: environment.clock)
@@ -106,14 +107,19 @@ public final class FlintLimitsController {
             request.retainedNow = timeline
             return request
         }
+        var clearedStores: Set<String> = []
         let report = FlintActivityRegistration.reconcile(
             requests, prefix: "flint.limit.", enabled: plan.enabled,
             validationFailures: plan.failures, center: environment.center, defaults: environment.defaults,
             now: environment.clock.now(), onRemove: { name in
-                FlintRuleCleanup.clearRemoved(name, rules: all, environment: environment)
+                if let cleared = FlintRuleCleanup.clearRemoved(name, rules: all, environment: environment) {
+                    clearedStores.insert(cleared)
+                }
             })
+        FlintRuleCleanup.reconcileOrphaned(all, clearedStores: clearedStores, environment: environment)
         for limit in plan.arm where (limit.thresholdMinutes == 0 || environment.timeLimitIsShielded(limit, environment.clock.now()))
-            && report.observedActivities?.contains(limit.activityName) == true {
+            && report.observedActivities?.contains(limit.activityName) == true
+            && !freeze.applied.contains(limit.id) {
             environment.applyProtection(limit)
             environment.markLimitThreshold(limit, environment.clock.now())
         }

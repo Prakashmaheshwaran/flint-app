@@ -178,10 +178,11 @@ public final class FlintSchedulesController {
             return []
         }
         guard let observed = environment.observedRules(FlintScheduleRule.self),
-              let all = environment.freezeOccurrences(observed) else {
+              let freeze = environment.freezeOccurrencesResult(observed) else {
             environment.recordState("schedules", FlintDesiredRules.unavailable("schedules", previous: environment.loadHealth()))
             return []
         }
+        let all = freeze.rules
         let plan = Self.armPlan(for: all.filter { rule in
             rule.oneShot.map { !FlintRuleOccurrenceClock.isOver($0, for: rule, clock: environment.clock) } ?? true
         })
@@ -197,16 +198,21 @@ public final class FlintSchedulesController {
         let validationFailures = plan.failures.map {
             FlintArmingHealth.Failure(activityName: $0.activityName, reason: $0.message)
         }
+        var clearedStores: Set<String> = []
         let report = FlintActivityRegistration.reconcile(
             requests, prefix: "flint.rule.",
             enabled: plan.enabled,
             validationFailures: validationFailures, center: environment.center, defaults: environment.defaults,
             now: environment.clock.now(), onRemove: { name in
-                FlintRuleCleanup.clearRemoved(name, rules: all, environment: environment)
+                if let cleared = FlintRuleCleanup.clearRemoved(name, rules: all, environment: environment) {
+                    clearedStores.insert(cleared)
+                }
             })
+        FlintRuleCleanup.reconcileOrphaned(all, clearedStores: clearedStores, environment: environment)
         FlintScheduleRegistrationState.save(plan.arm, observed: report.observedActivities ?? [], to: environment.defaults)
         for rule in plan.arm where rule.occurrence(at: environment.clock.now(), clock: environment.clock) != nil
-            && report.observedActivities?.contains(rule.monitorName) == true {
+            && report.observedActivities?.contains(rule.monitorName) == true
+            && !freeze.applied.contains(rule.id) {
             environment.applyProtection(rule)
         }
         environment.recordState("schedules", report)

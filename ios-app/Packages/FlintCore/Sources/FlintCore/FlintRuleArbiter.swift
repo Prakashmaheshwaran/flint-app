@@ -301,34 +301,49 @@ final class FlintRuleArbiter {
             guard self.occurrencesUnchanged(mutations, original: original, since: now) else {
                 self.rollback(prepared, previous: previous); return .staleRevision
             }
+            let retiring = self.retiringActivities(prepared, replacing: previous, at: self.env.clock.now())
+            FlintPendingRuleCleanup.record(retiring, in: self.env.defaults)
             if deleting {
                 guard let expectedOnDisk = FlintDesiredRules.load(Rule.self, key: Rule.domain,
                     from: self.env.defaults, at: self.env.clock.now(), migrating: false,
                     recoveryDirectory: self.env.recoveryDirectory),
                       self.env.acceptSave() else {
+                    FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
                     self.rollback(prepared, previous: previous); return .unavailable
                 }
                 guard let fresh = FlintDesiredRules.load(Rule.self, key: Rule.domain,
                     from: self.env.defaults, at: self.env.clock.now(), migrating: false,
                     recoveryDirectory: self.env.recoveryDirectory), fresh == expectedOnDisk else {
+                    FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
                     self.rollback(prepared, previous: previous); return .staleRevision
                 }
                 let write: FlintRuleDeletionGuard.Publication
                 switch Rule.domain {
                 case .schedules:
-                    guard let schedules = all as? [FlintScheduleRule] else { self.rollback(prepared, previous: previous); return .unavailable }
+                    guard let schedules = all as? [FlintScheduleRule] else {
+                        FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
+                        self.rollback(prepared, previous: previous); return .unavailable
+                    }
                     write = .schedules(schedules, sleepData)
                 case .limits:
-                    guard let limits = all as? [FlintLimitRule] else { self.rollback(prepared, previous: previous); return .unavailable }
+                    guard let limits = all as? [FlintLimitRule] else {
+                        FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
+                        self.rollback(prepared, previous: previous); return .unavailable
+                    }
                     write = .limits(limits)
                 case .openLimits:
-                    guard let opens = all as? [FlintOpenLimitRule] else { self.rollback(prepared, previous: previous); return .unavailable }
+                    guard let opens = all as? [FlintOpenLimitRule] else {
+                        FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
+                        self.rollback(prepared, previous: previous); return .unavailable
+                    }
                     write = .opens(opens)
                 }
                 if let veto = self.deletionVeto(publishing: write) {
+                    FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
                     self.rollback(prepared, previous: previous); return veto
                 }
             } else if !self.save(all, sleepData: sleepData) {
+                FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
                 self.rollback(prepared, previous: previous)
                 return unavailableAfterAuthorization()
             }
@@ -516,7 +531,50 @@ final class FlintRuleArbiter {
                 guard let index = all.firstIndex(where: { $0.id == old.id }) else { return failed() }
                 all[index] = next
             }
-            guard self.save(all) else { return failed() }
+            // Adjacent handover safety (P1-6): freeze newly active observed siblings (including
+            // stale prior-day occurrences and midnight-rolling daily schedules / 0-min limits /
+            // open limits) into `all` BEFORE `save(all)` and freeze their web restrictions BEFORE
+            // applying protection and BEFORE `finish()` clears due stores.
+            let dueIDs = Set(due.map(\.id))
+            var handoverSiblings: [Rule] = []
+            for index in all.indices {
+                let sibling = all[index]
+                let shieldsOnActivation = (sibling as? FlintLimitRule).map { $0.thresholdMinutes == 0 } ?? true
+                guard !dueIDs.contains(sibling.id), sibling.enabled, shieldsOnActivation,
+                      let currentOccurrence = sibling.occurrence(at: now, clock: self.env.clock),
+                      sibling.protection?.occurrence != currentOccurrence,
+                      self.env.hasObservedMonitor(sibling) else { continue }
+                var updated = sibling
+                if updated.protection?.occurrence?.identity != currentOccurrence.identity {
+                    let capture = updated.breakLevel == .hardcore && self.env.captureRemovalGuard(self.env.defaults)
+                    updated.protection?.removalGuard = capture
+                    updated.protection?.hardcoreGeneration = capture ? FlintRemovalGuardSettings.hardcoreGeneration(self.env.defaults) : nil
+                    updated.protection?.allFiniteGuard = FlintRemovalGuardSettings.captureFinite(defaults: self.env.defaults, start: currentOccurrence.start)
+                }
+                updated.protection?.occurrence = currentOccurrence
+                all[index] = updated
+                handoverSiblings.append(updated)
+            }
+            let retiring = self.retiringActivities(prepared, replacing: due, at: now, resetTimeBudget: true)
+            FlintPendingRuleCleanup.record(retiring, in: self.env.defaults)
+            guard self.save(all) else {
+                FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
+                return failed()
+            }
+            if !handoverSiblings.isEmpty {
+                _ = FlintWebRestrictionRuleAdapter.freeze(handoverSiblings, environment: self.env,
+                    existingWebStores: self.env.existingWebStores)
+                for sibling in handoverSiblings {
+                    if let schedule = sibling as? FlintScheduleRule {
+                        self.env.applyProtection(schedule)
+                    } else if let limit = sibling as? FlintLimitRule, limit.thresholdMinutes == 0 {
+                        self.env.applyProtection(limit)
+                        self.env.markLimitThreshold(limit, now)
+                    } else if let open = sibling as? FlintOpenLimitRule {
+                        self.env.applyProtection(open)
+                    }
+                }
+            }
             self.finish(prepared, replacing: due, resetTimeBudget: true)
             self.recordLateQueues(due, remaining: all)
             self.notify()
@@ -658,7 +716,12 @@ final class FlintRuleArbiter {
         // All native preflights and revision fences succeeded; one domain write accepts every
         // member. Each active strict member keeps its own boundary, never a sibling's window.
         guard occurrencesUnchanged(mutations, original: original, since: now) else { return .staleRevision }
-        guard let end = ends.values.max(), save(all, sleepData: sleepData) else { return .unavailable }
+        let retiring = retiringActivities(prepared, replacing: previous, at: now)
+        FlintPendingRuleCleanup.record(retiring, in: env.defaults)
+        guard let end = ends.values.max(), save(all, sleepData: sleepData) else {
+            FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
+            return .unavailable
+        }
         accepted = true
         finish(prepared, replacing: previous)
         notify()
@@ -765,8 +828,37 @@ final class FlintRuleArbiter {
         if !names.isEmpty { env.center.stopMonitoring(names) }
     }
 
+    private func retiringActivities<Rule: FlintGatedRule>(
+        _ prepared: [Rule],
+        replacing old: [Rule],
+        at now: Date,
+        resetTimeBudget: Bool = false
+    ) -> [String] {
+        old.compactMap { previous in
+            let replacement = prepared.first { $0.id == previous.id }
+            let disablesOrDeletes = replacement?.enabled != true
+            let movesToInactiveWindow = replacement?.enabled == true
+                && (replacement?.window != nil || replacement?.absoluteWindow != nil)
+                && replacement?.occurrence(at: now, clock: env.clock) == nil
+            let resetsLimitBudget = resetTimeBudget
+                && (replacement as? FlintLimitRule).map { $0.enabled && $0.thresholdMinutes > 0 } == true
+            guard disablesOrDeletes || movesToInactiveWindow || resetsLimitBudget else { return nil }
+            if disablesOrDeletes {
+                let previousOccurrence = previous.occurrence(at: now, clock: env.clock)
+                let legacyRights = previous.protection?.legacyRightsUntil.map {
+                    FlintRuleOccurrenceClock.date(for: previous, clock: env.clock) < $0
+                } ?? false
+                if previous.breakLevel == .hardcore, previousOccurrence != nil, !legacyRights {
+                    return nil
+                }
+            }
+            return previous.activityName
+        }
+    }
+
     private func finish<Rule: FlintGatedRule>(_ prepared: [Rule], replacing old: [Rule], resetTimeBudget: Bool = false) {
         let now = env.clock.now()
+        var retiredPending: [String] = []
         for rule in prepared where rule.enabled {
             if let schedule = rule as? FlintScheduleRule, schedule.occurrence(at: env.clock.now(), clock: env.clock) != nil {
                 env.applyProtection(schedule)
@@ -798,15 +890,23 @@ final class FlintRuleArbiter {
                         reason: "Active Hardcore protection retained until its trusted occurrence end.")]))
                 continue
             }
-            if replacement?.enabled != true
-                || (replacement?.window != nil && replacement?.occurrence(at: env.clock.now(), clock: env.clock) == nil) {
+            let clearedForInactive = replacement?.enabled != true
+                || ((replacement?.window != nil || replacement?.absoluteWindow != nil)
+                    && replacement?.occurrence(at: env.clock.now(), clock: env.clock) == nil)
+            if clearedForInactive {
                 env.clearStore(previous.storeName)
                 if previous.kind == .timeLimit { env.clearLimitThreshold(previous.id) }
             }
+            let resetLimitBudget = resetTimeBudget
+                && (replacement as? FlintLimitRule).map { $0.enabled && $0.thresholdMinutes > 0 } == true
             if replacement?.activityName != previous.activityName || replacement?.enabled != true {
                 env.center.stopMonitoring([.init(previous.activityName)])
+                retiredPending.append(previous.activityName)
+            } else if clearedForInactive || resetLimitBudget {
+                retiredPending.append(previous.activityName)
             }
         }
+        FlintPendingRuleCleanup.clear(retiredPending, in: env.defaults)
     }
 
     private func matchesSleepIntent<Rule: FlintGatedRule>(_ all: [Rule]) -> Bool {

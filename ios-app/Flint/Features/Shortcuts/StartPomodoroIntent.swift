@@ -158,23 +158,22 @@ struct StartPomodoroIntent: AppIntent {
             appGroupID: appGroup?.id,
             requestID: requestID
         )
-        let level = BreakLevel.easy
         do {
             switch validated {
             case let .chain(plan):
                 _ = try await startConfirmingIfNeeded(
-                    { try FlintShortcutsRunner.start(prepared, confirmed: $0) },
-                    hardcore: level == .hardcore, minutes: plan.totalMinutes, replaying: prepared.replaying)
+                    { try FlintShortcutsRunner.start(prepared, confirmed: $0, replacementConfirmed: $1) },
+                    minutes: plan.totalMinutes, replaying: prepared.replaying)
                 if prepared.replaying {
                     return .result(dialog: "This Pomodoro chain is already running.")
                 }
                 return .result(dialog: "Pomodoro started: \(plan.rounds) rounds of \(plan.focusMinutes) minutes with \(Self.restText(plan)) rests. \(plan.totalMinutes) minutes in all.")
             case let .singleRound(config):
                 _ = try await startConfirmingIfNeeded(
-                    { try FlintShortcutsRunner.start(prepared, confirmed: $0) },
-                    hardcore: level == .hardcore, minutes: config.focusMinutes, replaying: prepared.replaying)
+                    { try FlintShortcutsRunner.start(prepared, confirmed: $0, replacementConfirmed: $1) },
+                    minutes: config.focusMinutes, replaying: prepared.replaying)
                 if prepared.replaying { return .result(dialog: "This request’s focus session is already running.") }
-                return .result(dialog: "Focus session started. Blocking for \(config.focusMinutes) minutes.")
+                return .result(dialog: "Focus session started. Blocking for \(FlintShortcutsRunner.durationText(minutes: config.focusMinutes)).")
             }
         } catch FlintSessionError.startAlreadyEnded(_, _) {
             return .result(dialog: "This request already ended. It wasn't started again.")

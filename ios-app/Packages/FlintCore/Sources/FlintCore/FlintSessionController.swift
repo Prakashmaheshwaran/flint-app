@@ -5,6 +5,13 @@ import FamilyControls
 import ManagedSettings
 import DeviceActivity
 
+/// Why a session start requires explicit user confirmation before committing (ADR-012 §2, P1-5).
+public enum FlintSessionConfirmationReason: Equatable, Sendable {
+    case hardcoreStart
+    case replaceRunning(runningName: String?)
+    case hardcoreReplacing(runningName: String?)
+}
+
 public enum FlintSessionError: Error, LocalizedError, Equatable {
     case appGroupUnavailable
     case notAuthorized
@@ -35,9 +42,9 @@ public enum FlintSessionError: Error, LocalizedError, Equatable {
     /// A Harder wait has passed, but a background request (Shortcut, Focus) never completes it:
     /// the final confirmation happens in Flint (ADR-012 §2).
     case confirmInFlint
-    /// The request needs the user's explicit confirmation first (a Hardcore start, or replacing
-    /// the running session).
-    case needsConfirmation
+    /// The request needs the user's explicit confirmation first (a Hardcore start, replacing
+    /// the running session, or both together).
+    case needsConfirmation(FlintSessionConfirmationReason)
     case conflictingStartRequest
     case staleStartRevision
     /// A successful request's terminal result; it must never create another occurrence.
@@ -905,6 +912,7 @@ public final class FlintSessionController {
         expectedRevision: UInt64? = nil,
         replacing: Bool = true,
         confirmed: Bool = false,
+        replacementConfirmed: Bool? = nil,
         pomodoro: FlintPomodoroPlan? = nil,
         allowList: Bool = false
     ) throws -> FlintActiveSession {
@@ -994,12 +1002,18 @@ public final class FlintSessionController {
         }
         guard let beforeAuthority = persistence.authority(in: store) else { throw FlintSessionError.protectionStateUnavailable }
         if let expectedRevision, beforeAuthority.revision != expectedRevision { throw FlintSessionError.staleStartRevision }
+        let needsHardcoreConfirmation: Bool
         if case .allow(confirm: true) = FlintProtectionPolicy.decideStart(
-            kind: kind, newTier: breakLevel, duration: committedDuration > 0 ? committedDuration : nil, capacityAvailable: true), !confirmed {
-            throw FlintSessionError.needsConfirmation
+            kind: kind, newTier: breakLevel, duration: committedDuration > 0 ? committedDuration : nil, capacityAvailable: true),
+           !confirmed {
+            needsHardcoreConfirmation = true
+        } else {
+            needsHardcoreConfirmation = false
         }
         let finite = endsAt == nil ? nil : FlintRemovalGuardSettings.captureFinite(defaults: env.healthDefaults())
         let removalGuard = breakLevel == .hardcore && env.captureRemovalGuard()
+        var needsReplacementConfirmation = false
+        var replacingRunningName: String? = nil
         if let running = current, !isOver(running) {
             guard replacing else {
                 throw FlintSessionError.capacityUnavailable(runningName: running.name,
@@ -1045,9 +1059,13 @@ public final class FlintSessionController {
             } else {
                 decision = FlintProtectionPolicy.decide(.replaceWeaker, for: cause)
             }
+            let hasReplacementConfirmation = replacementConfirmed ?? confirmed
             switch decision {
             case let .allow(confirm):
-                if confirm, !confirmed { throw FlintSessionError.needsConfirmation }
+                if confirm, !hasReplacementConfirmation {
+                    needsReplacementConfirmation = true
+                    replacingRunningName = running.name
+                }
             case .notApplicable:
                 break
             case .deny, .deferUntil:
@@ -1058,7 +1076,7 @@ public final class FlintSessionController {
                                                   targets: env.shield.fingerprint(of: sessionTargets),
                                                   allowList: allowList, pomodoro: pomodoro)
                 switch harderGate(for: running, kind: "replace", scope: scope,
-                                  confirmed: confirmed && origin == .appUI) {
+                                  confirmed: hasReplacementConfirmation && origin == .appUI) {
                 case .proceed: break
                 case let .waiting(remaining): throw FlintSessionError.replacementWaiting(remaining: remaining)
                 case .ready:
@@ -1066,6 +1084,15 @@ public final class FlintSessionController {
                 case .unavailable: throw FlintSessionError.protectionStateUnavailable
                 }
             }
+        }
+        if needsHardcoreConfirmation && needsReplacementConfirmation {
+            throw FlintSessionError.needsConfirmation(.hardcoreReplacing(runningName: replacingRunningName))
+        }
+        if needsReplacementConfirmation {
+            throw FlintSessionError.needsConfirmation(.replaceRunning(runningName: replacingRunningName))
+        }
+        if needsHardcoreConfirmation {
+            throw FlintSessionError.needsConfirmation(.hardcoreStart)
         }
 
         let monitorName = Self.makeMonitorName()
@@ -1178,6 +1205,14 @@ public final class FlintSessionController {
                     commitFailure = error
                     throw error
                 }
+                if let previous, session.breakLevel == .harder,
+                   let inherited = state.harder[previous.id]?.committedCount, inherited > 0 {
+                    // Carry forward active Harder friction escalation across replacements so a new
+                    // session ID cannot launder a 300s/900s wait back down to 60s (P1-2).
+                    var nextHarder = state.harder[session.id] ?? .init()
+                    nextHarder.committedCount = max(nextHarder.committedCount, inherited)
+                    state.harder[session.id] = nextHarder
+                }
                 state.sessionAuthority = authority
             }.get()
         } catch {
@@ -1221,6 +1256,7 @@ public final class FlintSessionController {
                 if beforeAuthority.latest == nil, var failed = state.sessionAuthority {
                     try failed.terminate(session, outcome: .failedToApply, route: "failed_to_apply", at: env.clock.now())
                     state.sessionAuthority = failed
+                    state.resetHarder(cause: session.id)
                     return
                 }
                 var restored = beforeAuthority
@@ -1232,6 +1268,7 @@ public final class FlintSessionController {
                     fingerprint: fingerprint, expectedRevision: expectedRevision))
                 if restored.acceptedStarts.count > FlintSessionAuthority.startMemory { restored.acceptedStarts.removeFirst() }
                 state.sessionAuthority = restored
+                state.resetHarder(cause: session.id)
             }
             if let previous {
                 guard store.persistProjection(previous, selection: previousSelection) else {

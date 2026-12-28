@@ -1160,7 +1160,7 @@ final class FlintSessionControllerTests: XCTestCase {
 
     func testAHardcoreStartNeedsConfirmation() {
         XCTAssertThrowsError(try start(controller(), minutes: 30, level: .hardcore, confirmed: false)) {
-            XCTAssertEqual($0 as? FlintSessionError, .needsConfirmation)
+            XCTAssertEqual($0 as? FlintSessionError, .needsConfirmation(.hardcoreStart))
         }
         XCTAssertTrue(registrar.started.isEmpty)
         XCTAssertNoThrow(try start(controller(), minutes: 30, level: .hardcore, confirmed: true))
@@ -2254,7 +2254,7 @@ final class FlintSessionControllerTests: XCTestCase {
         _ = try start(c, minutes: 30, level: .easy, selection: try appSelection("block-1"))
         XCTAssertThrowsError(try start(c, minutes: 30, level: .easy, confirmed: false, selection: try appSelection("keep-1"),
                                        allowList: true)) {
-            XCTAssertEqual($0 as? FlintSessionError, .needsConfirmation, "block → allow is weakening")
+            XCTAssertEqual($0 as? FlintSessionError, .needsConfirmation(.replaceRunning(runningName: "Focus")), "block → allow is weakening")
         }
         XCTAssertEqual(shield.allowListCount, 0)
         let replaced = try start(c, minutes: 30, level: .easy, confirmed: true, selection: try appSelection("keep-1"),
@@ -2301,7 +2301,7 @@ final class FlintSessionControllerTests: XCTestCase {
         _ = try start(c, minutes: 30, level: .easy, selection: try appSelection("keep-1"), allowList: true)
         XCTAssertEqual(shield.allowListCount, 1)
         XCTAssertThrowsError(try start(c, minutes: 30, level: .easy, confirmed: false, selection: try appSelection("block-1"))) {
-            XCTAssertEqual($0 as? FlintSessionError, .needsConfirmation, "allow → block is weakening")
+            XCTAssertEqual($0 as? FlintSessionError, .needsConfirmation(.replaceRunning(runningName: "Focus")), "allow → block is weakening")
         }
         XCTAssertEqual(shield.applyCount, 0)
         let replaced = try start(c, minutes: 30, level: .easy, confirmed: true,

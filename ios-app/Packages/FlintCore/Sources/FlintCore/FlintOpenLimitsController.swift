@@ -122,22 +122,28 @@ public final class FlintOpenLimitsController {
             return
         }
         guard let observed = environment.observedRules(FlintOpenLimitRule.self),
-              let all = environment.freezeOccurrences(observed) else {
+              let freeze = environment.freezeOccurrencesResult(observed) else {
             environment.recordState("openLimits", FlintDesiredRules.unavailable("openLimits", previous: environment.loadHealth()))
             return
         }
+        let all = freeze.rules
         let plan = Self.armPlan(for: all, selectionIssue: selectionIssue)
         let requests = plan.arm.map { $0.registration(clock: environment.clock) }
+        var clearedStores: Set<String> = []
         let report = FlintActivityRegistration.reconcile(
             requests, prefix: "flint.openLimit.", enabled: plan.enabled,
             validationFailures: plan.failures, center: environment.center, defaults: environment.defaults,
             now: environment.clock.now(), onRemove: { name in
-                FlintRuleCleanup.clearRemoved(name, rules: all, environment: environment)
+                if let cleared = FlintRuleCleanup.clearRemoved(name, rules: all, environment: environment) {
+                    clearedStores.insert(cleared)
+                }
             })
+        FlintRuleCleanup.reconcileOrphaned(all, clearedStores: clearedStores, environment: environment)
         // Every trigger restores expired/legacy releases only after the daily registration
         // is observed. applyOpenShield now preserves bounded live grants under the ledger lock;
         // the launch-only flag remains a source-compatible parameter for existing clients.
-        for rule in plan.arm where report.observedActivities?.contains(rule.activityName) == true {
+        for rule in plan.arm where report.observedActivities?.contains(rule.activityName) == true
+            && !freeze.applied.contains(rule.id) {
             environment.applyProtection(rule)
         }
         environment.recordState("openLimits", report)

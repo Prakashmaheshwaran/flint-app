@@ -15,20 +15,18 @@ extension AppIntent {
         }
     }
 
-    /// Start `request`, asking for confirmation first for Hardcore and again if the start would
-    /// replace the running session.
-    func startConfirmingIfNeeded(_ start: (_ confirmed: Bool) throws -> FlintActiveSession,
-                                 hardcore: Bool, minutes: Int, replaying: Bool = false) async throws -> FlintActiveSession {
-        if replaying { return try start(true) }
-        if hardcore {
-            try await confirmFlintStart("Start a Hardcore block for \(minutes) minutes? You can't end it early — it ends on its own, or with your Emergency Pass in Flint.")
-        }
-        do {
-            return try start(hardcore)
-        } catch FlintSessionError.needsConfirmation {
-            try await confirmFlintStart("Replace the session that's running now with this one?")
-            return try start(true)
-        }
+    /// Start `request`, checking replacement denial/waiting before prompting and showing one
+    /// confirmation dialog when Hardcore start and/or running-session replacement needs approval.
+    func startConfirmingIfNeeded(
+        _ start: (_ confirmed: Bool, _ replacementConfirmed: Bool) throws -> FlintActiveSession,
+        minutes: Int, replaying: Bool = false
+    ) async throws -> FlintActiveSession {
+        try await FlintShortcutsRunner.runConfirmingIfNeeded(
+            minutes: minutes,
+            replaying: replaying,
+            confirm: { try await confirmFlintStart($0) },
+            start: start
+        )
     }
 }
 
@@ -53,7 +51,7 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .noSelectionAvailable:
-            return "Open Flint and choose the apps or websites to block first — Shortcuts reuses your saved selection."
+            return "Open Flint and choose the apps or websites to block first. Shortcuts reuses your saved selection."
         case .missingAppGroup:
             return "The chosen app group is no longer available. Choose another group in Shortcuts."
         case let .invalidDuration(breakLevel):
@@ -64,7 +62,7 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
         case .noActiveSession:
             return "No focus session is running right now."
         case .hardcoreLocked:
-            return "This is a Hardcore session — it can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
+            return "This is a Hardcore session. It can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
         case let .waitRunning(remaining):
             let minutes = max(1, Int((remaining / 60).rounded(.up)))
             return "This is a Harder session, so it didn’t end yet: a \(minutes)-minute wait is running. After it, open Flint to end the session."
@@ -155,13 +153,70 @@ enum FlintShortcutsRunner {
             replaying: controller.acceptedStartResult(token.operationID) != nil, pomodoro: pomodoro)
     }
 
+    static func durationText(minutes: Int) -> String {
+        minutes == 1 ? "1 minute" : "\(minutes) minutes"
+    }
+
+    static func confirmationDialogText(for reason: FlintSessionConfirmationReason, minutes: Int) -> String {
+        let duration = durationText(minutes: minutes)
+        switch reason {
+        case .hardcoreStart:
+            return "Start a \(duration) Hardcore block? You can't end it early. It ends on its own, or with your Emergency Pass in Flint."
+        case let .replaceRunning(runningName):
+            let running = runningSessionPhrase(runningName)
+            if minutes == 0 {
+                return "Replace \(running) with an open-ended block?"
+            }
+            return "Replace \(running) with this \(duration) block?"
+        case let .hardcoreReplacing(runningName):
+            let running = runningSessionPhrase(runningName)
+            return "Replace \(running) with a \(duration) Hardcore block? You can't end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
+        }
+    }
+
+    private static func runningSessionPhrase(_ runningName: String?) -> String {
+        guard let trimmed = runningName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return "your running session"
+        }
+        return "your running \(trimmed) session"
+    }
+
+    /// Evaluates replacement denial/waiting/`confirmInFlint` BEFORE prompting (SC-P1-04) and
+    /// shows ONE combined dialog when a Hardcore shortcut replaces a running session (SC-P1-03),
+    /// while passing strictly scoped `(confirmed, replacementConfirmed)` flags on commit.
+    static func runConfirmingIfNeeded(
+        minutes: Int,
+        replaying: Bool = false,
+        confirm: (IntentDialog) async throws -> Void,
+        start: (_ confirmed: Bool, _ replacementConfirmed: Bool) throws -> FlintActiveSession
+    ) async throws -> FlintActiveSession {
+        if replaying { return try start(true, true) }
+        do {
+            return try start(false, false)
+        } catch let FlintSessionError.needsConfirmation(reason) {
+            let text = confirmationDialogText(for: reason, minutes: minutes)
+            try await confirm(IntentDialog("\(text)"))
+            switch reason {
+            case .hardcoreStart:
+                return try start(true, false)
+            case .replaceRunning:
+                return try start(false, true)
+            case .hardcoreReplacing:
+                return try start(true, true)
+            }
+        }
+    }
+
     @discardableResult
     static func start(_ prepared: PreparedStart, confirmed: Bool = false,
+                      replacementConfirmed: Bool? = nil,
                       controller: FlintSessionController = FlintSessionController()) throws -> FlintActiveSession {
         try controller.startBlockNow(selection: prepared.selection, duration: prepared.request.duration,
             breakLevel: prepared.request.breakLevel, name: prepared.request.name, source: prepared.source,
             origin: .shortcut, requestID: prepared.token.operationID,
             expectedRevision: prepared.token.expectedRevision, confirmed: confirmed,
+            replacementConfirmed: replacementConfirmed,
             pomodoro: prepared.pomodoro)
     }
 

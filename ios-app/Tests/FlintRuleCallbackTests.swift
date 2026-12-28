@@ -117,6 +117,7 @@ final class FlintRuleCallbackTests: XCTestCase {
             var sleep = h.schedule(tier: .easy)
             sleep.id = FlintSleepRulesController.nightID
             XCTAssertTrue(FlintDesiredRules.save([work, sleep], key: .schedules, to: h.defaults))
+            h.center.held[.init(sleep.activityName)] = sleep.registration()
             let finished = expectation(description: "current schedules reconciled")
             var env = h.environment
             env.publishStatus = { finished.fulfill() }

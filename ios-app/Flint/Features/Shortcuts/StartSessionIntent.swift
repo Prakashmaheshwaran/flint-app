@@ -47,16 +47,17 @@ struct StartSessionIntent: AppIntent {
         let session: FlintActiveSession
         do {
             session = try await startConfirmingIfNeeded(
-                { try FlintShortcutsRunner.start(prepared, confirmed: $0) },
-                hardcore: strictness.breakLevel == .hardcore, minutes: minutes, replaying: prepared.replaying)
+                { try FlintShortcutsRunner.start(prepared, confirmed: $0, replacementConfirmed: $1) },
+                minutes: minutes, replaying: prepared.replaying)
         } catch FlintSessionError.startAlreadyEnded(_, _) {
             return .result(dialog: "This request's focus session already ended. It wasn't started again.")
         }
         if prepared.replaying { return .result(dialog: "This request's focus session is already running.") }
         if session.endsAt != nil {
-            return .result(dialog: "Focus on — blocking for \(minutes) minutes.")
+            let duration = FlintShortcutsRunner.durationText(minutes: minutes)
+            return .result(dialog: "Focus on. Blocking for \(duration).")
         }
-        return .result(dialog: "Focus on — blocking until you stop.")
+        return .result(dialog: "Focus on. Blocking until you stop.")
     }
 }
 #endif

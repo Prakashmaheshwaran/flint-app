@@ -322,6 +322,19 @@ struct FlintRuleReloadEnvironment {
     var scheduleStoreMismatch: ((FlintScheduleRule, Bool) -> Bool)?
     var verifyScheduleStore: ((FlintScheduleRule, Bool) -> Bool)?
     var scheduleCheckStore: FlintGroupStore?
+    /// Read-only check for orphaned settings left in a disabled/ended rule's store (P1-8).
+    var storeHasAppliedSettings: ((String) -> Bool)?
+
+    /// True when the OS currently observes this rule's monitor registration (and matching live
+    /// usage events for Time Limits). Never arm a shield for an unmonitored rule (P1-6).
+    func hasObservedMonitor<Rule: FlintGatedRule>(_ rule: Rule) -> Bool {
+        let name = DeviceActivityName(rule.activityName)
+        guard center.activities.contains(name), center.schedule(for: name) != nil else { return false }
+        if let limit = rule as? FlintLimitRule {
+            return limit.registration(clock: clock).definition.matchesLiveEvents(center.events(for: name))
+        }
+        return true
+    }
 
     /// The caller holds the transition lock. Checkpoint before decisions, but do not freeze a
     /// successor here: queued changes must apply before the next occurrence can be accepted.
@@ -357,6 +370,13 @@ struct FlintRuleReloadEnvironment {
     /// Natural transitions are committed once, before resetting a daily budget or releasing a
     /// shield. A callback's wall date is never sufficient authority for either operation.
     func freezeOccurrences<Rule: FlintGatedRule>(_ rules: [Rule], preservingLimitShields: Set<String> = []) -> [Rule]? {
+        freezeOccurrencesResult(rules, preservingLimitShields: preservingLimitShields)?.rules
+    }
+
+    func freezeOccurrencesResult<Rule: FlintGatedRule>(
+        _ rules: [Rule],
+        preservingLimitShields: Set<String> = []
+    ) -> (rules: [Rule], applied: Set<String>, applyFailed: Bool)? {
         var next = rules
         var changed: [Rule] = []
         for index in next.indices {
@@ -380,24 +400,44 @@ struct FlintRuleReloadEnvironment {
         }
         guard changed.isEmpty || (acceptSave() && FlintDesiredRules.save(next, key: Rule.domain, to: defaults)) else { return nil }
         _ = FlintWebRestrictionRuleAdapter.freeze(next, environment: self, existingWebStores: existingWebStores, completeRuleSnapshot: true)
+        // Adjacent handover safety (P1-6): shield newly active observed siblings BEFORE clearing
+        // ended siblings so mutate/discardDeletes/monitor/reload freezes never open an unshielded gap.
+        var applied: Set<String> = []
+        var applyFailed = false
+        let now = clock.now()
+        for rule in changed where rule.enabled && rule.occurrence(at: now, clock: clock) != nil {
+            guard hasObservedMonitor(rule) else { continue }
+            if let schedule = rule as? FlintScheduleRule {
+                if applyProtection(schedule) { applied.insert(schedule.id) } else { applyFailed = true }
+            } else if let limit = rule as? FlintLimitRule, limit.thresholdMinutes == 0 {
+                if applyProtection(limit) {
+                    markLimitThreshold(limit, now)
+                    applied.insert(limit.id)
+                } else {
+                    applyFailed = true
+                }
+            } else if let open = rule as? FlintOpenLimitRule {
+                if applyProtection(open) { applied.insert(open.id) } else { applyFailed = true }
+            }
+        }
         for rule in changed {
             if let limit = rule as? FlintLimitRule {
                 let activeZero = limit.enabled && limit.thresholdMinutes == 0
-                    && limit.occurrence(at: clock.now(), clock: clock) != nil
-                let reachedToday = FlintLimitThresholds.hasReached(limit, at: clock.now(), in: defaults, clock: clock)
-                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: clock.now(), ledger: ledger(), clock: clock)
+                    && limit.occurrence(at: now, clock: clock) != nil
+                let reachedToday = FlintLimitThresholds.hasReached(limit, at: now, in: defaults, clock: clock)
+                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: ledger(), clock: clock)
                 if !preservingLimitShields.contains(limit.id) && !activeZero && !reachedToday {
                     clearStore(limit.storeName)
                 }
                 if !reachedToday {
                     clearLimitThreshold(limit.id)
                 }
-            } else if rule.kind != .openLimit, rule.occurrence(at: clock.now(), clock: clock) == nil {
+            } else if rule.kind != .openLimit, rule.occurrence(at: now, clock: clock) == nil {
                 clearStore(rule.storeName)
             }
         }
         if !changed.isEmpty { FlintRuleStoreLock.afterUnlock(environment: self, reconcileRemovalGuard) }
-        return next
+        return (next, applied, applyFailed)
     }
 
     func rulesForDisplay<Rule: FlintGatedRule>(_ type: Rule.Type) -> [Rule]? {
@@ -459,7 +499,11 @@ struct FlintRuleReloadEnvironment {
                 let selection = FlintOrdinaryBreaks.filteredSelection(rule.selection, storeName: rule.storeName)
                 return !selection.applicationTokens.isEmpty || !selection.categoryTokens.isEmpty
                     || !selection.webDomainTokens.isEmpty
-            }, verifyScheduleStore: FlintRuleShield.verified, scheduleCheckStore: group)
+            }, verifyScheduleStore: FlintRuleShield.verified, scheduleCheckStore: group,
+            storeHasAppliedSettings: { storeName in
+                FlintShieldStore(named: storeName).hasAppliedSettings
+                    || ManagedSettingsStore(named: .init(storeName)).media.denyExplicitContent != nil
+            })
     }
 }
 #endif

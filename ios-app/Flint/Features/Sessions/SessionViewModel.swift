@@ -527,7 +527,7 @@ final class SessionViewModel: ObservableObject {
             startRequestID = UUID().uuidString
             startAttempt = nil
             startTicking()
-        } catch FlintSessionError.needsConfirmation {
+        } catch FlintSessionError.needsConfirmation(_) {
             confirmingHardcore = true
         } catch let error as FlintSessionError where error == .staleStartRevision || error == .conflictingStartRequest {
             startAttempt = nil

@@ -390,9 +390,69 @@ private struct FlintManagedRuleShieldWriter: FlintRuleShieldReading {
     func webDomainCategories(_ policy: ShieldSettings.ActivityCategoryPolicy<WebDomain>?) { store.shield.webDomainCategories = policy }
 }
 
+/// Tracks rule activities whose retirement was committed (`save(all)`) in case the process
+/// crashes before `finish()` clears their stores and stops their OS activities (P1-8).
+/// Entries are cleared on normal `finish()`, on monitor cleanup, and on controller `reload()`.
+enum FlintPendingRuleCleanup {
+    static let key = "flint.protection.pendingRuleCleanup.v1"
+    private static let lock = NSLock()
+
+    static func record(_ activities: [String], in defaults: UserDefaults?) {
+        guard !activities.isEmpty, let defaults else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var current = read(from: defaults)
+        let before = current.count
+        current.formUnion(activities)
+        guard current.count != before else { return }
+        save(current, to: defaults)
+    }
+
+    static func clear(_ activities: [String], in defaults: UserDefaults?) {
+        guard !activities.isEmpty, let defaults else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var current = read(from: defaults)
+        let before = current.count
+        current.subtract(activities)
+        guard current.count != before else { return }
+        save(current, to: defaults)
+    }
+
+    static func load(prefix: String, from defaults: UserDefaults?) -> Set<String> {
+        guard let defaults else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        return read(from: defaults).filter { $0.hasPrefix(prefix) }
+    }
+
+    private static func read(from defaults: UserDefaults) -> Set<String> {
+        guard let data = defaults.data(forKey: key),
+              let values = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(values)
+    }
+
+    private static func save(_ values: Set<String>, to defaults: UserDefaults) {
+        if values.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(values.sorted()) {
+            defaults.set(data, forKey: key)
+        }
+    }
+}
+
 enum FlintRuleCleanup {
-    static func clearRemoved<Rule: FlintGatedRule>(_ name: String, rules: [Rule], environment: FlintRuleReloadEnvironment) {
-        guard let id = FlintRuleActivity.ruleID(name, prefix: Rule.domain.prefix) else { return }
+    static func storeName(forID id: String, domain: FlintRuleStoreKey) -> String {
+        switch domain {
+        case .schedules: return "flint." + id
+        case .limits: return "flintL." + id
+        case .openLimits: return "flintO." + id
+        }
+    }
+
+    @discardableResult
+    static func clearRemoved<Rule: FlintGatedRule>(_ name: String, rules: [Rule], environment: FlintRuleReloadEnvironment) -> String? {
+        guard let id = FlintRuleActivity.ruleID(name, prefix: Rule.domain.prefix) else { return nil }
         // Old and new revisions share a named store. Retiring the old registration must not
         // clear the successor's shield after arm-before-retire. When `name` is the current
         // revision itself, reconcile only calls `onRemove` to clear an expired/unbounded
@@ -401,11 +461,83 @@ enum FlintRuleCleanup {
             rule.id == id && rule.enabled && rule.activityName != name && (rule.absoluteWindow.map {
                 !FlintRuleOccurrenceClock.isOver($0, for: rule, clock: environment.clock)
             } ?? true)
-        }) { return }
-        let prefix: String
-        switch Rule.domain { case .schedules: prefix = "flint."; case .limits: prefix = "flintL."; case .openLimits: prefix = "flintO." }
-        environment.clearStore(prefix + id)
+        }) { return nil }
+        let store = storeName(forID: id, domain: Rule.domain)
+        environment.clearStore(store)
         if Rule.domain == .limits { environment.clearLimitThreshold(id) }
+        return store
+    }
+
+    /// Reconcile orphaned disabled/ended/deleted rule stores after `FlintActivityRegistration.reconcile`,
+    /// closing the crash window between `save(all)` and `finish()` even when the OS activity was
+    /// already pruned or stopped. Never touches a shared store owned by any enabled non-ended rule.
+    static func reconcileOrphaned<Rule: FlintGatedRule>(
+        _ rules: [Rule],
+        clearedStores: Set<String>,
+        environment: FlintRuleReloadEnvironment
+    ) {
+        let prefix = Rule.domain.prefix
+        var cleared = clearedStores
+        let now = environment.clock.now()
+        func hasActiveOwner(id: String) -> Bool {
+            rules.contains { rule in
+                guard rule.id == id && rule.enabled else { return false }
+                if let window = rule.absoluteWindow,
+                   FlintRuleOccurrenceClock.isOver(window, for: rule, clock: environment.clock) {
+                    return false
+                }
+                if (rule.window != nil || rule.absoluteWindow != nil),
+                   rule.occurrence(at: now, clock: environment.clock) == nil {
+                    return false
+                }
+                if let limit = rule as? FlintLimitRule, limit.thresholdMinutes > 0 {
+                    return FlintLimitThresholds.hasReached(limit, at: now, in: environment.defaults, clock: environment.clock)
+                        || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: environment.ledger(), clock: environment.clock)
+                }
+                return true
+            }
+        }
+        let pending = FlintPendingRuleCleanup.load(prefix: prefix, from: environment.defaults)
+        if !pending.isEmpty {
+            var handled: [String] = []
+            for name in pending.sorted() {
+                guard let id = FlintRuleActivity.ruleID(name, prefix: prefix) else {
+                    handled.append(name)
+                    continue
+                }
+                if !hasActiveOwner(id: id) {
+                    let store = storeName(forID: id, domain: Rule.domain)
+                    if !cleared.contains(store) {
+                        environment.clearStore(store)
+                        if Rule.domain == .limits { environment.clearLimitThreshold(id) }
+                        cleared.insert(store)
+                    }
+                    if environment.center.activities.contains(.init(name)) {
+                        environment.center.stopMonitoring([.init(name)])
+                    }
+                } else if !rules.contains(where: { $0.id == id && $0.enabled && $0.activityName == name }),
+                          environment.center.activities.contains(.init(name)) {
+                    environment.center.stopMonitoring([.init(name)])
+                }
+                handled.append(name)
+            }
+            FlintPendingRuleCleanup.clear(handled, in: environment.defaults)
+        }
+        for rule in rules {
+            let endedOneShot = rule.absoluteWindow.map {
+                FlintRuleOccurrenceClock.isOver($0, for: rule, clock: environment.clock)
+            } ?? false
+            guard !rule.enabled || endedOneShot else { continue }
+            guard !cleared.contains(rule.storeName) else { continue }
+            let hasRetainedStore = environment.storeHasAppliedSettings?(rule.storeName) == true
+            let hasLimitThreshold = (rule as? FlintLimitRule).map {
+                environment.timeLimitIsShielded($0, now)
+            } ?? false
+            guard hasRetainedStore || hasLimitThreshold else { continue }
+            environment.clearStore(rule.storeName)
+            if Rule.domain == .limits { environment.clearLimitThreshold(rule.id) }
+            cleared.insert(rule.storeName)
+        }
     }
 }
 #endif

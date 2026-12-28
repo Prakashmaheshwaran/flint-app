@@ -238,10 +238,16 @@ public final class FlintRuleMonitor {
 
     // A full disk can prevent *all* evidence of delivery. Compare durable occurrence
     // metadata and actual stores on the next access, even in a fresh process.
+    // Never request repair to arm an active rule whose OS monitor is not observed (P1-6).
     private func needsRepair(_ rules: [FlintScheduleRule]) -> Bool {
         rules.contains { rule in
             let current = rule.enabled ? rule.occurrence(at: env.clock.now(), clock: env.clock) : nil
-            return rule.protection?.occurrence != current || env.scheduleStoreMismatch?(rule, current != nil) == true
+            if rule.protection?.occurrence != current { return true }
+            guard let mismatch = env.scheduleStoreMismatch else { return false }
+            if current != nil {
+                return env.hasObservedMonitor(rule) && mismatch(rule, true)
+            }
+            return mismatch(rule, false)
         }
     }
 
@@ -297,18 +303,22 @@ public final class FlintRuleMonitor {
                 guard FlintRuleArbiter(environment: env).applyQueued(FlintScheduleRule.self),
                       let rules = env.observedRules(FlintScheduleRule.self) else { return false }
                 guard !files.isEmpty || fallback != nil || needsRepair(rules) else { return true }
-                guard let frozen = env.freezeOccurrences(rules) else { return false }
-                var applied = true
+                guard let freeze = env.freezeOccurrencesResult(rules) else { return false }
+                let frozen = freeze.rules
+                var applied = !freeze.applyFailed
                 for rule in frozen {
                     if rule.enabled && rule.occurrence(at: env.clock.now(), clock: env.clock) != nil {
-                        if !env.applyProtection(rule) { applied = false }
+                        // Never arm a shield without verifying an observed OS monitor (P1-6).
+                        guard env.hasObservedMonitor(rule) else { continue }
+                        if !freeze.applied.contains(rule.id), !env.applyProtection(rule) { applied = false }
                     } else if (!rule.enabled || rule.protection?.occurrence == nil) && env.scheduleStoreMismatch?(rule, false) == true {
                         env.clearStore(rule.storeName)
                     }
                 }
                 for activity in activities where !frozen.contains(where: { $0.enabled && $0.activityName == activity }) {
-                    env.center.stopMonitoring([.init(activity)])
                     FlintRuleCleanup.clearRemoved(activity, rules: frozen, environment: env)
+                    env.center.stopMonitoring([.init(activity)])
+                    FlintPendingRuleCleanup.clear([activity], in: env.defaults)
                 }
                 guard applied else { return false }
                 reconciled = true
@@ -342,7 +352,29 @@ public final class FlintRuleMonitor {
             return
         }
         guard let index = all.firstIndex(where: { $0.activityName == activity && $0.enabled }) else {
-            env.center.stopMonitoring([.init(activity)]) // stale revision: never touch its shared store
+            // Close the crash window between `save(all)` (disabling/deleting/ending a rule) and
+            // `finish()` (P1-8): clear orphaned stores when no active replacement revision owns
+            // the shared store, then stop the stale activity. Ignore unrelated unheld foreign
+            // threshold/start probes that have no disabled rule, pending cleanup, or live store.
+            if let id = FlintRuleActivity.ruleID(activity, prefix: Rule.domain.prefix) {
+                let isRegistered = env.center.activities.contains(.init(activity))
+                let matchesDisabledOrEnded = isRegistered && all.contains { rule in
+                    rule.id == id && (!rule.enabled || (rule.absoluteWindow.map {
+                        FlintRuleOccurrenceClock.isOver($0, for: rule, clock: env.clock)
+                    } ?? false))
+                }
+                let hasPendingCleanup = FlintPendingRuleCleanup.load(prefix: Rule.domain.prefix, from: env.defaults).contains(activity)
+                let store = FlintRuleCleanup.storeName(forID: id, domain: Rule.domain)
+                let hasRetainedStore = env.storeHasAppliedSettings?(store) == true
+                let isRegisteredEnd: Bool
+                if case .end = callback { isRegisteredEnd = isRegistered }
+                else { isRegisteredEnd = false }
+                if matchesDisabledOrEnded || hasPendingCleanup || hasRetainedStore || isRegisteredEnd {
+                    FlintRuleCleanup.clearRemoved(activity, rules: all, environment: env)
+                }
+            }
+            env.center.stopMonitoring([.init(activity)])
+            FlintPendingRuleCleanup.clear([activity], in: env.defaults)
             return
         }
         let rule = all[index]
@@ -389,23 +421,26 @@ public final class FlintRuleMonitor {
         let preservingLimitShields: Set<String>
         if case .threshold = callback, Rule.domain == .limits { preservingLimitShields = [rule.id] }
         else { preservingLimitShields = [] }
-        guard let frozen = env.freezeOccurrences(all, preservingLimitShields: preservingLimitShields) else {
+        guard let freeze = env.freezeOccurrencesResult(all, preservingLimitShields: preservingLimitShields) else {
             if case .end = callback {} else if current != nil { applyPositive(rule, callback: callback) }
             env.recordState(Rule.domain.domain, FlintDesiredRules.saveFailure(Rule.domain.domain, previous: env.loadHealth()))
             return
         }
+        let frozen = freeze.rules
         let effective = frozen[index]
         switch callback {
         case .start:
             guard current != nil else { return }
-            if let schedule = effective as? FlintScheduleRule { env.applyProtection(schedule) }
-            else if let limit = effective as? FlintLimitRule {
-                if limit.thresholdMinutes == 0 { env.applyProtection(limit); env.markLimitThreshold(limit, now) }
-            } else if let open = effective as? FlintOpenLimitRule { env.applyProtection(open) }
+            if !freeze.applied.contains(effective.id) {
+                if let schedule = effective as? FlintScheduleRule { env.applyProtection(schedule) }
+                else if let limit = effective as? FlintLimitRule {
+                    if limit.thresholdMinutes == 0 { env.applyProtection(limit); env.markLimitThreshold(limit, now) }
+                } else if let open = effective as? FlintOpenLimitRule { env.applyProtection(open) }
+            }
         case .end:
             // A delayed old end, including a callback delivered after the next start, cannot
             // end the new window. A carrier's wall end alone is never release authority.
-            if current != nil {
+            if current != nil, !freeze.applied.contains(effective.id) {
                 if let schedule = effective as? FlintScheduleRule { env.applyProtection(schedule) }
                 else if let limit = effective as? FlintLimitRule, limit.thresholdMinutes == 0 {
                     env.applyProtection(limit); env.markLimitThreshold(limit, now)
