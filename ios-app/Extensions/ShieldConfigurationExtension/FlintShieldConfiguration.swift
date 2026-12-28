@@ -22,6 +22,7 @@ final class FlintShieldConfiguration: ShieldConfigurationDataSource {
         let copy = ShieldCopy(name: name, unit: unit,
                               contributors: targetKey.flatMap { contributors(for: $0, now: now) },
                               now: now, openCredit: openCredit)
+        FlintShieldCounterStore.shared.recordBestEffort(now: now)
         return ShieldConfiguration(
             backgroundBlurStyle: nil,
             backgroundColor: FlintBrand.nightUI,

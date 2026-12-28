@@ -60,6 +60,7 @@ struct FocusHistorySection: View {
             if !allDays.isEmpty {
                 weekSection
             }
+            ShieldSteppedInCard(summary: history.shieldCounterSummary, range: range)
             if hasValues {
                 datedRowsSection
             }
@@ -654,5 +655,109 @@ struct FocusHistorySection: View {
         exportFeedback = message
         exportIsError = isError
         UIAccessibility.post(notification: .announcement, argument: message)
+    }
+}
+
+/// Calm local aggregate shield-shown counter card (`foqos#574`).
+/// Always rendered in Insights (even when manual focus session history is empty) so Schedule
+/// and Limit users see honest feedback. Uses `FlintBrand.emberText` (never raw `FlintBrand.ember`)
+/// and degrades honestly to `"—"` when local storage is unavailable or corrupt.
+struct ShieldSteppedInCard: View {
+    let summary: FlintShieldCounterSummary
+    let range: InsightsRange
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    static let title = "Times Flint stepped in"
+    static let valueFootnote = "Counts shield screens shown on this iPhone. No app names are recorded."
+    static let unavailableFootnote = "Shield counts couldn’t be loaded right now. This doesn’t mean Flint didn’t step in."
+
+    private var periodSubtitle: String {
+        range == .week ? "Last 7 days" : "Today"
+    }
+
+    private var displayValue: String {
+        guard summary.availability == .value else { return "—" }
+        let count = range == .week ? summary.last7DaysCount : summary.todayCount
+        return "\(max(0, count))"
+    }
+
+    static func accessibilityLabel(summary: FlintShieldCounterSummary, range: InsightsRange) -> String {
+        guard summary.availability == .value else {
+            return "\(title), unavailable. \(unavailableFootnote)"
+        }
+        let count = max(0, range == .week ? summary.last7DaysCount : summary.todayCount)
+        let period = range == .week ? "last 7 days" : "today"
+        let unit = count == 1 ? "time" : "times"
+        return "\(title), \(period): \(count) \(unit). \(valueFootnote)"
+    }
+
+    var body: some View {
+        let titleLabel = Label {
+            Text(Self.title)
+                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                .foregroundStyle(FlintBrand.emberText)
+        }
+
+        let subtitleText = Text(periodSubtitle)
+            .font(FlintFont.text(12, relativeTo: .caption))
+            .foregroundStyle(FlintBrand.mist)
+            .fixedSize(horizontal: false, vertical: true)
+
+        let metricText = Text(displayValue)
+            .font(FlintFont.display(28, relativeTo: .title2))
+            .monospacedDigit()
+            .foregroundStyle(summary.availability == .value ? FlintBrand.bone : FlintBrand.mist)
+            .fixedSize(horizontal: false, vertical: true)
+
+        return FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+            VStack(alignment: .leading, spacing: 10) {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 6) {
+                        titleLabel
+                        subtitleText
+                        metricText
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                titleLabel.fixedSize()
+                                subtitleText.fixedSize()
+                            }
+                            Spacer(minLength: 8)
+                            metricText.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            titleLabel
+                            subtitleText
+                            metricText
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                if summary.availability == .value {
+                    Text(Self.valueFootnote)
+                        .font(FlintFont.text(12))
+                        .foregroundStyle(FlintBrand.stone)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text(Self.unavailableFootnote)
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.accessibilityLabel(summary: summary, range: range))
+        .accessibilityIdentifier("history.shieldCounter")
     }
 }

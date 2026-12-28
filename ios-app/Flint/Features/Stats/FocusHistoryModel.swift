@@ -12,11 +12,13 @@ final class FocusHistoryModel: ObservableObject {
     }()
 
     @Published private(set) var summary: FlintHistorySummary?
+    @Published private(set) var shieldCounterSummary: FlintShieldCounterSummary
     @Published private(set) var refreshRevision: Int = 0
     let isPreview: Bool
     let presentsCompletions: Bool
     let acknowledgementKey: String
     private let sink: FlintHistorySink
+    private let shieldCounter: FlintShieldCounterStore
     private let clock: () -> Date
     private let sessionClock: FlintClock
     private let calendar: Calendar
@@ -24,29 +26,36 @@ final class FocusHistoryModel: ObservableObject {
     /// Projects break/pass intents committed by any process (host or extension) before reading.
     private let project: ((FlintHistoryStore, FlintHistorySnapshot) -> Void)?
 
-    init(sink: FlintHistorySink = .shared, clock: @escaping () -> Date = Date.init,
+    init(sink: FlintHistorySink = .shared,
+         shieldCounter: FlintShieldCounterStore = .shared,
+         clock: @escaping () -> Date = Date.init,
          sessionClock: FlintClock = .system,
          calendar: Calendar = .current,
          activeSession: @escaping () -> FlintActiveSession? = { FlintGroupStore()?.loadActiveSession() },
          isPreview: Bool = false, presentsCompletions: Bool = true,
          acknowledgementKey: String = "flint.history.lastAcknowledgedCompletion",
          project: ((FlintHistoryStore, FlintHistorySnapshot) -> Void)? = nil) {
-        self.sink = sink; self.clock = clock; self.calendar = calendar; self.activeSession = activeSession
+        self.sink = sink; self.shieldCounter = shieldCounter
+        self.clock = clock; self.calendar = calendar; self.activeSession = activeSession
         self.sessionClock = sessionClock
         self.isPreview = isPreview; self.presentsCompletions = presentsCompletions
         self.acknowledgementKey = acknowledgementKey
         self.project = project
+        self.shieldCounterSummary = shieldCounter.summary(now: clock(), calendar: calendar)
     }
 
     func refresh(completion: ((FlintHistorySummary) -> Void)? = nil) {
         let now = clock(), calendar = calendar, active = activeSession(), project = project
+        let shieldCounter = self.shieldCounter
         sink.perform { [weak self] store in
             let snapshot = FlintHistoryReconciler.reconcile(store: store, activeSession: active, now: now,
                                                             calendar: calendar, project: project)
             let summary = FlintHistoryAggregator.summarize(snapshot, activeSessionID: active?.id, now: now, calendar: calendar)
+            let shieldSummary = shieldCounter.summary(now: now, calendar: calendar)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.summary = summary
+                self.shieldCounterSummary = shieldSummary
                 self.refreshRevision &+= 1
                 completion?(summary)
             }
@@ -56,9 +65,18 @@ final class FocusHistoryModel: ObservableObject {
     func clear(completion: @escaping (Bool, Bool) -> Void) {
         let active = activeSession()
         let keep = active.flatMap { $0.isLogicallyExpired(clock: sessionClock) ? nil : $0.id }
+        let now = clock(), calendar = calendar, shieldCounter = self.shieldCounter
         sink.perform { [weak self] store in
             let success = store.clear(keepingRunningSession: keep)
-            DispatchQueue.main.async { self?.refresh(); completion(success, success && keep != nil) }
+            if success {
+                shieldCounter.clear()
+            }
+            let shieldSummary = shieldCounter.summary(now: now, calendar: calendar)
+            DispatchQueue.main.async {
+                self?.shieldCounterSummary = shieldSummary
+                self?.refresh()
+                completion(success, success && keep != nil)
+            }
         }
     }
 
@@ -239,7 +257,37 @@ private enum FocusHistoryPreview {
             }
         }
         let store = FlintHistoryStore(directory: mode == "unavailable" ? nil : directory, clock: { now }, calendar: calendar)
-        return FocusHistoryModel(sink: FlintHistorySink(store: store), clock: { now },
+        let previewShieldCounter: FlintShieldCounterStore
+        if mode == "unavailable" {
+            previewShieldCounter = FlintShieldCounterStore(
+                defaults: { nil },
+                calendar: { calendar },
+                now: { now }
+            )
+        } else {
+            let suiteName = "flint.preview.shieldCounter.\(UUID().uuidString)"
+            let previewDefaults = UserDefaults(suiteName: suiteName)
+            previewDefaults?.removePersistentDomain(forName: suiteName)
+            let counterStore = FlintShieldCounterStore(
+                defaults: { previewDefaults },
+                debounce: FlintShieldCounterDebounce(minimumInterval: 0),
+                calendar: { calendar },
+                now: { now }
+            )
+            if mode != "empty" {
+                for (offset, count) in [(-4, 2), (-2, 2), (-1, 1), (0, 2)] {
+                    if let day = calendar.date(byAdding: .day, value: offset, to: now) {
+                        for step in 0..<count {
+                            counterStore.recordBestEffort(now: day, uptime: TimeInterval(step * 10 + 10))
+                        }
+                    }
+                }
+            }
+            previewShieldCounter = counterStore
+        }
+        return FocusHistoryModel(sink: FlintHistorySink(store: store),
+            shieldCounter: previewShieldCounter,
+            clock: { now },
             sessionClock: .init(now: { now }, monotonic: { 0 }, bootSessionID: { nil }, calendar: { calendar }),
             calendar: calendar,
             activeSession: { active }, isPreview: true, presentsCompletions: mode == "complete",
