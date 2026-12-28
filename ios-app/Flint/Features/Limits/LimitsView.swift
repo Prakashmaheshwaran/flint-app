@@ -283,7 +283,8 @@ struct LimitEditor: View {
     @State private var showDeletionGuardSheet = false
     @Environment(\.scenePhase) private var scenePhase
 
-    init(limit: FlintLimitRule?, onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
+    init(limit: FlintLimitRule?, initialSelection: FamilyActivitySelection? = nil,
+         onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
          onSave: @escaping (FlintLimitRule, FlintRuleConfirmation?) -> FlintRuleMutationResult) {
         self.existingID = limit?.id
         self.existingEnabled = limit?.enabled ?? true
@@ -293,7 +294,7 @@ struct LimitEditor: View {
         _name = State(initialValue: limit?.name ?? "")
         _minutes = State(initialValue: limit?.thresholdMinutes ?? 30)
         _breakLevel = State(initialValue: limit?.breakLevel ?? .easy)
-        _selection = State(initialValue: limit?.selection ?? FamilyActivitySelection())
+        _selection = State(initialValue: limit?.selection ?? initialSelection ?? FamilyActivitySelection())
     }
 
     var body: some View {
@@ -368,6 +369,10 @@ struct LimitEditor: View {
                             DailyBudgetPreview(minutes: minutes, timeZoneID: original?.protection?.timeZoneID)
                         }
                         .padding(.top, 16)
+
+                        if let original, original.selection == selection {
+                            RuleCompanion(source: .dailyLimit(original)).padding(.top, 16)
+                        }
 
                         Text("When time runs out")
                             .font(FlintFont.text(14, weight: .semibold))

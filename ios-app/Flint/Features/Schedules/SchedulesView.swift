@@ -1153,6 +1153,7 @@ struct ScheduleEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    private let copiedBlockList: Bool
     private let existingID: String?
     private let existingEnabled: Bool
     private let original: FlintScheduleRule?
@@ -1181,9 +1182,10 @@ struct ScheduleEditor: View {
 
     private let zone: TimeZone
 
-    init(rule: FlintScheduleRule?, asNew: Bool = false,
+    init(rule: FlintScheduleRule?, asNew: Bool = false, initialSelection: FamilyActivitySelection? = nil,
          onSave: @escaping (FlintScheduleRule, FlintRuleConfirmation?) -> FlintRuleMutationResult,
          onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil) {
+        self.copiedBlockList = rule == nil && initialSelection != nil
         self.existingID = asNew ? nil : rule?.id
         self.existingEnabled = rule?.enabled ?? true
         self.original = asNew ? nil : rule
@@ -1199,7 +1201,7 @@ struct ScheduleEditor: View {
         _days = State(initialValue: ScheduleDraftDays.editing(rule?.schedule.daysOfWeek ?? []))
         _breakLevel = State(initialValue: rule?.breakLevel ?? .easy)
         _allowList = State(initialValue: rule?.allowListMode ?? false)
-        _selection = State(initialValue: rule?.selection ?? FamilyActivitySelection())
+        _selection = State(initialValue: rule?.selection ?? initialSelection ?? FamilyActivitySelection())
         if let window = rule?.oneShot {
             _date = State(initialValue: savedCalendar.startOfDay(for: window.start))
             _start = State(initialValue: ScheduleDraftTime.value(of: window.start, in: savedCalendar))
@@ -1317,18 +1319,25 @@ struct ScheduleEditor: View {
                                 .padding(.top, 8)
                         }
 
-                        Toggle(isOn: $allowList) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Allow list").flintRowTitle()
-                                Text(allowList
-                                     ? "Only the chosen apps stay open. Include the ones you need, like Phone and Messages."
-                                     : "Only the chosen apps stay open").flintSecondary()
+                        if copiedBlockList {
+                            Text("This schedule blocks the selected apps. Saving it leaves your daily limit unchanged.")
+                                .flintSecondary(14)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 12)
+                        } else {
+                            Toggle(isOn: $allowList) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Allow list").flintRowTitle()
+                                    Text(allowList
+                                         ? "Only the chosen apps stay open. Include the ones you need, like Phone and Messages."
+                                         : "Only the chosen apps stay open").flintSecondary()
+                                }
                             }
+                            .toggleStyle(EmberToggleStyle())
+                            .frame(minHeight: 58)
+                            .padding(.top, 8)
+                            .overlay(alignment: .bottom) { FlintHairline() }
                         }
-                        .toggleStyle(EmberToggleStyle())
-                        .frame(minHeight: 58)
-                        .padding(.top, 8)
-                        .overlay(alignment: .bottom) { FlintHairline() }
 
                         if allowList {
                             Text("Only individual apps on this list stay open. Websites stay blocked. Picking a category won’t allow the apps in it.")
@@ -1351,6 +1360,10 @@ struct ScheduleEditor: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 10)
                             .padding(.horizontal, 4)
+
+                        if let original, !original.allowListMode, !allowList, original.selection == selection {
+                            RuleCompanion(source: .schedule(original)).padding(.top, 16)
+                        }
 
                         if let onDelete, let existingID {
                             let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

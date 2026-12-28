@@ -20,6 +20,10 @@ These are individual requests, reviews and support cases. They identify problems
 
 Choose **Save as group** in Start focus. In a schedule, time limit, open limit or cooldown, tap **Use a saved group** and review the selection. Replacing an existing selection takes confirmation. The copy is independent, so later group changes cannot silently change the rule. Allow lists accept individual apps only. For a scheduled block and a separate daily cap, copy the same group into each and save each rule independently.
 
+In Today, **Why is an app blocked?** lists rules that may apply and their separate end times. Missing data stays visible alongside the rules Flint can read. Emergency Pass opens a review before any recovery action.
+
+Open a saved block-list schedule or daily limit to see matching rules. If no direct match exists, **Add a daily limit** or **Add a schedule** starts a separate draft with the same selection. Review it and choose Save. Cancel leaves both lists unchanged. The copy stays independent. A category can include apps that Flint cannot identify individually.
+
 New cooldowns have **Quick choices** for 5 minutes of use followed by a 25-minute block, or 10 minutes followed by 15. Tap a number to enter a custom value. The same entry control works on daily minutes and open counts. Apply updates the draft. Save commits the rule.
 
 | Priority and need | Proposed change | Acceptance check |

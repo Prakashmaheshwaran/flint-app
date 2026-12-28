@@ -6,6 +6,12 @@ struct ScheduleWeekView: View {
     let refresh: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var overlapsOnly = false
+    @State private var dailyLimitCount: Int?
+    @Environment(\.scenePhase) private var scenePhase
+
+    private func refreshLimits() {
+        dailyLimitCount = FlintLimitsController().limitsIfAvailable()?.filter(\.enabled).count
+    }
 
     var body: some View {
         NavigationStack {
@@ -16,6 +22,19 @@ struct ScheduleWeekView: View {
                     } else {
                         let week = ScheduleWeek(rules: vm.rules, timeline: vm.timeline)
                         ScheduleWeekHeading(week: week)
+                        if let count = dailyLimitCount {
+                            if count > 0 {
+                                Text(count == 1
+                                    ? "One daily limit also applies independently. It resets at midnight in its saved time zone."
+                                    : "\(count) daily limits run independently. Each resets at midnight in its saved time zone.")
+                                    .flintSecondary(15)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else {
+                            Text("Daily limits couldn’t be loaded. They may still apply. Check Limits or pull to refresh.")
+                                .flintSecondary(15)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         if vm.listFailure != nil || !vm.armFailures.isEmpty {
                             Label("Some schedules need attention. Check Rules for details.", systemImage: "exclamationmark.triangle")
                                 .font(FlintFont.text(15, weight: .semibold))
@@ -50,7 +69,10 @@ struct ScheduleWeekView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 28)
             }
-            .refreshable { refresh() }
+            .refreshable {
+                refresh()
+                refreshLimits()
+            }
             .background(FlintGroundBackground(fadeHeight: 220, glow: 0.10))
             .navigationTitle("Next 7 days")
             .navigationBarTitleDisplayMode(.inline)
@@ -60,7 +82,12 @@ struct ScheduleWeekView: View {
                 }
             }
         }
-        .onAppear(perform: refresh)
+        .onAppear {
+            refresh()
+            refreshLimits()
+        }
+        .onChange(of: scenePhase) { if $0 == .active { refreshLimits() } }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refreshLimits() }
     }
 }
 

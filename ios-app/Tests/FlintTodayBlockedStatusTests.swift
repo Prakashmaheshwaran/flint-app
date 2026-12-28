@@ -6,7 +6,7 @@ import XCTest
 
 /// Dedicated offscreen unit and layout checks for `BlockedStatusPresentation`, `BlockedStatusContent`,
 /// and `TodayView` honest quiet-state guards using synthetic inputs only.
-/// No simulator, physical device, live Screen Time state, or store mutations.
+/// Offscreen simulator fixtures with no live Screen Time state or store mutations.
 @MainActor
 final class FlintTodayBlockedStatusTests: XCTestCase {
     private let baseNow = Date(timeIntervalSince1970: 1_800_000_000)
@@ -279,6 +279,25 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
             let large = try capture(view, name: "BlockedStatus", width: width, scheme: scheme, size: .accessibility5)
             XCTAssertGreaterThan(large.height, standard.height)
         }
+    }
+
+    func testTodayOverlapShowsDifferentDeadlinesAndARecoveryRoute() throws {
+        let first = baseNow.addingTimeInterval(900)
+        let second = baseNow.addingTimeInterval(3600)
+        let snapshot = makeSnapshot(state: .protected, causes: [
+            .init(id: "usageCooldown:sample", kind: .timeLimit, displayName: "Social cooldown",
+                  tier: .hardcore, end: first, enforcing: true),
+            .init(id: "work", kind: .recurringSchedule, displayName: "Morning focus",
+                  tier: .easy, end: second, enforcing: true),
+        ])
+        let status = BlockedStatusPresentation(.init(snapshot: snapshot, selectionHints: [
+            "usageCooldown:sample": .chosen(items: 2, includesCategories: false),
+            "work": .chosen(items: 4, includesCategories: false),
+        ], unavailableSources: [], now: baseNow))
+        XCTAssertTrue(status.showsEmergencyPass)
+        XCTAssertEqual(Set(status.rows.map(\.timingDetail)).count, 2)
+        let content = BlockedStatusContent(presentation: status, onCheckAgain: {}, onOpenRules: {}, onEmergencyPass: {})
+        try capture(content, name: "BlockedStatus-Overlap", width: 402, scheme: .dark)
     }
 
     private func makeSnapshot(
