@@ -269,14 +269,15 @@ final class FlintDelayedBlockTests: XCTestCase {
         let apply = env.applyShield
         var writes = 0
         env.applyShield = { name, data in
-            self.authorizedEnforcement.toggle()
+            if writes < 3 { self.authorizedEnforcement.toggle() }
             writes += 1
             return apply(name, data)
         }
         let result = FlintUsageCooldownController(environment: env).reconcile()
         XCTAssertEqual(result.armed, 0)
         XCTAssertFalse(result.failures.isEmpty)
-        XCTAssertEqual(writes, 3)
+        XCTAssertEqual(writes, 4)
+        XCTAssertNil(shields[original.storeName])
         XCTAssertEqual(cooldownController().rules(), [original])
         XCTAssertFalse(cooldownController().reconcile().failures.isEmpty)
         XCTAssertNil(shields[original.storeName])
@@ -1586,5 +1587,596 @@ extension FlintDelayedBlockTests {
         XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
         XCTAssertEqual(try ledger().peek().get().usageCooldowns?.rules.first?.needsRepair, false)
         XCTAssertNil(shields[active.storeName])
+    }
+}
+
+// MARK: - 8. Controller Repair Regressions (P1-1, P1-2, P2-1 Controller, P2-3)
+
+extension FlintDelayedBlockTests {
+    private func shortLockLedger() -> FlintProtectionLedger {
+        FlintProtectionLedger(
+            directory: directory,
+            clock: clock,
+            lockTimeout: 0,
+            initializedMarker: { self.marker },
+            setInitializedMarker: { self.marker = $0 },
+            migrate: { $0.importLegacyPass(.absent, at: $1) }
+        )
+    }
+
+    private func holdLedgerLock() throws -> Int32 {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("ledger.lock").path
+        let fd = open(path, O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        return fd
+    }
+
+    private func releaseLedgerLock(_ fd: Int32) {
+        flock(fd, LOCK_UN)
+        close(fd)
+    }
+
+    func testCooldownFinalRetryPassRedemptionClearsStaleShieldAndPublishesStatus() throws {
+        let original = try XCTUnwrap(startCooldowns(1).first)
+        let pass = emergencyPass()
+        shields["unrelated"] = Data([0x88])
+        var env = makeEnv()
+        let apply = env.applyShield
+        var publishCount = 0
+        env.publishStatus = { publishCount += 1 }
+        var nonNilWrites = 0
+        env.applyShield = { name, data in
+            let ok = apply(name, data)
+            if name == original.storeName, data != nil {
+                nonNilWrites += 1
+                if nonNilWrites <= 2 {
+                    _ = self.ledger().transaction { state in
+                        state.usageCooldowns?.rules[0].name = "Rename \(nonNilWrites)"
+                    }
+                } else if nonNilWrites == 3 {
+                    do {
+                        let preview = try pass.preview().get()
+                        _ = try pass.use(previewRevision: preview.revision, operationID: "final-retry-cd-pass").get()
+                    } catch {
+                        XCTFail("Emergency Pass should redeem during final attempt: \(error)")
+                    }
+                    // Simulate late shield write landing after pass release.
+                    self.shields[name] = data
+                }
+            }
+            return ok
+        }
+
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertEqual(nonNilWrites, 3)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertNil(shields[original.storeName], "Final-retry fallback must clear stale cooldown shield after pass")
+        XCTAssertEqual(shields["unrelated"], Data([0x88]))
+        XCTAssertGreaterThan(publishCount, 0)
+    }
+
+    func testCooldownBusyRetryAfterPassClearsStaleShieldWithoutClearingResumedValidRule() throws {
+        // Subcase A: Emergency Pass redeems during write, then ledger lock is busy on retry.
+        let original = try XCTUnwrap(startCooldowns(1).first)
+        let pass = emergencyPass()
+        shields["unrelated"] = Data([0x42])
+        var heldFD: Int32?
+        defer { if let fd = heldFD { releaseLedgerLock(fd) } }
+        var env = makeEnv()
+        env.ledger = { self.shortLockLedger() }
+        let apply = env.applyShield
+        var publishCount = 0
+        env.publishStatus = { publishCount += 1 }
+        var raced = false
+        env.applyShield = { name, data in
+            let ok = apply(name, data)
+            if !raced, name == original.storeName, data != nil {
+                raced = true
+                do {
+                    let preview = try pass.preview().get()
+                    _ = try pass.use(previewRevision: preview.revision, operationID: "busy-cd-pass").get()
+                    self.shields[name] = data
+                    heldFD = try self.holdLedgerLock()
+                } catch {
+                    XCTFail("Failed to stage busy pass race: \(error)")
+                }
+            }
+            return ok
+        }
+
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+        XCTAssertTrue(raced)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertNil(shields[original.storeName], "Busy exit after Emergency Pass must clear stale cooldown shield")
+        XCTAssertEqual(shields["unrelated"], Data([0x42]))
+        XCTAssertGreaterThan(publishCount, 0)
+
+        // Subcase B: Pass redeems and resumes validly before ledger becomes busy -> preserve resumed shield.
+        _ = try pass.resumeNow().get()
+        XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
+        XCTAssertEqual(shields[original.storeName], original.selectionData)
+        var resumedRaced = false
+        var resumedEnv = makeEnv()
+        resumedEnv.ledger = { self.shortLockLedger() }
+        let resumedApply = resumedEnv.applyShield
+        resumedEnv.applyShield = { name, data in
+            let ok = resumedApply(name, data)
+            if !resumedRaced, name == original.storeName, data != nil {
+                resumedRaced = true
+                do {
+                    heldFD = try self.holdLedgerLock()
+                } catch {
+                    XCTFail("Failed to hold ledger lock: \(error)")
+                }
+            }
+            return ok
+        }
+
+        let resumedReport = FlintUsageCooldownController(environment: resumedEnv).reconcile()
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+        XCTAssertTrue(resumedRaced)
+        XCTAssertEqual(resumedReport.armed, 0)
+        XCTAssertFalse(resumedReport.failures.isEmpty)
+        XCTAssertEqual(
+            shields[original.storeName],
+            original.selectionData,
+            "Busy fallback must preserve a resumed/valid enforcing cooldown shield"
+        )
+    }
+
+    func testCooldownFinalRetryExpiryClearsOnlyExpiredRuleAndKeepsActiveRule() throws {
+        let normal = cooldownController()
+        var s1 = FamilyActivitySelection()
+        s1.applicationTokens = [try fictionalRuleToken("keep-active")]
+        var s2 = FamilyActivitySelection()
+        s2.applicationTokens = [try fictionalRuleToken("expiring")]
+        let activeRule = try normal.addRule(name: "Long", selection: s1, usageMinutes: 5, cooldownMinutes: 25).get()
+        let expiringRule = try normal.addRule(name: "Short", selection: s2, usageMinutes: 5, cooldownMinutes: 5).get()
+        advance(seconds: 300)
+        XCTAssertTrue(normal.reconcile(activity: activeRule.meterActivity, event: activeRule.thresholdEvent).failures.isEmpty)
+        XCTAssertTrue(normal.reconcile(activity: expiringRule.meterActivity, event: expiringRule.thresholdEvent).failures.isEmpty)
+        advance(seconds: 5 * 60 - 1)
+
+        var env = makeEnv()
+        let apply = env.applyShield
+        var expiringWrites = 0
+        env.applyShield = { name, data in
+            let ok = apply(name, data)
+            if name == expiringRule.storeName, data != nil {
+                expiringWrites += 1
+                if expiringWrites <= 2 {
+                    _ = self.ledger().transaction { state in
+                        if let idx = state.usageCooldowns?.rules.firstIndex(where: { $0.id == activeRule.id }) {
+                            state.usageCooldowns?.rules[idx].name = "Long \(expiringWrites)"
+                        }
+                    }
+                } else if expiringWrites == 3 {
+                    self.advance(seconds: 2)
+                }
+            }
+            return ok
+        }
+
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertEqual(expiringWrites, 3)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertNil(shields[expiringRule.storeName], "Expired cooldown shield must be cleared on final fallback")
+        XCTAssertEqual(shields[activeRule.storeName], activeRule.selectionData, "Still-active cooldown must stay shielded")
+    }
+
+    func testDelayedBlockFinalRetryPassRevocationAndBusyClearStaleShield() throws {
+        // Subcase A: Final-attempt Emergency Pass redemption clears stale delayed-block shield.
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection(), graceMinutes: 0, blockMinutes: 15).get()
+        let pass = emergencyPass()
+        shields["unrelated"] = Data([0x99])
+        var env = makeEnv()
+        let apply = env.applyShield
+        var publishCount = 0
+        env.publishStatus = { publishCount += 1 }
+        var writes = 0
+        env.applyShield = { name, data in
+            let ok = apply(name, data)
+            if name == FlintDelayedBlock.storeName, data != nil {
+                writes += 1
+                if writes <= 2 {
+                    _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "Reading \(writes)" }
+                } else if writes == 3 {
+                    do {
+                        let preview = try pass.preview().get()
+                        _ = try pass.use(previewRevision: preview.revision, operationID: "final-retry-db-pass").get()
+                    } catch {
+                        XCTFail("Emergency Pass should redeem on attempt 2: \(error)")
+                    }
+                    self.shields[name] = data
+                }
+            }
+            return ok
+        }
+
+        let passReport = FlintDelayedBlockController(environment: env).reconcile()
+        XCTAssertEqual(writes, 3)
+        XCTAssertEqual(passReport.armed, 0)
+        XCTAssertFalse(passReport.failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(shields["unrelated"], Data([0x99]))
+        XCTAssertGreaterThan(publishCount, 0)
+
+        // Subcase B: Busy retry after Emergency Pass clears stale delayed-block shield.
+        _ = try pass.resumeNow().get()
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        var heldFD: Int32?
+        defer { if let fd = heldFD { releaseLedgerLock(fd) } }
+        var busyEnv = makeEnv()
+        busyEnv.ledger = { self.shortLockLedger() }
+        let busyApply = busyEnv.applyShield
+        var busyRaced = false
+        busyEnv.applyShield = { name, data in
+            let ok = busyApply(name, data)
+            if !busyRaced, name == FlintDelayedBlock.storeName, data != nil {
+                busyRaced = true
+                do {
+                    self.advance(seconds: 15 * 60 + 1)
+                    heldFD = try self.holdLedgerLock()
+                } catch {
+                    XCTFail("Failed to stage busy expiry race: \(error)")
+                }
+            }
+            return ok
+        }
+        let busyReport = FlintDelayedBlockController(environment: busyEnv).reconcile()
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+        XCTAssertTrue(busyRaced)
+        XCTAssertEqual(busyReport.armed, 0)
+        XCTAssertFalse(busyReport.failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName], "Busy exit after expiry must clear stale delayed-block shield")
+
+        // Subcase C: Final-attempt revocation clears stale delayed-block shield immediately.
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        _ = try controller().trigger(scopeName: "Revoke", selection: nineAppsSelection(), graceMinutes: 0, blockMinutes: 15).get()
+        var revokeEnv = makeEnv()
+        let revokeApply = revokeEnv.applyShield
+        var revokeWrites = 0
+        revokeEnv.applyShield = { name, data in
+            if revokeWrites < 3 { self.authorizedEnforcement.toggle() }
+            revokeWrites += 1
+            return revokeApply(name, data)
+        }
+        let revokeReport = FlintDelayedBlockController(environment: revokeEnv).reconcile()
+        XCTAssertEqual(revokeReport.armed, 0)
+        XCTAssertFalse(revokeReport.failures.isEmpty)
+        XCTAssertEqual(revokeWrites, 4)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName], "Revocation on final attempt must clear stale delayed-block shield")
+    }
+
+    func testDelayedBlockBusyFallbackPreservesResumedOrNewerValidBlock() throws {
+        // Subcase A: Resumed valid block stays shielded when a racing writer hits busy fallback.
+        _ = try controller().trigger(scopeName: "Resumed", selection: nineAppsSelection(), graceMinutes: 0, blockMinutes: 15).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        var heldFD: Int32?
+        defer { if let fd = heldFD { releaseLedgerLock(fd) } }
+        var env = makeEnv()
+        env.ledger = { self.shortLockLedger() }
+        let apply = env.applyShield
+        var raced = false
+        env.applyShield = { name, data in
+            let ok = apply(name, data)
+            if !raced, name == FlintDelayedBlock.storeName, data != nil {
+                raced = true
+                do { heldFD = try self.holdLedgerLock() }
+                catch { XCTFail("Failed to lock ledger: \(error)") }
+            }
+            return ok
+        }
+        let report = FlintDelayedBlockController(environment: env).reconcile()
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+        XCTAssertTrue(raced)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], original.selectionData)
+
+        // Subcase B: A newer valid blocking owner is never cleared by an older writer's busy fallback.
+        var newerSelection = FamilyActivitySelection()
+        newerSelection.applicationTokens = [try fictionalRuleToken("newer-owner")]
+        let newer = FlintDelayedBlock(
+            scopeName: "Newer",
+            selectionData: try JSONEncoder().encode(newerSelection),
+            graceMinutes: 0,
+            blockMinutes: 15,
+            now: instant(),
+            calendar: calendar
+        )
+        var newerEnv = makeEnv()
+        newerEnv.ledger = { self.shortLockLedger() }
+        let newerApply = newerEnv.applyShield
+        var replaced = false
+        newerEnv.applyShield = { name, data in
+            let ok = newerApply(name, data)
+            if !replaced, name == FlintDelayedBlock.storeName, data != nil {
+                replaced = true
+                do {
+                    try self.ledger().transaction { $0.delayedBlock = newer }.get()
+                    self.registered[newer.activityName] = FlintUsageCooldownRegistration.delayedBlockSpec(
+                        for: newer,
+                        at: self.instant()
+                    )
+                    self.shields[FlintDelayedBlock.storeName] = newer.selectionData
+                    heldFD = try self.holdLedgerLock()
+                } catch {
+                    XCTFail("Failed to stage newer owner: \(error)")
+                }
+            }
+            return ok
+        }
+        let newerReport = FlintDelayedBlockController(environment: newerEnv).reconcile()
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+        XCTAssertTrue(replaced)
+        XCTAssertEqual(newerReport.armed, 0)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], newer.selectionData)
+    }
+
+    func testTriggerFailureDuringEmergencyPassRetiresCreatedBlockAndNeverActivatesOnResume() throws {
+        // Subcase A: Emergency Pass activates during trigger()'s reconcile() (while ensureMonitor runs).
+        let healthy = FlintScheduleRule(
+            id: "pass-anchor",
+            name: "Workday",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 8, endHour: 18),
+            protection: .init(timeZoneID: "UTC")
+        )
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        let pass = emergencyPass()
+        var env = makeEnv()
+        let ensure = env.ensureMonitor
+        var activatedPass = false
+        env.ensureMonitor = { spec, calendar in
+            if !activatedPass, spec.name.hasPrefix(FlintDelayedBlock.activityPrefix) {
+                activatedPass = true
+                do {
+                    let preview = try pass.preview().get()
+                    _ = try pass.use(previewRevision: preview.revision, operationID: "pass-during-trigger-a").get()
+                } catch {
+                    XCTFail("Expected Emergency Pass to activate: \(error)")
+                }
+            }
+            return ensure(spec, calendar)
+        }
+        let resultA = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "DuringPassA", selection: try nineAppsSelection(), graceMinutes: 3, blockMinutes: 15)
+        XCTAssertTrue(activatedPass)
+        XCTAssertEqual(resultA, .failure(.recoverySuspended))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+        XCTAssertNil(controller().status())
+        let stateA = try ledger().peek().get().delayedBlock
+        XCTAssertEqual(stateA?.finished, true)
+        XCTAssertEqual(stateA?.needsRepair, false)
+
+        // Resuming protection must never activate the failed trigger.
+        _ = try pass.resumeNow().get()
+        advance(seconds: 180)
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertNil(controller().status())
+
+        // Subcase B: Emergency Pass activates right after trigger()'s reconcile() commits (at publishStatus).
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.triggerB.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var envB = makeEnv()
+        let passB = emergencyPass()
+        var triggeredPostReconcilePass = false
+        envB.publishStatus = {
+            if !triggeredPostReconcilePass {
+                triggeredPostReconcilePass = true
+                do {
+                    let preview = try passB.preview().get()
+                    _ = try passB.use(previewRevision: preview.revision, operationID: "pass-during-trigger-b").get()
+                } catch {
+                    XCTFail("Expected Emergency Pass right after reconcile: \(error)")
+                }
+            }
+        }
+        let resultB = FlintDelayedBlockController(environment: envB)
+            .trigger(scopeName: "DuringPassB", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(triggeredPostReconcilePass)
+        XCTAssertEqual(resultB, .failure(.recoverySuspended))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+        XCTAssertNil(controller().status())
+        let stateB = try ledger().peek().get().delayedBlock
+        XCTAssertEqual(stateB?.finished, true)
+        XCTAssertEqual(stateB?.needsRepair, false)
+
+        _ = try passB.resumeNow().get()
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+    }
+
+    func testTriggerFailureRetiresCreatedEvenIfConcurrentReconcileAlreadyArmedIt() throws {
+        var env = makeEnv()
+        let apply = env.applyShield
+        var racedWrites = 0
+        env.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data != nil, racedWrites < 3 {
+                racedWrites += 1
+                if racedWrites == 1 {
+                    // Concurrent healthy reconcile arms `created` and clears `needsRepair`.
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                }
+                // Force this trigger's own reconcile() to exhaust retries and return armed == 0.
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "Armed \(racedWrites)" }
+            }
+            return apply(name, data)
+        }
+
+        let result = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "ConcurrentArmed", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(racedWrites, 3)
+        XCTAssertEqual(result, .failure(.registrationFailed))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName], "Failed trigger must never leave an armed shield live")
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+        XCTAssertNil(controller().status())
+
+        let retry = try controller()
+            .trigger(scopeName: "FreshAfterRollback", selection: nineAppsSelection(), graceMinutes: 3, blockMinutes: 15)
+            .get()
+        guard case .started = retry else {
+            return XCTFail("Expected fresh trigger to succeed after failed trigger cleanup")
+        }
+    }
+
+    func testTriggerFailureDoesNotRetireUnrelatedSuccessfulTrigger() throws {
+        var secondSelection = FamilyActivitySelection()
+        secondSelection.applicationTokens = [try fictionalRuleToken("unrelated-second-trigger")]
+        var secondBlockID: UUID?
+        var secondActivityName: String?
+        var env = makeEnv()
+        let ensure = env.ensureMonitor
+        env.ensureMonitor = { spec, calendar in
+            if let secondActivityName, spec.name == secondActivityName {
+                return ensure(spec, calendar)
+            }
+            if secondBlockID == nil, spec.name.hasPrefix(FlintDelayedBlock.activityPrefix) {
+                // First trigger's record expires/finishes and an unrelated second trigger succeeds.
+                _ = self.ledger().transaction { state in
+                    if var first = state.delayedBlock {
+                        first.displaced.insert(first.activityName)
+                        first.finished = true
+                        first.needsRepair = false
+                        state.delayedBlock = first
+                    }
+                }
+                do {
+                    let second = try self.controller()
+                        .trigger(scopeName: "Second", selection: secondSelection, graceMinutes: 0, blockMinutes: 15)
+                        .get()
+                    if case let .started(status) = second {
+                        secondBlockID = status.id
+                        secondActivityName = try self.ledger().peek().get().delayedBlock?.activityName
+                    } else {
+                        XCTFail("Expected unrelated second trigger to start")
+                    }
+                } catch {
+                    XCTFail("Unrelated second trigger failed: \(error)")
+                }
+            }
+            return false
+        }
+
+        let failed = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "First", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(failed, .failure(.registrationFailed))
+        let expectedID = try XCTUnwrap(secondBlockID)
+        let saved = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(saved.id, expectedID)
+        XCTAssertFalse(saved.finished)
+        XCTAssertFalse(saved.needsRepair)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], saved.selectionData)
+        XCTAssertTrue(allInventory().contains(saved.activityName))
+    }
+
+    func testDelayedBlockReconcileReportsSuspendedUntilAndZeroArmedDuringEmergencyPass() throws {
+        var recorded: FlintArmingHealth.DomainReport?
+        var env = makeEnv()
+        env.recordHealth = { domain, report in
+            if domain == "delayedBlock" { recorded = report }
+        }
+        let dbCtrl = FlintDelayedBlockController(environment: env)
+        _ = try dbCtrl.trigger(scopeName: "Quiet", selection: try nineAppsSelection(), graceMinutes: 3, blockMinutes: 15).get()
+
+        // Active blocking before Emergency Pass: armed == 1, suspendedUntil == nil.
+        advance(seconds: 180)
+        let blockingReport = dbCtrl.reconcile(edge: .start)
+        XCTAssertEqual(blockingReport.armed, 1)
+        XCTAssertNil(blockingReport.suspendedUntil)
+        XCTAssertTrue(blockingReport.failures.isEmpty)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+
+        // During Emergency Pass: armed == 0, suspendedUntil set, shield cleared, zero failures.
+        let pass = emergencyPass()
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "p2-1-delayed-pass").get()
+        let expectedUntil = now.addingTimeInterval(FlintProtectionConstants.passRecovery)
+
+        let suspendedReport = dbCtrl.reconcile()
+        XCTAssertEqual(suspendedReport.enabled, 1)
+        XCTAssertEqual(suspendedReport.armed, 0)
+        XCTAssertTrue(suspendedReport.failures.isEmpty)
+        let until = try XCTUnwrap(suspendedReport.suspendedUntil)
+        XCTAssertEqual(until.timeIntervalSince1970, expectedUntil.timeIntervalSince1970, accuracy: 1)
+        XCTAssertEqual(recorded?.suspendedUntil, suspendedReport.suspendedUntil)
+        XCTAssertEqual(recorded?.armed, 0)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+
+        // After resuming Emergency Pass: armed == 1, suspendedUntil == nil, shield restored.
+        _ = try pass.resumeNow().get()
+        let resumedReport = dbCtrl.reconcile()
+        XCTAssertEqual(resumedReport.armed, 1)
+        XCTAssertNil(resumedReport.suspendedUntil)
+        XCTAssertTrue(resumedReport.failures.isEmpty)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+    }
+
+    func testRevocationTransactionsRecheckAuthorizationBeforeOverwritingRestoredState() throws {
+        // Cooldown controller (P2-3): access restores + concurrent reconcile commits identical
+        // usageCooldowns between the pre-transaction check and `marked` transaction body.
+        let original = try XCTUnwrap(startCooldowns(1).first)
+        authorizedEnforcement = false
+        var cdEnv = makeEnv()
+        var cdAuthChecks = 0
+        cdEnv.isAuthorizedForEnforcement = {
+            cdAuthChecks += 1
+            if cdAuthChecks == 2 {
+                defer {
+                    self.authorizedEnforcement = true
+                    XCTAssertTrue(self.cooldownController().reconcile().failures.isEmpty)
+                }
+                return false
+            }
+            return self.authorizedEnforcement
+        }
+
+        let cdReport = FlintUsageCooldownController(environment: cdEnv).reconcile()
+        XCTAssertGreaterThanOrEqual(cdAuthChecks, 3)
+        XCTAssertTrue(cdReport.failures.isEmpty)
+        XCTAssertEqual(cdReport.armed, 1)
+        XCTAssertEqual(shields[original.storeName], original.selectionData)
+        let savedRule = try XCTUnwrap(cooldownController().rules().first)
+        XCTAssertFalse(savedRule.needsRepair)
+        XCTAssertTrue(savedRule.usageRegistered)
+
+        // Delayed block controller: access restores + concurrent reconcile commits healthy
+        // state between the post-clear check and `persisted` transaction body.
+        _ = try controller().trigger(scopeName: "AuthRace", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15).get()
+        let originalBlock = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        authorizedEnforcement = false
+        var dbEnv = makeEnv()
+        var dbAuthChecks = 0
+        dbEnv.isAuthorizedForEnforcement = {
+            dbAuthChecks += 1
+            if dbAuthChecks == 3 {
+                defer {
+                    self.authorizedEnforcement = true
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                }
+                return false
+            }
+            return self.authorizedEnforcement
+        }
+
+        let dbReport = FlintDelayedBlockController(environment: dbEnv).reconcile()
+        XCTAssertGreaterThanOrEqual(dbAuthChecks, 4)
+        XCTAssertTrue(dbReport.failures.isEmpty)
+        XCTAssertEqual(dbReport.armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], originalBlock.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
     }
 }
