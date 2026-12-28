@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `d1d2eef` passed 1,906 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `9fe8334` passed 1,911 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -34,7 +34,9 @@ Six delayed-block regression cases failed before their fixes. After the changes 
 
 Eleven cooldown tests and three daily allowance tests reproduced failures before their respective repairs. All fourteen passed in the combined run. The tests cover failed releases, stale writes after deletion, lost authorization, Emergency Pass status and a failed queued edit after midnight. The Today headings fit in synthetic 375-point light and 402-point dark renders at the largest text size.
 
-Independent review of the cooldown repairs remains open. Recheck concurrent delayed block requests, failed restoration writes and recovery from damaged Instagram preset data. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
+Five more delayed block tests reproduced failures before their respective fixes. All 85 tests in FlintDelayedBlockTests passed. The new cases cover concurrent starts, failed writes, damaged records and Emergency Pass activation during monitor confirmation.
+
+Independent review of the cooldown and delayed block repairs remains open. Check the placement of Emergency Pass at the largest text size and recovery from damaged Instagram preset data. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
