@@ -1101,6 +1101,9 @@ public final class FlintSessionController {
             FlintSessionAutoClearPlan.make(start: now, end: $0, calendar: env.clock.calendar(),
                                            strategy: env.shortSessionStrategy)
         }
+        // Never strip a frozen Harder typing challenge on a Harder-to-Harder replacement;
+        // mirror Harder committedCount inheritance so dominating replacements cannot launder it away.
+        let effectiveTypingChallenge = breakLevel == .harder && (typingChallenge || current?.requiresTypingChallenge == true)
         let session = FlintActiveSession(
             name: name,
             startedAt: now,
@@ -1122,7 +1125,7 @@ public final class FlintSessionController {
             pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoro.map { _ in 0 },
             allowListMode: allowList ? true : nil,
-            typingChallenge: breakLevel == .harder && typingChallenge ? true : nil
+            typingChallenge: effectiveTypingChallenge ? true : nil
         ).checkpointed(clock: env.clock)
         let previous = current
         let previousSelection = previous.flatMap { store.loadSessionSelection(sessionID: $0.id) }

@@ -10,6 +10,7 @@ final class NoPasteUITextView: UITextView, UITextDropDelegate {
         "pasteAndMatchStyle:",
         "pasteAndGo:",
         "pasteAndSearch:",
+        "newFromPasteboard:",
     ]
 
     override init(frame: CGRect, textContainer: NSTextContainer?) {
@@ -23,6 +24,7 @@ final class NoPasteUITextView: UITextView, UITextDropDelegate {
     }
 
     private func configure() {
+        pasteConfiguration = nil
         textDropDelegate = self
         autocorrectionType = .no
         smartQuotesType = .no
@@ -61,6 +63,10 @@ final class NoPasteUITextView: UITextView, UITextDropDelegate {
 
     override func pasteAndMatchStyle(_ sender: Any?) {
         // Intentionally blocked so styled paste cannot bypass typing.
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        // Intentionally blocked so item-provider paste cannot bypass typing.
     }
 
     func textDroppableView(

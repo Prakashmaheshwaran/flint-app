@@ -170,7 +170,8 @@ struct FocusFilterController {
                 replacing: false,
                 // The tier was chosen — with its disclosure — in the Focus filter's settings;
                 // that choice is the confirmation of its rights (ADR-012 §2).
-                confirmed: true
+                confirmed: true,
+                typingChallenge: request.breakLevel == .harder && FlintTypingChallengePreference.isEnabled
             )
             return true
         } catch {

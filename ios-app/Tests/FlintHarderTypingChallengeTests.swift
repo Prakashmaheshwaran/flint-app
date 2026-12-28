@@ -441,11 +441,14 @@ final class FlintHarderTypingChallengeTests: XCTestCase {
         XCTAssertFalse(textView.canPerformAction(#selector(UIResponderStandardEditActions.pasteAndMatchStyle(_:)), withSender: nil))
         XCTAssertFalse(textView.canPerformAction(NSSelectorFromString("pasteAndGo:"), withSender: nil))
         XCTAssertFalse(textView.canPerformAction(NSSelectorFromString("pasteAndSearch:"), withSender: nil))
+        XCTAssertFalse(textView.canPerformAction(NSSelectorFromString("newFromPasteboard:"), withSender: nil))
+        XCTAssertNil(textView.pasteConfiguration)
 
-        // Direct paste(_:) invocation must not alter text.
+        // Direct paste(_:), pasteAndMatchStyle(_:), and paste(itemProviders:) must not alter text.
         textView.text = "typed"
         textView.paste(nil)
         textView.pasteAndMatchStyle(nil)
+        textView.paste(itemProviders: [NSItemProvider(object: "pasted" as NSString)])
         XCTAssertEqual(textView.text, "typed")
 
         // Drop delegate cancels drag-and-drop insertion.
@@ -569,6 +572,198 @@ final class FlintHarderTypingChallengeTests: XCTestCase {
                 XCTAssertLessThanOrEqual(stopSize.width, width - 40 + 0.5)
             }
         }
+    }
+
+    // MARK: - v2 Anti-Bypass & Entry-Point Parity Regression Tests
+
+    func testTYPU09_DominatingHarderReplacementPreservesTypingChallengeAndHardcoreClearsIt() throws {
+        let controller = makeController()
+        let selection = try makeSelection(apps: ["app.social"])
+        let broaderSelection = try makeSelection(apps: ["app.social", "app.video"])
+
+        // 1. Start a Harder session with typingChallenge == true.
+        let initial = try controller.startBlockNow(
+            selection: selection,
+            duration: 30 * 60,
+            breakLevel: .harder,
+            origin: .appUI,
+            confirmed: true,
+            typingChallenge: true
+        )
+        XCTAssertEqual(initial.typingChallenge, true)
+        XCTAssertTrue(initial.requiresTypingChallenge)
+
+        // 2. Dominating Harder-to-Harder replacement with typingChallenge: false MUST carry forward true.
+        let replacedHarder = try controller.startBlockNow(
+            selection: broaderSelection,
+            duration: 45 * 60,
+            breakLevel: .harder,
+            source: .shortcut,
+            origin: .shortcut,
+            replacing: true,
+            confirmed: true,
+            replacementConfirmed: true,
+            typingChallenge: false
+        )
+        XCTAssertNotEqual(replacedHarder.id, initial.id)
+        XCTAssertEqual(replacedHarder.breakLevel, .harder)
+        XCTAssertEqual(replacedHarder.typingChallenge, true)
+        XCTAssertTrue(replacedHarder.requiresTypingChallenge)
+        XCTAssertEqual(controller.activeSession?.typingChallenge, true)
+
+        // 3. Dominating Harder-to-Hardcore replacement MUST set typingChallenge == nil.
+        let replacedHardcore = try controller.startBlockNow(
+            selection: broaderSelection,
+            duration: 60 * 60,
+            breakLevel: .hardcore,
+            origin: .appUI,
+            replacing: true,
+            confirmed: true,
+            replacementConfirmed: true,
+            typingChallenge: true
+        )
+        XCTAssertNotEqual(replacedHardcore.id, replacedHarder.id)
+        XCTAssertEqual(replacedHardcore.breakLevel, .hardcore)
+        XCTAssertNil(replacedHardcore.typingChallenge)
+        XCTAssertFalse(replacedHardcore.requiresTypingChallenge)
+
+        // 4. After natural expiry of a Harder typing-challenge session, a fresh Harder start with
+        //    typingChallenge: false must NOT inherit stale typingChallenge state.
+        clock.advance(60 * 60 + 1)
+        controller.finishIfExpired()
+        let secondHarderOn = try controller.startBlockNow(
+            selection: selection,
+            duration: 20 * 60,
+            breakLevel: .harder,
+            origin: .appUI,
+            confirmed: true,
+            typingChallenge: true
+        )
+        XCTAssertEqual(secondHarderOn.typingChallenge, true)
+
+        clock.advance(20 * 60 + 1)
+        controller.finishIfExpired()
+        let freshHarderOff = try controller.startBlockNow(
+            selection: selection,
+            duration: 20 * 60,
+            breakLevel: .harder,
+            origin: .appUI,
+            confirmed: true,
+            typingChallenge: false
+        )
+        XCTAssertNil(freshHarderOff.typingChallenge)
+        XCTAssertFalse(freshHarderOff.requiresTypingChallenge)
+    }
+
+    func testTYPU10_ShortcutsAndFocusFilterHarderStartsHonorTypingChallengePreference() throws {
+        let priorValue = UserDefaults.standard.object(forKey: FlintTypingChallengePreference.key)
+        defer {
+            if let priorValue {
+                UserDefaults.standard.set(priorValue, forKey: FlintTypingChallengePreference.key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: FlintTypingChallengePreference.key)
+            }
+        }
+
+        let controller = makeController()
+        let selection = try makeSelection(apps: ["app.social"])
+        let harderRequest = FlintSessionRequest(
+            appGroupID: nil,
+            durationMinutes: 25,
+            breakLevel: .harder,
+            name: "Focus"
+        )
+        let easyRequest = FlintSessionRequest(
+            appGroupID: nil,
+            durationMinutes: 25,
+            breakLevel: .easy,
+            name: "Focus"
+        )
+        let focusFilter = FocusFilterController(
+            controller: controller,
+            selectionResolver: { _ in selection },
+            prepareRecovery: { _ in .success(()) },
+            acknowledgeOff: { _ in .success(()) }
+        )
+
+        // 1. Preference OFF: Shortcuts and Focus Filter Harder starts freeze nil.
+        FlintTypingChallengePreference.setEnabled(false)
+        let shortcutOff = try FlintShortcutsRunner.start(
+            harderRequest,
+            confirmed: true,
+            controller: controller,
+            selectionResolver: { _ in selection }
+        )
+        XCTAssertNil(shortcutOff.typingChallenge)
+        XCTAssertFalse(shortcutOff.requiresTypingChallenge)
+
+        clock.advance(25 * 60 + 1)
+        controller.finishIfExpired()
+
+        XCTAssertTrue(focusFilter.activate(harderRequest))
+        XCTAssertEqual(controller.activeSession?.breakLevel, .harder)
+        XCTAssertNil(controller.activeSession?.typingChallenge)
+        XCTAssertEqual(controller.activeSession?.requiresTypingChallenge, false)
+
+        clock.advance(25 * 60 + 1)
+        controller.finishIfExpired()
+
+        // 2. Preference ON: Shortcuts and Focus Filter Harder starts freeze typingChallenge == true.
+        FlintTypingChallengePreference.setEnabled(true)
+        let shortcutOn = try FlintShortcutsRunner.start(
+            harderRequest,
+            confirmed: true,
+            controller: controller,
+            selectionResolver: { _ in selection }
+        )
+        XCTAssertEqual(shortcutOn.typingChallenge, true)
+        XCTAssertTrue(shortcutOn.requiresTypingChallenge)
+
+        // Even if preference is flipped off externally, dominating Shortcuts Harder replacement
+        // over an active Harder typing-challenge session keeps typingChallenge == true.
+        FlintTypingChallengePreference.setEnabled(false)
+        let preparedReplacement = try FlintShortcutsRunner.prepare(
+            FlintSessionRequest(appGroupID: nil, durationMinutes: 40, breakLevel: .harder, name: "Focus"),
+            controller: controller,
+            selectionResolver: { _ in selection }
+        )
+        let shortcutReplacement = try FlintShortcutsRunner.start(
+            preparedReplacement,
+            confirmed: true,
+            replacementConfirmed: true,
+            controller: controller
+        )
+        XCTAssertNotEqual(shortcutReplacement.id, shortcutOn.id)
+        XCTAssertEqual(shortcutReplacement.typingChallenge, true)
+        XCTAssertTrue(shortcutReplacement.requiresTypingChallenge)
+
+        clock.advance(40 * 60 + 1)
+        controller.finishIfExpired()
+
+        FlintTypingChallengePreference.setEnabled(true)
+        XCTAssertTrue(focusFilter.activate(harderRequest))
+        XCTAssertEqual(controller.activeSession?.breakLevel, .harder)
+        XCTAssertEqual(controller.activeSession?.typingChallenge, true)
+        XCTAssertEqual(controller.activeSession?.requiresTypingChallenge, true)
+
+        // 3. Preference ON still keeps Easy starts at typingChallenge == nil across both entry points.
+        clock.advance(25 * 60 + 1)
+        controller.finishIfExpired()
+
+        let shortcutEasy = try FlintShortcutsRunner.start(
+            easyRequest,
+            confirmed: true,
+            controller: controller,
+            selectionResolver: { _ in selection }
+        )
+        XCTAssertNil(shortcutEasy.typingChallenge)
+
+        clock.advance(25 * 60 + 1)
+        controller.finishIfExpired()
+
+        XCTAssertTrue(focusFilter.activate(easyRequest))
+        XCTAssertEqual(controller.activeSession?.breakLevel, .easy)
+        XCTAssertNil(controller.activeSession?.typingChallenge)
     }
 }
 

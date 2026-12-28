@@ -252,7 +252,8 @@ enum FlintShortcutsRunner {
                 origin: .shortcut, requestID: prepared.token.operationID,
                 expectedRevision: prepared.token.expectedRevision, confirmed: confirmed,
                 replacementConfirmed: replacementConfirmed,
-                pomodoro: prepared.pomodoro)
+                pomodoro: prepared.pomodoro,
+                typingChallenge: prepared.request.breakLevel == .harder && FlintTypingChallengePreference.isEnabled)
         } catch let FlintSessionError.capacityUnavailable(_, until) {
             throw FlintShortcutsError.sessionAlreadyRunning(until: until)
         }
