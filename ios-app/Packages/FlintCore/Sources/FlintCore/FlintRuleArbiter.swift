@@ -50,15 +50,7 @@ final class FlintRuleArbiter {
             if deleting {
                 // Never let the ordinary observation path repair an unknown clock
                 // and authorize destruction on that very same read.
-                let instant = FlintLedgerInstant(clock: self.env.clock)
-                guard let raw = FlintDesiredRules.load(Rule.self, key: Rule.domain, from: self.env.defaults,
-                    at: instant.wall, migrating: false, recoveryDirectory: self.env.recoveryDirectory),
-                      raw.allSatisfy({ rule in
-                          guard rule.enabled else { return true }
-                          guard let anchor = rule.protection?.timeAnchor else { return false }
-                          return anchor.isValid && anchor.bootID != nil && anchor.bootID == instant.bootID
-                              && anchor.monotonic <= instant.monotonic
-                      }) else { return .unavailable }
+                guard self.rawAnchorsValidOnCurrentBoot(Rule.self) else { return .unavailable }
             }
             guard !mutations.isEmpty, Set(mutations.map(\.id)).count == mutations.count,
                   self.applyQueued(Rule.self),
@@ -482,6 +474,20 @@ final class FlintRuleArbiter {
         } ?? nil
     }
 
+    private func rawAnchorsValidOnCurrentBoot<Rule: FlintGatedRule>(_ type: Rule.Type) -> Bool {
+        let instant = FlintLedgerInstant(clock: env.clock)
+        guard let raw = FlintDesiredRules.load(type, key: Rule.domain, from: env.defaults,
+            at: instant.wall, migrating: false, recoveryDirectory: env.recoveryDirectory) else {
+            return false
+        }
+        return raw.allSatisfy { rule in
+            guard rule.enabled else { return true }
+            guard let anchor = rule.protection?.timeAnchor else { return false }
+            return anchor.isValid && anchor.bootID != nil && anchor.bootID == instant.bootID
+                && anchor.monotonic <= instant.monotonic
+        }
+    }
+
     /// Called before native reconciliation AND by monitor start/end callbacks. A queued batch
     /// crosses its old logical end before today's adjacent occurrence can be materialized.
     /// `allowHostDeletes` defaults to `false` so background `FlintMonitor` / `FlintRuleMonitor`
@@ -493,13 +499,20 @@ final class FlintRuleArbiter {
         allowHostDeletes: Bool = false
     ) -> Bool {
         FlintRuleStoreLock.withLock(environment: env) {
+            // F5: Capture raw pre-observation disk timeAnchor validity BEFORE `load(type)` runs
+            // `observedRules`, so a first post-reboot read can never re-anchor sibling clocks and
+            // authorize a matured Edit Delay `.delete` on that very same read.
+            let preObservationAnchorsValid = !allowHostDeletes || self.rawAnchorsValidOnCurrentBoot(type)
+            let canCommitHostDeletes = allowHostDeletes
+                && preObservationAnchorsValid
+                && Bundle.main.bundleURL.pathExtension != "appex"
             guard let loaded = self.load(type), var all = self.discardDeletes(loaded) else { return false }
             let now = self.env.clock.now()
             let due = all.filter { rule in
                 rule.protection?.queuedChange.map { FlintRuleOccurrenceClock.isOver($0.window, for: rule, clock: self.env.clock) } ?? false
             }
             if due.isEmpty {
-                return self.reconcilePendingEditDelays(type, allowHostDeletes: allowHostDeletes)
+                return self.reconcilePendingEditDelays(type, canCommitHostDeletes: canCommitHostDeletes)
             }
             let original = all
             var prepared: [Rule] = []
@@ -650,25 +663,26 @@ final class FlintRuleArbiter {
             self.finish(prepared, replacing: due, resetTimeBudget: true)
             self.recordLateQueues(due, remaining: all)
             self.notify()
-            return self.reconcilePendingEditDelays(type, allowHostDeletes: allowHostDeletes)
+            return self.reconcilePendingEditDelays(type, canCommitHostDeletes: canCommitHostDeletes)
         } ?? false
     }
 
     /// Reconciles dedicated `pendingEditDelay` records without touching `FlintQueuedRuleChange`.
     /// - Throttled monotonic checkpoints and reboot re-anchors under `FlintRuleStoreLock`.
     /// - Active occurrences (Hardcore, Harder, or pre-start boundary) defer commit until occurrence end (ED-INV-5).
-    /// - Background calls (`allowHostDeletes == false`) transition matured `.delete` to `.readyForHostDelete` only.
-    /// - Host calls (`allowHostDeletes == true`) publish matured `.delete` atomically via `FlintRuleDeletionGuard.locked(env, publishing:)`;
-    ///   a veto retains the rule with `.deleteVetoed` and returns `true` so sibling rules stay healthy.
+    /// - Background calls or first post-reboot reads (`canCommitHostDeletes == false`) transition matured `.delete`
+    ///   to `.readyForHostDelete` only.
+    /// - Clean same-boot host calls (`canCommitHostDeletes == true`) publish matured `.delete` atomically via
+    ///   `FlintRuleDeletionGuard.locked(env, publishing:)`; a veto retains the rule with `.deleteVetoed` and
+    ///   returns `true` so sibling rules stay healthy.
     private func reconcilePendingEditDelays<Rule: FlintGatedRule>(
         _ type: Rule.Type,
-        allowHostDeletes: Bool
+        canCommitHostDeletes: Bool
     ) -> Bool {
         guard var all = self.load(type) else { return false }
         let pendingIndices = all.indices.filter { all[$0].protection?.pendingEditDelay != nil }
         guard !pendingIndices.isEmpty else { return true }
 
-        let canCommitHostDeletes = allowHostDeletes && Bundle.main.bundleURL.pathExtension != "appex"
         let nowInstant = FlintLedgerInstant(clock: env.clock)
         let now = nowInstant.wall
         var checkpointMutated = false
@@ -682,6 +696,15 @@ final class FlintRuleArbiter {
             let rule = all[index]
             guard var meta = rule.protection, var pending = meta.pendingEditDelay else { continue }
             guard pending.isValid else { continue }
+
+            // F3: Reject and clear any stale pendingEditDelay captured against a superseded revision
+            // (e.g. after Emergency Pass disabled the rule or another revision bump occurred).
+            if pending.baseRevision != rule.revision {
+                meta.pendingEditDelay = nil
+                all[index].protection = meta
+                checkpointMutated = true
+                continue
+            }
 
             let didCheckpoint = pending.anchor.checkpoint(at: nowInstant)
             if !pending.anchor.isMatured(at: nowInstant) {

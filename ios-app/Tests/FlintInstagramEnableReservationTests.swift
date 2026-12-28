@@ -2,6 +2,9 @@ import XCTest
 @testable import FlintCore
 
 #if canImport(DeviceActivity) && canImport(FamilyControls) && canImport(ManagedSettings)
+import DeviceActivity
+import FamilyControls
+import ManagedSettings
 /// Synthetic reservation tests exercising the production `FlintInstagram.enable`
 /// and `FlintInstagram.matchesEnableExpectation` guards against a temp-directory
 /// `FlintProtectionLedger` (no live App Group store or OS services).
@@ -96,6 +99,12 @@ final class FlintInstagramEnableReservationTests: XCTestCase {
         var stopCalls: [Set<String>] = []
         var reconcileCalls = 0
         var ensureShouldSucceed = true
+        var ensurePredicate: ((InstagramRegistration.Monitor) -> Bool)?
+        var stopShouldSucceed = true
+        var failedStops = Set<String>()
+        var onStop: ((Set<String>) -> Void)?
+        var reconcileShouldSucceed = true
+        var onReconcile: (() -> Void)?
         var consentID: UUID? = UUID()
 
         func inventory() -> Set<String> {
@@ -106,17 +115,22 @@ final class FlintInstagramEnableReservationTests: XCTestCase {
         func ensure(_ monitor: InstagramRegistration.Monitor) -> Bool {
             ensureCalls += 1
             guard ensureShouldSucceed else { return false }
+            if let predicate = ensurePredicate, !predicate(monitor) { return false }
             activities.insert(monitor.name)
             return true
         }
 
         func stop(_ names: Set<String>) {
             stopCalls.append(names)
-            activities.subtract(names)
+            onStop?(names)
+            guard stopShouldSucceed else { return }
+            activities.subtract(names.subtracting(failedStops))
         }
 
-        func reconcile() {
+        func reconcile() -> Bool {
             reconcileCalls += 1
+            onReconcile?()
+            return reconcileShouldSucceed
         }
 
         var hadSideEffects: Bool {
@@ -524,6 +538,282 @@ final class FlintInstagramEnableReservationTests: XCTestCase {
         )
         XCTAssertNil(try boundaryLedger.peek().get().instagram)
         XCTAssertFalse(boundarySpy.hadSideEffects)
+    }
+
+    // MARK: - Recovery & Anti-Bypass Hardening Batch 1 (F1, F2, F8)
+
+    func testF1_FailedReenableOfDisabledPresetNeverRevertsBeforeCandidateMonitorsAreVerifiedStopped() throws {
+        guard #available(iOS 17.4, *) else { throw XCTSkip("Requires iOS 17.4+") }
+        let end = try currentBoundary()
+
+        // (a) Monitor 7 (`reserve.1`) fails and `stop` fails (no-op) -> ledger MUST retain `candidate`
+        // disabled with `pending = true` so subsequent reconcile drains all 6 leaked monitors before clearing `pending`.
+        let noOpLedger = try initializedLedger()
+        let previousA = settledDisabledCycle(token: tokenA)
+        _ = try noOpLedger.transaction { $0.instagram = previousA }.get()
+
+        let noOpSpy = InstallerSpy()
+        noOpSpy.ensurePredicate = { !$0.name.hasSuffix(".reserve.1") }
+        noOpSpy.stopShouldSucceed = false
+        var ledgerDuringStop: InstagramCycle?
+        noOpSpy.onStop = { _ in
+            ledgerDuringStop = try? noOpLedger.peek().get().instagram
+        }
+
+        XCTAssertFalse(
+            runEnable(
+                ledger: noOpLedger,
+                confirmedEnd: end,
+                expected: .disabledPreset(id: previousA.id),
+                spy: noOpSpy
+            )
+        )
+        // Even before `stop` executes (simulating crash between finish(false) and stop), disk state
+        // MUST already be `candidate` disabled + pending (never reverted to `previousA`).
+        let duringStop = try XCTUnwrap(ledgerDuringStop)
+        XCTAssertNotEqual(duringStop.id, previousA.id)
+        XCTAssertEqual(duringStop.disabled, true)
+        XCTAssertEqual(duringStop.pending, true)
+        XCTAssertFalse(duringStop.installing)
+
+        // After no-op stop, all 6 monitors remain in OS inventory and ledger MUST NOT have reverted to `previousA`.
+        let persisted = try XCTUnwrap(noOpLedger.peek().get().instagram)
+        XCTAssertEqual(persisted.id, duringStop.id)
+        XCTAssertNotEqual(persisted.id, previousA.id)
+        XCTAssertEqual(persisted.disabled, true)
+        XCTAssertEqual(persisted.pending, true)
+        XCTAssertFalse(persisted.installing)
+        XCTAssertFalse(persisted.retired)
+        XCTAssertEqual(noOpSpy.activities.count, 6)
+        XCTAssertTrue(noOpSpy.activities.isSubset(of: persisted.owned),
+                      "Every registered candidate monitor must remain in persisted.owned for cleanup")
+        for leaked in noOpSpy.activities {
+            XCTAssertTrue(persisted.admitsCallback(leaked))
+        }
+        XCTAssertFalse(
+            FlintInstagram.matchesEnableExpectation(persisted, expected: .disabledPreset(id: persisted.id), token: tokenA),
+            "Unsettled pending cleanup must block re-enable until monitors drain"
+        )
+        XCTAssertEqual(noOpSpy.reconcileCalls, 1)
+
+        // Simulate subsequent reconcile teardown draining all candidate.owned monitors before clearing pending = false.
+        let drained = noOpSpy.activities.intersection(persisted.owned)
+        XCTAssertEqual(drained.count, 6)
+        noOpSpy.activities.subtract(drained)
+        XCTAssertTrue(persisted.owned.isDisjoint(with: noOpSpy.activities))
+        XCTAssertTrue(noOpSpy.activities.isEmpty)
+
+        // (b) Partial stop failure (some candidate monitors remain in OS inventory) also retains `candidate` pending.
+        let partialLedger = try initializedLedger()
+        let previousB = settledDisabledCycle(token: tokenA)
+        _ = try partialLedger.transaction { $0.instagram = previousB }.get()
+        let partialSpy = InstallerSpy()
+        partialSpy.ensurePredicate = { !$0.name.hasSuffix(".reserve.1") }
+        partialSpy.onStop = { names in
+            if let linger = names.first {
+                partialSpy.failedStops = [linger]
+            }
+        }
+        XCTAssertFalse(
+            runEnable(
+                ledger: partialLedger,
+                confirmedEnd: end,
+                expected: .disabledPreset(id: previousB.id),
+                spy: partialSpy
+            )
+        )
+        let partialAfter = try XCTUnwrap(partialLedger.peek().get().instagram)
+        XCTAssertNotEqual(partialAfter.id, previousB.id)
+        XCTAssertEqual(partialAfter.disabled, true)
+        XCTAssertEqual(partialAfter.pending, true)
+        XCTAssertEqual(partialSpy.activities.count, 1)
+        XCTAssertTrue(partialSpy.activities.isSubset(of: partialAfter.owned))
+    }
+
+    func testF2_SuccessfulEnableStaysPendingUntilVerifiedReconcileAndSurfacesReconcileFailure() throws {
+        guard #available(iOS 17.4, *) else { throw XCTSkip("Requires iOS 17.4+") }
+        // Run inside the 22:30-11:00 night block (23:00 local).
+        now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 10, hour: 23, minute: 0))!
+        let end = try currentBoundary()
+        let token: ApplicationToken = try fictionalRuleToken("instagram-f2-night")
+        let encoded = try JSONEncoder().encode(token)
+
+        let suite = "FlintInstagramF2Tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = try XCTUnwrap(FlintGroupStore(suiteName: suite))
+        XCTAssertTrue(store.saveRules([]))
+        XCTAssertTrue(store.saveLimits([]))
+        XCTAssertTrue(FlintOpenLimitRule.saveAll([], to: defaults))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // (a) Before reconcile completes (or when reconcile fails), `pending == true`, `status()` reports
+        // incomplete monitoring, `FlintProtectionStatus` marks `armed == false` / `.degraded`, and `enable()` returns `false`.
+        let failingLedger = try initializedLedger()
+        let failingSpy = InstallerSpy()
+        failingSpy.reconcileShouldSucceed = false
+        var stateBeforeReconcile: FlintLedgerState?
+        failingSpy.onReconcile = {
+            stateBeforeReconcile = try? failingLedger.peek().get()
+        }
+
+        let failedEnable = runEnable(
+            ledger: failingLedger,
+            token: encoded,
+            confirmedEnd: end,
+            expected: .absent,
+            spy: failingSpy
+        )
+        XCTAssertFalse(failedEnable, "enable() must not discard a failed reconcile() result")
+        XCTAssertEqual(failingSpy.reconcileCalls, 1)
+
+        let unverifiedState = try XCTUnwrap(stateBeforeReconcile)
+        let unverifiedCycle = try XCTUnwrap(unverifiedState.instagram)
+        XCTAssertFalse(unverifiedCycle.installing)
+        XCTAssertEqual(unverifiedCycle.pending, true, "finish(true) must commit pending = true until reconcile verifies")
+
+        let unverifiedStatus = FlintInstagram.status(
+            checked: true,
+            authorized: true,
+            state: unverifiedState,
+            now: instant,
+            calendar: calendar
+        )
+        XCTAssertTrue(unverifiedStatus.message.contains("Monitoring is incomplete"),
+                      "Unverified post-finish preset must not claim block scheduled, got: \(unverifiedStatus.message)")
+
+        let required = InstagramRegistration(unverifiedCycle, calendar: calendar, now: now).required
+        var statusState = unverifiedState
+        statusState.version = 2
+        statusState.sessionAuthority = nil
+        statusState.sessionAuthorityVersion = nil
+        let unverifiedEnv = FlintProtectionStatus.ObservationEnvironment(
+            authorized: { true },
+            registeredActivities: { required },
+            clock: clock,
+            loadActiveSession: { nil },
+            hasActiveSessionRecord: { false },
+            loadArmingHealth: { store.loadArmingHealth() },
+            loadLedgerState: { statusState }
+        )
+        let unverifiedInputs = FlintProtectionStatus.currentInputs(
+            now: now, defaults: defaults, quotaCalendar: calendar, environment: unverifiedEnv
+        )
+        let unverifiedRule = try XCTUnwrap(unverifiedInputs.rules.first { $0.id == InstagramCycle.ruleID })
+        XCTAssertFalse(unverifiedRule.armed, "Unverified pending preset must report armed == false")
+        let unverifiedSnapshot = FlintProtectionStatusBuilder.make(unverifiedInputs)
+        XCTAssertEqual(unverifiedSnapshot.state, .degraded)
+        XCTAssertEqual(unverifiedSnapshot.causes.first { $0.id == InstagramCycle.ruleID }?.enforcing, false)
+
+        // (b) `commitRegistration` must keep `pending == true` while reservation slots remain observed,
+        // clearing `pending = false` only once `pruneAbsent` observes reservations gone.
+        var reservingCycle = unverifiedCycle
+        let regPlan = InstagramRegistration(reservingCycle, calendar: calendar, now: now)
+        let baseline = Set(regPlan.meters.map(\.name)).union([regPlan.night.name, regPlan.daytime.name])
+        let regResult = InstagramRegistration.Result(
+            night: true, meter: true, wake: true, ready: true, keep: baseline, canRetire: true
+        )
+        reservingCycle.commitRegistration(regResult, plan: regPlan, observed: baseline.union(reservingCycle.reservations))
+        XCTAssertEqual(reservingCycle.pending, true, "pending must stay true while reservation slots remain live")
+        reservingCycle.pruneAbsent(from: baseline)
+        XCTAssertEqual(reservingCycle.pending, false)
+        XCTAssertNil(reservingCycle.cleanup)
+
+        // (c) Once reconcile verifies and clears `pending = false`, `enable()` returns `true` and status reports armed/protected.
+        let verifiedLedger = try initializedLedger()
+        let verifiedSpy = InstallerSpy()
+        verifiedSpy.reconcileShouldSucceed = true
+        verifiedSpy.onReconcile = {
+            _ = verifiedLedger.transaction { state in
+                state.instagram?.pending = false
+            }
+        }
+        XCTAssertTrue(
+            runEnable(
+                ledger: verifiedLedger,
+                token: encoded,
+                confirmedEnd: end,
+                expected: .absent,
+                spy: verifiedSpy
+            )
+        )
+        let verifiedState = try verifiedLedger.peek().get()
+        XCTAssertEqual(verifiedState.instagram?.pending, false)
+        let verifiedStatus = FlintInstagram.status(
+            checked: true,
+            authorized: true,
+            state: verifiedState,
+            now: instant,
+            calendar: calendar
+        )
+        XCTAssertTrue(verifiedStatus.message.contains("Block scheduled until"),
+                      "Verified night preset should report scheduled block, got: \(verifiedStatus.message)")
+    }
+
+    func testF8_AdvanceStateImmediatelyRetiresDeadInstallerOnConfirmedRebootWithBackwardWallShift() throws {
+        guard #available(iOS 17.4, *) else { throw XCTSkip("Requires iOS 17.4+") }
+        let startWall = calendar.date(from: DateComponents(year: 2026, month: 3, day: 10, hour: 15, minute: 0))!
+        let startInstant = FlintLedgerInstant(wall: startWall, monotonic: 5_000, bootID: "boot-f8-1")
+
+        // (a) Fresh setup (`restoringDisabledPreset == nil`) + confirmed reboot + 1h backward wall shift.
+        var freshState = FlintLedgerState(initializedAt: startWall)
+        freshState.instagram = InstagramCycle(token: tokenA, now: startInstant, calendar: calendar)
+        XCTAssertEqual(freshState.instagram?.installing, true)
+
+        let rebootBackWall = FlintLedgerInstant(
+            wall: startWall.addingTimeInterval(-3_600),
+            monotonic: 30,
+            bootID: "boot-f8-2"
+        )
+        FlintInstagram.advanceState(
+            &freshState,
+            now: rebootBackWall,
+            calendar: calendar,
+            consent: .init()
+        )
+        XCTAssertEqual(freshState.instagram?.installing, false, "Confirmed reboot must immediately retire dead installer")
+        XCTAssertEqual(freshState.instagram?.retired, true)
+        XCTAssertEqual(freshState.instagram?.pending, true)
+
+        // (b) Disabled preset re-enable (`restoringDisabledPreset == true`) + confirmed reboot + backward wall shift.
+        var restoreState = FlintLedgerState(initializedAt: startWall)
+        var restoreCycle = InstagramCycle(token: tokenA, now: startInstant, calendar: calendar)
+        restoreCycle.restoringDisabledPreset = true
+        restoreState.instagram = restoreCycle
+
+        FlintInstagram.advanceState(
+            &restoreState,
+            now: rebootBackWall,
+            calendar: calendar,
+            consent: .init()
+        )
+        XCTAssertEqual(restoreState.instagram?.installing, false)
+        XCTAssertEqual(restoreState.instagram?.disabled, true)
+        XCTAssertEqual(restoreState.instagram?.retired, false)
+        XCTAssertNil(restoreState.instagram?.restoringDisabledPreset)
+        XCTAssertEqual(restoreState.instagram?.pending, true)
+
+        // (c) iOS 27 `boottime:` fallback: same-boot wall shift with monotonic +30s (< 120s) must NOT kill live installer,
+        // while a genuine reboot (`monotonic` drops from 5000 -> 20 with backward wall shift) MUST retire it immediately.
+        let boottimeStart = FlintLedgerInstant(wall: startWall, monotonic: 5_000, bootID: "boottime:1700000000")
+        var boottimeState = FlintLedgerState(initializedAt: startWall)
+        boottimeState.instagram = InstagramCycle(token: tokenA, now: boottimeStart, calendar: calendar)
+
+        let sameBootWallShift = FlintLedgerInstant(
+            wall: startWall.addingTimeInterval(-3_600),
+            monotonic: 5_030,
+            bootID: "boottime:1699996400"
+        )
+        FlintInstagram.advanceState(&boottimeState, now: sameBootWallShift, calendar: calendar, consent: .init())
+        XCTAssertEqual(boottimeState.instagram?.installing, true, "Same-boot installer under 120s must stay alive")
+
+        let boottimeReboot = FlintLedgerInstant(
+            wall: startWall.addingTimeInterval(-3_600),
+            monotonic: 20,
+            bootID: "boottime:1699999000"
+        )
+        FlintInstagram.advanceState(&boottimeState, now: boottimeReboot, calendar: calendar, consent: .init())
+        XCTAssertEqual(boottimeState.instagram?.installing, false, "Confirmed boottime reboot must immediately retire installer")
+        XCTAssertEqual(boottimeState.instagram?.retired, true)
     }
 }
 #endif

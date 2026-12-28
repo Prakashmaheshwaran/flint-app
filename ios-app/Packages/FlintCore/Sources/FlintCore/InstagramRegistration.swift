@@ -115,6 +115,12 @@ struct InstagramRegistration {
         return result
     }
 
+    var expected: Set<String> {
+        Set(meters.map(\.name))
+            .union([night.name, daytime.name])
+            .union(reservations.map(\.name))
+    }
+
     /// Check before reserving any state, then sample again after registration
     /// and immediately before publishing the prepared installation.
     func setup(inventory: () -> Set<String>, reserve: () -> Bool,

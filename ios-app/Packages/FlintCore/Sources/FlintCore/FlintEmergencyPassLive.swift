@@ -320,7 +320,9 @@ extension FlintEmergencyPassRuleEffects {
         switch Rule.domain { case .schedules: prefix = "schedule:"; case .limits: prefix = "timeLimit:"; case .openLimits: prefix = "openLimit:" }
         return try rules.map { original in
             guard let reviewed = exact.first(where: { $0.id == prefix + original.id }) else { return original }
-            if !original.enabled && original.protection?.queuedChange == nil { return original }
+            if !original.enabled && original.protection?.queuedChange == nil && original.protection?.pendingEditDelay == nil {
+                return original
+            }
             // Ordinary mutations drain this outbox first. A mismatched enabled replacement
             // is never disabled by an old confirmation if storage changed outside that path.
             guard !original.enabled || reviewed.activityName == original.activityName,
@@ -330,7 +332,7 @@ extension FlintEmergencyPassRuleEffects {
             var disabled = original
             disabled.enabled = false
             metadata.revision += 1; metadata.activityRevision = metadata.revision
-            metadata.queuedChange = nil; metadata.occurrence = nil
+            metadata.queuedChange = nil; metadata.pendingEditDelay = nil; metadata.occurrence = nil
             metadata.legacyRightsUntil = nil; metadata.usesLegacyActivityName = false
             disabled.protection = metadata
             return disabled

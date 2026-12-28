@@ -17,7 +17,6 @@ final class FlintEditDelayTests: XCTestCase {
             defaults: { h.defaults },
             ledger: { h.ledgerAvailable ? h.ledger : nil },
             clock: h.clock,
-            recoveryGate: { FlintPassRecoveryGate.read(ledger: h.ledger, at: .init(clock: h.clock)) },
             storageWritable: writable
         )
     }
@@ -1631,5 +1630,482 @@ final class FlintEditDelayTests: XCTestCase {
         XCTAssertEqual(afterDelete.config.sleepAssist, .windDown)
         XCTAssertEqual(afterDelete.config.morningAssist, .off)
         XCTAssertEqual(afterDelete.rules.map(\.id), [FlintSleepRulesController.nightID])
+    }
+
+    // MARK: - Recovery & Anti-Bypass Hardening Batch 1 (F3, F4, F5, F10)
+
+    func testF3_EmergencyPassDisableClearsPendingEditDelayAndArbiterRejectsStaleBaseRevision() throws {
+        // (a) Emergency Pass `applyCommittedDisable` clears `pendingEditDelay` on affected schedules,
+        //     limits, and open limits — including already-disabled rules still carrying `pendingEditDelay`.
+        let h = try RuleHarness(); defer { h.clean() }
+        let activeWindow = FlintRuleWindow(start: h.now.addingTimeInterval(-300), end: h.now.addingTimeInterval(3_600))
+        let anchor = FlintEditDelayAnchor(duration: 3_600, instant: FlintLedgerInstant(clock: h.clock))
+
+        var activeSched = FlintScheduleRule(
+            id: "pass-sched",
+            name: "Pass Sched",
+            schedule: .init(startHour: 8, endHour: 18),
+            breakLevel: .hardcore,
+            allowListMode: false,
+            enabled: true,
+            protection: .init(timeZoneID: "UTC"),
+            oneShot: activeWindow
+        )
+        var activeSchedNext = activeSched
+        activeSchedNext.protection?.revision = 2
+        activeSchedNext.protection?.activityRevision = 2
+        activeSched.protection?.pendingEditDelay = FlintPendingEditDelay(
+            action: .edit,
+            baseRevision: 1,
+            snapshot: try JSONEncoder().encode(activeSchedNext),
+            fingerprint: try activeSchedNext.fingerprint(action: FlintQueuedRuleChange.Action.edit.rawValue),
+            anchor: anchor
+        )
+
+        var disabledWithPending = FlintScheduleRule(
+            id: "disabled-pending",
+            name: "Disabled Pending",
+            schedule: .init(startHour: 20, endHour: 21),
+            breakLevel: .easy,
+            allowListMode: false,
+            enabled: false,
+            protection: .init(timeZoneID: "UTC")
+        )
+        disabledWithPending.protection?.pendingEditDelay = FlintPendingEditDelay(
+            action: .delete,
+            baseRevision: 1,
+            snapshot: nil,
+            fingerprint: "delete:\(disabledWithPending.id)",
+            anchor: anchor
+        )
+
+        var activeLimit = FlintLimitRule(
+            id: "pass-limit",
+            name: "Pass Limit",
+            thresholdMinutes: 30,
+            breakLevel: .hardcore,
+            enabled: true,
+            protection: .init(timeZoneID: "UTC")
+        )
+        activeLimit.protection?.pendingEditDelay = FlintPendingEditDelay(
+            action: .delete,
+            baseRevision: 1,
+            snapshot: nil,
+            fingerprint: "delete:\(activeLimit.id)",
+            anchor: anchor
+        )
+
+        var activeOpen = FlintOpenLimitRule(
+            id: "pass-open",
+            name: "Pass Open",
+            opensAllowed: 3,
+            breakLevel: .hardcore,
+            enabled: true,
+            protection: .init(timeZoneID: "UTC")
+        )
+        activeOpen.protection?.pendingEditDelay = FlintPendingEditDelay(
+            action: .delete,
+            baseRevision: 1,
+            snapshot: nil,
+            fingerprint: "delete:\(activeOpen.id)",
+            anchor: anchor
+        )
+
+        _ = installMany([activeSched, disabledWithPending], in: h)
+        _ = installMany([activeLimit], in: h)
+        _ = installMany([activeOpen], in: h)
+
+        // Obtain a real sealed disable authorization covering all 4 rules (including the disabled rule
+        // with pendingEditDelay via a synthetic scope commitment).
+        enum Capture: Error { case pending }
+        var capturedAuth: FlintPassDisableAuthorization?
+        let disabledCommitment = FlintPassCommitment(
+            id: "schedule:\(disabledWithPending.id)",
+            name: disabledWithPending.name,
+            kind: .schedule,
+            naturalStart: h.now.addingTimeInterval(-300),
+            naturalEnd: h.now.addingTimeInterval(3_600),
+            storeName: disabledWithPending.storeName,
+            activityName: disabledWithPending.activityName,
+            wasEnforcing: false,
+            tier: .easy
+        )
+        let passController = FlintEmergencyPassController(environment: .init(
+            ledger: { h.ledger },
+            clock: h.clock,
+            scope: { state, now in
+                var base = try FlintEmergencyPassScope.load(
+                    state: state, at: now, defaults: h.defaults,
+                    calendar: h.clock.calendar(), hasThresholdShield: { _ in false }
+                )
+                if !base.rules.contains(where: { $0.id == disabledCommitment.id }) {
+                    base = FlintPassScope(
+                        revision: base.revision,
+                        sessions: base.sessions,
+                        rules: base.rules + [disabledCommitment],
+                        stores: base.stores
+                    )
+                }
+                return base
+            },
+            registerCarrier: { _, _, _ in },
+            terminate: { _, _ in },
+            release: { _ in },
+            resume: { _, _ in },
+            disable: { capturedAuth = $0; throw Capture.pending },
+            emit: { _ in }
+        ))
+        let preview = try passController.preview().get()
+        _ = try passController.use(previewRevision: preview.revision, operationID: "op-f3-pass").get()
+        let currentScope = try passController.currentScope().get()
+        XCTAssertEqual(
+            passController.disableCommitments(
+                previewRevision: currentScope.revision,
+                ruleIDs: Set(currentScope.rules.map(\.id))
+            ),
+            .failure(.applying)
+        )
+        let authorization = try XCTUnwrap(capturedAuth)
+        try FlintEmergencyPassRuleEffects.applyCommittedDisable(authorization, ledger: h.ledger, defaults: h.defaults)
+
+        let postPassSchedules = h.load(FlintScheduleRule.self)
+        let disabledActive = try XCTUnwrap(postPassSchedules.first { $0.id == activeSched.id })
+        let disabledPreExisting = try XCTUnwrap(postPassSchedules.first { $0.id == disabledWithPending.id })
+        let disabledLimit = try XCTUnwrap(h.load(FlintLimitRule.self).first { $0.id == activeLimit.id })
+        let disabledOpen = try XCTUnwrap(h.load(FlintOpenLimitRule.self).first { $0.id == activeOpen.id })
+
+        XCTAssertFalse(disabledActive.enabled)
+        XCTAssertNil(disabledActive.protection?.pendingEditDelay, "Pass disable must clear pendingEditDelay on schedule")
+        XCTAssertEqual(disabledActive.protection?.revision, 2)
+
+        XCTAssertFalse(disabledPreExisting.enabled)
+        XCTAssertNil(disabledPreExisting.protection?.pendingEditDelay, "Pass disable must clear pendingEditDelay on already-disabled rule")
+        XCTAssertEqual(disabledPreExisting.protection?.revision, 2)
+
+        XCTAssertFalse(disabledLimit.enabled)
+        XCTAssertNil(disabledLimit.protection?.pendingEditDelay, "Pass disable must clear pendingEditDelay on time limit")
+
+        XCTAssertFalse(disabledOpen.enabled)
+        XCTAssertNil(disabledOpen.protection?.pendingEditDelay, "Pass disable must clear pendingEditDelay on open limit")
+
+        // Replay must remain idempotent (no further revision bump).
+        try FlintEmergencyPassRuleEffects.applyCommittedDisable(authorization, ledger: h.ledger, defaults: h.defaults)
+        XCTAssertEqual(h.load(FlintScheduleRule.self).first { $0.id == activeSched.id }?.protection?.revision, 2)
+        XCTAssertEqual(h.load(FlintScheduleRule.self).first { $0.id == disabledWithPending.id }?.protection?.revision, 2)
+
+        // (b) `FlintRuleArbiter.reconcilePendingEditDelays` enforces `pending.baseRevision == rule.revision`
+        //     and clears stale pre-pass Edit Delays instead of re-enabling or deleting superseded rules.
+        let h2 = try RuleHarness(); defer { h2.clean() }
+        let installed = installMany([
+            inactiveSchedule(id: "stale-edit", name: "Stale Edit", startHour: 21, endHour: 22, tier: .hardcore),
+            inactiveSchedule(id: "stale-delete", name: "Stale Delete", startHour: 19, endHour: 20, tier: .easy)
+        ], in: h2)
+        armEditDelay(.hour1, in: h2)
+        let arbiter = FlintRuleArbiter(environment: h2.environment)
+
+        var shortened = installed[0]
+        shortened.schedule = FlintSchedule(startHour: 21, startMinute: 30, endHour: 22, endMinute: 0)
+        guard case let .editDelayRequired(tEdit, _, .edit) = arbiter.upsert(shortened, confirmation: nil, origin: .interactive),
+              case .queued = arbiter.upsert(shortened, confirmation: tEdit, origin: .interactive) else {
+            return XCTFail("Expected queued .edit")
+        }
+        guard case let .editDelayRequired(tDel, _, .delete) = arbiter.delete(
+            FlintScheduleRule.self, id: installed[1].id, revision: installed[1].revision, confirmation: nil, origin: .interactive
+        ), case .queued = arbiter.delete(
+            FlintScheduleRule.self, id: installed[1].id, revision: installed[1].revision, confirmation: tDel, origin: .interactive
+        ) else {
+            return XCTFail("Expected queued .delete")
+        }
+
+        // Simulate a superseded revision bump (as if a pre-fix Emergency Pass disabled both rules without clearing pendingEditDelay).
+        var tampered = h2.load(FlintScheduleRule.self)
+        for idx in tampered.indices {
+            tampered[idx].enabled = false
+            let nextRev = (tampered[idx].protection?.revision ?? 0) + 1
+            tampered[idx].protection?.revision = nextRev
+            tampered[idx].protection?.activityRevision = nextRev
+        }
+        XCTAssertTrue(FlintDesiredRules.save(tampered, key: .schedules, to: h2.defaults))
+
+        // Mature past 1h and reconcile: neither stale edit nor stale delete may apply, and both must clear!
+        h2.advance(3_660)
+        XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self, allowHostDeletes: true))
+
+        let reconciled = h2.load(FlintScheduleRule.self)
+        XCTAssertEqual(reconciled.count, 2, "Stale .delete must NOT delete a rule whose revision advanced")
+        let afterEdit = try XCTUnwrap(reconciled.first { $0.id == "stale-edit" })
+        let afterDelete = try XCTUnwrap(reconciled.first { $0.id == "stale-delete" })
+        XCTAssertFalse(afterEdit.enabled, "Stale .edit snapshot must NOT re-enable a pass-disabled rule")
+        XCTAssertEqual(afterEdit.schedule.startMinute, 0)
+        XCTAssertNil(afterEdit.protection?.pendingEditDelay, "Stale .edit pendingEditDelay must be cleared")
+        XCTAssertFalse(afterDelete.enabled)
+        XCTAssertNil(afterDelete.protection?.pendingEditDelay, "Stale .delete pendingEditDelay must be cleared")
+    }
+
+    func testF4_CooldownReconcileBlocksMaturedEditDelayUnderUnavailablePassGateAndRejectsMalformedSnapshot() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        armEditDelay(.minutes15, in: h)
+        let (cooldowns, _, _) = makeCooldownHarness(h)
+        let sel1 = try makeSelection("app.f4.one")
+        let sel2 = try makeSelection("app.f4.two")
+
+        let cdOff = try cooldowns.addRule(name: "OffTarget", selection: sel1, usageMinutes: 15, cooldownMinutes: 20).get()
+        let cdEdit = try cooldowns.addRule(name: "EditTarget", selection: sel1, usageMinutes: 15, cooldownMinutes: 20).get()
+
+        _ = try cooldowns.setEnabled(id: cdOff.id, enabled: false, origin: .interactive, confirmed: true).get()
+        _ = try cooldowns.updateRule(
+            id: cdEdit.id, name: "EditTarget Weaker", selection: sel2,
+            usageMinutes: 30, cooldownMinutes: 10, origin: .interactive, confirmed: true
+        ).get()
+
+        // Advance past 15m maturity, then force pass gate to `.unavailable`.
+        h.advance(16 * 60)
+        _ = try h.ledger.transaction { state in
+            state.pass.usage = .unknown
+        }.get()
+        XCTAssertEqual(FlintPassRecoveryGate.evaluate(try h.ledger.peek().get(), at: .init(clock: h.clock)), .unavailable)
+
+        // (a) Under `.unavailable` pass gate, reconcile MUST refuse to commit matured `.turnOff` and `.edit`.
+        cooldowns.reconcile(reconcileRemovalGuard: false)
+        let blockedOff = try XCTUnwrap(cooldowns.rules().first { $0.id == cdOff.id })
+        let blockedEdit = try XCTUnwrap(cooldowns.rules().first { $0.id == cdEdit.id })
+        XCTAssertTrue(blockedOff.enabled, "Matured .turnOff must not commit while pass gate is .unavailable")
+        XCTAssertNotNil(blockedOff.pendingEditDelay)
+        XCTAssertEqual(blockedEdit.usageMinutes, 15, "Matured .edit must not commit while pass gate is .unavailable")
+        XCTAssertEqual(blockedEdit.cooldownMinutes, 20)
+        XCTAssertNotNil(blockedEdit.pendingEditDelay)
+
+        // Once pass gate recovers to `.enforcing`, both matured delays commit cleanly.
+        _ = try h.ledger.transaction { state in
+            state.pass.usage = .neverUsed
+        }.get()
+        cooldowns.reconcile(reconcileRemovalGuard: false)
+        let appliedOff = try XCTUnwrap(cooldowns.rules().first { $0.id == cdOff.id })
+        let appliedEdit = try XCTUnwrap(cooldowns.rules().first { $0.id == cdEdit.id })
+        XCTAssertFalse(appliedOff.enabled)
+        XCTAssertNil(appliedOff.pendingEditDelay)
+        XCTAssertEqual(appliedEdit.usageMinutes, 30)
+        XCTAssertEqual(appliedEdit.cooldownMinutes, 10)
+        XCTAssertNil(appliedEdit.pendingEditDelay)
+
+        // (b) Malformed `FlintUsageCooldownEditSnapshot` variants must fail closed without mutating the rule
+        //     or poisoning `usageCooldowns.hasValidStructure`.
+        let validSelData = try JSONEncoder().encode(sel1)
+        let emptySelData = try JSONEncoder().encode(FamilyActivitySelection())
+        var overCapSelection = FamilyActivitySelection()
+        var overCapTokens = Set<ApplicationToken>()
+        for i in 0...(FlintShieldLimits.tokenCap) {
+            overCapTokens.insert(try fictionalRuleToken("app.overcap.\(i)"))
+        }
+        overCapSelection.applicationTokens = overCapTokens
+        let overCapSelData = try JSONEncoder().encode(overCapSelection)
+
+        let badSnapshots: [(String, FlintUsageCooldownEditSnapshot)] = [
+            ("usageMinutes == 0", .init(name: "Bad", selectionData: validSelData, usageMinutes: 0, cooldownMinutes: 15)),
+            ("usageMinutes == 721", .init(name: "Bad", selectionData: validSelData, usageMinutes: 721, cooldownMinutes: 15)),
+            ("cooldownMinutes == -5", .init(name: "Bad", selectionData: validSelData, usageMinutes: 15, cooldownMinutes: -5)),
+            ("cooldownMinutes == 1441", .init(name: "Bad", selectionData: validSelData, usageMinutes: 15, cooldownMinutes: 1441)),
+            ("undecodable selectionData", .init(name: "Bad", selectionData: Data([0xFF, 0x00]), usageMinutes: 15, cooldownMinutes: 15)),
+            ("empty selection", .init(name: "Bad", selectionData: emptySelData, usageMinutes: 15, cooldownMinutes: 15)),
+            ("over 50-token cap", .init(name: "Bad", selectionData: overCapSelData, usageMinutes: 15, cooldownMinutes: 15))
+        ]
+
+        let targetRule = try cooldowns.addRule(name: "Protected", selection: sel1, usageMinutes: 15, cooldownMinutes: 20).get()
+        let originalGeneration = try XCTUnwrap(cooldowns.rules().first { $0.id == targetRule.id }).generation
+        let originalSelectionData = try XCTUnwrap(cooldowns.rules().first { $0.id == targetRule.id }).selectionData
+
+        for (label, badSnap) in badSnapshots {
+            let snapBytes = try JSONEncoder().encode(badSnap)
+            let maturedAnchor = FlintEditDelayAnchor(
+                duration: 900,
+                remainingSeconds: 0,
+                instant: FlintLedgerInstant(clock: h.clock)
+            )
+            _ = try h.ledger.transaction { state in
+                guard var cd = state.usageCooldowns,
+                      let idx = cd.rules.firstIndex(where: { $0.id == targetRule.id }) else { return }
+                cd.rules[idx].pendingEditDelay = FlintPendingEditDelay(
+                    action: .edit,
+                    baseRevision: 1,
+                    snapshot: snapBytes,
+                    fingerprint: "cooldown-edit:\(targetRule.id)",
+                    anchor: maturedAnchor,
+                    status: .countingDown
+                )
+                state.usageCooldowns = cd
+            }.get()
+
+            cooldowns.reconcile(reconcileRemovalGuard: false)
+            let stateAfter = try h.ledger.peek().get()
+            XCTAssertEqual(stateAfter.usageCooldowns?.hasValidStructure, true, "hasValidStructure poisoned by \(label)")
+            let ruleAfter = try XCTUnwrap(stateAfter.usageCooldowns?.rules.first { $0.id == targetRule.id })
+            XCTAssertTrue(ruleAfter.hasValidTiming, "hasValidTiming poisoned by \(label)")
+            XCTAssertEqual(ruleAfter.name, "Protected", label)
+            XCTAssertEqual(ruleAfter.usageMinutes, 15, label)
+            XCTAssertEqual(ruleAfter.cooldownMinutes, 20, label)
+            XCTAssertEqual(ruleAfter.selectionData, originalSelectionData, label)
+            XCTAssertEqual(ruleAfter.generation, originalGeneration, "Invalid snapshot must not resetMeter (\(label))")
+            XCTAssertNotNil(ruleAfter.pendingEditDelay, "Invalid snapshot must fail closed and retain pendingEditDelay (\(label))")
+        }
+    }
+
+    func testF5_PostRebootApplyQueuedKeepsMaturedDeleteAtReadyForHostDeleteUntilCleanSameBootRead() throws {
+        // 10:00 UTC: sibling-reboot (11:00-13:00) is inactive on boot-1; target is disabled and queued for 15m delete.
+        let hReboot = try RuleHarness(); defer { hReboot.clean() }
+        hReboot.now = ISO8601DateFormatter().date(from: "2026-10-28T10:00:00Z")!
+        let rebootRules = installMany([
+            inactiveSchedule(id: "sibling-reboot", name: "Sibling Reboot", startHour: 11, endHour: 13, tier: .hardcore, enabled: true),
+            inactiveSchedule(id: "target-reboot", name: "Target Reboot", startHour: 21, endHour: 22, tier: .easy, enabled: false)
+        ], in: hReboot)
+        let targetReboot = rebootRules[1]
+        armEditDelay(.minutes15, in: hReboot)
+        let rebootArbiter = FlintRuleArbiter(environment: hReboot.environment)
+
+        guard case let .editDelayRequired(ticket, 900, .delete) = rebootArbiter.delete(
+            FlintScheduleRule.self, id: targetReboot.id, revision: targetReboot.revision,
+            confirmation: nil, origin: .interactive
+        ), case .queued = rebootArbiter.delete(
+            FlintScheduleRule.self, id: targetReboot.id, revision: targetReboot.revision,
+            confirmation: ticket, origin: .interactive
+        ) else {
+            return XCTFail("Expected queued delete for F5 test")
+        }
+
+        // Advance to 11:20 UTC on boot-1: delete delay is matured, and sibling-reboot is now active (11:00-13:00).
+        hReboot.advance(80 * 60)
+        // Reconcile in background to checkpoint matured delete at readyForHostDelete while still on boot-1.
+        XCTAssertTrue(rebootArbiter.applyQueued(FlintScheduleRule.self, allowHostDeletes: false))
+        let preRebootSibling = try XCTUnwrap(hReboot.load(FlintScheduleRule.self).first { $0.id == "sibling-reboot" })
+        XCTAssertEqual(preRebootSibling.protection?.timeAnchor?.bootID, hReboot.boot)
+
+        // Simulate reboot to boot-2 with wall clock jumped forward to 14:00 UTC (past sibling's 13:00 end!).
+        hReboot.boot = "boot-f5-after-reboot"
+        hReboot.monotonic = 60
+        hReboot.now = ISO8601DateFormatter().date(from: "2026-10-28T14:00:00Z")!
+
+        // FIRST post-reboot host `applyQueued(..., allowHostDeletes: true)`:
+        // Raw disk `sibling-reboot.timeAnchor` still carries the prior boot ID. `observedRules` MUST NOT
+        // repair the anchor and authorize deletion on this very same read!
+        XCTAssertTrue(rebootArbiter.applyQueued(FlintScheduleRule.self, allowHostDeletes: true))
+        let afterFirstPostReboot = hReboot.load(FlintScheduleRule.self)
+        let retainedTarget = try XCTUnwrap(afterFirstPostReboot.first { $0.id == targetReboot.id },
+                                           "F5: matured delete must NOT commit on the first post-reboot read")
+        XCTAssertEqual(retainedTarget.protection?.pendingEditDelay?.status, .readyForHostDelete)
+        let observedSibling = try XCTUnwrap(afterFirstPostReboot.first { $0.id == "sibling-reboot" })
+        XCTAssertEqual(observedSibling.protection?.timeAnchor?.bootID, "boot-f5-after-reboot")
+
+        // SUBSEQUENT clean same-boot `applyQueued(..., allowHostDeletes: true)` now sees valid current-boot
+        // anchors pre-observation and commits the matured delete cleanly.
+        XCTAssertTrue(rebootArbiter.applyQueued(FlintScheduleRule.self, allowHostDeletes: true))
+        XCTAssertEqual(hReboot.load(FlintScheduleRule.self).map(\.id), ["sibling-reboot"])
+
+        // Also verify corrupt/unavailable sibling timeAnchor blocks same-read delete and keeps .readyForHostDelete.
+        let hCorrupt = try RuleHarness(); defer { hCorrupt.clean() }
+        hCorrupt.now = ISO8601DateFormatter().date(from: "2026-10-28T10:00:00Z")!
+        let corruptRules = installMany([
+            inactiveSchedule(id: "corrupt-sibling", name: "Corrupt Sibling", startHour: 15, endHour: 16, tier: .hardcore, enabled: true),
+            inactiveSchedule(id: "corrupt-target", name: "Corrupt Target", startHour: 21, endHour: 22, tier: .easy, enabled: false)
+        ], in: hCorrupt)
+        armEditDelay(.minutes15, in: hCorrupt)
+        let corruptArbiter = FlintRuleArbiter(environment: hCorrupt.environment)
+        guard case let .editDelayRequired(tc, 900, .delete) = corruptArbiter.delete(
+            FlintScheduleRule.self, id: corruptRules[1].id, revision: corruptRules[1].revision,
+            confirmation: nil, origin: .interactive
+        ), case .queued = corruptArbiter.delete(
+            FlintScheduleRule.self, id: corruptRules[1].id, revision: corruptRules[1].revision,
+            confirmation: tc, origin: .interactive
+        ) else { return XCTFail() }
+        hCorrupt.advance(20 * 60)
+        // Corrupt the enabled sibling's raw disk timeAnchor to `.unavailable`.
+        var diskRules = hCorrupt.load(FlintScheduleRule.self)
+        if let idx = diskRules.firstIndex(where: { $0.id == "corrupt-sibling" }) {
+            diskRules[idx].protection?.timeAnchor = .unavailable
+        }
+        XCTAssertTrue(FlintDesiredRules.save(diskRules, key: .schedules, to: hCorrupt.defaults))
+        XCTAssertTrue(corruptArbiter.applyQueued(FlintScheduleRule.self, allowHostDeletes: true))
+        let keptTarget = try XCTUnwrap(hCorrupt.load(FlintScheduleRule.self).first { $0.id == corruptRules[1].id },
+                                       "F5: unavailable sibling timeAnchor must keep matured delete at .readyForHostDelete")
+        XCTAssertEqual(keptTarget.protection?.pendingEditDelay?.status, .readyForHostDelete)
+    }
+
+    func testF10_EditDelayStoreEvaluatesPassRecoveryAtomicallyInsideTransactionWithInjectedClock() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        // Default `recoveryGate == nil` must evaluate `FlintPassRecoveryGate.evaluate(state, at: now)`
+        // inside `ledger.transaction` using `self.clock`.
+        let store = FlintEditDelayStore(
+            defaults: { h.defaults },
+            ledger: { h.ledger },
+            clock: h.clock,
+            storageWritable: { true }
+        )
+        XCTAssertEqual(
+            store.requestChange(to: .hours24, confirmed: true, origin: .interactive),
+            .applied(FlintEditDelayConfig(duration: .hours24))
+        )
+
+        // Seed active Emergency Pass recovery in `h.ledger` at `h.clock`'s instant.
+        let seeded = try h.ledger.transaction { state -> Bool in
+            let at = FlintLedgerInstant(clock: h.clock)
+            state.pass.usage = .used
+            state.pass.lastOperationID = "pass-f10-unit"
+            state.pass.cooldownRemaining = FlintProtectionConstants.passPeriod
+            state.pass.recoveryRemaining = FlintProtectionConstants.passRecovery
+            state.pass.checkpoint = at
+            let session = FlintActiveSession(
+                name: "Focus", startedAt: at.wall, endsAt: at.wall.addingTimeInterval(1_800),
+                breakLevel: .hardcore, monitorName: "focus"
+            )
+            var rec = FlintPassRecovery(
+                operationID: "pass-f10-unit", at: at,
+                scope: FlintPassScope(revision: "r1", sessions: [session], rules: [], stores: []),
+                carrierName: FlintEmergencyPassController.carrierPrefix + "pass-f10-unit"
+            )
+            rec.releasePending = false
+            rec.eventPending = false
+            state.emergencyRecovery = rec
+            state.passLimitThresholds = [:]
+            state.passSuppressedFocusOwners = []
+            return true
+        }.get()
+        XCTAssertTrue(seeded)
+
+        // While recovery is active under `h.clock`, requestChange yields Edit Delay immediately.
+        XCTAssertEqual(
+            store.requestChange(to: .off, confirmed: false, origin: .interactive),
+            .applied(FlintEditDelayConfig(duration: .off))
+        )
+
+        // Re-arm 24h, advance `h.clock` past recovery expiry -> atomic in-transaction evaluation MUST NOT yield.
+        XCTAssertEqual(
+            store.requestChange(to: .hours24, confirmed: true, origin: .interactive),
+            .applied(FlintEditDelayConfig(duration: .hours24))
+        )
+        h.advance(FlintProtectionConstants.passRecovery + 5)
+        XCTAssertEqual(
+            store.requestChange(to: .off, confirmed: false, origin: .interactive),
+            .confirmationRequired(target: .off, current: .hours24, delaySeconds: 86_400)
+        )
+
+        // Verify optional test override receives the locked `(state, now)` evaluated inside the transaction.
+        var observedStatePassOp: String?
+        var observedInstant: FlintLedgerInstant?
+        let overrideStore = FlintEditDelayStore(
+            defaults: { h.defaults },
+            ledger: { h.ledger },
+            clock: h.clock,
+            recoveryGate: { state, instant in
+                observedStatePassOp = state.pass.lastOperationID
+                observedInstant = instant
+                return .unavailable
+            },
+            storageWritable: { true }
+        )
+        XCTAssertEqual(
+            overrideStore.requestChange(to: .off, confirmed: false, origin: .interactive),
+            .confirmationRequired(target: .off, current: .hours24, delaySeconds: 86_400),
+            "`.unavailable` gate from atomic override must never yield Edit Delay"
+        )
+        XCTAssertEqual(observedStatePassOp, "pass-f10-unit")
+        XCTAssertEqual(observedInstant, FlintLedgerInstant(clock: h.clock))
     }
 }

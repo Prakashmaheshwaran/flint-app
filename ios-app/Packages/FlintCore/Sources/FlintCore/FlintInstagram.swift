@@ -34,15 +34,30 @@ public enum FlintInstagram {
     }
 
     public static func status(checked: Bool = true) -> Status {
+        let state = try? FlintProtectionLedger.appGroup()?.peek().get()
+        return status(
+            checked: checked,
+            authorized: authorized,
+            state: state,
+            now: FlintLedgerInstant(clock: .system),
+            calendar: .current
+        )
+    }
+
+    static func status(
+        checked: Bool = true,
+        authorized approved: Bool,
+        state: FlintLedgerState?,
+        now: FlintLedgerInstant,
+        calendar: Calendar
+    ) -> Status {
         func empty(_ message: String, _ access: InstagramAccess) -> Status {
             .init(access: access, token: nil, id: nil, queued: nil, message: message)
         }
         guard checked else { return empty("Checking Screen Time access…", .checking) }
-        let approved = authorized
-        guard let state = try? FlintProtectionLedger.appGroup()?.peek().get() else {
+        guard let state else {
             return empty("Protection state unavailable.", .unavailable)
         }
-        let now = FlintLedgerInstant(clock: .system)
         let gate = FlintPassRecoveryGate.evaluate(state, at: now)
         let access = InstagramAccess.resolve(checked: checked, authorized: approved, available: gate.permitsApplication)
         guard let cycle = state.instagram else {
@@ -58,7 +73,7 @@ public enum FlintInstagram {
             message = "The cooldown is off for now. Flint may restore it until the original end time. Tap Check again to retry."
         }
         else if cycle.needsRepair || cycle.pending == true { message = "Monitoring is incomplete. Limits may be missed or stay on until the next boundary. Tap Check again to retry." }
-        else if let end = cycle.shieldEnd(now, calendar: .current) {
+        else if let end = cycle.shieldEnd(now, calendar: calendar) {
             message = "Block scheduled until \(end.formatted(date: .abbreviated, time: .shortened))."
         } else { message = "Five-minute usage limit scheduled." }
         return .init(access: access, token: try? JSONDecoder().decode(ApplicationToken.self, from: cycle.token),
@@ -96,7 +111,7 @@ public enum FlintInstagram {
                 }
             },
             stop: { FlintScheduling.stopMonitoring(Array($0)) },
-            reconcile: { reconcile() }
+            reconcile: { reconcileAndVerify() }
         )
     }
 
@@ -133,7 +148,7 @@ public enum FlintInstagram {
         ensure: (InstagramRegistration.Monitor) -> Bool,
         withFiniteConsent: ((UUID?) -> Bool) -> Bool,
         stop: (Set<String>) -> Void,
-        reconcile: () -> Void
+        reconcile: () -> Bool
     ) -> Bool {
         enable(
             encodedToken: encoded, confirmedEnd: confirmedEnd, expected: expected,
@@ -163,7 +178,7 @@ public enum FlintInstagram {
         ensure: (InstagramRegistration.Monitor) -> Bool,
         withConsent: ((FlintRemovalGuardSettings.CaptureConsent) -> Bool) -> Bool,
         stop: (Set<String>) -> Void,
-        reconcile: () -> Void
+        reconcile: () -> Bool
     ) -> Bool {
         guard authorized() else { return false }
         guard case let .success(peeked) = peek() else { return false }
@@ -176,6 +191,7 @@ public enum FlintInstagram {
         candidate.guardAnchor = candidate.anchor
         candidate.restoringDisabledPreset = previous?.disabled
         let plan = InstagramRegistration(candidate, calendar: calendar)
+        var reserved = false
         let committed = plan.setup(inventory: inventory, reserve: {
             guard authorized(),
                   case .success(true) = transaction({ state in
@@ -189,6 +205,7 @@ public enum FlintInstagram {
                       state.instagram = candidate
                       return true
                   }) else { return false }
+            reserved = true
             return true
         }, ensure: ensure, prepare: {
             guard authorized(), case let .success(current) = peek() else { return false }
@@ -208,19 +225,49 @@ public enum FlintInstagram {
                         state.instagram?.removalGuard = consent.hardcore
                         state.instagram?.hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
                         state.instagram?.usageRegistered = true
+                        // F2: Keep `pending = true` until `reconcileAndVerify` confirms night shield
+                        // readback, reservation teardown, and removal-guard reconcile.
+                        state.instagram?.pending = true
                     } else if previous?.disabled == true {
-                        state.instagram = previous
+                        // F1: Never revert to `previous` before `candidate`'s monitors are verified
+                        // stopped; keep `candidate` disabled with `pending = true` so crash or stop
+                        // failure still drains every `candidate.owned` slot on reconcile.
+                        state.instagram?.disable()
+                        state.instagram?.restoringDisabledPreset = nil
+                        state.instagram?.installing = false
                     } else {
                         state.instagram?.retired = true
                         state.instagram?.installing = false
+                        state.instagram?.pending = true
                     }
                     return accept
                 }) else { return false }
                 return true
             }
         }, stop: stop)
-        if case let .success(after) = peek(), after.instagram?.id == candidate.id { reconcile() }
-        return committed
+        if committed {
+            guard case let .success(after) = peek(), after.instagram?.id == candidate.id else {
+                return false
+            }
+            return reconcile()
+        }
+        if reserved {
+            if previous?.disabled == true, plan.expected.isDisjoint(with: inventory()) {
+                _ = transaction { state in
+                    guard let current = state.instagram,
+                          current.id == candidate.id,
+                          current.installing || (current.disabled == true && current.pending == true) else {
+                        return false
+                    }
+                    state.instagram = previous
+                    return true
+                }
+            }
+            if case let .success(after) = peek(), after.instagram?.id == candidate.id {
+                _ = reconcile()
+            }
+        }
+        return false
     }
 
     public static func boundary() -> Date? { InstagramCycle.occurrence(Date(), calendar: .current)?.end }
@@ -303,11 +350,8 @@ public enum FlintInstagram {
         let hardcoreRollover = window.map { period in
             consent.hardcore && consent.hardcoreDisclosedAt.map { $0 <= period.start } == true
         } ?? false
-        if let cycle = state.instagram, cycle.installing, cycle.elapsed(at: now) >= 120 {
-            if cycle.restoringDisabledPreset == true { state.instagram?.disable() }
-            else { state.instagram?.retired = true }
-            state.instagram?.restoringDisabledPreset = nil
-            state.instagram?.installing = false
+        if state.instagram?.installing == true {
+            _ = state.instagram?.expireDeadInstallerIfNeeded(at: now)
         }
         let prior = state.instagram
         let wasActiveCooldown = prior?.isActiveCooldown(at: now) == true
@@ -365,7 +409,8 @@ public enum FlintInstagram {
 
     static func reconcileAndVerify(activity: String? = nil, event: String? = nil,
                                    reconcileRemovalGuard: Bool = true) -> Bool {
-        defer { if reconcileRemovalGuard { FlintRemovalGuardReconciler.reconcile() } }
+        var removalGuardReconciled = false
+        defer { if reconcileRemovalGuard && !removalGuardReconciled { FlintRemovalGuardReconciler.reconcile() } }
         guard let ledger = FlintProtectionLedger.appGroup(),
               let first = try? ledger.peek().get() else { return false }
         guard let initial = first.instagram else { return true }
@@ -459,7 +504,7 @@ public enum FlintInstagram {
                 FlintScheduling.stopMonitoring(Array(names))
             })
             if settled {
-                if expected.hasPendingCleanup {
+                if expected.hasPendingCleanup || expected.pending == true {
                     let observed = Set(center.activities.map(\.rawValue))
                     if let pruned = try? ledger.transaction({ state -> InstagramCycle? in
                         guard state.instagram == expected else { return nil }
@@ -469,8 +514,24 @@ public enum FlintInstagram {
                         expected = pruned
                     }
                 }
+                var removalGuardOK = true
+                if reconcileRemovalGuard {
+                    removalGuardReconciled = true
+                    let guardReport = FlintRemovalGuardReconciler.reconcile()
+                    if (expected.removalGuard == true || expected.allFiniteGuard != nil) && !guardReport.applied {
+                        removalGuardOK = false
+                        if let marked = try? ledger.transaction({ state -> InstagramCycle? in
+                            guard state.instagram == expected else { return nil }
+                            state.instagram?.pending = true
+                            return state.instagram
+                        }).get() {
+                            expected = marked
+                        }
+                    }
+                }
                 FlintProtectionStatus.publishAfterCommit()
-                guard let final = try? ledger.peek().get(), final.instagram == expected,
+                guard removalGuardOK,
+                      let final = try? ledger.peek().get(), final.instagram == expected,
                       FlintPassRecoveryGate.evaluate(final, at: .init(clock: .system)) == .enforcing else { return false }
                 return !expected.needsRepair && !expected.wakeUnavailable && expected.pending != true
             }

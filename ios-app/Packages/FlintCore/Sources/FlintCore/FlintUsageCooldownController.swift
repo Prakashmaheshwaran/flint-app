@@ -1090,6 +1090,7 @@ public final class FlintUsageCooldownController {
                 return ledger.transaction { state -> FlintLedgerState in
                     let now = FlintLedgerInstant(clock: env.clock)
                     guard var cooldowns = state.usageCooldowns, cooldowns.ownsRetainedResources else { return state }
+                    let passGate = FlintPassRecoveryGate.evaluate(state, at: now)
                     let beforeAdvance = cooldowns
                     for index in cooldowns.rules.indices {
                         let rule = cooldowns.rules[index]
@@ -1097,7 +1098,7 @@ public final class FlintUsageCooldownController {
                             // A verified expired owner may enter normal cleanup. A failed
                             // clear remains retryable. Unknown windows stay untouched.
                             if let window = rule.recoveryWindow(at: now), window.remaining <= 0,
-                               FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication {
+                               passGate.permitsApplication {
                                 cooldowns.rules[index].retireForCleanup(at: now)
                                 cooldowns.rules[index].needsRepair = true
                             }
@@ -1127,6 +1128,11 @@ public final class FlintUsageCooldownController {
                                 } else {
                                     switch pending.action {
                                     case .turnOff:
+                                        // F4: Never commit matured weakening/disable when pass gate is `.unavailable`.
+                                        guard passGate != .unavailable else {
+                                            cooldowns.rules[index].pendingEditDelay = pending
+                                            break
+                                        }
                                         if cooldowns.rules[index].enabled {
                                             cooldowns.rules[index].displaced.insert(cooldowns.rules[index].meterActivity)
                                         }
@@ -1138,19 +1144,29 @@ public final class FlintUsageCooldownController {
                                         cooldowns.rules[index].pending = true
                                         cooldowns.rules[index].pendingEditDelay = nil
                                     case .edit:
-                                        if let data = pending.snapshot,
-                                           let snap = try? JSONDecoder().decode(FlintUsageCooldownEditSnapshot.self, from: data) {
-                                            cooldowns.rules[index].name = FlintUsageCooldownRule.normalizedName(snap.name)
-                                            cooldowns.rules[index].selectionData = snap.selectionData
-                                            cooldowns.rules[index].usageMinutes = snap.usageMinutes
-                                            cooldowns.rules[index].cooldownMinutes = snap.cooldownMinutes
-                                            if cooldowns.rules[index].enabled {
-                                                cooldowns.rules[index].resetMeter(at: now)
-                                            }
-                                            cooldowns.rules[index].pendingEditDelay = nil
-                                        } else {
+                                        // F4: Refuse matured `.edit` under `.unavailable` pass gate or with invalid
+                                        // snapshot bounds/selection/token cap without mutating the rule or poisoning `hasValidStructure`.
+                                        guard passGate != .unavailable,
+                                              let data = pending.snapshot,
+                                              let snap = try? JSONDecoder().decode(FlintUsageCooldownEditSnapshot.self, from: data),
+                                              snap.hasValidBounds,
+                                              let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: snap.selectionData),
+                                              self.validateInputs(
+                                                  selection: selection,
+                                                  usageMinutes: snap.usageMinutes,
+                                                  cooldownMinutes: snap.cooldownMinutes
+                                              ) == nil else {
                                             cooldowns.rules[index].pendingEditDelay = pending
+                                            break
                                         }
+                                        cooldowns.rules[index].name = FlintUsageCooldownRule.normalizedName(snap.name)
+                                        cooldowns.rules[index].selectionData = snap.selectionData
+                                        cooldowns.rules[index].usageMinutes = snap.usageMinutes
+                                        cooldowns.rules[index].cooldownMinutes = snap.cooldownMinutes
+                                        if cooldowns.rules[index].enabled {
+                                            cooldowns.rules[index].resetMeter(at: now)
+                                        }
+                                        cooldowns.rules[index].pendingEditDelay = nil
                                     case .delete:
                                         // NEVER silently delete inside reconcile(); mark ready for host commit only.
                                         pending.status = .readyForHostDelete

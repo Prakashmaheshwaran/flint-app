@@ -343,6 +343,12 @@ public struct FlintUsageCooldownEditSnapshot: Codable, Equatable, Sendable {
         self.usageMinutes = usageMinutes
         self.cooldownMinutes = cooldownMinutes
     }
+
+    public var hasValidBounds: Bool {
+        (FlintUsageCooldownRule.minUsageMinutes...FlintUsageCooldownRule.maxUsageMinutes).contains(usageMinutes)
+            && (FlintUsageCooldownRule.minCooldownMinutes...FlintUsageCooldownRule.maxCooldownMinutes).contains(cooldownMinutes)
+            && !selectionData.isEmpty
+    }
 }
 
 // MARK: - Edit Delay Setting Configuration & Ledger-Backed Store (ED-INV-4, ED-INV-6, ED-INV-8)
@@ -429,20 +435,20 @@ public final class FlintEditDelayStore {
     private let defaultsProvider: () -> UserDefaults?
     private let ledgerProvider: () -> FlintProtectionLedger?
     private let clock: FlintClock
-    private let recoveryGateProvider: () -> FlintPassRecoveryGate
+    private let recoveryGateOverride: ((FlintLedgerState, FlintLedgerInstant) -> FlintPassRecoveryGate)?
     private let storageWritableProvider: () -> Bool
 
     public init(
         defaults: @escaping () -> UserDefaults? = { .flintGroup },
         ledger: @escaping () -> FlintProtectionLedger? = { FlintProtectionLedger.appGroup() },
         clock: FlintClock = .system,
-        recoveryGate: @escaping () -> FlintPassRecoveryGate = { FlintPassRecoveryGate.read() },
+        recoveryGate: ((FlintLedgerState, FlintLedgerInstant) -> FlintPassRecoveryGate)? = nil,
         storageWritable: (() -> Bool)? = nil
     ) {
         self.defaultsProvider = defaults
         self.ledgerProvider = ledger
         self.clock = clock
-        self.recoveryGateProvider = recoveryGate
+        self.recoveryGateOverride = recoveryGate
         self.storageWritableProvider = storageWritable ?? {
             guard let d = defaults() else { return false }
             return d.ruleReadReady
@@ -587,10 +593,6 @@ public final class FlintEditDelayStore {
         guard let ledger = ledgerProvider() else { return .unavailable }
         let configured = Self.hasConfiguredMarker(in: defaults)
 
-        let gate = recoveryGateProvider()
-        let recoveryYields: Bool
-        if case .suspended = gate { recoveryYields = true } else { recoveryYields = false }
-
         let tx = ledger.transaction { state -> FlintEditDelaySettingOutcome in
             let now = FlintLedgerInstant(clock: self.clock)
             if state.editDelayCorrupt == true || (configured && state.editDelay == nil) {
@@ -610,9 +612,11 @@ public final class FlintEditDelayStore {
                 return .applied(config)
             }
 
+            // F10: Evaluate pass recovery atomically inside the ledger transaction using `self.clock`.
             // Emergency Pass recovery (.suspended) yields Edit Delay settings immediately (ED-INV-8).
             // `.unavailable` gate NEVER yields.
-            if recoveryYields {
+            let gate = self.recoveryGateOverride?(state, now) ?? FlintPassRecoveryGate.evaluate(state, at: now)
+            if case .suspended = gate {
                 config.duration = target
                 config.pendingChange = nil
                 state.editDelay = config

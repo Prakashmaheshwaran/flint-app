@@ -296,6 +296,24 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         pending = true
     }
 
+    /// Retires or disables an abandoned in-process `enable()` cycle whenever a confirmed reboot
+    /// occurred (even with a backward wall-clock shift) or the 120s install lease elapsed (F8).
+    @discardableResult
+    mutating func expireDeadInstallerIfNeeded(at now: FlintLedgerInstant) -> Bool {
+        guard installing else { return false }
+        let installMeasured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
+        guard installMeasured.confirmedReboot || installMeasured.elapsed >= 120 else { return false }
+        if restoringDisabledPreset == true {
+            disable()
+        } else {
+            retired = true
+            pending = true
+        }
+        restoringDisabledPreset = nil
+        installing = false
+        return true
+    }
+
     func shieldEnd(_ now: FlintLedgerInstant, calendar: Calendar) -> Date? {
         let period = Self.occurrence(now.wall, calendar: calendar)
         let remaining = Self.cooldown - elapsed(at: now)
@@ -475,7 +493,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         needsRepair = !result.ready
         wakeUnavailable = cooling && !result.wake
         usageRegistered = result.meter
-        pending = false
+        pending = !Set(reservations).isDisjoint(with: observed)
     }
 
     mutating func pruneAbsent(from observed: Set<String>) {
@@ -490,6 +508,10 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         if let receipt = retryReceipt,
            !receipt.matches(owner: id, generation: generation) || !cooling || !observed.contains(receipt.name) {
             retryReceipt = nil
+        }
+        if pending == true, !installing, !retired, disabled != true,
+           Set(reservations).isDisjoint(with: observed) {
+            pending = false
         }
     }
 }
