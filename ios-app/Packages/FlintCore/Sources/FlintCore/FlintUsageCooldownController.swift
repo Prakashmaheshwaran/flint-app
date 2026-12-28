@@ -685,14 +685,18 @@ public final class FlintUsageCooldownController {
                     let now = FlintLedgerInstant(clock: env.clock)
                     guard var cooldowns = state.usageCooldowns, cooldowns.hasValidStructure else { return state }
                     for index in cooldowns.rules.indices {
-                        let wasCooling = cooldowns.rules[index].cooling
+                        // A single event can expire one cycle and start the next. A
+                        // time-zone change on a running cycle must keep its own consent.
+                        let wasActive = cooldowns.rules[index].isActiveCooldown(at: now)
                         cooldowns.rules[index].advance(
                             at: now,
                             calendar: calendar,
                             activity: activity,
                             event: attempt == 0 ? event : nil
                         )
-                        if !wasCooling && cooldowns.rules[index].cooling { cooldowns.rules[index].allFiniteGuard = capture }
+                        if !wasActive && cooldowns.rules[index].isActiveCooldown(at: now) {
+                            cooldowns.rules[index].allFiniteGuard = capture
+                        }
                     }
                     state.usageCooldowns = cooldowns
                     return state

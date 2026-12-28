@@ -249,6 +249,7 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         }
 
         let measured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
+        var eligibleElapsed = measured.elapsed
         if cooling {
             let remaining = cooldownDuration - measured.elapsed
             if remaining > 0 {
@@ -316,7 +317,12 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
                 monotonic: max(0, now.monotonic - eligibleSince),
                 bootID: now.bootID
             )
-            return true
+            // The successor's one-shot event may arrive without its interval start.
+            // Count only time after this registered window and the old lock both
+            // permitted metering. A wake alone is never proof of app usage.
+            guard usageRegistered, meterWindowStart != nil, meterWindowEnd != nil,
+                  activity == meterActivity, event != nil else { return true }
+            eligibleElapsed = eligibleSince
         }
 
         // Metering phase (not cooling).
@@ -356,11 +362,11 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
             return true
         }
 
-        // Reject impossible callbacks delivered before `usageMinutes` could possibly have elapsed.
+        // The repair event is registered one minute after the primary threshold.
         // Because the OS threshold event is one-shot per interval, rotate the meter identity so
         // the next legitimate usage cycle is still observed.
-        let requiredElapsed = max(0, usageDuration - FlintTimeIntegrity.endSlack)
-        guard measured.elapsed >= requiredElapsed else {
+        let threshold = usageDuration + (event == repairEvent ? 60 : 0)
+        guard eligibleElapsed >= max(0, threshold - FlintTimeIntegrity.endSlack) else {
             resetMeter(at: now)
             return true
         }

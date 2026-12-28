@@ -444,6 +444,137 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
         XCTAssertTrue(ctrl.status(for: r1.id)?.cooling == true)
     }
 
+    // A successor can be the first callback after the old cooldown expires. Simulate
+    // a missed wake after the timer registered but its shield write failed.
+    private func missedWakeFixture(usage: Int = 5, cooldown: Int = 25) throws -> FlintUsageCooldownRule {
+        var env = makeEnv()
+        let apply = env.applyShield
+        env.applyShield = { name, data in data == nil && apply(name, data) }
+        let ctrl = FlintUsageCooldownController(environment: env)
+        let rule = try ctrl.addRule(name: "Reading", selection: selection("missed-end"),
+                                    usageMinutes: usage, cooldownMinutes: cooldown).get()
+        advance(seconds: rule.usageDuration)
+        let first = ctrl.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertFalse(first.failures.isEmpty)
+        XCTAssertNil(shields[rule.storeName])
+        let next = try XCTUnwrap(ctrl.rules().first)
+        XCTAssertTrue(next.cooling && next.usageRegistered && next.needsRepair)
+        XCTAssertEqual(registered[next.meterActivity]?.eventMinutes[next.thresholdEvent], usage)
+        XCTAssertEqual(registered[next.meterActivity]?.eventMinutes[next.repairEvent], usage + 1)
+        return next
+    }
+
+    private func checkSuccessorFirst(usage: Int, cooldown: Int, repair: Bool) throws {
+        let rule = try missedWakeFixture(usage: usage, cooldown: cooldown)
+        let ctrl = controller()
+        let event = repair ? rule.repairEvent : rule.thresholdEvent
+        advance(seconds: rule.cooldownDuration + rule.usageDuration + (repair ? 60 : 0))
+        let result = ctrl.reconcile(activity: rule.meterActivity, event: event)
+        XCTAssertTrue(result.failures.isEmpty)
+        let next = try XCTUnwrap(ctrl.rules().first)
+        XCTAssertTrue(next.isActiveCooldown(at: instant()))
+        XCTAssertEqual(next.cooldownEnd, now.addingTimeInterval(rule.cooldownDuration))
+        XCTAssertNotEqual(next.generation, rule.generation)
+        XCTAssertEqual(shields[rule.storeName], rule.selectionData)
+        XCTAssertNil(registered[rule.meterActivity])
+        XCTAssertNotNil(registered[next.meterActivity])
+        XCTAssertTrue(next.displaced.isEmpty && next.cleanup.isEmpty && !next.needsRepair)
+        advance(seconds: 30)
+        _ = ctrl.reconcile(activity: rule.meterActivity)
+        _ = ctrl.reconcile(activity: rule.meterActivity, event: rule.repairEvent)
+        XCTAssertEqual(ctrl.rules().first, next, "Late callbacks must not restart or extend the new cooldown")
+    }
+
+    func testFiveTwentyFiveSuccessorThresholdAfterMissingWake() throws {
+        try checkSuccessorFirst(usage: 5, cooldown: 25, repair: false)
+    }
+
+    func testFiveTwentyFiveRepairAfterMissingWake() throws {
+        try checkSuccessorFirst(usage: 5, cooldown: 25, repair: true)
+    }
+
+    func testTenFifteenSuccessorThresholdAfterMissingWake() throws {
+        try checkSuccessorFirst(usage: 10, cooldown: 15, repair: false)
+    }
+
+    func testTenFifteenRepairAfterMissingWake() throws {
+        try checkSuccessorFirst(usage: 10, cooldown: 15, repair: true)
+    }
+
+    func testSuccessorNeedsMatchingGenerationRegistrationWindowAndEligibleTime() throws {
+        let rule = try missedWakeFixture()
+        let original = instant()
+        func checkRejected(_ candidate: FlintUsageCooldownRule, after delay: TimeInterval,
+                           activity: String? = nil, event: String? = nil, wallShift: TimeInterval = 0,
+                           line: UInt = #line) {
+            var updated = candidate
+            let at = FlintLedgerInstant(wall: original.wall.addingTimeInterval(delay + wallShift),
+                                        monotonic: original.monotonic + delay, bootID: original.bootID)
+            updated.advance(at: at, calendar: calendar, activity: activity ?? rule.meterActivity,
+                            event: event ?? rule.thresholdEvent)
+            XCTAssertFalse(updated.cooling, line: line)
+        }
+        let full = rule.cooldownDuration + rule.usageDuration
+        checkRejected(rule, after: full, activity: "stale")
+        checkRejected(rule, after: full, event: "unrelated")
+        checkRejected(rule, after: full - 5)
+        checkRejected(rule, after: full + 15, event: rule.repairEvent)
+        checkRejected(rule, after: full - 5, wallShift: 3_600)
+        checkRejected(rule, after: full, wallShift: -120)
+        checkRejected(rule, after: full + FlintUsageCooldownRule.postCooldownWindowSpan)
+        var missing = rule
+        missing.usageRegistered = false
+        checkRejected(missing, after: full)
+        var legacy = rule
+        legacy.meterWindowStart = nil
+        legacy.meterWindowEnd = nil
+        checkRejected(legacy, after: full)
+        var expired = rule
+        advance(seconds: full)
+        expired.advance(at: instant(), calendar: calendar)
+        XCTAssertFalse(expired.cooling, "Time alone cannot trigger another block")
+        XCTAssertEqual(expired.generation, rule.generation)
+    }
+
+    func testQueuedDisableWinsOverSuccessorAfterMissingWake() throws {
+        let rule = try missedWakeFixture()
+        let ctrl = controller()
+        _ = try ctrl.queueRemovalAfterCooldown(id: rule.id).get()
+        advance(seconds: rule.cooldownDuration + rule.usageDuration)
+        _ = ctrl.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent)
+        let next = try XCTUnwrap(ctrl.rules().first)
+        XCTAssertFalse(next.enabled || next.cooling)
+        XCTAssertNil(shields[rule.storeName])
+        XCTAssertNil(registered[rule.meterActivity])
+    }
+
+    func testSuccessorCapturesOnlyCurrentConsentAndNeverRefreshesItOnClockShift() throws {
+        let rule = try missedWakeFixture()
+        let old = UUID()
+        try ledger().transaction { $0.usageCooldowns?.rules[0].allFiniteGuard = old }.get()
+        var env = makeEnv()
+        env.rulesEnvironment = .init(defaults: defaults, center: FakeActivityCenter(), clearStore: { _ in },
+                                     applyOpenShield: { _ in true }, record: { _, _ in }, clock: clock,
+                                     ledger: { self.ledger() }, reconcileRemovalGuard: {})
+        let store = FlintRemovalGuardPreference.Store(defaults: defaults, key: FlintRemovalGuardPreference.allActiveBlocksKey)
+        let current = UUID()
+        try store.save(.init(enabled: true, disclosedAt: now,
+                             disclosureVersion: FlintRemovalGuardPreference.currentDisclosureVersion, consentID: current))
+        let ctrl = FlintUsageCooldownController(environment: env)
+        advance(seconds: rule.cooldownDuration + rule.usageDuration)
+        _ = ctrl.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertEqual(ctrl.rules().first?.allFiniteGuard, current)
+        try store.save(.init())
+        now = now.addingTimeInterval(7200)
+        _ = ctrl.reconcile()
+        XCTAssertEqual(ctrl.rules().first?.allFiniteGuard, current)
+        let shifted = try XCTUnwrap(ctrl.rules().first)
+        advance(seconds: rule.cooldownDuration + rule.usageDuration)
+        _ = ctrl.reconcile(activity: shifted.meterActivity, event: shifted.thresholdEvent)
+        XCTAssertTrue(try XCTUnwrap(ctrl.rules().first).cooling)
+        XCTAssertNil(ctrl.rules().first?.allFiniteGuard)
+    }
+
     func testPrematureImpossibleCallbackRejectedAndRotatesMeter() throws {
         let ctrl = controller()
         let rule = try ctrl.addRule(name: "App", selection: try selection("app-premature"), usageMinutes: 5, cooldownMinutes: 25).get()
@@ -804,6 +935,46 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
         XCTAssertEqual(decoded.version, FlintLedgerState.currentVersion)
     }
 
+    private func makePass(onRelease: @escaping ([String]) -> Void) -> FlintEmergencyPassController {
+        FlintEmergencyPassController(environment: .init(
+            ledger: { self.ledger() },
+            clock: clock,
+            scope: { s, at in
+                try FlintEmergencyPassScope.load(state: s, at: at, defaults: self.defaults,
+                                                 calendar: self.calendar, hasThresholdShield: { _ in false })
+            },
+            registerCarrier: { _, _, _ in },
+            terminate: { _, _ in },
+            release: { sc in
+                onRelease(sc.stores)
+                for store in sc.stores { self.shields.removeValue(forKey: store) }
+            },
+            resume: { _, _ in },
+            disable: { _ in },
+            emit: { _ in }
+        ))
+    }
+
+    func testEmergencyPassHoldsAcrossMissingWakeAndNewThresholdUntilResume() throws {
+        let current = try missedWakeFixture()
+        let pass = makePass { _ in }
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "missing-wake").get()
+        let ctrl = controller()
+        advance(seconds: current.cooldownDuration + current.usageDuration)
+        let result = ctrl.reconcile(activity: current.meterActivity, event: current.thresholdEvent)
+        XCTAssertNotNil(result.suspendedUntil)
+        XCTAssertNil(shields[current.storeName])
+        let next = try XCTUnwrap(ctrl.rules().first)
+        XCTAssertTrue(next.cooling)
+        XCTAssertEqual(next.cooldownEnd, now.addingTimeInterval(current.cooldownDuration))
+        _ = try pass.resumeNow().get()
+        _ = ctrl.reconcile()
+        XCTAssertEqual(shields[current.storeName], current.selectionData)
+        XCTAssertEqual(ctrl.rules().first?.cooldownEnd, next.cooldownEnd)
+        XCTAssertEqual(try ledger().peek().get().operations.filter { $0.kind == "pass" }.count, 1)
+    }
+
     func testEmergencyPassScopeCoversActiveCooldownAndSupportsDisable() throws {
         let ctrl = controller()
         let rule = try ctrl.addRule(name: "PassRule", selection: try selection("app-pass"), usageMinutes: 5, cooldownMinutes: 25).get()
@@ -822,23 +993,7 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
 
         // Redeem Emergency Pass -> cooldown shield suspends during 1h recovery.
         var releasedStores: [String] = []
-        let passController = FlintEmergencyPassController(environment: .init(
-            ledger: { self.ledger() },
-            clock: clock,
-            scope: { s, at in
-                try FlintEmergencyPassScope.load(state: s, at: at, defaults: self.defaults,
-                                                 calendar: self.calendar, hasThresholdShield: { _ in false })
-            },
-            registerCarrier: { _, _, _ in },
-            terminate: { _, _ in },
-            release: { sc in
-                releasedStores = sc.stores
-                for store in sc.stores { self.shields.removeValue(forKey: store) }
-            },
-            resume: { _, _ in },
-            disable: { _ in },
-            emit: { _ in }
-        ))
+        let passController = makePass { releasedStores = $0 }
 
         let preview = try passController.preview().get()
         // Simulate real-device independent wall/monotonic sampling jitter (+5.001s wall vs +5.000s uptime)
