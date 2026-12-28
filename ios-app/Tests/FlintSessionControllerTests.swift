@@ -15,7 +15,7 @@ final class FlintSessionControllerTests: XCTestCase {
     private var clock: FakeClock!
     private var authorized = true
     private var defaults: UserDefaults!
-    private var suiteName: String!
+    private var preferences: FlintTestPreferences!
     private var events: LifecycleCapture!
     private var log: CallLog!
     private var ledgerDirectory: URL!
@@ -29,8 +29,8 @@ final class FlintSessionControllerTests: XCTestCase {
         store = FakeSessionStore(log: log)
         clock = FakeClock()
         authorized = true
-        suiteName = "flint.tests.session.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        preferences = FlintTestPreferences()
+        defaults = preferences.defaults
         events = LifecycleCapture()
         FlintSessionLifecycle.register(events)
         ledgerAvailable = true
@@ -44,7 +44,7 @@ final class FlintSessionControllerTests: XCTestCase {
     override func tearDown() {
         try? FileManager.default.removeItem(at: ledgerDirectory)
         FlintSessionLifecycle.unregister(events)
-        defaults.removePersistentDomain(forName: suiteName)
+        preferences.finish()
         super.tearDown()
     }
 

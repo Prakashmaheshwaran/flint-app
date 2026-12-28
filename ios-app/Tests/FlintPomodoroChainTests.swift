@@ -139,7 +139,7 @@ final class FlintPomodoroSessionTests: XCTestCase {
     private var clock: PomoClock!
     private var events: PomoLifecycleCapture!
     private var defaults: UserDefaults!
-    private var suiteName: String!
+    private var preferences: FlintTestPreferences!
     private var ledgerDirectory: URL!
 
     override func setUp() {
@@ -151,8 +151,8 @@ final class FlintPomodoroSessionTests: XCTestCase {
         clock = PomoClock()
         events = PomoLifecycleCapture()
         FlintSessionLifecycle.register(events)
-        suiteName = "flint.tests.pomodoro.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
+        preferences = FlintTestPreferences()
+        defaults = preferences.defaults
         ledgerDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("flint-pomodoro-ledger-\(UUID().uuidString)", isDirectory: true)
     }
@@ -160,7 +160,7 @@ final class FlintPomodoroSessionTests: XCTestCase {
     override func tearDown() {
         try? FileManager.default.removeItem(at: ledgerDirectory)
         FlintSessionLifecycle.unregister(events)
-        defaults.removePersistentDomain(forName: suiteName)
+        preferences.finish()
         super.tearDown()
     }
 
