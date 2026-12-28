@@ -1,9 +1,19 @@
 import SwiftUI
 import FamilyControls
 import FlintCore
+import UIKit
 
 @MainActor
 final class UsageCooldownsViewModel: RuleReadSource {
+    struct CheckAgainOutcome: Equatable {
+        let completedAt: Date
+        let readFailed: Bool
+        let errorMessage: String?
+        let rules: [FlintUsageCooldownRule]
+        let statuses: [String: FlintUsageCooldownRuleStatus]
+        let capacity: FlintUsageCooldownRegistration.CapacityReport?
+    }
+
     @Published private(set) var readFailed = false
     @Published private(set) var rules: [FlintUsageCooldownRule] = []
     @Published private(set) var statuses: [String: FlintUsageCooldownRuleStatus] = [:]
@@ -12,9 +22,16 @@ final class UsageCooldownsViewModel: RuleReadSource {
     @Published var busy = false
 
     private let controller: FlintUsageCooldownController
+    private let reconcileAction: @Sendable () -> Void
+    private var checkAgainTask: Task<Void, Never>?
+    private var checkAgainToken: UUID?
 
-    init(controller: FlintUsageCooldownController = FlintUsageCooldownController()) {
+    init(
+        controller: FlintUsageCooldownController = FlintUsageCooldownController(),
+        reconcileAction: @escaping @Sendable () -> Void = { _ = FlintUsageCooldownController().reconcile() }
+    ) {
         self.controller = controller
+        self.reconcileAction = reconcileAction
         refresh()
     }
 
@@ -33,20 +50,58 @@ final class UsageCooldownsViewModel: RuleReadSource {
         capacity = controller.capacityReport()
     }
 
-    func checkAgain() {
+    func cancelCheckAgain() {
+        checkAgainToken = nil
+        checkAgainTask?.cancel()
+        checkAgainTask = nil
+        busy = false
+    }
+
+    func checkAgain(onFinished: (@MainActor (CheckAgainOutcome) -> Void)? = nil) {
         guard !busy else { return }
+        errorMessage = nil
         if readFailed {
-            refresh()
-            return
+            let checkedAt = Date()
+            refresh(at: checkedAt)
+            if readFailed {
+                onFinished?(
+                    CheckAgainOutcome(
+                        completedAt: checkedAt,
+                        readFailed: true,
+                        errorMessage: nil,
+                        rules: rules,
+                        statuses: statuses,
+                        capacity: capacity
+                    )
+                )
+                return
+            }
         }
         busy = true
-        errorMessage = nil
-        Task {
+        let token = UUID()
+        checkAgainToken = token
+        let reconcileAction = self.reconcileAction
+        checkAgainTask = Task { [weak self] in
             await Task.detached(priority: .userInitiated) {
-                _ = FlintUsageCooldownController().reconcile()
+                reconcileAction()
             }.value
-            refresh()
-            busy = false
+            guard let self else { return }
+            guard !Task.isCancelled, self.checkAgainToken == token else { return }
+            let completedAt = Date()
+            self.refresh(at: completedAt)
+            self.busy = false
+            self.checkAgainTask = nil
+            self.checkAgainToken = nil
+            onFinished?(
+                CheckAgainOutcome(
+                    completedAt: completedAt,
+                    readFailed: self.readFailed,
+                    errorMessage: nil,
+                    rules: self.rules,
+                    statuses: self.statuses,
+                    capacity: self.capacity
+                )
+            )
         }
     }
 
@@ -146,6 +201,7 @@ struct UsageCooldownsView: View {
     @State private var didConsumeInitialRoute = false
     @State private var now = Date()
     @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
+    @State private var isVisible = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -235,7 +291,7 @@ struct UsageCooldownsView: View {
                         .padding(.top, 6)
                     if !vm.readFailed {
                         RuleEmergencyAccess(refresh: refreshState).padding(.top, 8)
-                        Button(vm.busy ? "Checking…" : "Check again") { vm.checkAgain() }
+                        Button(vm.busy ? "Checking…" : "Check again") { performManualCheckAgain() }
                             .buttonStyle(GhostButtonStyle(height: 44))
                             .disabled(vm.busy)
                             .padding(.top, 8)
@@ -269,7 +325,14 @@ struct UsageCooldownsView: View {
             }
             .modifier(RuleEditorReadGuard(vm: vm, list: .cooldowns, retry: refreshState))
         }
-        .onAppear(perform: refreshState)
+        .onAppear {
+            isVisible = true
+            refreshState()
+        }
+        .onDisappear {
+            isVisible = false
+            vm.cancelCheckAgain()
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 refreshState()
@@ -310,6 +373,24 @@ struct UsageCooldownsView: View {
         }
     }
 
+    private func performManualCheckAgain() {
+        vm.checkAgain { outcome in
+            guard isVisible else { return }
+            now = outcome.completedAt
+            auth.refresh()
+            recoveryGate = readRecoveryGate()
+            let announcement = UsageCooldownAccessibilityHelpers.checkAgainAnnouncement(
+                readFailed: outcome.readFailed,
+                errorMessage: outcome.errorMessage,
+                liveGate: liveGate,
+                rules: outcome.rules,
+                statuses: outcome.statuses,
+                capacity: outcome.capacity
+            )
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+        }
+    }
+
     private func row(_ rule: FlintUsageCooldownRule) -> some View {
         let status = vm.statuses[rule.id]
         let rowState = FlintUsageCooldownRowState.resolve(rule: rule, status: status, liveGate: liveGate)
@@ -319,50 +400,65 @@ struct UsageCooldownsView: View {
             status: status,
             liveGate: liveGate
         )
+        let queuedForRemoval = rule.removeAfterCooldown || status?.removeAfterCooldown == true
         let liveCooling = rowState.tone == .active
         let selection = (try? JSONDecoder().decode(FamilyActivitySelection.self, from: rule.selectionData))
             ?? FamilyActivitySelection()
         let total = selection.applicationTokens.count + selection.categoryTokens.count + selection.webDomainTokens.count
         let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Usage cooldown")
 
-        let editButton = Button { editing = rule } label: {
-            HStack(alignment: .top, spacing: 12) {
-                if !selection.flintPickedTargets.isEmpty {
-                    FlintAppIconStack(
-                        targets: selection.flintPickedTargets,
-                        size: 36,
-                        border: FlintBrand.card,
-                        limit: 2,
-                        resting: liveCooling,
-                        totalCount: total
-                    )
-                } else {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(liveCooling ? FlintBrand.ember.opacity(0.16) : (rowState.tone == .issue ? FlintBrand.danger.opacity(0.14) : FlintBrand.bone(0.06)))
-                        Image(systemName: liveCooling ? "lock.fill" : (rowState.tone == .issue ? "exclamationmark.triangle" : "timer"))
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(liveCooling ? FlintBrand.emberText : (rowState.tone == .issue ? FlintBrand.danger : FlintBrand.mist))
-                    }
-                    .frame(width: 36, height: 36)
-                    .accessibilityHidden(true)
+        let rowIcon = Group {
+            if !selection.flintPickedTargets.isEmpty {
+                FlintAppIconStack(
+                    targets: selection.flintPickedTargets,
+                    size: 36,
+                    border: FlintBrand.card,
+                    limit: 2,
+                    resting: liveCooling,
+                    totalCount: total
+                )
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(liveCooling ? FlintBrand.ember.opacity(0.16) : (rowState.tone == .issue ? FlintBrand.danger.opacity(0.14) : FlintBrand.bone(0.06)))
+                    Image(systemName: liveCooling ? "lock.fill" : (rowState.tone == .issue ? "exclamationmark.triangle" : "timer"))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(liveCooling ? FlintBrand.emberText : (rowState.tone == .issue ? FlintBrand.danger : FlintBrand.mist))
                 }
+                .frame(width: 36, height: 36)
+                .accessibilityHidden(true)
+            }
+        }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(displayName)
-                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
-                        .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
-                        .fixedSize(horizontal: false, vertical: true)
-                    FlintStatusPill(
-                        text: rowState.badgeText,
-                        style: liveCooling ? .emberStrong : .quiet
-                    )
-                    Text(rowState.detailText)
-                        .font(FlintFont.text(12, relativeTo: .caption))
-                        .foregroundStyle(rowState.tone == .issue ? FlintBrand.danger : FlintBrand.stone)
-                        .fixedSize(horizontal: false, vertical: true)
+        let rowText = VStack(alignment: .leading, spacing: 4) {
+            Text(displayName)
+                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
+                .fixedSize(horizontal: false, vertical: true)
+            FlintStatusPill(
+                text: rowState.badgeText,
+                style: liveCooling ? .emberStrong : .quiet
+            )
+            Text(rowState.detailText)
+                .font(FlintFont.text(12, relativeTo: .caption))
+                .foregroundStyle(rowState.tone == .issue ? FlintBrand.danger : FlintBrand.stone)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        let editButton = Button { editing = rule } label: {
+            Group {
+                if UsageCooldownAccessibilityHelpers.stacksIconBesideTextVertically(for: typeSize) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        rowIcon
+                        rowText
+                    }
+                } else {
+                    HStack(alignment: .top, spacing: 12) {
+                        rowIcon
+                        rowText
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .contentShape(Rectangle())
         }
@@ -380,6 +476,14 @@ struct UsageCooldownsView: View {
         .toggleStyle(EmberToggleStyle(showsLabel: false))
         .fixedSize()
         .disabled(locksToggle)
+        .accessibilityHint(
+            UsageCooldownAccessibilityHelpers.toggleAccessibilityHint(
+                locksToggle: locksToggle,
+                tone: rowState.tone,
+                showsDisableAfterCooldown: showsDisableAfterCooldown,
+                queuedForRemoval: queuedForRemoval
+            )
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             if typeSize.isAccessibilitySize {
@@ -432,10 +536,12 @@ struct UsageCooldownEditor: View {
     @State private var cycle: CooldownCycle
     @State private var selection: FamilyActivitySelection
     @State private var showPicker = false
-    @State private var errorMessage: String?
+    @State private var errorState = UsageCooldownEditorErrorState()
+    @State private var isVisible = false
     @StateObject private var deletionGuard = RuleDeletionGuardMonitor()
     @State private var showDeletionGuardSheet = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     init(
         rule: FlintUsageCooldownRule?,
@@ -498,36 +604,7 @@ struct UsageCooldownEditor: View {
                             }
                         }
 
-                        Button { showPicker = true } label: {
-                            HStack(spacing: 12) {
-                                if selectionCount > 0 {
-                                    FlintAppIconStack(
-                                        targets: selection.flintPickedTargets,
-                                        size: 40,
-                                        border: FlintBrand.card,
-                                        limit: 3,
-                                        totalCount: selectionCount
-                                    )
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(selectionCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(selectionCount))
-                                        .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Text(selectionCount == 0 ? "Apple’s picker" : "Tap to change")
-                                        .font(FlintFont.text(13, relativeTo: .subheadline))
-                                        .foregroundStyle(FlintBrand.mist)
-                                }
-                                Spacer(minLength: 8)
-                                FlintChevron()
-                            }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(editsLocked)
+                        pickerButton
 
                         if !editsLocked {
                             SavedRuleGroup(selection: $selection)
@@ -569,7 +646,7 @@ struct UsageCooldownEditor: View {
                             .flintSecondary(14)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if let errorMessage {
+                        if let errorMessage = errorState.errorMessage {
                             Text(errorMessage)
                                 .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
                                 .foregroundStyle(FlintBrand.danger)
@@ -589,8 +666,10 @@ struct UsageCooldownEditor: View {
                                 if deletionGuard.status == .allowed {
                                     switch onDelete() {
                                     case .success:
+                                        errorState.clear()
                                         dismiss()
                                     case let .failure(.deletionBlocked(blockers, nextOpportunity, hasOpenEnded)):
+                                        errorState.clear()
                                         deletionGuard.applyBlocked(
                                             blockers: blockers,
                                             nextOpportunity: nextOpportunity,
@@ -598,7 +677,7 @@ struct UsageCooldownEditor: View {
                                         )
                                         showDeletionGuardSheet = true
                                     case let .failure(err):
-                                        errorMessage = err.localizedDescription
+                                        reportError(err.localizedDescription)
                                     }
                                 } else {
                                     showDeletionGuardSheet = true
@@ -630,12 +709,77 @@ struct UsageCooldownEditor: View {
                 )
             }
         }
-        .onAppear { deletionGuard.refresh() }
+        .onAppear {
+            isVisible = true
+            deletionGuard.refresh()
+        }
+        .onDisappear {
+            isVisible = false
+        }
         .onChange(of: scenePhase) { if $0 == .active { deletionGuard.refresh() } }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in deletionGuard.refresh() }
         .onChange(of: deletionGuard.status) { status in
             if showDeletionGuardSheet && status == .allowed { showDeletionGuardSheet = false }
         }
+    }
+
+    private var pickerButton: some View {
+        let pickerText = VStack(alignment: .leading, spacing: 2) {
+            Text(selectionCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(selectionCount))
+                .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
+                .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(selectionCount == 0 ? "Apple’s picker" : "Tap to change")
+                .font(FlintFont.text(13, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        return Button { showPicker = true } label: {
+            Group {
+                if UsageCooldownAccessibilityHelpers.stacksIconBesideTextVertically(for: typeSize) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if selectionCount > 0 {
+                            FlintAppIconStack(
+                                targets: selection.flintPickedTargets,
+                                size: 40,
+                                border: FlintBrand.card,
+                                limit: 3,
+                                totalCount: selectionCount
+                            )
+                        }
+                        HStack(alignment: .center, spacing: 8) {
+                            pickerText
+                            FlintChevron()
+                        }
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        if selectionCount > 0 {
+                            FlintAppIconStack(
+                                targets: selection.flintPickedTargets,
+                                size: 40,
+                                border: FlintBrand.card,
+                                limit: 3,
+                                totalCount: selectionCount
+                            )
+                        }
+                        pickerText
+                        FlintChevron()
+                    }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(editsLocked)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(UsageCooldownAccessibilityHelpers.pickerAccessibilityHint(editsLocked: editsLocked))
     }
 
     @ViewBuilder
@@ -656,11 +800,147 @@ struct UsageCooldownEditor: View {
         }
     }
 
+    private func reportError(_ rawMessage: String) {
+        guard let event = errorState.recordError(rawMessage, isVisible: isVisible) else { return }
+        UIAccessibility.post(notification: .announcement, argument: event.message)
+    }
+
     private func save() {
         guard canSave else { return }
         switch onSave(name, selection, cycle.usage, cycle.block) {
-        case .success: dismiss()
-        case let .failure(err): errorMessage = err.localizedDescription
+        case .success:
+            errorState.clear()
+            dismiss()
+        case let .failure(err):
+            reportError(err.localizedDescription)
         }
+    }
+}
+
+/// Tracks editor validation/save/delete error state with a monotonic event nonce so repeated
+/// identical failures always produce a fresh VoiceOver announcement while visible.
+struct UsageCooldownEditorErrorState: Equatable {
+    struct Event: Equatable {
+        let nonce: UInt64
+        let message: String
+    }
+
+    private(set) var errorMessage: String?
+    private(set) var lastEvent: Event?
+    private var nextNonce: UInt64 = 0
+
+    @discardableResult
+    mutating func recordError(_ rawMessage: String?, isVisible: Bool = true) -> Event? {
+        errorMessage = rawMessage
+        guard isVisible,
+              let announcement = UsageCooldownAccessibilityHelpers.editorErrorAnnouncement(rawMessage) else {
+            return nil
+        }
+        nextNonce &+= 1
+        let event = Event(nonce: nextNonce, message: announcement)
+        lastEvent = event
+        return event
+    }
+
+    mutating func clear() {
+        errorMessage = nil
+    }
+}
+
+enum UsageCooldownAccessibilityHelpers {
+    static func pickerAccessibilityHint(editsLocked: Bool) -> String {
+        editsLocked ? "Edits are locked." : "Opens Apple’s picker"
+    }
+
+    static func stacksIconBesideTextVertically(for typeSize: DynamicTypeSize) -> Bool {
+        typeSize.isAccessibilitySize
+    }
+
+    static func toggleAccessibilityHint(
+        locksToggle: Bool,
+        tone: FlintUsageCooldownRowState.Tone,
+        showsDisableAfterCooldown: Bool,
+        queuedForRemoval: Bool = false
+    ) -> String {
+        guard locksToggle else { return "" }
+        let isActivelyCooling = (tone == .active)
+        if showsDisableAfterCooldown {
+            return isActivelyCooling
+                ? "Locked while cooldown is active. Use Disable after cooldown ends below."
+                : "Locked while cooldown timer is running. Use Disable after cooldown ends below."
+        }
+        if queuedForRemoval {
+            return isActivelyCooling
+                ? "Locked while cooldown is active. Set to disable after cooldown ends."
+                : "Locked while a cooldown timer may still be running. Set to disable after cooldown ends."
+        }
+        return isActivelyCooling
+            ? "Locked while cooldown is active."
+            : "Locked while a cooldown timer may still be running."
+    }
+
+    static func checkAgainAnnouncement(
+        readFailed: Bool,
+        errorMessage: String?,
+        liveGate: FlintLiveProtectionGate,
+        rules: [FlintUsageCooldownRule],
+        statuses: [String: FlintUsageCooldownRuleStatus],
+        capacity: FlintUsageCooldownRegistration.CapacityReport?
+    ) -> String {
+        if readFailed {
+            return "Couldn’t read saved usage cooldowns. Try again."
+        }
+        if let trimmedError = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedError.isEmpty {
+            return trimmedError
+        }
+        if let statusSentence = liveGate.statusSentence {
+            return statusSentence
+        }
+        let capacityWarning = capacity.map { !$0.fitsSingleTransition || !$0.fitsCurrentUnion } ?? false
+        if rules.isEmpty {
+            let base = "Checked usage cooldowns. No usage cooldowns set."
+            return capacityWarning ? "\(base) iOS may not be able to run every timer." : base
+        }
+
+        let states = rules.map { rule in
+            (rule: rule, state: FlintUsageCooldownRowState.resolve(
+                rule: rule,
+                status: statuses[rule.id],
+                liveGate: liveGate
+            ))
+        }
+        let issueCount = states.filter { $0.state.tone == .issue }.count
+        let coolingCount = states.filter { $0.state.tone == .active }.count
+        let enabledCount = states.filter { $0.rule.enabled }.count
+
+        if issueCount > 0 {
+            let base = issueCount == 1
+                ? "Usage cooldowns checked. 1 cooldown needs attention."
+                : "Usage cooldowns checked. \(issueCount) cooldowns need attention."
+            return capacityWarning ? "\(base) iOS may not be able to run every timer." : base
+        }
+        if capacityWarning {
+            return "Usage cooldowns checked. iOS may not be able to run every timer."
+        }
+        if coolingCount > 0 {
+            return coolingCount == 1
+                ? "Usage cooldowns checked. 1 cooldown is active."
+                : "Usage cooldowns checked. \(coolingCount) cooldowns are active."
+        }
+        if enabledCount > 0 {
+            return enabledCount == 1
+                ? "Usage cooldowns checked. 1 cooldown is tracking usage."
+                : "Usage cooldowns checked. \(enabledCount) cooldowns are tracking usage."
+        }
+        return "Usage cooldowns checked. All cooldowns are off."
+    }
+
+    static func editorErrorAnnouncement(_ message: String?) -> String? {
+        guard let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }

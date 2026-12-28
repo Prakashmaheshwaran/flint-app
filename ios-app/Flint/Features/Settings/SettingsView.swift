@@ -28,6 +28,9 @@ struct SettingsView: View {
     @State private var observation = FlintProtectionObservation.load()
     @State private var sessionHealth = FlintSessionHealth.load()
     @State private var activeSession = FlintSessionController().activeSession
+    @State private var refreshTask: Task<Void, Never>?
+    @State private var recheckTask: Task<Void, Never>?
+    @State private var announcementGate = SettingsRecheckAnnouncementGate()
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var appearance: FlintAppearancePreference {
@@ -40,12 +43,8 @@ struct SettingsView: View {
                 let gutter: CGFloat = geometry.size.width <= 380 ? 16 : 20
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        HStack(alignment: .center, spacing: 10) {
-                            Text("You").flintTitle(32).accessibilityAddTraits(.isHeader)
-                            Spacer()
-                            FlintDotPill(text: "No account", tint: FlintBrand.mist, dot: nil, icon: "lock")
-                        }
-                        .padding(.top, 4)
+                        SettingsYouHeader()
+                            .padding(.top, 4)
 
                         healthCard
 
@@ -74,11 +73,20 @@ struct SettingsView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
+                announcementGate.appear()
                 refresh()
                 if openEmergencyPass {
                     openEmergencyPass = false
                     showPass = true
                 }
+            }
+            .onDisappear {
+                announcementGate.disappear()
+                refreshTask?.cancel()
+                refreshTask = nil
+                recheckTask?.cancel()
+                recheckTask = nil
+                passRefresh.finishRecheck()
             }
             .onChange(of: settingsPhase) { if $0 == .active { refresh() } }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in refresh() }
@@ -304,7 +312,7 @@ struct SettingsView: View {
                     Text(trailing)
                         .font(FlintFont.text(13, weight: .semibold))
                         .foregroundStyle(FlintBrand.emberText)
-                        .fixedSize()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 FlintChevron()
             }
@@ -314,6 +322,7 @@ struct SettingsView: View {
                     Text(trailing)
                         .font(FlintFont.text(13, weight: .semibold))
                         .foregroundStyle(FlintBrand.emberText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -348,24 +357,61 @@ struct SettingsView: View {
     }
 
     private func refresh() {
+        guard announcementGate.isVisible else { return }
         refreshSyncState()
         let request = passRefresh.beginRefresh()
-        Task {
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor in
             let result = await FlintEmergencyPassController.displayStatus()
-            passRefresh.finishRefresh(try? result.get(), id: request)
+            guard !Task.isCancelled else { return }
+            let applied = passRefresh.finishRefresh(try? result.get(), id: request)
+            guard applied else { return }
+            refreshSyncState()
+            postPendingRecheckAnnouncementIfReady(
+                canAnnounceFromThisCompletion: applied,
+                isTaskCancelled: Task.isCancelled
+            )
         }
     }
 
     private func recheckProtection() {
         guard passRefresh.beginRecheck() else { return }
-        Task {
+        announcementGate.markManualRecheckStarted()
+        recheckTask?.cancel()
+        recheckTask = Task { @MainActor in
             await FlintProtectionReconciler.shared.reconcile(trigger: .foreground)
+            guard !Task.isCancelled else { return }
             refreshSyncState()
             let request = passRefresh.beginRefresh()
+            refreshTask?.cancel()
             let result = await FlintEmergencyPassController.displayStatus()
-            passRefresh.finishRefresh(try? result.get(), id: request)
+            guard !Task.isCancelled else { return }
+            _ = passRefresh.finishRefresh(try? result.get(), id: request)
+            refreshSyncState()
             passRefresh.finishRecheck()
+            postPendingRecheckAnnouncementIfReady(
+                canAnnounceFromThisCompletion: true,
+                isTaskCancelled: Task.isCancelled
+            )
         }
+    }
+
+    private func postPendingRecheckAnnouncementIfReady(
+        canAnnounceFromThisCompletion: Bool,
+        isTaskCancelled: Bool
+    ) {
+        guard let announcement = announcementGate.consumeAnnouncementIfReady(
+            canAnnounceFromThisCompletion: canAnnounceFromThisCompletion,
+            isCheckInProgress: passRefresh.isCheckInProgress,
+            isTaskCancelled: isTaskCancelled,
+            recovery: recovery,
+            evidenceHealthy: evidenceHealthy,
+            allowsScreenTime: authStatus.flintAllowsScreenTime,
+            authorizationCopy: authorizationCopy
+        ) else {
+            return
+        }
+        UIAccessibility.post(notification: .announcement, argument: announcement)
     }
 
     private var health: FlintArmingHealth {
@@ -514,12 +560,7 @@ struct SettingsView: View {
         .disabled(passRefresh.isCheckInProgress)
 
         if !authStatus.flintAllowsScreenTime {
-            Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
-                .font(FlintFont.text(13, weight: .semibold))
-                .foregroundStyle(FlintBrand.emberText)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .overlay(Capsule().strokeBorder(FlintBrand.emberText.opacity(0.6)))
+            SettingsOpenSettingsLink(url: URL(string: UIApplication.openSettingsURLString)!)
         }
     }
 
@@ -553,7 +594,7 @@ struct SettingsView: View {
         return Text(count.map { $0 == 0 ? "No rules on" : "\($0) \($0 == 1 ? "rule" : "rules") on" } ?? "Rules unavailable")
             .font(FlintFont.text(12, weight: .semibold))
             .foregroundStyle(count == 0 ? FlintBrand.mist : FlintBrand.emberText)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func healthFact(_ title: String, _ value: String) -> some View {
@@ -625,9 +666,140 @@ struct SettingsView: View {
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(ok ? FlintBrand.bone : FlintBrand.danger)
                 .frame(width: 14)
+                .accessibilityHidden(true)
             Text(text).font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(SettingsAccessibilityHelpers.checkAccessibilityLabel(ok: ok, text: text))
+    }
+}
+
+struct SettingsYouHeader: View {
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                title
+                Spacer(minLength: 8)
+                pill
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                title
+                pill
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var title: some View {
+        Text("You")
+            .flintTitle(32)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var pill: some View {
+        FlintDotPill(text: "No account", tint: FlintBrand.mist, dot: nil, icon: "lock", allowsWrapping: true)
+    }
+}
+
+struct SettingsOpenSettingsLink: View {
+    let url: URL
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    static func cornerRadius(accessibilitySize: Bool) -> CGFloat {
+        GhostButtonStyle.cornerRadius(for: 44, accessibilitySize: accessibilitySize)
+    }
+
+    var body: some View {
+        let ax = typeSize.isAccessibilitySize
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius(accessibilitySize: ax), style: .continuous)
+        Link("Open Settings", destination: url)
+            .font(FlintFont.text(13, weight: .semibold))
+            .foregroundStyle(FlintBrand.emberText)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, GhostButtonStyle.horizontalPadding(accessibilitySize: ax))
+            .padding(.vertical, GhostButtonStyle.verticalPadding(accessibilitySize: ax))
+            .frame(minHeight: 44)
+            .background(shape.fill(FlintBrand.bone(0.06)))
+            .overlay(
+                shape.strokeBorder(
+                    FlintBrand.emberText.opacity(0.6),
+                    lineWidth: GhostButtonStyle.borderWidth(accessibilitySize: ax)
+                )
+            )
+            .contentShape(shape)
+    }
+}
+
+enum SettingsAccessibilityHelpers {
+    static func checkAccessibilityLabel(ok: Bool, text: String) -> String {
+        "\(ok ? "OK" : "Needs attention"): \(text)"
+    }
+
+    static func openSettingsCornerRadius(accessibilitySize: Bool) -> CGFloat {
+        SettingsOpenSettingsLink.cornerRadius(accessibilitySize: accessibilitySize)
+    }
+
+    static func recheckAnnouncement(
+        recovery: RuleRecoveryStatus?,
+        evidenceHealthy: Bool,
+        allowsScreenTime: Bool,
+        authorizationCopy: String
+    ) -> String? {
+        guard let recovery else { return nil }
+        let effectiveHealthy = evidenceHealthy && allowsScreenTime
+        let headline = RuleRecoveryStatus.headline(during: recovery, healthy: effectiveHealthy)
+        if !allowsScreenTime {
+            return "\(headline). \(authorizationCopy)."
+        }
+        return headline
+    }
+}
+
+/// Tracks screen visibility and pending manual-recheck VoiceOver announcements in `SettingsView`
+/// so a concurrent `refresh()` superseding `recheckProtection()` still announces once on screen,
+/// while off-screen, cancelled, or stale completions never post VoiceOver announcements.
+struct SettingsRecheckAnnouncementGate: Equatable {
+    private(set) var isVisible = false
+    private(set) var pendingRecheckAnnouncement = false
+
+    mutating func appear() {
+        isVisible = true
+    }
+
+    mutating func disappear() {
+        isVisible = false
+        pendingRecheckAnnouncement = false
+    }
+
+    mutating func markManualRecheckStarted() {
+        guard isVisible else { return }
+        pendingRecheckAnnouncement = true
+    }
+
+    mutating func consumeAnnouncementIfReady(
+        canAnnounceFromThisCompletion: Bool,
+        isCheckInProgress: Bool,
+        isTaskCancelled: Bool,
+        recovery: RuleRecoveryStatus?,
+        evidenceHealthy: Bool,
+        allowsScreenTime: Bool,
+        authorizationCopy: String
+    ) -> String? {
+        guard isVisible, !isTaskCancelled, pendingRecheckAnnouncement else { return nil }
+        guard canAnnounceFromThisCompletion, !isCheckInProgress else { return nil }
+        guard let announcement = SettingsAccessibilityHelpers.recheckAnnouncement(
+            recovery: recovery,
+            evidenceHealthy: evidenceHealthy,
+            allowsScreenTime: allowsScreenTime,
+            authorizationCopy: authorizationCopy
+        ) else {
+            return nil
+        }
+        pendingRecheckAnnouncement = false
+        return announcement
     }
 }
 
@@ -878,19 +1050,14 @@ struct CompletionNotificationSettingsRow: View {
             .accessibilityIdentifier("settings.completionNotifications.toggle")
         } else if notifications.status == .notDetermined {
             Button(notifications.isRequesting ? "Requesting…" : "Enable", action: notifications.request)
-                .font(FlintFont.text(13, weight: .semibold))
-                .foregroundStyle(FlintBrand.emberText)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .background(Capsule().fill(FlintBrand.ember.opacity(0.16)))
-                .overlay(Capsule().strokeBorder(FlintBrand.emberText.opacity(0.45)))
+                .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
                 .disabled(notifications.isRequesting)
                 .accessibilityIdentifier("settings.completionNotifications.request")
         } else {
             Text(notifications.statusText)
                 .font(FlintFont.text(12, weight: .semibold))
                 .foregroundStyle(FlintBrand.mist)
-                .fixedSize()
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
