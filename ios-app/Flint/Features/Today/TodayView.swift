@@ -1,6 +1,116 @@
 import SwiftUI
+import UIKit
 import FamilyControls
 import FlintCore
+
+enum TodayProtectionRecheckVoiceOver {
+    struct LocalProtectionSummary: Equatable {
+        let hasEnforcingActiveBlock: Bool
+        let hasNeedsRepairIssue: Bool
+    }
+
+    static func localProtectionSummary(
+        liveGate: FlintLiveProtectionGate,
+        hasActiveSession: Bool = false,
+        hasCurrentSchedule: Bool = false,
+        hasEnforcingCooldown: Bool = false,
+        hasRepairCooldown: Bool = false,
+        delayedBlock: FlintDelayedBlockStatus? = nil,
+        scheduleReadFailed: Bool = false,
+        cooldownReadFailed: Bool = false,
+        delayedReadFailed: Bool = false
+    ) -> LocalProtectionSummary {
+        let delayedConfirmed = delayedBlock?.blockingConfirmed ?? false
+        let hasEnforcingActiveBlock = liveGate.isEnforcing && (
+            hasActiveSession
+            || hasCurrentSchedule
+            || hasEnforcingCooldown
+            || delayedConfirmed
+        )
+        let delayedNeedsCheck = delayedBlock.map { delayed in
+            (delayed.phase.isActive && delayed.needsRepair)
+            || (delayed.phase.isBlocking && !delayed.blockingConfirmed)
+        } ?? false
+        let hasNeedsRepairIssue = hasRepairCooldown
+            || delayedNeedsCheck
+            || scheduleReadFailed
+            || cooldownReadFailed
+            || delayedReadFailed
+        return LocalProtectionSummary(
+            hasEnforcingActiveBlock: hasEnforcingActiveBlock,
+            hasNeedsRepairIssue: hasNeedsRepairIssue
+        )
+    }
+
+    static func announcement(
+        liveGate: FlintLiveProtectionGate,
+        hasLoadedCoverage: Bool,
+        blockedPresentation: BlockedStatusPresentation,
+        local: LocalProtectionSummary
+    ) -> String {
+        announcement(
+            liveGate: liveGate,
+            hasLoadedCoverage: hasLoadedCoverage,
+            blockedPresentation: blockedPresentation,
+            hasEnforcingActiveBlock: local.hasEnforcingActiveBlock,
+            hasNeedsRepairIssue: local.hasNeedsRepairIssue
+        )
+    }
+
+    static func announcement(
+        liveGate: FlintLiveProtectionGate,
+        hasLoadedCoverage: Bool,
+        blockedPresentation: BlockedStatusPresentation,
+        hasEnforcingActiveBlock: Bool,
+        hasNeedsRepairIssue: Bool = false
+    ) -> String {
+        if case .pausedUnauthorized = liveGate {
+            return "Protection state checked. Screen Time access is off."
+        }
+        if hasLoadedCoverage && blockedPresentation.state == .unauthorized {
+            return "Protection state checked. Screen Time access is off."
+        }
+        if hasLoadedCoverage && blockedPresentation.isApplyingRecovery {
+            return "Protection state checked. Recovery still needs to finish applying."
+        }
+        if case let .suspendedRecovery(until) = liveGate {
+            return "Protection state checked. Paused for recovery until \(FlintDisplayText.clockTime(until))."
+        }
+        if case .unavailable = liveGate {
+            return "Protection state is still unavailable."
+        }
+        if hasLoadedCoverage && blockedPresentation.state == .unavailable {
+            if liveGate.isEnforcing && hasEnforcingActiveBlock {
+                return "Protection state checked. Blocking is active, and some rules are unavailable."
+            }
+            return "Protection state is still unavailable."
+        }
+        if hasLoadedCoverage, case let .recovery(until) = blockedPresentation.state {
+            if let until {
+                return "Protection state checked. Paused for recovery until \(FlintDisplayText.clockTime(until))."
+            }
+            return "Protection state checked. Paused for recovery."
+        }
+        let hasEnforcingCoverage = hasLoadedCoverage && blockedPresentation.rows.contains(where: \.enforcing)
+        let isBlockingActive = hasEnforcingActiveBlock || hasEnforcingCoverage
+        let isDegraded = (hasLoadedCoverage && blockedPresentation.state == .degraded) || hasNeedsRepairIssue
+        if isDegraded {
+            return isBlockingActive
+                ? "Protection state checked. Blocking is active, and some rules need a check."
+                : "Protection state checked. Some rules need a check."
+        }
+        if isBlockingActive {
+            return "Protection state checked. Blocking is active."
+        }
+        if !hasLoadedCoverage {
+            return "Protection state is still unavailable."
+        }
+        if !blockedPresentation.allowsQuietIdle {
+            return "Protection state checked. A limit or rule may be blocking."
+        }
+        return "Protection state checked. No active blocks right now."
+    }
+}
 
 /// Today: protection-first home screen. Shows Screen Time issues first when unauthorized, then
 /// current live protection (session -> active schedule -> cooling usage cooldown -> active delayed
@@ -236,16 +346,12 @@ struct TodayView: View {
             } label: {
                 Text("View session")
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
             }
             .buttonStyle(EmberButtonStyle(height: 52))
         } else {
             Button { showStart = true } label: {
                 Text("Start focus")
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
             }
             .buttonStyle(EmberButtonStyle(height: 52))
         }
@@ -389,6 +495,36 @@ struct TodayView: View {
         .accessibilityIdentifier("today.recovery.card")
     }
 
+    private var localProtectionSummary: TodayProtectionRecheckVoiceOver.LocalProtectionSummary {
+        TodayProtectionRecheckVoiceOver.localProtectionSummary(
+            liveGate: liveGate,
+            hasActiveSession: vm.active != nil,
+            hasCurrentSchedule: currentSchedule != nil,
+            hasEnforcingCooldown: !enforcingCoolingStatuses.isEmpty,
+            hasRepairCooldown: !repairCoolingStatuses.isEmpty,
+            delayedBlock: delayedBlock,
+            scheduleReadFailed: scheduleReadFailed,
+            cooldownReadFailed: cooldownReadFailed,
+            delayedReadFailed: delayedReadFailed
+        )
+    }
+
+    private func recheckUnavailableProtection() {
+        auth.refresh()
+        let sample = Date()
+        readLiveProtection(at: sample)
+        refreshHealth(Self.loadEvidence(), at: sample)
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: TodayProtectionRecheckVoiceOver.announcement(
+                liveGate: liveGate,
+                hasLoadedCoverage: hasLoadedCoverage,
+                blockedPresentation: blockedPresentation,
+                local: localProtectionSummary
+            )
+        )
+    }
+
     private var unavailableNowCard: some View {
         FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
             liveCardHeader(
@@ -402,12 +538,8 @@ struct TodayView: View {
             )
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
-                    Button("Check again") {
-                        let sample = Date()
-                        readLiveProtection(at: sample)
-                        refreshHealth(Self.loadEvidence(), at: sample)
-                    }
-                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                    Button("Check again", action: recheckUnavailableProtection)
+                        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
                     Button("Emergency Pass") { showEmergencyPass = true }
                         .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
                         .accessibilityIdentifier("today.unavailable.emergencyPass")
@@ -416,12 +548,8 @@ struct TodayView: View {
                     Spacer(minLength: 0)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Button("Check again") {
-                        let sample = Date()
-                        readLiveProtection(at: sample)
-                        refreshHealth(Self.loadEvidence(), at: sample)
-                    }
-                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                    Button("Check again", action: recheckUnavailableProtection)
+                        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
                     Button("Emergency Pass") { showEmergencyPass = true }
                         .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
                         .accessibilityIdentifier("today.unavailable.emergencyPass")
@@ -1027,18 +1155,26 @@ struct TodayView: View {
     @ViewBuilder private var upNext: some View {
         let next = Array(timeline.upcomingToday(in: rules).prefix(2))
         if !next.isEmpty {
+            let allRulesButton = Button(action: onOpenRules) {
+                Text("All rules")
+                    .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.emberText)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Up next").flintSection().accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button(action: onOpenRules) {
-                        Text("All rules")
-                            .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(FlintBrand.emberText)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Up next").flintSection().accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 8)
+                        allRulesButton
                     }
-                    .buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Up next").flintSection().accessibilityAddTraits(.isHeader)
+                        allRulesButton
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 4)
                 VStack(spacing: 10) {

@@ -49,7 +49,7 @@ extension View {
             .background(FlintGroundBackground())
             .font(FlintFont.text(15))
             .foregroundStyle(FlintBrand.bone)
-            .tint(FlintBrand.ember)
+            .tint(FlintBrand.emberText)
             .environment(\.defaultMinListRowHeight, 52)
             .flintTabBarInset()
     }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import FlintCore
 
 /// A running session: remaining time, end time, single icon stack without duplicate overflow,
@@ -44,48 +45,18 @@ struct SessionView: View {
 
             if let active = vm.active {
                 let displayName = FlintDisplayText.trimmedName(active.name, fallback: "Focus session")
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        FlintDotPill(text: displayName, tint: FlintBrand.bone)
-                        Spacer(minLength: 8)
-                        FlintDotPill(
-                            text: levelName(active.breakLevel),
-                            tint: FlintBrand.emberText,
-                            dot: nil,
-                            icon: active.breakLevel == .easy ? "lock.open" : "lock"
-                        )
-                        .accessibilityLabel("\(levelName(active.breakLevel)) break level")
-                    }
-                    .padding(.top, 8)
-
-                    if active.endsAt != nil {
-                        VStack(spacing: 8) {
-                            if let phase = vm.phaseLine {
-                                Text(phase)
-                                    .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
-                                    .foregroundStyle(FlintBrand.emberText)
-                                    .multilineTextAlignment(.center)
-                                    .accessibilityIdentifier("session.pomodoro.phase")
-                            }
-                            Text(Self.clock(vm.remaining))
-                                .flintNumber(84)
-                                .accessibilityLabel("\(Self.spoken(vm.remaining)) left")
-                            Text(endsLine(active))
-                                .flintSecondary(14)
+                if typeSize.isAccessibilitySize {
+                    ScrollView(showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 16) {
+                            sessionHeaderPills(active, displayName: displayName)
+                            sessionCountdown(active)
+                                .frame(maxWidth: .infinity)
+                            Text("Breathe with the light.")
+                                .font(FlintFont.display(17))
+                                .foregroundStyle(FlintBrand.softBone)
                                 .multilineTextAlignment(.center)
-                        }
-                        .padding(.top, 16)
-                    } else {
-                        Text("No time limit").flintTitle(34).padding(.top, 50)
-                    }
-
-                    Spacer(minLength: 12)
-                    Text("Breathe with the light.")
-                        .font(FlintFont.display(17))
-                        .foregroundStyle(FlintBrand.softBone)
-                        .padding(.bottom, 16)
-                    if typeSize.isAccessibilitySize {
-                        ScrollView(showsIndicators: false) {
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity)
                             VStack(alignment: .leading, spacing: 12) {
                                 if !liveGate.isEnforcing {
                                     sessionProtectionWarning(liveGate)
@@ -93,8 +64,18 @@ struct SessionView: View {
                                 controlBar(active)
                             }
                         }
-                        .frame(maxHeight: 380)
-                    } else {
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 32)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        sessionHeaderPills(active, displayName: displayName)
+                        sessionCountdown(active)
+                        Spacer(minLength: 12)
+                        Text("Breathe with the light.")
+                            .font(FlintFont.display(17))
+                            .foregroundStyle(FlintBrand.softBone)
+                            .padding(.bottom, 16)
                         VStack(alignment: .leading, spacing: 12) {
                             if !liveGate.isEnforcing {
                                 sessionProtectionWarning(liveGate)
@@ -102,9 +83,9 @@ struct SessionView: View {
                             controlBar(active)
                         }
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 32)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 32)
             }
 
             if showPass {
@@ -149,6 +130,10 @@ struct SessionView: View {
                 vm.refreshBreakStatus()
             }
         }
+        .onChange(of: vm.errorText) { message in
+            guard let message, !message.isEmpty else { return }
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in
             auth.refresh()
             recoveryGate = readRecoveryGate()
@@ -172,6 +157,59 @@ struct SessionView: View {
 
     private var recoveryExpiryRefreshDate: Date? {
         FlintExpiryRefreshSchedule.nextRefreshDate(now: Date(), recoveryGate: recoveryGate)
+    }
+
+    private func sessionHeaderPills(_ active: FlintActiveSession, displayName: String) -> some View {
+        let levelPill = FlintDotPill(
+            text: levelName(active.breakLevel),
+            tint: FlintBrand.emberText,
+            dot: nil,
+            icon: active.breakLevel == .easy ? "lock.open" : "lock"
+        )
+        .accessibilityLabel("\(levelName(active.breakLevel)) break level")
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                FlintDotPill(text: displayName, tint: FlintBrand.bone)
+                Spacer(minLength: 8)
+                levelPill
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                FlintDotPill(text: displayName, tint: FlintBrand.bone)
+                levelPill
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private func sessionCountdown(_ active: FlintActiveSession) -> some View {
+        if active.endsAt != nil {
+            VStack(spacing: 8) {
+                if let phase = vm.phaseLine {
+                    Text(phase)
+                        .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("session.pomodoro.phase")
+                }
+                Text(Self.clock(vm.remaining))
+                    .flintNumber(84)
+                    .accessibilityLabel("\(Self.spoken(vm.remaining)) left")
+                Text(endsLine(active))
+                    .flintSecondary(14)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 16)
+        } else {
+            Text("No time limit")
+                .flintTitle(34)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, typeSize.isAccessibilitySize ? 16 : 50)
+        }
     }
 
     @ViewBuilder
@@ -295,9 +333,22 @@ struct SessionView: View {
                     .accessibilityIdentifier("session.action.error")
             }
             if let notice = vm.breakNotice {
-                HStack {
-                    Text(notice).flintSecondary(12)
-                    Button("Dismiss", action: vm.acknowledgeBreakNotice).buttonStyle(GhostButtonStyle(height: 44))
+                let noticeText = Text(notice)
+                    .flintSecondary(12)
+                    .fixedSize(horizontal: false, vertical: true)
+                let dismissButton = Button("Dismiss", action: vm.acknowledgeBreakNotice)
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        noticeText
+                        Spacer(minLength: 8)
+                        dismissButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        noticeText
+                        dismissButton
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -364,11 +415,22 @@ struct SessionView: View {
         if vm.resumingBreak {
             Text("Applying protection").flintSecondary(12)
         } else if vm.ordinaryBreak != nil {
-            HStack {
-                Text(vm.ordinaryBreak?.applicationPending == true ? "Applying break" : "Break · \(Self.clock(vm.breakRemaining)) left")
-                    .flintSecondary(12)
-                Spacer(minLength: 8)
-                Button("Resume now", action: vm.resumeBreakNow).buttonStyle(GhostButtonStyle(height: 44))
+            let statusText = Text(vm.ordinaryBreak?.applicationPending == true ? "Applying break" : "Break · \(Self.clock(vm.breakRemaining)) left")
+                .flintSecondary(12)
+                .fixedSize(horizontal: false, vertical: true)
+            let resumeButton = Button("Resume now", action: vm.resumeBreakNow)
+                .buttonStyle(GhostButtonStyle(height: 44))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    statusText
+                    Spacer(minLength: 8)
+                    resumeButton
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    statusText
+                    resumeButton
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else if vm.breakPreview.isActionable {
             EmptyView()
@@ -381,24 +443,32 @@ struct SessionView: View {
     @ViewBuilder private func breakRow(_ active: FlintActiveSession) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                breakRowActions(active)
+                if vm.breakPreview.isActionable {
+                    breakActionButton
+                }
+                Spacer(minLength: 8)
+                endEarlyControl(active)
             }
             VStack(alignment: .leading, spacing: 8) {
-                breakRowActions(active)
+                if vm.breakPreview.isActionable {
+                    breakActionButton
+                }
+                endEarlyControl(active)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    @ViewBuilder private func breakRowActions(_ active: FlintActiveSession) -> some View {
-        if vm.breakPreview.isActionable {
-            Button(action: vm.requestBreak) {
-                Text("Take a 5-minute break")
-            }
-            .buttonStyle(GhostButtonStyle(height: 44))
-            .accessibilityLabel("Take a 5-minute break")
-            .accessibilityHint(vm.breakPreview.message)
+    private var breakActionButton: some View {
+        Button(action: vm.requestBreak) {
+            Text("Take a 5-minute break")
         }
-        Spacer(minLength: 8)
+        .buttonStyle(GhostButtonStyle(height: 44))
+        .accessibilityLabel("Take a 5-minute break")
+        .accessibilityHint(vm.breakPreview.message)
+    }
+
+    @ViewBuilder private func endEarlyControl(_ active: FlintActiveSession) -> some View {
         if active.breakLevel != .hardcore {
             Button("End early", action: vm.stop)
                 .buttonStyle(GhostButtonStyle(height: 44))
@@ -509,6 +579,48 @@ struct SunArc: View {
     }
 }
 
+/// Coarse VoiceOver copy for `BreakWaitView` so 1-second timer ticks don't disrupt focus.
+enum BreakWaitVoiceOver {
+    static func bucketSeconds(for remaining: TimeInterval) -> Int {
+        let secs = max(0, Int(remaining.rounded(.up)))
+        if secs == 0 { return 0 }
+        if secs <= 5 { return 5 }
+        if secs <= 10 { return 10 }
+        if secs <= 15 { return 15 }
+        return ((secs + 14) / 15) * 15
+    }
+
+    static func countdownLabel(remaining: TimeInterval, finalAction: String) -> String {
+        let bucket = bucketSeconds(for: remaining)
+        if bucket == 0 { return readyAnnouncement(finalAction: finalAction) }
+        if bucket < 60 { return "About \(bucket) seconds until \(finalAction)" }
+        let minutes = bucket / 60
+        let rem = bucket % 60
+        if rem == 0 {
+            return "About \(minutes) \(minutes == 1 ? "minute" : "minutes") until \(finalAction)"
+        }
+        return "About \(minutes) \(minutes == 1 ? "minute" : "minutes") \(rem) seconds until \(finalAction)"
+    }
+
+    static func readyAnnouncement(finalAction: String) -> String {
+        "\(finalAction) is ready to confirm"
+    }
+
+    static func confirmButtonAccessibilityLabel(remaining: TimeInterval, finalAction: String) -> String {
+        remaining > 0 ? "\(finalAction), waiting" : finalAction
+    }
+
+    static func shouldPostReadyAnnouncement(remaining: TimeInterval, alreadyAnnounced: inout Bool) -> Bool {
+        if remaining > 0 {
+            alreadyAnnounced = false
+            return false
+        }
+        guard !alreadyAnnounced else { return false }
+        alreadyAnnounced = true
+        return true
+    }
+}
+
 /// Harder's friction: a breathing wait before an early stop.
 struct BreakWaitView: View {
     let wait: SessionViewModel.HarderStop
@@ -521,15 +633,29 @@ struct BreakWaitView: View {
 
     @State private var now = Date()
     @State private var breathe = false
+    @State private var announcedReady = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var total: TimeInterval { max(1, wait.total) }
 
-    private var left: TimeInterval {
-        switch wait {
-        case let .waiting(until, _): return max(0, until.timeIntervalSince(now))
+    private func remaining(for currentWait: SessionViewModel.HarderStop, at date: Date) -> TimeInterval {
+        switch currentWait {
+        case let .waiting(until, _): return max(0, until.timeIntervalSince(date))
         case .ready: return 0
         }
+    }
+
+    private var left: TimeInterval {
+        remaining(for: wait, at: now)
+    }
+
+    private func postReadyAnnouncementIfNeeded(for currentWait: SessionViewModel.HarderStop, at date: Date) {
+        let currentRemaining = remaining(for: currentWait, at: date)
+        guard BreakWaitVoiceOver.shouldPostReadyAnnouncement(remaining: currentRemaining, alreadyAnnounced: &announcedReady) else {
+            return
+        }
+        UIAccessibility.post(notification: .announcement, argument: BreakWaitVoiceOver.readyAnnouncement(finalAction: finalAction))
     }
 
     var body: some View {
@@ -540,14 +666,18 @@ struct BreakWaitView: View {
                     VStack(spacing: 0) {
                         Text(heading)
                             .flintEyebrow()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
                             .frame(minHeight: 30)
-                            .background(Capsule().fill(FlintBrand.card))
-                            .overlay(Capsule().strokeBorder(FlintBrand.border))
+                            .background(RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 14 : 15, style: .continuous).fill(FlintBrand.card))
+                            .overlay(RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 14 : 15, style: .continuous).strokeBorder(FlintBrand.border))
                             .padding(.top, 24)
                         Text("Breathe while you wait.")
                             .flintTitle(30)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 18)
                             .padding(.horizontal, 20)
                         Text(left == 0 ? (readyExplanation ?? explanation) : explanation)
@@ -579,15 +709,23 @@ struct BreakWaitView: View {
                         }
                         .frame(width: 280, height: 280)
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(left > 0 ? "\(Int(left.rounded())) seconds until \(finalAction)" : "\(finalAction) is ready to confirm")
+                        .accessibilityLabel(BreakWaitVoiceOver.countdownLabel(remaining: left, finalAction: finalAction))
                         Spacer(minLength: 24)
 
                         VStack(spacing: 8) {
                             Button("I’m good, go back", action: onBack).buttonStyle(BoneButtonStyle())
-                            Button(left > 0 ? "\(finalAction) · in \(SessionView.clock(left))" : finalAction, action: onStop)
-                                .buttonStyle(QuietButtonStyle())
-                                .overlay(Capsule().strokeBorder(FlintBrand.controlBorder))
-                                .disabled(left > 0)
+                            let confirmShape = RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 18 : 24, style: .continuous)
+                            Button(action: onStop) {
+                                Text(left > 0 ? "\(finalAction) · in \(SessionView.clock(left))" : finalAction)
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(QuietButtonStyle())
+                            .overlay(confirmShape.strokeBorder(FlintBrand.controlBorder))
+                            .disabled(left > 0)
+                            .accessibilityLabel(BreakWaitVoiceOver.confirmButtonAccessibilityLabel(remaining: left, finalAction: finalAction))
                         }
                     }
                     .padding(.horizontal, 20)
@@ -596,8 +734,19 @@ struct BreakWaitView: View {
                 }
             }
         }
-        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { tick in
+            now = tick
+            postReadyAnnouncementIfNeeded(for: wait, at: tick)
+        }
+        .onChange(of: wait) { updatedWait in
+            let sample = Date()
+            now = sample
+            postReadyAnnouncementIfNeeded(for: updatedWait, at: sample)
+        }
         .onAppear {
+            let sample = Date()
+            now = sample
+            postReadyAnnouncementIfNeeded(for: wait, at: sample)
             guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 4).repeatForever(autoreverses: true)) { breathe = true }
         }
@@ -620,6 +769,7 @@ struct SessionCompleteView: View {
     let onDone: () -> Void
     let onAgain: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ZStack {
@@ -684,11 +834,13 @@ struct SessionCompleteView: View {
     }
 
     private var stats: some View {
-        HStack(spacing: 10) {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             statCard(value: FocusHistoryText.duration(finished.todaySeconds), label: "Today")
             statCard(value: FocusHistoryText.duration(finished.focusedSeconds), label: "This session")
         }
-        .accessibilityElement(children: .combine)
     }
 
     private func statCard(value: String, label: String) -> some View {
@@ -704,10 +856,14 @@ struct SessionCompleteView: View {
                 .tracking(1.4)
                 .textCase(.uppercase)
                 .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)
+        .padding(.horizontal, 12)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card.opacity(0.92)))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label): \(value)")
     }
 }

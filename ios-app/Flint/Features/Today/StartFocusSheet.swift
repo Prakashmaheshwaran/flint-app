@@ -86,7 +86,7 @@ struct StartFocusSheet: View {
                                             .lineSpacing(3)
                                             .padding(.horizontal, gutter + 4)
                                     }
-                                    Text("Only the apps you pick stay open. Screen Time blocks other apps and websites. Your Block List stays unchanged.")
+                                    Text(Self.allowListSafariNote)
                                         .flintSecondary(12)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .lineSpacing(3)
@@ -195,10 +195,6 @@ struct StartFocusSheet: View {
                 if vm.active != nil { onClose() }
             } label: {
                 Text(vm.isPomodoro ? "Begin Pomodoro · \(vm.committedMinutes) min" : "Begin \(vm.committedMinutes) minutes")
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
             }
             .buttonStyle(EmberButtonStyle())
             .disabled(vm.startSelectionCount == 0 || (vm.isPomodoro && vm.pomodoroPlan == nil))
@@ -224,16 +220,31 @@ struct StartFocusSheet: View {
         }
     }
 
+    static let allowListSafariNote =
+        "Only the apps you pick stay open. Screen Time blocks other apps and websites—including in-app web pages unless Safari is also on your Allow List. Your Block List stays unchanged."
+
     // MARK: Duration
 
     private var durationPicker: some View {
         VStack(spacing: 14) {
-            HStack {
-                lessTime
-                Spacer(minLength: 8)
-                durationValue
-                Spacer(minLength: 8)
-                moreTime
+            ViewThatFits(in: .horizontal) {
+                if !typeSize.isAccessibilitySize {
+                    HStack {
+                        lessTime
+                        Spacer(minLength: 8)
+                        durationValue
+                        Spacer(minLength: 8)
+                        moreTime
+                    }
+                }
+                VStack(spacing: 12) {
+                    durationValue
+                    HStack(spacing: 24) {
+                        lessTime
+                        moreTime
+                    }
+                }
+                .frame(maxWidth: .infinity)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8),
                                      count: typeSize.isAccessibilitySize ? 2 : 4), spacing: 8) {
@@ -263,8 +274,8 @@ struct StartFocusSheet: View {
                 .font(FlintFont.text(11.5, weight: .semibold, relativeTo: .caption))
                 .tracking(2)
                 .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .fixedSize()
         .accessibilityElement(children: .combine)
     }
 
@@ -335,7 +346,7 @@ struct StartFocusSheet: View {
         FlintSegmented(
             options: [(false, "Focus"), (true, "Pomodoro")],
             selection: $vm.isPomodoro,
-            height: 40
+            height: 44
         )
         .accessibilityLabel("Session type")
     }
@@ -375,9 +386,11 @@ struct StartFocusSheet: View {
 
     private func pomodoroRow(_ title: String, value: Int, unit: String, range: ClosedRange<Int>,
                              step: Int, set: @escaping (Int) -> Void) -> some View {
-        HStack(spacing: 10) {
-            Text(title).font(FlintFont.text(15, weight: .semibold)).foregroundStyle(FlintBrand.bone)
-            Spacer(minLength: 8)
+        let titleView = Text(title)
+            .font(FlintFont.text(15, weight: .semibold))
+            .foregroundStyle(FlintBrand.bone)
+            .fixedSize(horizontal: false, vertical: true)
+        let controls = HStack(spacing: 10) {
             Button { set(max(range.lowerBound, value - step)) } label: {
                 Image(systemName: "minus").font(.system(size: 13, weight: .semibold))
             }
@@ -387,12 +400,28 @@ struct StartFocusSheet: View {
                 .font(FlintFont.text(16, weight: .semibold))
                 .monospacedDigit()
                 .frame(minWidth: 64)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(FlintBrand.bone)
             Button { set(min(range.upperBound, value + step)) } label: {
                 Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
             }
             .buttonStyle(CircleIconButtonStyle(size: 44))
             .accessibilityLabel("More \(title.lowercased())")
+        }
+        return ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack(spacing: 10) {
+                    titleView
+                    Spacer(minLength: 8)
+                    controls
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                titleView
+                controls
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityElement(children: .contain)
     }
@@ -436,7 +465,10 @@ struct StartFocusSheet: View {
 
     private var modeControl: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Mode").flintSection().padding(.horizontal, 4)
+            Text("Mode")
+                .flintSection()
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
             FlintSegmented(options: [(false, "Block list"), (true, "Allow list")], selection: $vm.allowListMode)
                 .accessibilityLabel("Session mode")
         }

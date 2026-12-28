@@ -115,23 +115,30 @@ private struct PressScale: ViewModifier {
 /// The one ember action per screen: 56 tall (52 for the Today hero), ember gradient, warm shadow.
 struct EmberButtonStyle: ButtonStyle {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
     var height: CGFloat = 56
     @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 18 : height / 2, style: .continuous)
         configuration.label
             .font(FlintFont.text(16, weight: .bold, relativeTo: .headline))
             .tracking(0.1)
             .foregroundStyle(FlintBrand.onEmber)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: height)
             .background(
-                Capsule().fill(LinearGradient(
+                shape.fill(LinearGradient(
                     colors: [FlintBrand.emberTop, FlintBrand.ember], startPoint: .top, endPoint: .bottom))
             )
             .overlay {
                 if colorScheme == .light {
-                    Capsule().strokeBorder(FlintBrand.emberText.opacity(0.45), lineWidth: 1)
+                    shape.strokeBorder(FlintBrand.emberText.opacity(0.45), lineWidth: 1)
                 }
             }
+            .contentShape(shape)
             .shadow(color: FlintBrand.ember.opacity(isEnabled ? 0.28 : 0), radius: 15, y: 10)
             .opacity(isEnabled ? 1 : 0.45)
             .modifier(PressScale(pressed: configuration.isPressed))
@@ -140,15 +147,21 @@ struct EmberButtonStyle: ButtonStyle {
 
 /// The calm confirm: bone fill, dark text ("Done", "Keep focusing").
 struct BoneButtonStyle: ButtonStyle {
+    @Environment(\.dynamicTypeSize) private var typeSize
     var height: CGFloat = 56
     @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 18 : height / 2, style: .continuous)
         configuration.label
             .font(FlintFont.text(height < 50 ? 14 : 16, weight: .bold, relativeTo: .headline))
             .foregroundStyle(FlintBrand.onBone)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
             .frame(maxWidth: height < 50 ? nil : .infinity, minHeight: height)
-            .padding(.horizontal, height < 50 ? 16 : 0)
-            .background(Capsule().fill(FlintBrand.bone))
+            .background(shape.fill(FlintBrand.bone))
+            .contentShape(shape)
             .opacity(isEnabled ? 1 : 0.45)
             .modifier(PressScale(pressed: configuration.isPressed))
     }
@@ -165,8 +178,12 @@ struct FlintEditorHeader: View {
 
     var body: some View {
         if typeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack { cancel; Spacer(minLength: 8); save }
+            VStack(alignment: .leading, spacing: 8) {
+                ViewThatFits(in: .horizontal) {
+                    HStack { cancel; Spacer(minLength: 8); save }
+                    VStack(alignment: .leading, spacing: 8) { cancel; save }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Text(title).flintEyebrow().accessibilityAddTraits(.isHeader)
             }
         } else {
@@ -184,13 +201,14 @@ struct FlintEditorHeader: View {
         Button("Cancel", action: onCancel)
             .font(FlintFont.text(15, weight: .semibold))
             .foregroundStyle(FlintBrand.mist)
-            .lineLimit(1)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            .fixedSize(horizontal: false, vertical: true)
             .frame(minHeight: 44)
     }
 
     private var save: some View {
         Button("Save", action: onSave)
-            .lineLimit(1)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
             .buttonStyle(BoneButtonStyle(height: 44))
             .disabled(!canSave)
     }
@@ -256,6 +274,7 @@ struct GhostButtonStyle: ButtonStyle {
 
 /// 44pt round icon button with a hairline ring (−/+ steppers, "New rule").
 struct CircleIconButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
     var size: CGFloat = 48
     var filled = false
     /// The one ember action that is a round icon (Rules' "New rule").
@@ -270,7 +289,12 @@ struct CircleIconButtonStyle: ButtonStyle {
                     : LinearGradient(colors: [filled ? FlintBrand.bone(0.08) : .clear, filled ? FlintBrand.bone(0.08) : .clear],
                                      startPoint: .top, endPoint: .bottom))
             )
-            .overlay(Circle().strokeBorder(ember ? .clear : FlintBrand.controlBorder))
+            .overlay(
+                Circle().strokeBorder(
+                    ember ? (colorScheme == .light ? FlintBrand.emberText.opacity(0.45) : .clear) : FlintBrand.controlBorder,
+                    lineWidth: 1
+                )
+            )
             .shadow(color: FlintBrand.ember.opacity(ember ? 0.25 : 0), radius: 10, y: 6)
             .contentShape(Circle())
             .modifier(PressScale(pressed: configuration.isPressed))
@@ -279,20 +303,26 @@ struct CircleIconButtonStyle: ButtonStyle {
 
 /// Preset chip ("Reading 30m", duration choices). Selected = bone fill.
 struct ChipButtonStyle: ButtonStyle {
+    @Environment(\.dynamicTypeSize) private var typeSize
     var selected = false
     var height: CGFloat = 44
     /// Fill the proposed width (equal-width choice rows).
     var stretch = false
     func makeBody(configuration: Configuration) -> some View {
+        let ax = typeSize.isAccessibilitySize
+        let shape = RoundedRectangle(cornerRadius: ax ? 18 : height / 2, style: .continuous)
         configuration.label
             .font(FlintFont.text(stretch ? 14 : 13, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(selected ? FlintBrand.onBone : FlintBrand.bone)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 14)
+            .padding(.vertical, ax ? 10 : 6)
             .frame(maxWidth: stretch ? .infinity : nil, minHeight: height)
-            .background(Capsule().fill(selected ? FlintBrand.bone : FlintBrand.bone(0.05)))
-            .overlay(Capsule().strokeBorder(selected ? FlintBrand.bone : FlintBrand.bone(0.12)))
-            .contentShape(Capsule())
+            .background(shape.fill(selected ? FlintBrand.bone : FlintBrand.bone(0.05)))
+            .overlay(shape.strokeBorder(selected ? FlintBrand.bone : FlintBrand.bone(0.12)))
+            .contentShape(shape)
             .modifier(PressScale(pressed: configuration.isPressed))
     }
 }
@@ -304,13 +334,26 @@ struct ChipButtonStyle: ButtonStyle {
 /// without `.isButton` overrides or zero-size label hacks).
 struct EmberToggleStyle: ToggleStyle {
     var showsLabel = true
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         if showsLabel {
-            HStack(spacing: 14) {
-                configuration.label.fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                switchButton(configuration)
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    configuration.label
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    switchButton(configuration)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: 14) {
+                    configuration.label.fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    switchButton(configuration)
+                }
             }
         } else {
             switchButton(configuration)
@@ -325,7 +368,13 @@ struct EmberToggleStyle: ToggleStyle {
     private func switchButton(_ configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
             ZStack(alignment: configuration.isOn ? .trailing : .leading) {
-                Capsule().fill(configuration.isOn ? FlintBrand.ember : FlintBrand.controlBorder)
+                Capsule()
+                    .fill(configuration.isOn ? FlintBrand.ember : FlintBrand.controlBorder)
+                    .overlay {
+                        if configuration.isOn && colorScheme == .light {
+                            Capsule().strokeBorder(FlintBrand.emberText.opacity(0.55), lineWidth: 1)
+                        }
+                    }
                 Circle()
                     .fill(configuration.isOn ? FlintBrand.onEmber : Color.white)
                     .frame(width: 26, height: 26)
@@ -334,7 +383,7 @@ struct EmberToggleStyle: ToggleStyle {
             .frame(width: 52, height: 32)
             .frame(minWidth: 52, minHeight: 44)
             .contentShape(Rectangle())
-            .animation(.easeOut(duration: 0.15), value: configuration.isOn)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isOn)
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -343,6 +392,17 @@ struct EmberToggleStyle: ToggleStyle {
 
 // MARK: - Segmented
 
+enum FlintSegmentedLayout {
+    static func effectiveMinHeight(_ requested: CGFloat) -> CGFloat {
+        max(44, requested)
+    }
+
+    static func isStacked(compact: Bool, optionCount: Int, typeSize: DynamicTypeSize) -> Bool {
+        if typeSize.isAccessibilitySize { return true }
+        return !compact && optionCount > 2 && typeSize >= .xxLarge
+    }
+}
+
 /// Pill track with a raised bone segment — Block/Allow list, break level, Today/7 days.
 struct FlintSegmented<Value: Hashable>: View {
     let options: [(value: Value, label: String)]
@@ -350,11 +410,13 @@ struct FlintSegmented<Value: Hashable>: View {
     var height: CGFloat = 44
     var compact = false
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Full-width tracks stack their options at accessibility sizes: three labels side by
-        // side ("Harder", "Hardcore", "Full Assist") broke mid-word.
-        let stacked = !compact && (typeSize.isAccessibilitySize || (options.count > 2 && typeSize >= .xxLarge))
+        // Stack options at accessibility sizes (including compact segmented controls) and on
+        // 3+ options at XXL+ so labels never break mid-word or clip.
+        let stacked = FlintSegmentedLayout.isStacked(compact: compact, optionCount: options.count, typeSize: typeSize)
+        let minHeight = FlintSegmentedLayout.effectiveMinHeight(height)
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: compact ? 2 : 4))
         layout {
             ForEach(options, id: \.value) { option in
@@ -363,8 +425,11 @@ struct FlintSegmented<Value: Hashable>: View {
                     Text(option.label)
                         .font(FlintFont.text(compact ? 13 : 14, weight: .semibold))
                         .foregroundStyle(selected ? FlintBrand.onBone : FlintBrand.mist)
-                        .padding(.horizontal, compact ? 12 : 0)
-                        .frame(maxWidth: compact ? nil : .infinity, minHeight: height)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, compact ? 12 : 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: (compact && !stacked) ? nil : .infinity, minHeight: minHeight)
                         .background(
                             RoundedRectangle(cornerRadius: compact ? 14 : 14, style: .continuous)
                                 .fill(selected ? FlintBrand.bone : .clear)
@@ -380,7 +445,7 @@ struct FlintSegmented<Value: Hashable>: View {
             RoundedRectangle(cornerRadius: compact ? 17 : 18, style: .continuous)
                 .fill(FlintBrand.bone(compact ? 0.07 : 0.06))
         )
-        .animation(.easeOut(duration: 0.15), value: selection)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: selection)
     }
 }
 

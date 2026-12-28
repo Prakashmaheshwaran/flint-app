@@ -56,7 +56,7 @@ struct BlockedStatusPresentation: Equatable {
         "Several rules may apply. Each keeps its own end time. An app stays blocked if any active rule still covers it."
 
     static let allowListCallout =
-        "An allow list blocks every app not on its list, even if your other rules don’t include that app."
+        "An allow list blocks every app not on its list, even if other rules don’t include it. In-app web pages may also stay blocked unless Safari is allowed."
 
     static let categoryCallout =
         "Categories are managed by Apple. Flint can’t tell which individual apps are inside a category."

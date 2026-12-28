@@ -54,12 +54,16 @@ struct InstagramPresetView: View {
                     Label(token)
                 }
                 if status.id == nil {
-                    Button("Choose Instagram") {
+                    Button {
                         let latest = pollStatus()
                         if latest.access.permitsSetup && latest.id == nil {
                             feedback.beginPicking()
                             picking = true
                         }
+                    } label: {
+                        Text("Choose Instagram")
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!status.access.permitsSetup || feedback.isInteractionDisabled)
                     Text("Pick exactly one app, without categories or websites. Verify the label above. Apple hides app identities from Flint, so this preset follows whichever app you choose.")
@@ -79,8 +83,12 @@ struct InstagramPresetView: View {
             Section("Hardcore") {
                 Text(InstagramPresetCopy.hardcoreSummary)
                 Text(InstagramPresetCopy.emergencyPassSummary)
-                Button(InstagramPresetCopy.emergencyPassButtonTitle) {
+                Button {
                     activeSheet = .emergencyPass
+                } label: {
+                    Text(InstagramPresetCopy.emergencyPassButtonTitle)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .disabled(!feedback.canOpenEmergencyPass)
                 .accessibilityIdentifier("instagram.emergencyPass")
@@ -88,7 +96,7 @@ struct InstagramPresetView: View {
                 if let queued = status.queued {
                     Text("Turning off at \(queued.formatted()). The preset stays saved until you delete it.")
                 } else if status.id == nil || status.disabled {
-                    Button("Review and enable") {
+                    Button {
                         let prior = InstagramPresetSnapshot(status)
                         let latest = pollStatus()
                         let encoded = FlintInstagram.selected(effectiveSelection) != nil
@@ -110,10 +118,14 @@ struct InstagramPresetView: View {
                             return
                         }
                         confirmation = review
+                    } label: {
+                        Text("Review and enable")
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!canEnable || feedback.isInteractionDisabled)
                 } else if let owner = status.id {
-                    Button("Disable at next boundary") {
+                    Button {
                         let latest = pollStatus()
                         guard let review = InstagramPresetConfirmation.prepareDisable(
                             owner: owner,
@@ -130,6 +142,10 @@ struct InstagramPresetView: View {
                             return
                         }
                         confirmation = review
+                    } label: {
+                        Text("Disable at next boundary")
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!status.access.permitsSetup || feedback.isInteractionDisabled)
                 }
@@ -166,6 +182,7 @@ struct InstagramPresetView: View {
                 }
             }
         }
+        .flintForm()
         .navigationTitle("Instagram preset")
         .familyActivityPicker(isPresented: $picking, selection: $selection)
         .sheet(item: $activeSheet, onDismiss: {
@@ -480,8 +497,12 @@ struct InstagramPresetCheckRow: View {
             : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
 
         layout {
-            Button("Check again") {
+            Button {
                 checkAgain()
+            } label: {
+                Text("Check again")
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(minHeight: 44)
             .disabled(feedback.isChecking)

@@ -800,15 +800,26 @@ struct RulesView: View {
 
     private var usageCooldownsSection: some View {
         let grouped = FlintUsageCooldownTimingGroup.group(cooldownRules)
+        let trailing = HStack(spacing: 6) {
+            Text(cooldownReadFailed ? "Unavailable" : cooldownRules.isEmpty ? "Set up" : "All (\(cooldownRules.count))")
+                .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.emberText)
+                .fixedSize(horizontal: false, vertical: true)
+            FlintChevron()
+        }
         return VStack(alignment: .leading, spacing: 12) {
             NavigationLink { UsageCooldownsView(auth: auth, readRecoveryGate: readRecoveryGate) } label: {
-                HStack(spacing: 6) {
-                    Text("Usage cooldowns").flintSection().accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Text(cooldownReadFailed ? "Unavailable" : cooldownRules.isEmpty ? "Set up" : "All (\(cooldownRules.count))")
-                        .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
-                        .foregroundStyle(FlintBrand.emberText)
-                    FlintChevron()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Text("Usage cooldowns").flintSection().accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 8)
+                        trailing
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Usage cooldowns").flintSection().accessibilityAddTraits(.isHeader)
+                        trailing
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 4)
                 .frame(minHeight: 44)
@@ -926,15 +937,26 @@ struct RulesView: View {
     // MARK: Limits (daily time limits)
 
     private var limitsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let trailing = HStack(spacing: 6) {
+            Text(limitReadFailed ? "Unavailable" : limits.isEmpty ? "Set up" : "All (\(limits.count))")
+                .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.emberText)
+                .fixedSize(horizontal: false, vertical: true)
+            FlintChevron()
+        }
+        return VStack(alignment: .leading, spacing: 12) {
             NavigationLink { LimitsView() } label: {
-                HStack(spacing: 6) {
-                    Text("Limits").flintSection().accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Text(limitReadFailed ? "Unavailable" : limits.isEmpty ? "Set up" : "All (\(limits.count))")
-                        .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
-                        .foregroundStyle(FlintBrand.emberText)
-                    FlintChevron()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        Text("Limits").flintSection().accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 8)
+                        trailing
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Limits").flintSection().accessibilityAddTraits(.isHeader)
+                        trailing
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 4)
                 .frame(minHeight: 44)
@@ -1306,6 +1328,9 @@ struct ScheduleEditor: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(accessibilityPickerLabel)
+                        .accessibilityHint("Opens Apple’s picker")
                         .padding(.top, 20)
 
                         SavedRuleGroup(selection: $selection, context: allowList ? .allowList : .blockList)
@@ -1340,7 +1365,7 @@ struct ScheduleEditor: View {
                         }
 
                         if allowList {
-                            Text("Only individual apps on this list stay open. Websites stay blocked. Picking a category won’t allow the apps in it.")
+                            Text(Self.allowListSafariNote)
                                 .flintSecondary(12)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.top, 8)
@@ -1351,6 +1376,7 @@ struct ScheduleEditor: View {
                             .foregroundStyle(FlintBrand.bone)
                             .padding(.horizontal, 4)
                             .padding(.top, 20)
+                            .accessibilityAddTraits(.isHeader)
                         FlintSegmented(options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
                                        selection: $breakLevel)
                             .padding(.top, 10)
@@ -1510,6 +1536,20 @@ struct ScheduleEditor: View {
     }
 
     private var displayedSelection: FamilyActivitySelection { selection.scheduleSelection(allowList: allowList) }
+
+    static let allowListSafariNote =
+        "Only individual apps on this list stay open; categories don’t allow the apps inside them. Websites and in-app web pages stay blocked unless you also allow Safari."
+
+    private var accessibilityPickerLabel: String {
+        let counts = SelectionCounts(apps: displayedSelection.applicationTokens.count,
+                                     categories: displayedSelection.categoryTokens.count,
+                                     sites: displayedSelection.webDomainTokens.count)
+        let kind = allowList ? "Allow" : "Block"
+        if counts.total == 0 {
+            return allowList ? "\(kind), choose allowed apps" : "\(kind), choose what rests"
+        }
+        return "\(kind), \(counts.spokenSummary)"
+    }
 
     private var selectionSummary: String {
         let counts = SelectionCounts(apps: displayedSelection.applicationTokens.count,

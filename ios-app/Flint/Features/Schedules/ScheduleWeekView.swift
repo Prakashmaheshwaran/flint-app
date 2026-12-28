@@ -55,7 +55,7 @@ struct ScheduleWeekView: View {
                             Toggle("Only days with overlaps", isOn: $overlapsOnly)
                                 .font(FlintFont.text(16, weight: .medium))
                                 .foregroundStyle(FlintBrand.bone)
-                                .tint(FlintBrand.ember)
+                                .tint(FlintBrand.emberText)
                                 .frame(minHeight: 44)
                         }
                         ForEach(week.days) { day in

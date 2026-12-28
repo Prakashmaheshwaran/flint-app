@@ -39,9 +39,9 @@ struct WebRestrictionsView: View {
             if savedConfig != nil || readState == .unavailable {
             Section {
                 Toggle("Focus sessions", isOn: $restrictions.enabled)
-                    .tint(FlintBrand.spark)
+                    .tint(FlintBrand.emberText)
                 Toggle("Schedules and Sleep", isOn: $restrictions.applyDuringSchedules)
-                    .tint(FlintBrand.spark)
+                    .tint(FlintBrand.emberText)
             } footer: {
                 Text("""
                     Apply the Safari web-content filter during focus sessions, or during schedules \
@@ -92,7 +92,7 @@ struct WebRestrictionsView: View {
 
                 Section {
                     Toggle("Block explicit music & podcasts", isOn: $restrictions.denyExplicitMedia)
-                        .tint(FlintBrand.spark)
+                        .tint(FlintBrand.emberText)
                 } footer: {
                     Text("Also applies Apple's explicit-content restriction to Music and Podcasts.")
                 }
@@ -289,7 +289,7 @@ private struct DomainListSection: View {
                     Image(systemName: "plus.circle.fill")
                 }
                 .disabled(!canAdd)
-                .tint(FlintBrand.spark)
+                .tint(FlintBrand.emberText)
             }
         } header: {
             Text(title)

@@ -1,5 +1,27 @@
 import SwiftUI
+import UIKit
 import FlintCore
+
+enum EmergencyPassSheetLayout {
+    static func maxSheetHeight(forViewportHeight viewportHeight: CGFloat) -> CGFloat {
+        min(680, max(0, viewportHeight * 0.88))
+    }
+
+    static func holdButtonCornerRadius(accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 18 : 26
+    }
+
+    static func successAnnouncement(isRecovering: Bool, needsApplication: Bool = false) -> String {
+        if isRecovering {
+            return needsApplication
+                ? "Emergency Pass saved. Flint still needs to finish applying recovery; some restrictions may remain."
+                : "Emergency Pass active. Protection paused for recovery."
+        }
+        return needsApplication
+            ? "Emergency Pass saved. Finish its remaining work before starting new protection."
+            : "Protection updated."
+    }
+}
 
 /// One explicit confirmation surface for Sessions, Settings and PIN-independent recovery.
 /// States scope, availability, and consequence before confirmation while preserving cancel and dismissal.
@@ -22,73 +44,78 @@ struct EmergencyPassSheet: View {
     @State private var accessiblePreview: FlintPassPreview?
     @State private var disablingScope: FlintPassScope?
     @State private var refreshID = UUID()
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let controller = FlintEmergencyPassController()
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            Color.black.opacity(0.5).ignoresSafeArea().onTapGesture(perform: onKeep)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    FlintSheetGrabber()
-                    HStack {
-                        Spacer()
-                        Button("Done", action: onKeep).buttonStyle(GhostButtonStyle(height: 44))
-                            .accessibilityLabel("Keep focusing")
-                            .accessibilityInputLabels([Text("Done"), Text("Keep focusing")])
-                    }
-                    VStack(alignment: .leading, spacing: 0) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(FlintBrand.ember.opacity(0.14))
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(FlintBrand.emberText.opacity(0.5))
-                            Image(systemName: "key.viewfinder")
-                                .font(.system(size: 24, weight: .medium))
-                                .foregroundStyle(FlintBrand.emberText)
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.5).ignoresSafeArea().onTapGesture(perform: onKeep)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        FlintSheetGrabber()
+                        HStack {
+                            Spacer()
+                            Button("Done", action: onKeep).buttonStyle(GhostButtonStyle(height: 44))
+                                .accessibilityLabel("Keep focusing")
+                                .accessibilityInputLabels([Text("Done"), Text("Keep focusing")])
                         }
-                        .frame(width: 56, height: 56)
-                        .accessibilityHidden(true)
-                        Text(status?.pass.isRecovering == true ? "Recovery" : "Use your Emergency Pass?")
-                            .flintTitle(26)
-                            .padding(.top, 16)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                        Text("One pass per rolling 7 days after use. Global recovery pauses active protection for up to 60 minutes; you can resume sooner.")
-                            .flintSecondary(15)
-                            .lineSpacing(3)
-                            .padding(.top, 8)
-                            .fixedSize(horizontal: false, vertical: true)
-                        passTiles
-                            .padding(.top, 16)
-                    }
-                    if status?.timeUncertain == true {
-                        Text("Times are estimates adjusted after a restart or clock change. The pass stays spent.")
-                            .flintSecondary(13)
-                    }
-                    if status?.pass.isRecovering == true {
-                        recovery
-                    } else if let preview {
-                        confirmation(preview)
-                    } else if let error {
-                        FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                            Text(error).flintSecondary(14).fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 0) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .fill(FlintBrand.ember.opacity(0.14))
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(FlintBrand.emberText.opacity(0.5))
+                                Image(systemName: "key.viewfinder")
+                                    .font(.system(size: 24, weight: .medium))
+                                    .foregroundStyle(FlintBrand.emberText)
+                            }
+                            .frame(width: 56, height: 56)
+                            .accessibilityHidden(true)
+                            Text(status?.pass.isRecovering == true ? "Recovery" : "Use your Emergency Pass?")
+                                .flintTitle(26)
+                                .padding(.top, 16)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityAddTraits(.isHeader)
+                            Text("One pass per rolling 7 days after use. Global recovery pauses active protection for up to 60 minutes; you can resume sooner.")
+                                .flintSecondary(15)
+                                .lineSpacing(3)
+                                .padding(.top, 8)
+                                .fixedSize(horizontal: false, vertical: true)
+                            passTiles
+                                .padding(.top, 16)
                         }
+                        if status?.timeUncertain == true {
+                            Text("Times are estimates adjusted after a restart or clock change. The pass stays spent.")
+                                .flintSecondary(13)
+                        }
+                        if status?.pass.isRecovering == true {
+                            recovery
+                        } else if let preview {
+                            confirmation(preview)
+                        } else if let error {
+                            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                                Text(error).flintSecondary(14).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        if let error, preview != nil || status?.pass.isRecovering == true {
+                            Text(error).font(FlintFont.text(14)).foregroundStyle(FlintBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if status?.needsApplication == true, status?.pass.isRecovering != true {
+                            Text("The pass was saved. Finish its remaining work before starting new protection.").flintSecondary(14)
+                            Button("Finish saved recovery") { apply(controller.reconcile()) }.buttonStyle(QuietButtonStyle())
+                        }
+                        Button("Refresh status", action: refresh).buttonStyle(QuietButtonStyle())
+                        FlintPrivacyNote(text: "Your rules and counters stay on this iPhone.", color: FlintBrand.stone)
                     }
-                    if let error, preview != nil || status?.pass.isRecovering == true {
-                        Text(error).font(FlintFont.text(14)).foregroundStyle(FlintBrand.danger)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if status?.needsApplication == true, status?.pass.isRecovering != true {
-                        Text("The pass was saved. Finish its remaining work before starting new protection.").flintSecondary(14)
-                        Button("Finish saved recovery") { apply(controller.reconcile()) }.buttonStyle(QuietButtonStyle())
-                    }
-                    Button("Refresh status", action: refresh).buttonStyle(QuietButtonStyle())
-                    FlintPrivacyNote(text: "Your rules and counters stay on this iPhone.", color: FlintBrand.stone)
+                    .padding(20)
                 }
-                .padding(20)
+                .frame(maxHeight: EmergencyPassSheetLayout.maxSheetHeight(forViewportHeight: geo.size.height))
+                .background(UnevenTop(radius: 28).fill(FlintBrand.sheet).ignoresSafeArea(edges: .bottom))
             }
-            .frame(maxHeight: 680)
-            .background(UnevenTop(radius: 28).fill(FlintBrand.sheet).ignoresSafeArea(edges: .bottom))
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
         }
         .onAppear(perform: refresh)
         .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in refresh() }
@@ -106,11 +133,15 @@ struct EmergencyPassSheet: View {
                  + "\nThese templates will be disabled. Usage counters are kept.")
         }
         .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { onKeep() }
     }
 
     private var passTiles: some View {
         let tiles = EmergencyPassSheetTiles(status: status)
-        return HStack(spacing: 10) {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             passTile(value: tiles.countValue, label: tiles.countLabel, ember: tiles.isHighlighted)
             passTile(value: tiles.nextPassValue, label: "next pass", ember: false)
         }
@@ -127,8 +158,8 @@ struct EmergencyPassSheet: View {
             Text(label)
                 .font(FlintFont.text(12))
                 .foregroundStyle(FlintBrand.mist)
-                .lineLimit(2)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
         .padding(14)
@@ -217,34 +248,50 @@ struct EmergencyPassSheet: View {
     }
 
     private func holdButton(_ preview: FlintPassPreview) -> some View {
-        ZStack(alignment: .leading) {
-            GeometryReader { geometry in
-                Rectangle().fill(FlintBrand.ember.opacity(0.24)).frame(width: geometry.size.width * fill)
+        let shape = RoundedRectangle(
+            cornerRadius: EmergencyPassSheetLayout.holdButtonCornerRadius(accessibilitySize: typeSize.isAccessibilitySize),
+            style: .continuous
+        )
+        return Text("Hold for 2 seconds to use pass")
+            .font(FlintFont.text(15, weight: .semibold))
+            .foregroundStyle(FlintBrand.bone)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(alignment: .leading) {
+                GeometryReader { geometry in
+                    Rectangle()
+                        .fill(FlintBrand.ember.opacity(0.24))
+                        .frame(width: geometry.size.width * fill)
+                }
             }
-            Text("Hold for 2 seconds to use pass")
-                .font(FlintFont.text(15, weight: .semibold))
-                .foregroundStyle(FlintBrand.bone)
-                .frame(maxWidth: .infinity)
-        }
-        .frame(height: 52).clipShape(Capsule())
-        .overlay(Capsule().strokeBorder(FlintBrand.emberText.opacity(0.75)))
-        .contentShape(Capsule())
-        .onLongPressGesture(minimumDuration: 2, pressing: { pressing in
-            holding = pressing
-            if pressing { heldPreview = preview }
-            withAnimation(pressing ? .linear(duration: 2) : .easeOut(duration: 0.2)) { fill = pressing ? 1 : 0 }
-        }, perform: {
-            if let accepted = heldPreview { redeem(accepted) }
-        })
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Use Emergency Pass")
-        .accessibilityHint("Hold for two seconds, or activate to review and confirm.")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction {
-            accessiblePreview = preview
-            accessibleConfirmation = true
-        }
-        .disabled(applying)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(FlintBrand.emberText.opacity(0.75)))
+            .contentShape(shape)
+            .onLongPressGesture(minimumDuration: 2, pressing: { pressing in
+                holding = pressing
+                if pressing { heldPreview = preview }
+                if reduceMotion {
+                    fill = pressing ? 1 : 0
+                } else {
+                    withAnimation(pressing ? .linear(duration: 2) : .easeOut(duration: 0.2)) {
+                        fill = pressing ? 1 : 0
+                    }
+                }
+            }, perform: {
+                if let accepted = heldPreview { redeem(accepted) }
+            })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Use Emergency Pass")
+            .accessibilityHint("Hold for two seconds, or activate to review and confirm.")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                accessiblePreview = preview
+                accessibleConfirmation = true
+            }
+            .disabled(applying)
     }
 
     private var confirmationText: String {
@@ -276,11 +323,19 @@ struct EmergencyPassSheet: View {
         case let .success(value):
             status = value; error = nil
             NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+            UIAccessibility.post(
+                notification: .announcement,
+                argument: EmergencyPassSheetLayout.successAnnouncement(
+                    isRecovering: value.pass.isRecovering,
+                    needsApplication: value.needsApplication
+                )
+            )
             refresh()
             onApplied()
         case let .failure(failure):
             refresh()
             error = failure.localizedDescription
+            UIAccessibility.post(notification: .announcement, argument: failure.localizedDescription)
         }
     }
 
