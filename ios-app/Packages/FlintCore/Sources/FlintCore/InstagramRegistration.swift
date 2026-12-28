@@ -58,6 +58,7 @@ struct InstagramRegistration {
     let meters: [Monitor]
     let backup: Monitor?
     let retry: Monitor?
+    let retryReceipt: InstagramCycle.RetryReceipt?
     let successorWakes: Bool
     let owned: Set<String>
     let essentialMeters: Int
@@ -82,6 +83,7 @@ struct InstagramRegistration {
               let evening = calendar.date(bySettingHour: 22, minute: 30, second: 0, of: period.start) else {
             backup = nil
             retry = nil
+            retryReceipt = nil
             successorWakes = false
             return
         }
@@ -91,12 +93,16 @@ struct InstagramRegistration {
         backup = Monitor(cycle.backup, start: start, end: end)
         // During the day a fresh event retries failed registrations without Flint.
         let anchor = cycle.retryAnchor ?? cycle.anchor.wall
-        guard let name = cycle.retry, (Date.distantPast...Date.distantFuture).contains(anchor) else {
+        guard cycle.cooling, let suffix = cycle.retrySuffix,
+              (Date.distantPast...Date.distantFuture).contains(anchor) else {
             retry = nil
+            retryReceipt = nil
             return
         }
+        let receipt = InstagramCycle.RetryReceipt(owner: cycle.id, generation: cycle.generation, suffix: suffix)
         let retryStart = min(start, Date(timeIntervalSince1970: ceil(anchor.timeIntervalSince1970) + 60))
-        retry = Monitor(name, event: name + ".event", start: retryStart, end: end)
+        retry = Monitor(receipt.name, event: receipt.name + ".event", start: retryStart, end: end)
+        retryReceipt = receipt
     }
 
     var required: Set<String> {

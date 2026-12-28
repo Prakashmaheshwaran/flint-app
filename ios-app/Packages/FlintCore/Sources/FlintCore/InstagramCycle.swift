@@ -42,6 +42,29 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     /// Verified replacement and shield readback committed; cleanup may have
     /// been interrupted before stopMonitoring completed.
     var cleanup: Set<String>?
+    /// Positive evidence of the exact installed retry monitor observed for the
+    /// active cooling generation, independent of `retryAnchor`.
+    var retryReceipt: RetryReceipt?
+
+    struct RetryReceipt: Codable, Equatable, Hashable, Sendable {
+        let owner: UUID
+        let generation: UUID
+        let suffix: Int
+        let name: String
+
+        init(owner: UUID, generation: UUID, suffix: Int, name: String? = nil) {
+            self.owner = owner
+            self.generation = generation
+            self.suffix = suffix
+            self.name = name ?? InstagramCycle.retryName(generation: generation, suffix: suffix)
+        }
+
+        func matches(owner: UUID, generation: UUID) -> Bool {
+            self.owner == owner
+                && self.generation == generation
+                && name == InstagramCycle.retryName(generation: generation, suffix: suffix)
+        }
+    }
 
     struct Window: Codable, Equatable, Sendable {
         let day: Date
@@ -66,11 +89,26 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     var daytime: String { Self.prefix + "day." + id.uuidString }
     var reservations: [String] { [night + ".reserve.0", night + ".reserve.1"] }
     var retryAnchor: Date?
-    var retry: String? {
-        let seconds = (retryAnchor?.timeIntervalSince1970 ?? 0).rounded(.towardZero)
-        guard let suffix = Int(exactly: seconds) else { return nil }
-        return Self.prefix + "retry." + generation.uuidString + "." + String(suffix)
+
+    static func retryName(generation: UUID, suffix: Int) -> String {
+        Self.prefix + "retry." + generation.uuidString + "." + String(suffix)
     }
+
+    var retrySuffix: Int? {
+        let seconds = (retryAnchor?.timeIntervalSince1970 ?? 0).rounded(.towardZero)
+        return Int(exactly: seconds)
+    }
+
+    var retry: String? {
+        retrySuffix.map { Self.retryName(generation: generation, suffix: $0) }
+    }
+
+    var validRetryReceipt: RetryReceipt? {
+        guard cooling, let receipt = retryReceipt,
+              receipt.matches(owner: id, generation: generation) else { return nil }
+        return receipt
+    }
+
     var names: Set<String> {
         guard !retired, disabled != true else { return [] }
         var result = Set((windows ?? []).map(\.meter))
@@ -89,6 +127,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         if cooling {
             result.insert(backup)
             if let retry { result.insert(retry) }
+            if let receipt = validRetryReceipt { result.insert(receipt.name) }
         }
         return result.union(displaced ?? []).union(reservations).union(cleanup ?? [])
             .filter { $0.hasPrefix(Self.prefix) }
@@ -194,8 +233,19 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         removeAt = nil; removalAnchor = nil
         guard !retired, !installing, disabled != true else { return }
         let previous = names
+        let previousRetry = validRetryReceipt?.name
+        let previousGeneration = generation
+        let previousAnchor = retryAnchor?.timeIntervalSince1970.bitPattern
         defer {
             if previous != names { displaced = (displaced ?? []).union(previous).subtracting(names) }
+            if let previousRetry,
+               !cooling || disabled == true || retired || generation != previousGeneration
+                || retryAnchor?.timeIntervalSince1970.bitPattern != previousAnchor {
+                if !names.contains(previousRetry) {
+                    displaced = (displaced ?? []).union([previousRetry])
+                }
+                retryReceipt = nil
+            }
         }
         if let end = disableEstimate(now), now.wall >= end { disable(); return }
         prepareWindows(now.wall, calendar: calendar)
@@ -268,11 +318,75 @@ struct InstagramCycle: Codable, Equatable, Sendable {
 
     mutating func resetMeter(_ now: FlintLedgerInstant) {
         displaced = (displaced ?? []).union([meter])
+        if let activeRetry = validRetryReceipt?.name {
+            displaced = (displaced ?? []).union([activeRetry])
+            retryReceipt = nil
+        }
         generation = UUID()
         usageRegistered = false
         if windows?.isEmpty == false { windows?[0].generation = generation }
         wakeUnavailable = false
         carried = 0
         anchor = now
+    }
+
+    var hasPendingCleanup: Bool {
+        !(displaced ?? []).isEmpty || !(cleanup ?? []).isEmpty
+    }
+
+    mutating func commitRegistration(_ result: InstagramRegistration.Result,
+                                     plan: InstagramRegistration,
+                                     observed: Set<String>) {
+        var nextDisplaced = (displaced ?? []).intersection(observed)
+        let previousRetry = validRetryReceipt
+        if let receipt = plan.retryReceipt,
+           receipt.matches(owner: id, generation: generation),
+           cooling,
+           result.keep.contains(receipt.name),
+           observed.contains(receipt.name) {
+            if let previousRetry, previousRetry.name != receipt.name, observed.contains(previousRetry.name) {
+                nextDisplaced.insert(previousRetry.name)
+            }
+            retryReceipt = receipt
+        } else if let previousRetry, observed.contains(previousRetry.name) {
+            if result.canRetire {
+                nextDisplaced.insert(previousRetry.name)
+                retryReceipt = nil
+            } else {
+                retryReceipt = previousRetry
+            }
+        } else {
+            retryReceipt = nil
+        }
+        displaced = nextDisplaced.isEmpty ? nil : nextDisplaced
+        let nextCleanup = plan.retirements(result, inventory: observed)
+        cleanup = nextCleanup.isEmpty ? nil : nextCleanup
+        needsRepair = !result.ready
+        wakeUnavailable = cooling && !result.wake
+        usageRegistered = result.meter
+        pending = false
+    }
+
+    mutating func pruneAbsent(from observed: Set<String>) {
+        if let displaced {
+            let remaining = displaced.intersection(observed)
+            self.displaced = remaining.isEmpty ? nil : remaining
+        }
+        if let cleanup {
+            let remaining = cleanup.intersection(observed)
+            self.cleanup = remaining.isEmpty ? nil : remaining
+        }
+        if let receipt = retryReceipt,
+           !receipt.matches(owner: id, generation: generation) || !cooling || !observed.contains(receipt.name) {
+            retryReceipt = nil
+        }
+    }
+}
+
+private extension KeyedDecodingContainer {
+    // A damaged optional cleanup receipt proves no ownership. Keep the rest
+    // of the ledger readable, including Emergency Pass and unrelated rules.
+    func decodeIfPresent(_ type: InstagramCycle.RetryReceipt.Type, forKey key: Key) -> InstagramCycle.RetryReceipt? {
+        try? decode(type, forKey: key)
     }
 }

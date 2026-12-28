@@ -176,8 +176,9 @@ public enum FlintInstagram {
         guard let ledger = FlintProtectionLedger.appGroup(),
               let first = try? ledger.peek().get() else { return false }
         guard let initial = first.instagram else { return true }
-        if let activity, !initial.names.contains(activity), initial.pending != true,
-           !initial.needsRepair, !initial.retired { return false }
+        if let activity, !initial.names.contains(activity),
+           initial.validRetryReceipt?.name != activity,
+           initial.pending != true, !initial.needsRepair, !initial.retired { return false }
         let center = DeviceActivityCenter()
         for attempt in 0..<4 {
             let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, disclosed in
@@ -227,7 +228,12 @@ public enum FlintInstagram {
                     guard case .success(true) = ledger.transaction({ state -> Bool in
                         guard state.instagram == cycle else { return false }
                         if cycle.retired { state.instagram = nil }
-                        else { state.instagram?.pending = false }
+                        else {
+                            state.instagram?.pending = false
+                            state.instagram?.retryReceipt = nil
+                            state.instagram?.displaced = nil
+                            state.instagram?.cleanup = nil
+                        }
                         return true
                     }) else { continue }
                 }
@@ -263,18 +269,12 @@ public enum FlintInstagram {
             }, commit: { result in
                 let observed = Set(center.activities.map(\.rawValue))
                 guard result.keep.isSubset(of: observed) else { return false }
-                let cleanup = registration.retirements(result, inventory: observed)
                 let saved = try? ledger.transaction { state -> InstagramCycle? in
                     let now = FlintLedgerInstant(clock: .system)
                     guard state.instagram == expected,
                           FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication == gate.permitsApplication,
                           !cycle.cooling || cycle.elapsed(at: now) < InstagramCycle.cooldown else { return nil }
-                    state.instagram?.displaced = expected.displaced?.intersection(observed)
-                    state.instagram?.cleanup = cleanup
-                    state.instagram?.needsRepair = !result.ready
-                    state.instagram?.wakeUnavailable = cycle.cooling && !result.wake
-                    state.instagram?.usageRegistered = result.meter
-                    state.instagram?.pending = false
+                    state.instagram?.commitRegistration(result, plan: registration, observed: observed)
                     return state.instagram
                 }.get()
                 guard let saved else { return false }
@@ -285,6 +285,16 @@ public enum FlintInstagram {
                 FlintScheduling.stopMonitoring(Array(names))
             })
             if settled {
+                if expected.hasPendingCleanup {
+                    let observed = Set(center.activities.map(\.rawValue))
+                    if let pruned = try? ledger.transaction({ state -> InstagramCycle? in
+                        guard state.instagram == expected else { return nil }
+                        state.instagram?.pruneAbsent(from: observed)
+                        return state.instagram
+                    }).get() {
+                        expected = pruned
+                    }
+                }
                 FlintProtectionStatus.publishAfterCommit()
                 guard let final = try? ledger.peek().get(), final.instagram == expected,
                       FlintPassRecoveryGate.evaluate(final, at: .init(clock: .system)) == .enforcing else { return false }

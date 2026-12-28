@@ -513,6 +513,385 @@ extension InstagramCycleTests {
         }
     }
 
+    func testCorruptedRetryReceiptRetiresOnRecoveryAndPreservesEvidenceAcrossFailures() throws {
+        let pool = Pool(free: 7)
+        pool.addForeignPrefix()
+        let foreignRetry = InstagramCycle.retryName(generation: UUID(), suffix: 0)
+        pool.names.remove("other.1")
+        pool.names.insert(foreignRetry)
+        var cycle = enabled(instant(3, 12))
+        XCTAssertTrue(InstagramRegistration(cycle, calendar: calendar).setup(inventory: { pool.names },
+            reserve: { true }, ensure: pool.ensure, prepare: { true }, finish: { $0 }, stop: pool.stop))
+        let spent = cycle.meter
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: spent, threshold: cycle.event)
+        let sameGenForeignSuffix = InstagramCycle.retryName(generation: cycle.generation, suffix: 999)
+        pool.names.remove("other.2")
+        pool.names.insert(sameGenForeignSuffix)
+        let foreign = pool.foreign.union([foreignRetry, sameGenForeignSuffix])
+
+        let installedRetry = try XCTUnwrap(cycle.retry)
+        pool.denied = [cycle.meter, cycle.backup]
+        let deniedPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(deniedPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { result in
+            XCTAssertFalse(result.wake)
+            XCTAssertFalse(result.canRetire)
+            return true
+        }, commit: { result in
+            cycle.commitRegistration(result, plan: deniedPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        XCTAssertTrue(pool.names.contains(installedRetry))
+        XCTAssertEqual(cycle.retryReceipt, .init(owner: cycle.id, generation: cycle.generation, suffix: 0))
+        XCTAssertFalse(cycle.displaced?.contains(installedRetry) == true)
+        XCTAssertFalse(cycle.cleanup?.contains(installedRetry) == true)
+
+        // Corrupt only retryAnchor so computed retry disappears while the monitor stays live.
+        cycle.retryAnchor = Date(timeIntervalSince1970: 1e21)
+        cycle = try JSONDecoder().decode(InstagramCycle.self, from: JSONEncoder().encode(cycle))
+        XCTAssertNil(cycle.retry)
+        XCTAssertTrue(cycle.owned.contains(installedRetry))
+        XCTAssertTrue(cycle.owned.isDisjoint(with: foreign))
+
+        // Failure 1: primary and backup remain denied; keep positive evidence without premature retirement.
+        let stillDeniedPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 10).wall)
+        XCTAssertNil(stillDeniedPlan.retry)
+        XCTAssertTrue(stillDeniedPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { result in
+            XCTAssertFalse(result.canRetire)
+            return true
+        }, commit: { result in
+            cycle.commitRegistration(result, plan: stillDeniedPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        XCTAssertTrue(pool.names.contains(installedRetry))
+        XCTAssertEqual(cycle.retryReceipt?.name, installedRetry)
+        XCTAssertTrue(cycle.owned.contains(installedRetry))
+
+        // Failure 2: primary and backup recover, but post-commit stop is interrupted.
+        pool.denied = []
+        var interruptedStop = Set<String>()
+        let interruptedPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 15).wall)
+        XCTAssertTrue(interruptedPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { result in
+            XCTAssertTrue(result.canRetire)
+            return true
+        }, commit: { result in
+            cycle.commitRegistration(result, plan: interruptedPlan, observed: pool.names)
+            return true
+        }, stop: { names in
+            if names.contains(installedRetry) {
+                interruptedStop.formUnion(names)
+                // Simulate process termination before post-commit stopMonitoring executes.
+            } else {
+                pool.stop(names)
+            }
+        }))
+        XCTAssertTrue(interruptedStop.contains(installedRetry))
+        XCTAssertTrue(pool.names.contains(installedRetry))
+        XCTAssertNil(cycle.retryReceipt)
+        XCTAssertTrue(cycle.displaced?.contains(installedRetry) == true)
+        XCTAssertTrue(cycle.cleanup?.contains(installedRetry) == true)
+        XCTAssertTrue(cycle.owned.contains(installedRetry))
+
+        // Recovery after restart retires the exact retry via priorCleanup and prunes bookkeeping.
+        cycle = try JSONDecoder().decode(InstagramCycle.self, from: JSONEncoder().encode(cycle))
+        let recoveryPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 16).wall)
+        XCTAssertTrue(recoveryPlan.priorCleanup.contains(installedRetry))
+        XCTAssertTrue(recoveryPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { result in
+            XCTAssertTrue(result.ready)
+            return true
+        }, commit: { result in
+            cycle.commitRegistration(result, plan: recoveryPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        cycle.pruneAbsent(from: pool.names)
+        XCTAssertFalse(pool.names.contains(installedRetry))
+        XCTAssertNil(cycle.retryReceipt)
+        XCTAssertNil(cycle.displaced)
+        XCTAssertNil(cycle.cleanup)
+        XCTAssertTrue(foreign.isSubset(of: pool.names))
+    }
+
+    func testRetryReplacementFailureRetentionExpiryAndBoundedGrowth() throws {
+        let pool = Pool(free: 7)
+        pool.addForeignPrefix()
+        let foreignRetry = InstagramCycle.retryName(generation: UUID(), suffix: 0)
+        pool.names.remove("other.1")
+        pool.names.insert(foreignRetry)
+        let foreign = pool.foreign.union([foreignRetry])
+
+        var cycle = enabled(instant(3, 12))
+        XCTAssertTrue(InstagramRegistration(cycle, calendar: calendar).setup(inventory: { pool.names },
+            reserve: { true }, ensure: pool.ensure, prepare: { true }, finish: { $0 }, stop: pool.stop))
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+
+        let firstRetry = try XCTUnwrap(cycle.retry)
+        pool.denied = [cycle.meter, cycle.backup]
+        let firstPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(firstPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: firstPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        XCTAssertTrue(pool.names.contains(firstRetry))
+        XCTAssertEqual(cycle.retryReceipt?.name, firstRetry)
+
+        // Retry fires -> second retry is installed, but stopping the first retry fails.
+        cycle.advance(instant(3, 12, 11), calendar: calendar, activity: firstRetry, threshold: firstRetry + ".event")
+        let secondRetry = try XCTUnwrap(cycle.retry)
+        XCTAssertNotEqual(firstRetry, secondRetry)
+        var failedRetryStop = Set<String>()
+        let secondPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 11).wall)
+        XCTAssertTrue(secondPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: secondPlan, observed: pool.names)
+            return true
+        }, stop: { names in
+            if names.contains(firstRetry) {
+                failedRetryStop.formUnion(names)
+                // Simulate stop failure; both retries remain live.
+            } else {
+                pool.stop(names)
+            }
+        }))
+        XCTAssertEqual(failedRetryStop, [firstRetry])
+        XCTAssertTrue(pool.names.contains(firstRetry))
+        XCTAssertTrue(pool.names.contains(secondRetry))
+        XCTAssertEqual(cycle.retryReceipt?.name, secondRetry)
+        XCTAssertTrue(cycle.displaced?.contains(firstRetry) == true)
+        XCTAssertTrue(cycle.cleanup?.contains(firstRetry) == true)
+
+        // Corrupt retryAnchor while both retries are live; neither may disappear.
+        cycle.retryAnchor = Date(timeIntervalSince1970: 1e21)
+        cycle = try JSONDecoder().decode(InstagramCycle.self, from: JSONEncoder().encode(cycle))
+        XCTAssertNil(cycle.retry)
+        XCTAssertTrue(cycle.owned.contains(firstRetry))
+        XCTAssertTrue(cycle.owned.contains(secondRetry))
+
+        // Cooldown deadline is preserved; expiry transfers the active receipt to displaced without growth.
+        cycle.advance(instant(3, 12, 29), calendar: calendar)
+        XCTAssertTrue(cycle.cooling)
+        XCTAssertEqual(cycle.retryReceipt?.name, secondRetry)
+        cycle.advance(instant(3, 12, 30), calendar: calendar)
+        XCTAssertFalse(cycle.cooling)
+        XCTAssertNil(cycle.retryReceipt)
+        XCTAssertTrue(cycle.displaced?.contains(firstRetry) == true)
+        XCTAssertTrue(cycle.displaced?.contains(secondRetry) == true)
+        XCTAssertTrue(cycle.owned.contains(firstRetry))
+        XCTAssertTrue(cycle.owned.contains(secondRetry))
+
+        // Post-expiry replacement retires both retries and clears bookkeeping.
+        pool.denied = []
+        let expiryPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 30).wall)
+        XCTAssertTrue(expiryPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { result in
+            XCTAssertTrue(result.canRetire)
+            return true
+        }, commit: { result in
+            cycle.commitRegistration(result, plan: expiryPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        cycle.pruneAbsent(from: pool.names)
+        XCTAssertFalse(pool.names.contains(firstRetry))
+        XCTAssertFalse(pool.names.contains(secondRetry))
+        XCTAssertNil(cycle.retryReceipt)
+        XCTAssertNil(cycle.displaced)
+        XCTAssertNil(cycle.cleanup)
+        XCTAssertTrue(foreign.isSubset(of: pool.names))
+
+        // Repeated retry replacements stay bounded to one receipt with no leaked slots.
+        let spentAt1235 = cycle.meter
+        cycle.advance(instant(3, 12, 35), calendar: calendar, activity: spentAt1235, threshold: cycle.event)
+        pool.denied = [cycle.meter, cycle.backup]
+        var activeRetry = try XCTUnwrap(cycle.retry)
+        let startPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 35).wall)
+        XCTAssertTrue(startPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: startPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        for step in 1...10 {
+            let tick = instant(3, 12, 35 + step)
+            cycle.advance(tick, calendar: calendar, activity: activeRetry, threshold: activeRetry + ".event")
+            let nextRetry = try XCTUnwrap(cycle.retry)
+            let plan = InstagramRegistration(cycle, calendar: calendar, now: tick.wall)
+            XCTAssertTrue(plan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+                cycle.commitRegistration(result, plan: plan, observed: pool.names)
+                return true
+            }, stop: pool.stop))
+            cycle.pruneAbsent(from: pool.names)
+            XCTAssertFalse(pool.names.contains(activeRetry))
+            XCTAssertTrue(pool.names.contains(nextRetry))
+            XCTAssertEqual(cycle.retryReceipt?.name, nextRetry)
+            // Only the still-live spent meter remains displaced until primary/backup recover; no retries accumulate.
+            XCTAssertEqual(cycle.displaced, [spentAt1235])
+            XCTAssertNil(cycle.cleanup)
+            XCTAssertLessThanOrEqual(pool.names.count, InstagramRegistration.limit)
+            XCTAssertTrue(foreign.isSubset(of: pool.names))
+            activeRetry = nextRetry
+        }
+        pool.denied = []
+        let finalRecovery = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 46).wall)
+        XCTAssertTrue(finalRecovery.replace(inventory: pool.names, ensure: pool.ensure, project: { $0.canRetire }, commit: { result in
+            cycle.commitRegistration(result, plan: finalRecovery, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        cycle.pruneAbsent(from: pool.names)
+        XCTAssertFalse(pool.names.contains(activeRetry))
+        XCTAssertFalse(pool.names.contains(spentAt1235))
+        XCTAssertNil(cycle.retryReceipt)
+        XCTAssertNil(cycle.displaced)
+        XCTAssertNil(cycle.cleanup)
+    }
+
+    func testRetryAnchorMutatedToDifferentFiniteDateRetiresOriginalReceipt() throws {
+        let pool = Pool(free: 7)
+        pool.addForeignPrefix()
+        var cycle = enabled(instant(3, 12))
+        XCTAssertTrue(InstagramRegistration(cycle, calendar: calendar).setup(inventory: { pool.names },
+            reserve: { true }, ensure: pool.ensure, prepare: { true }, finish: { $0 }, stop: pool.stop))
+        let spent = cycle.meter
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: spent, threshold: cycle.event)
+
+        let originalRetry = try XCTUnwrap(cycle.retry)
+        pool.denied = [cycle.meter, cycle.backup]
+        let firstPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(firstPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: firstPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        XCTAssertEqual(cycle.retryReceipt?.name, originalRetry)
+
+        // Mutate retryAnchor directly to another finite timestamp without calling advance.
+        cycle.retryAnchor = instant(3, 12, 11).wall
+        let replacementRetry = try XCTUnwrap(cycle.retry)
+        XCTAssertNotEqual(originalRetry, replacementRetry)
+
+        // If stopping originalRetry fails, retain it in displaced/cleanup alongside the new receipt.
+        var failedStop = Set<String>()
+        let failingPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 11).wall)
+        XCTAssertTrue(failingPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: failingPlan, observed: pool.names)
+            return true
+        }, stop: { names in
+            if names.contains(originalRetry) { failedStop.formUnion(names) }
+            else { pool.stop(names) }
+        }))
+        XCTAssertEqual(failedStop, [originalRetry])
+        XCTAssertTrue(pool.names.contains(originalRetry))
+        XCTAssertTrue(pool.names.contains(replacementRetry))
+        XCTAssertEqual(cycle.retryReceipt?.name, replacementRetry)
+        XCTAssertTrue(cycle.displaced?.contains(originalRetry) == true)
+        XCTAssertTrue(cycle.cleanup?.contains(originalRetry) == true)
+
+        // Subsequent successful stop retires originalRetry and leaves only replacementRetry active.
+        let cleanupPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 12).wall)
+        XCTAssertTrue(cleanupPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: cleanupPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        cycle.pruneAbsent(from: pool.names)
+        XCTAssertFalse(pool.names.contains(originalRetry))
+        XCTAssertTrue(pool.names.contains(replacementRetry))
+        XCTAssertEqual(cycle.retryReceipt?.name, replacementRetry)
+        XCTAssertEqual(cycle.displaced, [spent])
+        XCTAssertNil(cycle.cleanup)
+    }
+
+    func testInvalidOrForeignRetryReceiptNeverProvesOwnership() throws {
+        var cycle = enabled(instant(3, 12))
+        let other = enabled(instant(3, 12))
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+
+        // A denied retry must never persist positive evidence.
+        let deniedPool = Pool(free: 7)
+        let candidateRetry = try XCTUnwrap(cycle.retry)
+        deniedPool.denied = [cycle.meter, cycle.backup, candidateRetry]
+        let deniedPlan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(deniedPlan.replace(inventory: deniedPool.names, ensure: deniedPool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: deniedPlan, observed: deniedPool.names)
+            return true
+        }, stop: deniedPool.stop))
+        XCTAssertNil(cycle.retryReceipt)
+
+        cycle.retryAnchor = Date(timeIntervalSince1970: 1e21)
+        let foreignGen = UUID()
+        let tamperedCases: [(InstagramCycle.RetryReceipt, Bool)] = [
+            (.init(owner: other.id, generation: cycle.generation, suffix: 0), true),
+            (.init(owner: cycle.id, generation: foreignGen, suffix: 0), true),
+            (.init(owner: cycle.id, generation: cycle.generation, suffix: 0, name: InstagramCycle.prefix + "unowned"), true),
+            (.init(owner: cycle.id, generation: cycle.generation, suffix: 0,
+                   name: InstagramCycle.retryName(generation: cycle.generation, suffix: 99)), true),
+            (.init(owner: cycle.id, generation: cycle.generation, suffix: 0), false)
+        ]
+
+        for (receipt, cooling) in tamperedCases {
+            var sample = cooling ? cycle : enabled(instant(3, 12))
+            if !cooling {
+                sample.retryReceipt = .init(owner: sample.id, generation: sample.generation, suffix: 0)
+            } else {
+                sample.retryReceipt = receipt
+            }
+            sample = try JSONDecoder().decode(InstagramCycle.self, from: JSONEncoder().encode(sample))
+            let targetName = try XCTUnwrap(sample.retryReceipt?.name)
+            XCTAssertNil(sample.validRetryReceipt)
+            XCTAssertFalse(sample.owned.contains(targetName))
+            XCTAssertTrue(sample.orphaned(in: [targetName], current: nil).isEmpty)
+
+            // Commit clears the invalid receipt without promoting or stopping the foreign timer.
+            var committed = sample
+            let pool = Pool(free: 7)
+            pool.names.remove("other.0")
+            pool.names.insert(targetName)
+            let plan = InstagramRegistration(committed, calendar: calendar, now: instant(3, 12, 10).wall)
+            XCTAssertTrue(plan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+                committed.commitRegistration(result, plan: plan, observed: pool.names)
+                return true
+            }, stop: { names in
+                XCTAssertFalse(names.contains(targetName))
+                pool.stop(names)
+            }))
+            XCTAssertTrue(pool.names.contains(targetName))
+            XCTAssertNil(committed.retryReceipt)
+            XCTAssertFalse(committed.displaced?.contains(targetName) == true)
+            XCTAssertFalse(committed.cleanup?.contains(targetName) == true)
+
+            // Expiry never promotes an invalid receipt into displaced.
+            var expiring = sample
+            expiring.advance(instant(3, 12, 30), calendar: calendar)
+            XCTAssertFalse(expiring.owned.contains(targetName))
+            XCTAssertFalse(expiring.displaced?.contains(targetName) == true)
+        }
+    }
+
+    func testEmergencyPassDisablePreservesRetryReceiptUntilTeardown() throws {
+        let pool = Pool(free: 7)
+        pool.addForeignPrefix()
+        let foreignRetry = InstagramCycle.retryName(generation: UUID(), suffix: 0)
+        pool.names.remove("other.1")
+        pool.names.insert(foreignRetry)
+        let foreign = pool.foreign.union([foreignRetry])
+
+        var cycle = enabled(instant(3, 12))
+        XCTAssertTrue(InstagramRegistration(cycle, calendar: calendar).setup(inventory: { pool.names },
+            reserve: { true }, ensure: pool.ensure, prepare: { true }, finish: { $0 }, stop: pool.stop))
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+
+        let installedRetry = try XCTUnwrap(cycle.retry)
+        pool.denied = [cycle.meter, cycle.backup]
+        let plan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(plan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: plan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        cycle.retryAnchor = Date(timeIntervalSince1970: 1e21)
+        cycle.disable()
+        XCTAssertEqual(cycle.disabled, true)
+        XCTAssertEqual(cycle.pending, true)
+        XCTAssertTrue(cycle.names.isEmpty)
+        XCTAssertTrue(cycle.owned.contains(installedRetry))
+        // Teardown cannot succeed while the exact installed retry remains registered.
+        XCTAssertFalse(cycle.owned.isDisjoint(with: pool.names))
+
+        pool.stop(pool.names.intersection(cycle.owned))
+        XCTAssertTrue(cycle.owned.isDisjoint(with: pool.names))
+        XCTAssertEqual(pool.names, foreign)
+    }
+
     #if !INSTAGRAM_HOST
     func testInvalidPersistedRetryNeverTakesAnotherIdentityOrChangesDeadline() throws {
         var cycle = enabled(instant(3, 12))
@@ -537,6 +916,92 @@ extension InstagramCycleTests {
             XCTAssertFalse(saved.cooling)
             saved.advance(instant(3, 12, 31), calendar: calendar)
             XCTAssertFalse(saved.cooling)
+        }
+    }
+
+    func testMalformedRetryReceiptDoesNotBlockReadingTheLedger() throws {
+        var cycle = enabled(instant(3, 12))
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+        var state = FlintLedgerState(initializedAt: cycle.anchor.wall)
+        state.instagram = cycle
+        let data = try FlintProtectionLedger.makeEncoder().encode(state)
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var preset = try XCTUnwrap(root["instagram"] as? [String: Any])
+        for malformed: Any in [["owner": "invalid"], "invalid", ["suffix": 1e21]] {
+            preset["retryReceipt"] = malformed
+            root["instagram"] = preset
+            let damaged = try JSONSerialization.data(withJSONObject: root)
+            let recovered = try FlintProtectionLedger.makeDecoder().decode(FlintLedgerState.self, from: damaged)
+            XCTAssertEqual(recovered.instagram, cycle)
+        }
+    }
+
+    func testInstalledRetryReceiptSurvivesRetryAnchorCorruptionAndBlocksIncompleteTeardown() throws {
+        let basePool = Pool(free: 7)
+        basePool.addForeignPrefix()
+        let foreignRetry = InstagramCycle.retryName(generation: UUID(), suffix: 0)
+        basePool.names.remove("other.1")
+        basePool.names.insert(foreignRetry)
+        let foreign = basePool.foreign.union([foreignRetry])
+
+        var cycle = enabled(instant(3, 12))
+        XCTAssertTrue(InstagramRegistration(cycle, calendar: calendar).setup(inventory: { basePool.names },
+            reserve: { true }, ensure: basePool.ensure, prepare: { true }, finish: { $0 }, stop: basePool.stop))
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+        let installedRetry = try XCTUnwrap(cycle.retry)
+        basePool.denied = [cycle.meter, cycle.backup]
+        let plan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(plan.replace(inventory: basePool.names, ensure: basePool.ensure, project: { _ in true }, commit: { result in
+            cycle.commitRegistration(result, plan: plan, observed: basePool.names)
+            return true
+        }, stop: basePool.stop))
+        XCTAssertTrue(basePool.names.contains(installedRetry))
+        XCTAssertFalse(cycle.displaced?.contains(installedRetry) == true)
+        XCTAssertFalse(cycle.cleanup?.contains(installedRetry) == true)
+
+        let corruptStamps = [1e21, -1e21, Double(Int.max), Double(Int.min).nextDown,
+                             Date.distantFuture.timeIntervalSince1970 + 60]
+        for stamp in corruptStamps {
+            var damaged = cycle
+            damaged.retryAnchor = Date(timeIntervalSince1970: stamp)
+            var state = FlintLedgerState(initializedAt: cycle.anchor.wall)
+            state.instagram = damaged
+            let data = try FlintProtectionLedger.makeEncoder().encode(state)
+            let saved = try XCTUnwrap(FlintProtectionLedger.makeDecoder().decode(FlintLedgerState.self, from: data).instagram)
+
+            XCTAssertTrue(saved.owned.contains(installedRetry))
+            XCTAssertNil(InstagramRegistration(saved, calendar: calendar, now: instant(3, 12, 10).wall).retry)
+            let orphaned = saved.orphaned(in: basePool.names, current: nil)
+            XCTAssertTrue(orphaned.contains(installedRetry))
+            XCTAssertTrue(orphaned.isDisjoint(with: foreign))
+
+            for mode in [true, false] {
+                var teardown = saved
+                if mode { teardown.retired = true } else { teardown.disable() }
+                let livePool = Pool(free: 7)
+                livePool.names = basePool.names
+                // Stop everything except installedRetry: teardown must still fail the disjoint check.
+                let partial = livePool.names.intersection(teardown.owned).subtracting([installedRetry])
+                livePool.stop(partial)
+                XCTAssertTrue(livePool.names.contains(installedRetry))
+                XCTAssertFalse(teardown.owned.isDisjoint(with: livePool.names))
+
+                // Stopping owned monitors removes installedRetry, frees its slot, and preserves foreign timers.
+                let countBefore = livePool.names.count
+                livePool.stop(livePool.names.intersection(teardown.owned))
+                XCTAssertFalse(livePool.names.contains(installedRetry))
+                XCTAssertEqual(livePool.names.count, countBefore - 1)
+                XCTAssertTrue(teardown.owned.isDisjoint(with: livePool.names))
+                XCTAssertEqual(livePool.names, foreign)
+            }
+
+            // Cooldown deadline remains unchanged.
+            var expiring = saved
+            expiring.advance(instant(3, 12, 29), calendar: calendar)
+            XCTAssertTrue(expiring.cooling)
+            expiring.advance(instant(3, 12, 30), calendar: calendar)
+            XCTAssertFalse(expiring.cooling)
+            XCTAssertTrue(expiring.owned.contains(installedRetry))
         }
     }
     #endif
