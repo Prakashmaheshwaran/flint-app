@@ -70,6 +70,93 @@ final class FlintUXPrivacyRepairsBatch2Tests: XCTestCase {
         XCTAssertFalse(rectLabel.contains("·"), "VoiceOver summary should not speak literal middle dots")
     }
 
+    func testGlanceHomeWidgetRedactsVoiceOverWhenPrivacyRedacted() {
+        let passInput = FlintGlanceInput(
+            protection: .pass,
+            checkedAt: now.addingTimeInterval(-10),
+            validUntil: now.addingTimeInterval(1_800),
+            session: nil,
+            protectionEndsAt: now.addingTimeInterval(1_800),
+            next: .init(startsAt: now.addingTimeInterval(3_600), endsAt: now.addingTimeInterval(5_400), name: "Deep work"),
+            history: .init(availability: .value, seconds: 5_400, inProgress: true, readAt: now)
+        )
+        let suspendedInput = FlintGlanceInput(
+            protection: .suspended,
+            checkedAt: now.addingTimeInterval(-10),
+            validUntil: now.addingTimeInterval(1_800),
+            session: nil,
+            protectionEndsAt: nil,
+            next: .init(startsAt: now.addingTimeInterval(3_600), endsAt: now.addingTimeInterval(5_400), name: "Deep work"),
+            history: .init(availability: .value, seconds: 3_600, inProgress: false, readAt: now)
+        )
+        let enforcingInput = FlintGlanceInput(
+            protection: .enforcing,
+            checkedAt: now.addingTimeInterval(-10),
+            validUntil: now.addingTimeInterval(600),
+            session: .init(
+                id: "s1", cause: .manual, tier: "Harder", isArmed: true,
+                startedAt: now.addingTimeInterval(-300), endsAt: now.addingTimeInterval(1_200)
+            ),
+            protectionEndsAt: now.addingTimeInterval(1_200),
+            next: .init(startsAt: now.addingTimeInterval(3_600), endsAt: now.addingTimeInterval(5_400), name: "Deep work"),
+            history: .init(availability: .value, seconds: 2_700, inProgress: true, readAt: now)
+        )
+
+        let passModel = FlintGlancePresentation(passInput, at: now)
+        let suspendedModel = FlintGlancePresentation(suspendedInput, at: now)
+        let enforcingModel = FlintGlancePresentation(enforcingInput, at: now)
+        XCTAssertEqual(passModel.status, .pass)
+        XCTAssertNotNil(passModel.plannedEnd)
+        XCTAssertEqual(suspendedModel.status, .suspended)
+        XCTAssertEqual(enforcingModel.status, .enforcing)
+
+        for model in [passModel, suspendedModel, enforcingModel] {
+            let redacted = FlintGlanceWidgetView.homeAccessibility(for: model, privacyRedacted: true)
+            XCTAssertEqual(
+                redacted,
+                .ignoreChildren(label: FlintGlanceWidgetView.redactedAccessibilityLabel)
+            )
+            if case .ignoreChildren(let label) = redacted {
+                XCTAssertEqual(label, "Flint. Open Flint to check.")
+                XCTAssertFalse(label.contains("Emergency Pass"))
+                XCTAssertFalse(label.contains("suspended"))
+                XCTAssertFalse(label.contains("Ends"))
+                XCTAssertFalse(label.contains("Focused today"))
+            } else {
+                XCTFail("Expected home widget to collapse children when privacyRedacted is true")
+            }
+
+            XCTAssertEqual(
+                FlintGlanceWidgetView.homeAccessibility(for: model, privacyRedacted: false),
+                .combineChildren
+            )
+        }
+
+        for family in [WidgetFamily.accessoryInline, .accessoryCircular, .accessoryRectangular] {
+            XCTAssertEqual(
+                FlintGlanceWidgetView.accessoryAccessibilityLabel(
+                    for: suspendedModel,
+                    family: family,
+                    privacyRedacted: true
+                ),
+                FlintGlanceWidgetView.redactedAccessibilityLabel
+            )
+        }
+
+        for input in [passInput, suspendedInput] {
+            let entry = FlintGlanceEntry(date: now, input: input)
+            for (family, width) in [(WidgetFamily.systemSmall, CGFloat(160)), (.systemMedium, 340), (.accessoryRectangular, 170)] {
+                let redactedView = FlintGlanceWidgetView(entry: entry, familyOverride: family)
+                    .redacted(reason: .privacy)
+                let unredactedView = FlintGlanceWidgetView(entry: entry, familyOverride: family)
+                let redactedSize = measure(redactedView, width: width, size: .large)
+                let unredactedSize = measure(unredactedView, width: width, size: .large)
+                XCTAssertGreaterThan(redactedSize.height, 0)
+                XCTAssertGreaterThan(unredactedSize.height, 0)
+            }
+        }
+    }
+
     // MARK: - Part 2 P1-2: Activity Report AX5, Spoken Durations & Fallback Scaling
 
     func testActivityReportSpokenDurationAndVoiceOverLabels() {

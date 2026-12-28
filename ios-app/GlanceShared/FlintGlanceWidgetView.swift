@@ -19,8 +19,23 @@ struct FlintGlanceWidgetView: View {
     private var model: FlintGlancePresentation { entry.presentation }
     private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
 
+    enum HomeAccessibilityBehavior: Equatable {
+        case combineChildren
+        case ignoreChildren(label: String)
+    }
+
     static func isTitlePrivacySensitive(_ status: FlintGlancePresentation.Status) -> Bool {
         status == .pass || status == .suspended
+    }
+
+    static func homeAccessibility(
+        for model: FlintGlancePresentation,
+        privacyRedacted: Bool
+    ) -> HomeAccessibilityBehavior {
+        if privacyRedacted {
+            return .ignoreChildren(label: redactedAccessibilityLabel)
+        }
+        return .combineChildren
     }
 
     static func accessoryAccessibilityLabel(
@@ -112,7 +127,7 @@ struct FlintGlanceWidgetView: View {
                     HStack(spacing: 4) {
                         countdown(end).privacySensitive()
                         Text("·").accessibilityHidden(true)
-                        nextOccurrence
+                        nextOccurrence.privacySensitive()
                     }
                     .font(.caption)
                     .lineLimit(1)
@@ -122,6 +137,7 @@ struct FlintGlanceWidgetView: View {
                         .font(.caption)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
+                        .privacySensitive()
                 }
                 HStack(spacing: 3) {
                     Text("Focused today:").layoutPriority(1)
@@ -144,7 +160,13 @@ struct FlintGlanceWidgetView: View {
             HStack(spacing: 3) {
                 Label("FLINT", systemImage: "flame.fill")
                 Spacer(minLength: 0)
-                if let end = model.plannedEnd { Text("Ends"); Text(end, style: .time) }
+                if let end = model.plannedEnd {
+                    HStack(spacing: 3) {
+                        Text("Ends")
+                        Text(end, style: .time)
+                    }
+                    .privacySensitive()
+                }
             }
             .font(.caption2.weight(.semibold)).foregroundStyle(FlintBrand.emberText).lineLimit(1)
             if family == .systemMedium {
@@ -158,7 +180,7 @@ struct FlintGlanceWidgetView: View {
                         if let name = model.nextName {
                             Text(name).font(.caption.weight(.semibold)).lineLimit(1).privacySensitive()
                         }
-                        nextOccurrence.font(.caption2).lineLimit(2)
+                        nextOccurrence.font(.caption2).lineLimit(2).privacySensitive()
                         Spacer(minLength: 0)
                         Text("Focused today").font(.caption2)
                         Text(model.historyValue).font(.headline).lineLimit(2).privacySensitive()
@@ -167,7 +189,7 @@ struct FlintGlanceWidgetView: View {
                 }
             } else {
                 protection
-                nextOccurrence.font(.caption2).foregroundStyle(FlintBrand.mist).lineLimit(1)
+                nextOccurrence.font(.caption2).foregroundStyle(FlintBrand.mist).lineLimit(1).privacySensitive()
                 Spacer(minLength: 0)
                 HStack(alignment: .firstTextBaseline) {
                     Text("Focused today").font(.caption2)
@@ -178,7 +200,24 @@ struct FlintGlanceWidgetView: View {
             }
         }
         .foregroundStyle(FlintBrand.bone)
-        .accessibilityElement(children: .combine)
+        .modifier(HomeAccessibilityModifier(
+            behavior: Self.homeAccessibility(for: model, privacyRedacted: isPrivacyRedacted)
+        ))
+    }
+
+    private struct HomeAccessibilityModifier: ViewModifier {
+        let behavior: HomeAccessibilityBehavior
+
+        func body(content: Content) -> some View {
+            switch behavior {
+            case .combineChildren:
+                content.accessibilityElement(children: .combine)
+            case .ignoreChildren(let label):
+                content
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(label)
+            }
+        }
     }
 
     private var protection: some View {
