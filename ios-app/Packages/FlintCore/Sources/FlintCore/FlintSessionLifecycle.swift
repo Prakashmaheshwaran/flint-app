@@ -66,6 +66,7 @@ public enum FlintEventTimeConfidence: Equatable, Sendable, Codable {
 /// One focus-session lifecycle transition, as handed to every registered sink.
 public enum FlintSessionLifecycleEvent: Equatable, Sendable {
     case started(FlintActiveSession, source: FlintSessionSource, at: Date)
+    case extended(FlintActiveSession, previousEndsAt: Date, at: Date)
     case ended(FlintActiveSession, route: FlintSessionEndRoute, at: Date)
     case superseded(FlintActiveSession, by: FlintActiveSession, at: Date)
     case passUsed(FlintActiveSession, at: Date)
@@ -219,6 +220,20 @@ public enum FlintSessionLifecycle {
         emit(.plannedRest(session, index: index, kind: kind, logicalAt: logicalAt,
                           breakEnd: breakEnd, inferred: inferred),
              origin: origin, observedAt: observedAt, timeConfidence: timeConfidence)
+    }
+
+    /// A running timed session was monotonically extended to a later end time.
+    public static func didExtend(
+        _ session: FlintActiveSession,
+        previousEndsAt: Date,
+        at date: Date = Date(),
+        origin: String? = nil,
+        reason: String? = nil,
+        observedAt: Date? = nil,
+        timeConfidence: FlintEventTimeConfidence? = nil
+    ) {
+        emit(.extended(session, previousEndsAt: previousEndsAt, at: date),
+             origin: origin, reason: reason, observedAt: observedAt, timeConfidence: timeConfidence)
     }
 
     /// Arming the session's out-of-app teardown failed. Diagnostic only; not an end.

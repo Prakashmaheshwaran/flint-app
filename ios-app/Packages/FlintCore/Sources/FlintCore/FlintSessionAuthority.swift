@@ -36,6 +36,9 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
         public var previousMonitorName: String?
         public var emitsStart: Bool? = nil
         public var startEventEmitted: Bool? = nil
+        public var emitsExtension: Bool? = nil
+        public var extensionEventEmitted: Bool? = nil
+        public var previousEndsAt: Date? = nil
         public var previousSession: FlintActiveSession? = nil
         public var previousApplication: PreviousApplication? = nil
         /// Restoring a previously applied commitment is different from inventing application
@@ -459,8 +462,96 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
         latest?.selection = selection
         latest?.previousMonitorName = oldMonitor
         latest?.emitsStart = false
+        latest?.emitsExtension = false
         latest?.previousSession = oldSession
         latest?.previousApplication = oldApplication
+    }
+
+    /// Monotonically extend the active timed, non-Pomodoro session's end time (`INV-E1`, `INV-E2`,
+    /// `INV-E6`). Preserves every immutable commitment field, records `previousSession` /
+    /// `previousApplication` for `restorePrevious` double-fault rollback, and arms crash-recovery
+    /// extension emission (`emitsExtension` / `extensionEventEmitted` / `previousEndsAt`).
+    public mutating func extend(_ extended: FlintActiveSession, selection: Data?) throws {
+        guard revision < UInt64.max - 2,
+              let latest,
+              latest.session.id == extended.id,
+              !provesIdle,
+              latest.phase == .applied,
+              latest.emitsStart != true || latest.startEventEmitted == true,
+              latest.emitsExtension != true || latest.extensionEventEmitted == true,
+              latest.session.pomodoro == nil,
+              extended.pomodoro == nil,
+              let oldEnd = latest.session.endsAt,
+              let newEnd = extended.endsAt,
+              newEnd.timeIntervalSince1970.isFinite,
+              newEnd > oldEnd,
+              newEnd > latest.session.startedAt else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        let oldPlanned = latest.session.plannedDuration ?? oldEnd.timeIntervalSince(latest.session.startedAt)
+        guard let newPlanned = extended.plannedDuration,
+              oldPlanned.isFinite,
+              newPlanned.isFinite,
+              newPlanned > oldPlanned,
+              let checkpoint = extended.remainingCheckpoint,
+              checkpoint.isValid,
+              checkpoint.remaining > 0,
+              checkpoint.remaining <= FlintSessionAutoClearPlan.maximumDuration else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        let baseline = FlintActiveSession(
+            id: latest.session.id,
+            name: latest.session.name,
+            startedAt: latest.session.startedAt,
+            endsAt: extended.endsAt,
+            breakLevel: latest.session.breakLevel,
+            monitorName: extended.monitorName,
+            monotonicStart: latest.session.monotonicStart,
+            bootSessionID: latest.session.bootSessionID,
+            autoClearTimeZoneID: extended.autoClearTimeZoneID,
+            autoClearUTCOffset: extended.autoClearUTCOffset,
+            usesEndWarning: extended.usesEndWarning,
+            rearmCount: latest.session.rearmCount,
+            lastRearmAt: extended.lastRearmAt,
+            contractVersion: latest.session.contractVersion,
+            origin: latest.session.origin,
+            ownerID: latest.session.ownerID,
+            plannedDuration: extended.plannedDuration,
+            startRequestID: latest.session.startRequestID,
+            clockRearmCount: latest.session.clockRearmCount,
+            remainingCheckpoint: extended.remainingCheckpoint,
+            naturalEndObservedAt: latest.session.naturalEndObservedAt,
+            removalGuard: latest.session.removalGuard,
+            allFiniteGuard: latest.session.allFiniteGuard,
+            hardcoreGeneration: latest.session.hardcoreGeneration,
+            pomodoro: latest.session.pomodoro,
+            pomodoroObservedPhase: latest.session.pomodoroObservedPhase,
+            allowListMode: latest.session.allowListMode
+        )
+        guard Self.sameCommitment(baseline, extended) else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        let oldSession = latest.session
+        let oldApplication = PreviousApplication(
+            selection: selection,
+            source: latest.source,
+            emitsStart: latest.emitsStart,
+            startEventEmitted: latest.startEventEmitted
+        )
+        revision += 1
+        self.latest?.revision = revision
+        self.latest?.session = extended
+        self.latest?.acceptedEnd = newEnd
+        self.latest?.phase = .installing
+        self.latest?.selection = selection
+        self.latest?.previousMonitorName = oldSession.monitorName
+        self.latest?.previousSession = oldSession
+        self.latest?.previousApplication = oldApplication
+        self.latest?.restoresAppliedSession = nil
+        self.latest?.emitsStart = false
+        self.latest?.emitsExtension = true
+        self.latest?.extensionEventEmitted = false
+        self.latest?.previousEndsAt = oldEnd
     }
 
     /// Commit the terminal decision before any release. Replaying this exact tombstone is a

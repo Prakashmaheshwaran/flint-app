@@ -47,6 +47,18 @@ final class FlintFixtureUITests: XCTestCase {
     func testEasyBreakBudgetStatesAtAccessibilitySize() throws { try easyBreakBudgetFixtures(accessibility: true) }
     func testEditDelaySettingsAndPendingStatesAtDefaultSize() throws { try editDelayFixtures(accessibility: false) }
     func testEditDelaySettingsAndPendingStatesAtAccessibilitySize() throws { try editDelayFixtures(accessibility: true) }
+    func testSessionExtensionEntryVisibilityAndCoexistence() throws {
+        try sessionExtensionEntryVisibility(accessibility: false)
+        app.terminate()
+        try sessionExtensionEntryVisibility(accessibility: true)
+    }
+    func testSessionExtensionDisabledStates() throws { try sessionExtensionDisabledStates() }
+    func testSessionExtensionSheetMidnightCapCustomAndCommit() throws {
+        try sessionExtensionSheetAndCommit(accessibility: false)
+        app.terminate()
+        try sessionExtensionSheetAndCommit(accessibility: true)
+    }
+    func testSessionExtensionErrorAndTerminationFlows() throws { try sessionExtensionErrorFlows() }
 
     private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true, extraArgs: [String] = []) {
         app = XCUIApplication()
@@ -474,7 +486,7 @@ final class FlintFixtureUITests: XCTestCase {
         launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "activeBreak"])
         let activeStatus = app.staticTexts["session.break.status"]
         XCTAssertTrue(activeStatus.waitForExistence(timeout: 5))
-        XCTAssertEqual(activeStatus.label, "Break · 04:32 left")
+        XCTAssertEqual(activeStatus.label, "Break, 4 minutes left")
         XCTAssertTrue(app.buttons["Resume now"].exists)
         XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
         capture(accessibility ? "ebb-s01-active-break-ax5" : "ebb-s01-active-break-default")
@@ -611,6 +623,172 @@ final class FlintFixtureUITests: XCTestCase {
         try reveal(unwritableMsg)
         XCTAssertFalse(app.buttons["editDelay.reset24h.button"].exists)
         capture("ed-s04-unavailable-unwritable-\(suffix)")
+    }
+
+    // MARK: - Monotonic Session Duration Extension Fixtures (EXT-S01..EXT-S08)
+
+    /// EXT-S01 & EXT-S02: Timed Block List shows both tighten & extend (>=44pt); Allow List shows extend only;
+    /// Open-ended and Pomodoro hide extend.
+    private func sessionExtensionEntryVisibility(accessibility: Bool) throws {
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "hardcore"])
+        let tighten = app.buttons["session.tighten.button"]
+        let extend = app.buttons["session.extend.button"]
+        if accessibility {
+            try reveal(tighten)
+            try reveal(extend)
+        } else {
+            XCTAssertTrue(tighten.waitForExistence(timeout: 5))
+            XCTAssertTrue(extend.waitForExistence(timeout: 5))
+        }
+        XCTAssertGreaterThanOrEqual(tighten.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(extend.frame.height, 44)
+        XCTAssertTrue(extend.isEnabled)
+        capture(accessibility ? "ext-s01-blocklist-ax5" : "ext-s01-blocklist-default")
+
+        if !accessibility {
+            app.terminate()
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "harder", "-FlintUIPreviewSessionAllowList"])
+            let allowExtend = app.buttons["session.extend.button"]
+            XCTAssertTrue(allowExtend.waitForExistence(timeout: 5))
+            XCTAssertTrue(allowExtend.isEnabled)
+            XCTAssertFalse(app.buttons["session.tighten.button"].exists)
+            capture("ext-s02-allowlist-default")
+
+            app.terminate()
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewSessionOpenEnded"])
+            XCTAssertTrue(app.staticTexts["No time limit"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["session.extend.button"].exists)
+            capture("ext-s02-open-ended-hidden")
+
+            app.terminate()
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionPomodoro", "focus"])
+            XCTAssertTrue(app.staticTexts["session.pomodoro.phase"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["session.extend.button"].exists)
+            capture("ext-s02-pomodoro-hidden")
+        }
+    }
+
+    /// EXT-S03: Disabled states on break, recovery, unauthorized, unavailable, removal-guard deferred-off, and at cap.
+    private func sessionExtensionDisabledStates() throws {
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewSessionOrdinaryBreak"])
+        XCTAssertTrue(app.buttons["session.extend.button"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["session.extend.button"].isEnabled)
+        app.terminate()
+
+        launch(accessibility: false, approved: false, extraArgs: ["-FlintUIPreviewSession", "hardcore"])
+        XCTAssertTrue(app.buttons["session.extend.button"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["session.extend.button"].isEnabled)
+        app.terminate()
+
+        for gate in ["suspended", "unavailable"] {
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionRecoveryGate", gate])
+            XCTAssertTrue(app.buttons["session.extend.button"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["session.extend.button"].isEnabled)
+            app.terminate()
+        }
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewRemovalGuardOffPending"])
+        XCTAssertTrue(app.buttons["session.extend.button"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["session.extend.button"].isEnabled)
+        app.terminate()
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionRemainingMinutes", "1439"])
+        XCTAssertTrue(app.buttons["session.extend.button"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["session.extend.button"].isEnabled)
+    }
+
+    /// EXT-S04, EXT-S05, EXT-S06, EXT-S07: Midnight rollover preview, cap pills & custom entry,
+    /// accessible footer CTA heights, commit banner & dismiss.
+    private func sessionExtensionSheetAndCommit(accessibility: Bool) throws {
+        // Midnight rollover (11:45 PM -> +30 min -> Tomorrow, 12:15 AM) + Hardcore warning + commit banner.
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionEndNearMidnight"])
+        let openExtend = app.buttons["session.extend.button"]
+        if accessibility { try reveal(openExtend) } else { XCTAssertTrue(openExtend.waitForExistence(timeout: 5)) }
+        try tap(openExtend)
+        XCTAssertTrue(app.staticTexts["extend.title"].waitForExistence(timeout: 5))
+
+        let scroll = app.scrollViews["extend.scroll"].firstMatch
+        let preset30 = app.buttons["extend.preset.30"]
+        if accessibility { try reveal(preset30, in: scroll) } else { XCTAssertTrue(preset30.waitForExistence(timeout: 5)) }
+        try tap(preset30)
+
+        let previewCard = app.otherElements["extend.preview.card"].firstMatch
+        let previewLabel = previewCard.exists ? previewCard.label : app.staticTexts["extend.preview.card"].firstMatch.label
+        XCTAssertTrue(previewLabel.contains("Tomorrow"), "Midnight rollover must show Tomorrow in preview card")
+        XCTAssertTrue(previewLabel.contains("Next day"), "Midnight rollover must announce Next day in preview card")
+
+        let commit = app.buttons["extend.commit.button"]
+        let cancel = app.buttons["extend.cancel.button"]
+        if accessibility {
+            try reveal(commit, in: scroll)
+            try reveal(cancel, in: scroll)
+        } else {
+            XCTAssertTrue(commit.waitForExistence(timeout: 5))
+            XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        }
+        XCTAssertEqual(commit.label, "Extend by 30 min")
+        XCTAssertGreaterThanOrEqual(commit.frame.height, 48)
+        XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
+        capture(accessibility ? "ext-s04-sheet-midnight-ax5" : "ext-s04-sheet-midnight-default")
+
+        try tap(commit)
+        let banner = app.staticTexts["session.extend.banner"]
+        if accessibility { try reveal(banner) } else { XCTAssertTrue(banner.waitForExistence(timeout: 5)) }
+        XCTAssertTrue(banner.label.hasPrefix("Extended by 30 min"))
+        let dismiss = app.buttons["session.extend.banner.dismiss"]
+        if accessibility { try reveal(dismiss) } else { XCTAssertTrue(dismiss.waitForExistence(timeout: 5)) }
+        XCTAssertGreaterThanOrEqual(dismiss.frame.height, 44)
+        capture(accessibility ? "ext-s07-banner-ax5" : "ext-s07-banner-default")
+        try tap(dismiss)
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 5))
+
+        if !accessibility {
+            // EXT-S05: maxAddable == 25 disables +30/+60 and allows RuleNumberEntry custom entry of 20.
+            app.terminate()
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionRemainingMinutes", "1414"])
+            try tap(app.buttons["session.extend.button"])
+            XCTAssertTrue(app.buttons["extend.preset.15"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["extend.preset.15"].isEnabled)
+            XCTAssertFalse(app.buttons["extend.preset.30"].isEnabled)
+            XCTAssertFalse(app.buttons["extend.preset.60"].isEnabled)
+            let custom = app.buttons["extend.custom.button"]
+            XCTAssertTrue(custom.isEnabled)
+            try tap(custom)
+            let field = app.textFields["Minutes"]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            try tap(field)
+            field.typeText("20")
+            try tap(app.buttons["Apply"])
+            XCTAssertEqual(app.buttons["extend.commit.button"].label, "Extend by 20 min")
+            capture("ext-s05-custom-20-default")
+            try tap(app.buttons["extend.cancel.button"])
+        }
+    }
+
+    /// EXT-S08: armingFailed & removalGuardOffPending keep sheet open with extend.error; sessionEnded dismisses.
+    private func sessionExtensionErrorFlows() throws {
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewExtendOutcome", "armingFailed"])
+        try tap(app.buttons["session.extend.button"])
+        try tap(app.buttons["extend.commit.button"])
+        let error = app.staticTexts["extend.error"]
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertTrue(error.label.contains("iOS couldn't schedule the new end time"))
+        XCTAssertTrue(app.staticTexts["extend.title"].exists)
+        capture("ext-s08-arming-failed")
+        app.terminate()
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewExtendOutcome", "removalGuardOffPending"])
+        try tap(app.buttons["session.extend.button"])
+        try tap(app.buttons["extend.commit.button"])
+        let guardErr = app.staticTexts["extend.error"]
+        XCTAssertTrue(guardErr.waitForExistence(timeout: 5))
+        XCTAssertTrue(guardErr.label.contains("Re-enable it in Settings before extending this session."))
+        app.terminate()
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewExtendOutcome", "sessionEnded"])
+        try tap(app.buttons["session.extend.button"])
+        try tap(app.buttons["extend.commit.button"])
+        XCTAssertTrue(app.staticTexts["extend.title"].waitForNonExistence(timeout: 5))
     }
 
     /// The floating tab bar overlays the bottom of the scroll view, so a row can report

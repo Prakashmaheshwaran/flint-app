@@ -92,7 +92,10 @@ final class FlintSessionPersistence {
             return resolved
         }
         if authority.provesIdle {
-            if let session = authority.latest?.session, !emitStartIfPending(session) { return unavailable() }
+            if let session = authority.latest?.session,
+               (!emitStartIfPending(session) || !emitExtensionIfPending(session)) {
+                return unavailable()
+            }
             if let raw {
                 guard authority.latest?.matches(raw) == true else { return unavailable() }
                 // A crash after the terminal commit can leave the old projection/resources.
@@ -119,6 +122,7 @@ final class FlintSessionPersistence {
         if raw != session { store.saveActiveSession(session) }
         guard store.loadActiveSession() == session else { return unavailable() }
         guard emitStartIfPending(session) else { return unavailable() }
+        guard emitExtensionIfPending(session) else { return unavailable() }
         if let observedEnd = session.naturalEndObservedAt {
             guard session.isLogicallyExpired(clock: env.clock),
                   terminate(session, outcome: .unconfirmed, route: "natural_end_unconfirmed", at: observedEnd) != nil else {
@@ -251,12 +255,31 @@ final class FlintSessionPersistence {
             }
         }
         guard markApplied(session) else { return false }
+        if generation.emitsExtension == true, let ledger = env.ledger() {
+            // Crash-recovered extension cancels pending Harder waits while preserving committedCount
+            // and leaving Easy break budgets untouched (Adjustments 6 & 7).
+            _ = ledger.transaction { state in
+                state.cancelHarderWait(cause: session.id)
+                if let pending = state.ordinaryGrants?.pending {
+                    for key in Array(state.harder.keys)
+                        where state.harder[key]?.pending?.operationID == pending.operationID
+                        && state.harder[key]?.pending?.kind == "break" {
+                        state.cancelHarderWait(cause: key)
+                    }
+                    state.ordinaryGrants?.pending = nil
+                }
+                for key in Array(state.harder.keys) where state.harder[key]?.pending?.kind == "break" {
+                    state.cancelHarderWait(cause: key)
+                }
+            }
+        }
         if let previous = generation.previousMonitorName, previous != session.monitorName {
             env.registrar.stopMonitoring([previous])
         }
         guard emitStartIfPending(session) else { return false }
         clearArmFailure()
         env.reconcileRemovalGuard()
+        guard emitExtensionIfPending(session) else { return false }
         return true
     }
 
@@ -288,6 +311,30 @@ final class FlintSessionPersistence {
                 throw FlintSessionAuthorityError.generationMismatch
             }
             state.sessionAuthority?.latest?.startEventEmitted = true
+        }) else { return false }
+        return true
+    }
+
+    /// Keep an accepted duration-extension lifecycle event pending until synchronous delivery
+    /// completes. Publishes status BEFORE emitting `.extended` so `GlanceLifecycleSink` reads
+    /// the fresh `logicalEnd` on its first pass (Adjustments 5 & 8).
+    func emitExtensionIfPending(_ session: FlintActiveSession, at date: Date? = nil) -> Bool {
+        guard let ledger = env.ledger(), case let .success(state) = ledger.peek(),
+              let generation = state.sessionAuthority?.latest, generation.matches(session) else { return false }
+        guard generation.phase == .applied,
+              generation.emitsExtension == true,
+              generation.extensionEventEmitted != true else { return true }
+        let previousEndsAt = generation.previousEndsAt
+            ?? generation.previousSession?.endsAt
+            ?? generation.session.startedAt
+        let observedAt = date ?? generation.session.lastRearmAt ?? env.clock.now()
+        env.publishStatus()
+        FlintSessionLifecycle.didExtend(generation.session, previousEndsAt: previousEndsAt, at: observedAt)
+        guard case .success = ledger.transaction({ state in
+            guard state.sessionAuthority?.latest?.matches(session) == true else {
+                throw FlintSessionAuthorityError.generationMismatch
+            }
+            state.sessionAuthority?.latest?.extensionEventEmitted = true
         }) else { return false }
         return true
     }

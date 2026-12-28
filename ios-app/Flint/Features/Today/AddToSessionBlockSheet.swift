@@ -68,7 +68,7 @@ struct AddToSessionBlockSheet: View {
 
                     ScrollView(showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 18) {
-                            Text("Anything you add stays blocked for the rest of this session. Already blocked items and the end time can't be changed.")
+                            Text("Anything you add stays blocked for the rest of this session. Already blocked items can't be removed. To add more time, use Extend session.")
                                 .flintSecondary(14)
                                 .lineSpacing(3)
                                 .fixedSize(horizontal: false, vertical: true)

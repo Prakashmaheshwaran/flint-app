@@ -318,7 +318,7 @@ public struct FlintSessionEnvironment {
     /// The cross-process session-transition lock (R-20). nil = no App Group container, where
     /// only the process-local lock applies (and no shared record can be read anyway).
     public var transitionLock: () -> FlintSessionTransitionLock?
-    fileprivate var requiresTransitionLock = false
+    var requiresTransitionLock = false
     /// How long a monitor callback waits for that lock. Longer than an app-side wait: a skipped
     /// end leaves the block on until the host next reconciles, so the extension waits out
     /// another process's short transition rather than give up.
@@ -1465,6 +1465,331 @@ public final class FlintSessionController {
                 state.cancelHarderWait(cause: key)
             }
         }
+    }
+
+    // MARK: Mid-session monotonic duration extension (Batch 2, INV-E1..INV-E11)
+
+    /// Monotonically extends a running timed, non-Pomodoro focus session (Block List or Allow
+    /// List across Easy, Harder, and Hardcore break levels) by `additionalMinutes >= 1`.
+    ///
+    /// Enforces all 11 anti-bypass invariants (`INV-E1..INV-E11`) and Scout Core-seam checks
+    /// inside `Self.lock` + transition lock:
+    ///  - Container/store/lock unavailability (`.unavailable`) vs transition contention (`.transitionBusy`);
+    ///  - `reconcileEmergencyPass()` + `recoveryGate()` before `isAuthorized()` & `isProtectionStateReadable()`;
+    ///  - Stale-identity, natural-end, tombstone, Pomodoro, open-ended, Removal Guard deferred-off,
+    ///    and ordinary-break / grants-validity gates;
+    ///  - Single `FlintLedgerInstant` + `frozenClock` preserving `env.clock.calendar`;
+    ///  - Calendar- and DST-aware `<= 23h 59m` real + wall-clock cap and fall-back repeated-hour guard;
+    ///  - Arm new monitor -> commit `authority.extend` -> save + readback -> `markApplied` (with
+    ///    `authority.restorePrevious` double-fault rollback) -> retire old monitor;
+    ///  - Cancel all pending Harder waits on `active.id` preserving `committedCount` and Easy Break
+    ///    Budgets, clear only `lastArmFailure`, reconcile Removal Guard, publish status BEFORE
+    ///    emitting `.extended`, and mark `extensionEventEmitted = true`.
+    public func extendActiveSession(
+        expectedSessionID: String,
+        additionalMinutes: Int
+    ) -> FlintSessionExtendOutcome {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+
+        // Step 1: Distinguish missing container/store/lock from lock contention (Adjustment 5).
+        guard env.store() != nil else { return .unavailable }
+        if Self.transitionDepth == 0, env.requiresTransitionLock, env.transitionLock() == nil {
+            FlintStorageDiagnostics.note("Session transition lock unavailable")
+            return .unavailable
+        }
+        guard let transition = beginTransition() else { return .transitionBusy }
+        defer { endTransition(transition) }
+
+        // Step 2: Precondition gates in exact fail-closed order (Adjustments 4 & 5).
+        guard env.reconcileEmergencyPass() else { return .unavailable }
+        switch env.recoveryGate() {
+        case .enforcing: break
+        case .suspended: return .recoverySuspended
+        case .unavailable: return .unavailable
+        }
+        guard env.isAuthorized() else { return .notAuthorized }
+        guard let store = env.store(), store.isProtectionStateReadable() else { return .unavailable }
+        guard let ledger = env.ledger() else { return .unavailable }
+        let resolved = persistence.resolve(in: store)
+        guard resolved.available else { return .unavailable }
+        guard let active = resolved.session else {
+            if case let .success(state) = ledger.peek(),
+               state.sessionAuthority?.tombstone?.sessionID == expectedSessionID {
+                return .sessionEnded
+            }
+            return .noActiveSession
+        }
+
+        guard active.id == expectedSessionID else { return .sessionChanged }
+        guard active.pomodoro == nil else { return .notAllowedForPomodoro }
+        guard let oldEnd = active.endsAt else { return .openEndedSession }
+        guard active.naturalEndObservedAt == nil else { return .sessionEnded }
+
+        // Sample one atomic instant and preserve env.clock.calendar on frozenClock (Adjustment 5).
+        let observation = FlintLedgerInstant(clock: env.clock)
+        var frozenClock = observation.clock
+        frozenClock.calendar = env.clock.calendar
+        guard !active.isLogicallyExpired(clock: frozenClock),
+              let oldRemaining = active.logicalRemaining(clock: frozenClock),
+              oldRemaining.isFinite, oldRemaining > 0 else {
+            return .sessionEnded
+        }
+
+        // Removal Guard deferred-off gate (Adjustment 4, B2 fail-closed).
+        if active.removalGuard == true {
+            if env.removalGuardOffPending() {
+                return .removalGuardOffPending(until: active.stableLogicalEnd(clock: frozenClock))
+            }
+            guard let defaults = env.healthDefaults() else { return .unavailable }
+            let intent = FlintRemovalGuardPreference.Store(
+                defaults: defaults,
+                key: FlintRemovalGuardPreference.key
+            ).load()
+            switch intent {
+            case .unavailable:
+                return .unavailable
+            case .absent:
+                break
+            case let .value(value, _):
+                if value.deferredOffUntil != nil {
+                    return .removalGuardOffPending(until: active.stableLogicalEnd(clock: frozenClock))
+                }
+            }
+        }
+        if let captured = active.allFiniteGuard {
+            guard let defaults = env.healthDefaults() else { return .unavailable }
+            let intent = FlintRemovalGuardPreference.Store(
+                defaults: defaults,
+                key: FlintRemovalGuardPreference.allActiveBlocksKey
+            ).load()
+            switch intent {
+            case .unavailable:
+                return .unavailable
+            case .absent:
+                break
+            case let .value(value, _):
+                if value.enabled && value.consentID == captured && value.deferredOffUntil != nil {
+                    return .removalGuardOffPending(until: active.stableLogicalEnd(clock: frozenClock))
+                }
+            }
+        }
+
+        // Ordinary break & grants validity gate (Adjustment 5).
+        guard case let .success(ledgerState) = ledger.peek() else { return .unavailable }
+        if let grants = ledgerState.ordinaryGrants {
+            guard grants.isValid else { return .unavailable }
+            let hasActiveBreak = grants.records.contains { record in
+                record.endReason == nil || record.applicationPending || record.remaining(at: observation) > 0
+            }
+            if hasActiveBreak {
+                return .ordinaryBreakActive
+            }
+        }
+
+        // Math & calendar/DST-aware cap validation (Adjustments 3 & 5).
+        guard additionalMinutes >= 1 else { return .nonPositiveDuration }
+        let maxAddable = FlintSessionExtensionMath.maxAddableMinutes(for: active, clock: frozenClock)
+        guard let evaluated = FlintSessionExtensionMath.evaluate(
+            for: active,
+            additionalMinutes: additionalMinutes,
+            clock: frozenClock
+        ) else {
+            return .unavailable
+        }
+        guard additionalMinutes <= maxAddable && evaluated.isWithinCap else {
+            return .durationCapExceeded(
+                maxAddableMinutes: maxAddable,
+                maxDurationMinutes: FlintSessionExtensionMath.maxDurationMinutes
+            )
+        }
+        let start = evaluated.start
+        let newEnd = evaluated.newEnd
+        let newRemaining = evaluated.newRemaining
+        let additionalSeconds = TimeInterval(additionalMinutes) * 60.0
+        let oldPlanned = active.plannedDuration ?? oldEnd.timeIntervalSince(active.startedAt)
+        let newPlanned = oldPlanned + additionalSeconds
+        guard oldEnd.timeIntervalSince1970.isFinite,
+              newEnd.timeIntervalSince1970.isFinite,
+              observation.monotonic.isFinite,
+              oldPlanned.isFinite,
+              newPlanned.isFinite,
+              newRemaining.isFinite,
+              newEnd > oldEnd,
+              newEnd > active.startedAt else {
+            return .unavailable
+        }
+
+        // DST fall-back repeated-hour guard: never arm intervalStart == intervalEnd (Adjustment 3).
+        if evaluated.isFallBackZeroWallSpan {
+            FlintSessionHealth.update(in: env.healthDefaults()) {
+                $0.lastArmFailure = .init(
+                    sessionName: active.name,
+                    reason: "extend_dst_fallback_zero_wall_span",
+                    at: observation.wall
+                )
+            }
+            return .armingFailed
+        }
+
+        // Require frozen target snapshot and revision headroom before arming a new monitor.
+        guard let authority = ledgerState.sessionAuthority,
+              authority.revision < UInt64.max - 2,
+              let frozenSelection = store.loadSessionSelection(sessionID: active.id),
+              let encodedSelection = try? JSONEncoder().encode(frozenSelection) else {
+            return .unavailable
+        }
+
+        // Record clock anomaly before writing the fresh checkpoint so extending never launders
+        // a wall-clock jump (Adjustment 5).
+        recordTimeVerdict(resolved.timeVerdict, for: active, at: observation.wall)
+
+        // Step 3: Build extended record with exact whole-second `lastRearmAt = start` and
+        // `usesEndWarning = plan.usesEndWarning` for `validSessionWake` (Adjustment 4).
+        let newMonitorName = Self.makeMonitorName()
+        let plan = FlintSessionAutoClearPlan.make(
+            start: start,
+            end: newEnd,
+            calendar: frozenClock.calendar(),
+            strategy: .endWarning
+        )
+        let sameBoot: Bool
+        if let checkpoint = active.remainingCheckpoint {
+            sameBoot = checkpoint.elapsed(clock: frozenClock) != nil
+        } else {
+            sameBoot = FlintClock.isSameBootCandidate(active.bootSessionID, frozenClock.bootSessionID())
+                && active.monotonicStart.map {
+                    let delta = frozenClock.monotonic() - $0
+                    return delta.isFinite && delta >= 0
+                } == true
+        }
+        let newCheckpoint = FlintSessionRemainingCheckpoint(
+            remaining: newRemaining,
+            wall: observation.wall,
+            monotonic: observation.monotonic,
+            bootID: observation.bootID,
+            overrun: 0,
+            timeUncertain: active.remainingCheckpoint?.timeUncertain == true || !sameBoot
+        )
+        let extended = active.extended(
+            endsAt: newEnd,
+            plannedDuration: newPlanned,
+            monitorName: newMonitorName,
+            plan: plan,
+            checkpoint: newCheckpoint,
+            lastRearmAt: start
+        )
+
+        // Arm Step 1: Register new DeviceActivity monitor BEFORE mutating ledger or store.
+        do {
+            try env.registrar.startMonitoring(newMonitorName, plan: plan)
+        } catch {
+            FlintSessionHealth.update(in: env.healthDefaults()) {
+                $0.lastArmFailure = .init(
+                    sessionName: active.name,
+                    reason: "extend_monitor_registration_failed: \(error)",
+                    at: observation.wall
+                )
+            }
+            return .armingFailed
+        }
+
+        // Commit Step 2: Advance authority ledger via `authority.extend`.
+        guard case .success = ledger.transaction({ state in
+            guard var currentAuthority = state.sessionAuthority else {
+                throw FlintSessionAuthorityError.generationMismatch
+            }
+            try currentAuthority.extend(extended, selection: encodedSelection)
+            state.sessionAuthority = currentAuthority
+        }) else {
+            env.registrar.stopMonitoring([newMonitorName])
+            return .unavailable
+        }
+
+        // Double-fault-safe rollback helper using `authority.restorePrevious` (Adjustment 5).
+        func rollbackAfterCommit(reason: String) -> FlintSessionExtendOutcome {
+            let restoredInLedger: Bool
+            if case .success = ledger.transaction({ state in
+                guard var currentAuthority = state.sessionAuthority else {
+                    throw FlintSessionAuthorityError.generationMismatch
+                }
+                try currentAuthority.restorePrevious(
+                    active,
+                    selection: encodedSelection,
+                    retainingAppliedResources: false,
+                    at: observation.wall
+                )
+                state.sessionAuthority = currentAuthority
+            }) {
+                restoredInLedger = true
+            } else {
+                restoredInLedger = false
+            }
+            if restoredInLedger && newMonitorName != active.monitorName {
+                env.registrar.stopMonitoring([newMonitorName])
+            }
+            store.saveActiveSession(active)
+            if restoredInLedger && store.loadActiveSession() == active {
+                _ = persistence.markApplied(active)
+            }
+            FlintSessionHealth.update(in: env.healthDefaults()) {
+                $0.lastArmFailure = .init(
+                    sessionName: active.name,
+                    reason: reason,
+                    at: observation.wall
+                )
+            }
+            return .unavailable
+        }
+
+        // Persist Step 3: Save projection & verify readback.
+        store.saveActiveSession(extended)
+        guard store.loadActiveSession() == extended else {
+            return rollbackAfterCommit(reason: "extend_projection_readback_failed")
+        }
+
+        // Apply Step 4: Mark extended generation applied.
+        guard persistence.markApplied(extended) else {
+            return rollbackAfterCommit(reason: "extend_mark_applied_failed")
+        }
+
+        // Retire Step 5: Stop old monitor only after commit + readback + markApplied succeed.
+        if active.monitorName != newMonitorName {
+            env.registrar.stopMonitoring([active.monitorName])
+        }
+
+        // Housekeeping Step 6 (exact order per Adjustments 4, 6, 7, 8):
+        // 6.1 Cancel ALL pending Harder waits on active.id ("break", "stop", "replace") and
+        //     ordinaryGrants.pending, preserving committedCount and Easy Break Budgets.
+        _ = ledger.transaction { state in
+            state.cancelHarderWait(cause: active.id)
+            if let pending = state.ordinaryGrants?.pending {
+                for key in Array(state.harder.keys)
+                    where state.harder[key]?.pending?.operationID == pending.operationID
+                    && state.harder[key]?.pending?.kind == "break" {
+                    state.cancelHarderWait(cause: key)
+                }
+                state.ordinaryGrants?.pending = nil
+            }
+            for key in Array(state.harder.keys) where state.harder[key]?.pending?.kind == "break" {
+                state.cancelHarderWait(cause: key)
+            }
+        }
+        // 6.2 Clear ONLY lastArmFailure (preserve lastRefusal).
+        FlintSessionHealth.update(in: env.healthDefaults()) { $0.lastArmFailure = nil }
+        // 6.3 Reconcile removal guard (zero Hardcore denyAppRemoval drop gap; refreshes report.until).
+        env.reconcileRemovalGuard()
+        // 6.4 Publish status BEFORE didExtend so GlanceLifecycleSink reads the fresh logicalEnd immediately.
+        env.publishStatus()
+        // 6.5 Emit .extended lifecycle event (History .rescheduled, CompletionNotifier reschedule, Live Activity).
+        FlintSessionLifecycle.didExtend(extended, previousEndsAt: oldEnd, at: observation.wall)
+        // 6.6 Mark extensionEventEmitted = true so subsequent resolve() never double-emits.
+        _ = ledger.transaction { state in
+            if state.sessionAuthority?.latest?.matches(extended) == true {
+                state.sessionAuthority?.latest?.extensionEventEmitted = true
+            }
+        }
+
+        return .extended(session: extended, previousEndsAt: oldEnd, addedMinutes: additionalMinutes)
     }
 
     // MARK: Shield

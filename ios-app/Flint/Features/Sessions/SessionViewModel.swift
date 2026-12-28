@@ -38,20 +38,32 @@ final class SessionViewModel: ObservableObject {
     @Published var pomodoroRounds = FlintPomodoroConfig.standard.rounds
     @Published var pomodoroLongRestMinutes: Int?
     @Published var pomodoroLongRestEvery: Int?
+    /// Cached Removal Guard deferred-off status for the active session, refreshed on lifecycle
+    /// events so 1 Hz `tick()` / `SessionView.body` re-renders never perform App Group lock/disk I/O.
+    struct RemovalGuardOffPendingState: Equatable {
+        let pending: Bool
+        let until: Date?
+        static let none = RemovalGuardOffPendingState(pending: false, until: nil)
+    }
+
     @Published private(set) var active: FlintActiveSession? {
         didSet {
             if active?.id != oldValue?.id {
                 tightenConfirmationMessage = nil
+                extendConfirmationMessage = nil
             }
             if active?.monitorName != "preview" {
                 activeSelection = active.flatMap { loadActiveSelection($0.id) }
             }
+            refreshRemovalGuardOffPending()
         }
     }
     /// The running session's own frozen targets — published so tightening re-renders
     /// `FlintAppIconStack` immediately even though `FlintActiveSession` is immutable (INV-3).
     @Published private(set) var activeSelection: FamilyActivitySelection?
+    @Published private(set) var activeRemovalGuardOffPending: RemovalGuardOffPendingState = .none
     @Published var tightenConfirmationMessage: String?
+    @Published var extendConfirmationMessage: String?
     @Published private(set) var remaining: TimeInterval = 0
     /// The running chain's phase and its remaining time, derived from trusted logical time.
     @Published private(set) var pomodoroPhase: FlintPomodoroPlan.Phase?
@@ -66,6 +78,8 @@ final class SessionViewModel: ObservableObject {
     private let persistBlockSelection: (FamilyActivitySelection) -> Void
     private let loadActiveSelection: (String) -> FamilyActivitySelection?
     private let tightenBlockListAction: (String, FamilyActivitySelection) -> FlintSessionTightenOutcome
+    private let extendSessionAction: (String, Int) -> FlintSessionExtendOutcome
+    private let readRemovalGuardOffPending: (FlintActiveSession) -> (pending: Bool, until: Date?)
     private let loadSleepAllowGroupID: () -> String?
     @Published var finished: Finished? {
         didSet {
@@ -121,6 +135,7 @@ final class SessionViewModel: ObservableObject {
     private var appliedGroupSelection: FamilyActivitySelection?
     private var completionForeground: AnyCancellable?
     private var reconciled: AnyCancellable?
+    private var configurationChanged: AnyCancellable?
 
     init(initialSession: FlintActiveSession? = nil, observeLifecycle: Bool = true,
          breakStatus: @escaping () -> FlintOrdinaryBreakStatus = FlintOrdinaryBreaks.status,
@@ -137,6 +152,8 @@ final class SessionViewModel: ObservableObject {
          persistBlockSelection: ((FamilyActivitySelection) -> Void)? = nil,
          loadActiveSelection: ((String) -> FamilyActivitySelection?)? = nil,
          tightenBlockList: ((String, FamilyActivitySelection) -> FlintSessionTightenOutcome)? = nil,
+         extendSession: ((String, Int) -> FlintSessionExtendOutcome)? = nil,
+         readRemovalGuardOffPending: ((FlintActiveSession) -> (pending: Bool, until: Date?))? = nil,
          loadSleepAllowGroupID: (() -> String?)? = nil) {
         readBreakStatus = breakStatus; readBreakPreview = breakPreview; observesLifecycle = observeLifecycle
         self.readNoticeAcknowledgement = readNoticeAcknowledgement; self.saveNoticeAcknowledgement = saveNoticeAcknowledgement
@@ -153,13 +170,29 @@ final class SessionViewModel: ObservableObject {
         self.tightenBlockListAction = tightenBlockList ?? { expectedSessionID, additions in
             sessionController.tightenBlockList(expectedSessionID: expectedSessionID, additions: additions)
         }
+        self.extendSessionAction = extendSession ?? { expectedSessionID, additionalMinutes in
+            sessionController.extendActiveSession(expectedSessionID: expectedSessionID, additionalMinutes: additionalMinutes)
+        }
         #if DEBUG
         let previewConfig = observeLifecycle ? SessionTightenPreviewFixture.loadConfiguration() : nil
+        self.readRemovalGuardOffPending = readRemovalGuardOffPending ?? { session in
+            if session.monitorName == "preview" {
+                if previewConfig?.removalGuardOffPending == true
+                    || ProcessInfo.processInfo.arguments.contains("-FlintUIPreviewRemovalGuardOffPending") {
+                    return (true, session.endsAt)
+                }
+                return (false, nil)
+            }
+            return Self.defaultRemovalGuardOffPending(for: session, clock: .system)
+        }
         self.loadSleepAllowGroupID = loadSleepAllowGroupID ?? {
             if let previewConfig { return previewConfig.sleepAllowGroupID }
             return FlintSleepConfig.load()?.allowGroupID
         }
         #else
+        self.readRemovalGuardOffPending = readRemovalGuardOffPending ?? { session in
+            Self.defaultRemovalGuardOffPending(for: session, clock: .system)
+        }
         self.loadSleepAllowGroupID = loadSleepAllowGroupID ?? { FlintSleepConfig.load()?.allowGroupID }
         #endif
         if !observeLifecycle {
@@ -187,6 +220,9 @@ final class SessionViewModel: ObservableObject {
             errorText = args[i + 1]
         }
         if let previewConfig {
+            if let clockOverride = previewConfig.clockOverride {
+                sessionClock = clockOverride
+            }
             active = previewConfig.session
             activeSelection = previewConfig.activeSelection
             pomodoroPhase = previewConfig.pomodoroPhase
@@ -202,6 +238,7 @@ final class SessionViewModel: ObservableObject {
             }
         }
         #endif
+        refreshRemovalGuardOffPending()
         startTicking()
         refreshCompletion()
         completionForeground = NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
@@ -210,6 +247,8 @@ final class SessionViewModel: ObservableObject {
         // must not linger on screen as a phantom countdown.
         reconciled = NotificationCenter.default.publisher(for: .flintProtectionReconciled)
             .sink { [weak self] _ in Task { @MainActor in self?.syncActive() } }
+        configurationChanged = NotificationCenter.default.publisher(for: .flintProtectionConfigurationChanged)
+            .sink { [weak self] _ in Task { @MainActor in self?.refreshRemovalGuardOffPending() } }
     }
 
     private func syncActive() {
@@ -222,6 +261,7 @@ final class SessionViewModel: ObservableObject {
         refreshBreakStatus()
         if current == active {
             refreshActiveSelection()
+            refreshRemovalGuardOffPending()
             return
         }
         active = current
@@ -563,6 +603,219 @@ final class SessionViewModel: ObservableObject {
 
     func dismissTightenConfirmation() {
         tightenConfirmationMessage = nil
+    }
+
+    func dismissExtendConfirmation() {
+        extendConfirmationMessage = nil
+    }
+
+    func refreshRemovalGuardOffPending() {
+        let next: RemovalGuardOffPendingState
+        if let active {
+            let value = readRemovalGuardOffPending(active)
+            next = RemovalGuardOffPendingState(pending: value.pending, until: value.until)
+        } else {
+            next = .none
+        }
+        if activeRemovalGuardOffPending != next {
+            activeRemovalGuardOffPending = next
+        }
+    }
+
+    private static func defaultRemovalGuardOffPending(
+        for session: FlintActiveSession,
+        clock: FlintClock
+    ) -> (pending: Bool, until: Date?) {
+        guard let defaults = UserDefaults.flintGroup else { return (false, nil) }
+        if session.removalGuard == true,
+           case let .value(value, _) = FlintRemovalGuardPreference.Store(
+               defaults: defaults,
+               key: FlintRemovalGuardPreference.key
+           ).load(),
+           value.deferredOffUntil != nil {
+            return (true, session.stableLogicalEnd(clock: clock) ?? value.deferredOffUntil)
+        }
+        if let captured = session.allFiniteGuard,
+           case let .value(value, _) = FlintRemovalGuardPreference.Store(
+               defaults: defaults,
+               key: FlintRemovalGuardPreference.allActiveBlocksKey
+           ).load(),
+           value.enabled, value.consentID == captured, value.deferredOffUntil != nil {
+            return (true, session.stableLogicalEnd(clock: clock) ?? value.deferredOffUntil)
+        }
+        return (false, nil)
+    }
+
+    /// Commits monotonic duration extension through Core and synchronously refreshes
+    /// `active`, `remaining`, Harder waits (`harderStop`/`breakWait`), Easy Break Budget
+    /// suppression state (`refreshBreakStatus()`), and `.flintProtectionConfigurationChanged`
+    /// (Adjustments 6 & 7).
+    @discardableResult
+    func extendActiveSession(
+        expectedSessionID: String,
+        additionalMinutes: Int
+    ) -> FlintSessionExtendOutcome {
+        #if DEBUG
+        if let previewSession = active, previewSession.monitorName == "preview" {
+            if let override = SessionTightenPreviewFixture.extendOutcomeOverride(session: previewSession) {
+                return override
+            }
+            guard previewSession.id == expectedSessionID else { return .sessionChanged }
+            guard previewSession.pomodoro == nil else { return .notAllowedForPomodoro }
+            guard let oldEnd = previewSession.endsAt else { return .openEndedSession }
+            guard ordinaryBreak == nil, !debugActiveBreakPreview else { return .ordinaryBreakActive }
+            let guardOff = readRemovalGuardOffPending(previewSession)
+            if guardOff.pending {
+                return .removalGuardOffPending(until: guardOff.until)
+            }
+            guard additionalMinutes >= 1 else { return .nonPositiveDuration }
+            let maxAddable = FlintSessionExtensionMath.maxAddableMinutes(for: previewSession, clock: sessionClock)
+            guard let eval = FlintSessionExtensionMath.evaluate(
+                for: previewSession,
+                additionalMinutes: additionalMinutes,
+                clock: sessionClock
+            ), additionalMinutes <= maxAddable, eval.isWithinCap else {
+                return .durationCapExceeded(
+                    maxAddableMinutes: maxAddable,
+                    maxDurationMinutes: FlintSessionExtensionMath.maxDurationMinutes
+                )
+            }
+            let oldPlanned = previewSession.plannedDuration ?? oldEnd.timeIntervalSince(previewSession.startedAt)
+            let updated = FlintActiveSession(
+                id: previewSession.id,
+                name: previewSession.name,
+                startedAt: previewSession.startedAt,
+                endsAt: eval.newEnd,
+                breakLevel: previewSession.breakLevel,
+                monitorName: previewSession.monitorName,
+                plannedDuration: oldPlanned + TimeInterval(additionalMinutes) * 60,
+                removalGuard: previewSession.removalGuard,
+                allFiniteGuard: previewSession.allFiniteGuard,
+                hardcoreGeneration: previewSession.hardcoreGeneration,
+                pomodoro: previewSession.pomodoro,
+                allowListMode: previewSession.allowListMode
+            )
+            active = updated
+            remaining = updated.logicalRemaining(clock: sessionClock) ?? eval.newRemaining
+            harderStop = nil
+            breakWait = nil
+            breakRequest = nil
+            confirmingBreak = false
+            errorText = nil
+            extendConfirmationMessage = Self.extendConfirmationText(
+                session: updated,
+                addedMinutes: additionalMinutes,
+                clock: sessionClock
+            )
+            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+            return .extended(session: updated, previousEndsAt: oldEnd, addedMinutes: additionalMinutes)
+        }
+        #endif
+
+        let outcome = extendSessionAction(expectedSessionID, additionalMinutes)
+        switch outcome {
+        case let .extended(extended, _, addedMinutes):
+            active = extended
+            remaining = extended.logicalRemaining(clock: sessionClock) ?? 0
+            harderStop = nil
+            breakWait = nil
+            breakRequest = nil
+            confirmingBreak = false
+            errorText = nil
+            extendConfirmationMessage = Self.extendConfirmationText(
+                session: extended,
+                addedMinutes: addedMinutes,
+                clock: sessionClock
+            )
+            refreshBreakStatus()
+            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+        case .sessionEnded:
+            if observesLifecycle {
+                controller.finishIfExpired()
+                syncActive()
+                refreshCompletion()
+            }
+        case .sessionChanged, .noActiveSession:
+            if observesLifecycle {
+                syncActive()
+            }
+        case .ordinaryBreakActive:
+            refreshBreakStatus()
+        case .removalGuardOffPending:
+            refreshRemovalGuardOffPending()
+        case .nonPositiveDuration, .durationCapExceeded, .openEndedSession, .notAllowedForPomodoro,
+             .notAuthorized, .recoverySuspended, .transitionBusy,
+             .armingFailed, .unavailable:
+            break
+        }
+        return outcome
+    }
+
+    func setPendingWaitsForTesting(harderStop: HarderStop?, breakWait: HarderStop?) {
+        self.harderStop = harderStop
+        self.breakWait = breakWait
+    }
+
+    static func extendConfirmationText(
+        session: FlintActiveSession,
+        addedMinutes: Int,
+        clock: FlintClock = .system
+    ) -> String {
+        let calendar = clock.calendar()
+        let now = clock.now()
+        guard let end = session.stableLogicalEnd(clock: clock) ?? session.endsAt else {
+            return "Extended by \(addedMinutes) min"
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        let time = formatter.string(from: end)
+        if calendar.isDate(end, inSameDayAs: now) {
+            return "Extended by \(addedMinutes) min · ends at \(time)"
+        }
+        return "Extended by \(addedMinutes) min · ends tomorrow, \(time)"
+    }
+
+    static func extendErrorText(for outcome: FlintSessionExtendOutcome) -> String {
+        switch outcome {
+        case .extended:
+            return ""
+        case .nonPositiveDuration:
+            return "Choose at least 1 minute to add."
+        case let .durationCapExceeded(maxAddable, _):
+            if maxAddable < 1 {
+                return "This session is already at the 23h 59m maximum."
+            }
+            return "You can add up to \(maxAddable) more minutes (23h 59m maximum)."
+        case .openEndedSession:
+            return "This session runs until you stop it, so it doesn't have an end time to extend."
+        case .notAllowedForPomodoro:
+            return "Pomodoro sessions use fixed focus and rest rounds and can't be extended mid-chain."
+        case .ordinaryBreakActive:
+            return "Resume your session before extending it."
+        case .recoverySuspended:
+            return "Resume protection before extending this session."
+        case .notAuthorized:
+            return "Restore Screen Time access before extending this session."
+        case .unavailable:
+            return "Protection state unavailable right now."
+        case let .removalGuardOffPending(until):
+            if let until {
+                let time = until.formatted(date: .omitted, time: .shortened)
+                return "App deletion restriction turns off at \(time). Re-enable it in Settings before extending this session."
+            }
+            return "App deletion restriction is turning off. Re-enable it in Settings before extending this session."
+        case .transitionBusy:
+            return "Flint is busy finishing another protection update. Try again in a moment."
+        case .armingFailed:
+            return "iOS couldn't schedule the new end time, so your current end time stayed unchanged. Try again."
+        case .noActiveSession, .sessionEnded:
+            return "This session ended."
+        case .sessionChanged:
+            return "Session updated."
+        }
     }
 
     static func tightenConfirmationText(for outcome: FlintSessionTightenOutcome) -> String? {

@@ -690,6 +690,7 @@ private final class R04Events: FlintSessionEventSink {
         log.map {
             switch $0.unannotated {
             case .started: return "started"
+            case .extended: return "extended"
             case .ended: return "ended"
             case .superseded: return "superseded"
             case .passUsed: return "passUsed"

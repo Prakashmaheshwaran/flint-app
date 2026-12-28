@@ -25,11 +25,14 @@ struct SessionView: View {
         self.vm = vm
         self.auth = auth ?? AuthorizationModel()
         self.readRecoveryGate = readRecoveryGate
+        _recoveryGate = State(initialValue: readRecoveryGate())
     }
 
     @State private var showPass = false
     @State private var showTightenSheet = false
     @State private var tightenSessionID: String?
+    @State private var showExtendSheet = false
+    @State private var extendSessionID: String?
     @State private var passStatus: FlintEmergencyPassStatus?
     @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
     @State private var passRefreshID = UUID()
@@ -137,6 +140,15 @@ struct SessionView: View {
                 )
             }
         }
+        .sheet(isPresented: $showExtendSheet) {
+            if let active = vm.active {
+                ExtendSessionSheet(
+                    vm: vm,
+                    expectedSessionID: extendSessionID ?? active.id,
+                    onClose: { showExtendSheet = false }
+                )
+            }
+        }
         .onAppear {
             #if DEBUG
             vm.applyEasyBreakBudgetFixtureIfPresent()
@@ -145,6 +157,7 @@ struct SessionView: View {
             recoveryGate = readRecoveryGate()
             refreshPassStatus()
             vm.refreshBreakStatus()
+            vm.refreshRemovalGuardOffPending()
             lastObservedBreakID = vm.ordinaryBreak?.grant.id
             breakHydrated = true
         }
@@ -154,6 +167,7 @@ struct SessionView: View {
                 recoveryGate = readRecoveryGate()
                 refreshPassStatus()
                 vm.refreshBreakStatus()
+                vm.refreshRemovalGuardOffPending()
             }
         }
         .onChange(of: vm.ordinaryBreak?.grant.id) { newID in
@@ -364,49 +378,75 @@ struct SessionView: View {
                 .accessibilityIdentifier("session.resting.summary")
             }
 
-            if !active.isAllowList {
-                let disabledHint = tightenDisabledHint(for: active)
-                Button {
-                    tightenSessionID = active.id
-                    showTightenSheet = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "plus.circle")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("Add more to block")
+            let showTighten = !active.isAllowList
+            let showExtend = active.endsAt != nil && active.pomodoro == nil
+            if showTighten && showExtend {
+                if typeSize.isAccessibilitySize {
+                    VStack(spacing: 8) {
+                        tightenActionButton(active, fixedSingleLine: false)
+                        extendActionButton(active, fixedSingleLine: false)
                     }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(GhostButtonStyle(height: 44))
-                .disabled(disabledHint != nil)
-                .accessibilityIdentifier("session.tighten.button")
-                .accessibilityLabel("Add more to block")
-                .accessibilityHint(
-                    disabledHint
-                        ?? "Adds extra apps, categories, or websites for the rest of this session without changing already blocked items."
-                )
-
-                if let confirmation = vm.tightenConfirmationMessage {
-                    let bannerText = Text(confirmation)
-                        .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
-                        .foregroundStyle(FlintBrand.bone)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("session.tighten.banner")
-                    let dismissButton = Button("Dismiss", action: vm.dismissTightenConfirmation)
-                        .buttonStyle(GhostButtonStyle(height: 44))
-                        .accessibilityIdentifier("session.tighten.banner.dismiss")
+                } else {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 8) {
-                            bannerText
-                            Spacer(minLength: 8)
-                            dismissButton
+                            tightenActionButton(active, fixedSingleLine: true)
+                            extendActionButton(active, fixedSingleLine: true)
                         }
-                        VStack(alignment: .leading, spacing: 8) {
-                            bannerText
-                            dismissButton
+                        VStack(spacing: 8) {
+                            tightenActionButton(active, fixedSingleLine: false)
+                            extendActionButton(active, fixedSingleLine: false)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                }
+            } else if showTighten {
+                tightenActionButton(active, fixedSingleLine: false)
+            } else if showExtend {
+                extendActionButton(active, fixedSingleLine: false)
+            }
+
+            if showTighten, let confirmation = vm.tightenConfirmationMessage {
+                let bannerText = Text(confirmation)
+                    .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
+                    .foregroundStyle(FlintBrand.bone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("session.tighten.banner")
+                let dismissButton = Button("Dismiss", action: vm.dismissTightenConfirmation)
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                    .accessibilityIdentifier("session.tighten.banner.dismiss")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        bannerText
+                        Spacer(minLength: 8)
+                        dismissButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        bannerText
+                        dismissButton
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            if showExtend, let extendConfirmation = vm.extendConfirmationMessage {
+                let bannerText = Text(extendConfirmation)
+                    .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
+                    .foregroundStyle(FlintBrand.bone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("session.extend.banner")
+                let dismissButton = Button("Dismiss", action: vm.dismissExtendConfirmation)
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                    .accessibilityIdentifier("session.extend.banner.dismiss")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        bannerText
+                        Spacer(minLength: 8)
+                        dismissButton
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        bannerText
+                        dismissButton
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
 
@@ -457,6 +497,80 @@ struct SessionView: View {
                 .fill(FlintBrand.card.opacity(0.94))
         )
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+    }
+
+    private func tightenActionButton(_ active: FlintActiveSession, fixedSingleLine: Bool) -> some View {
+        let disabledHint = tightenDisabledHint(for: active)
+        return Button {
+            tightenSessionID = active.id
+            showTightenSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "plus.circle")
+                    .font(.system(size: 14, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text("Add more to block")
+                    .fixedSize(horizontal: fixedSingleLine, vertical: false)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(GhostButtonStyle(height: 44))
+        .disabled(disabledHint != nil)
+        .accessibilityIdentifier("session.tighten.button")
+        .accessibilityLabel("Add more to block")
+        .accessibilityHint(
+            disabledHint
+                ?? "Adds extra apps, categories, or websites for the rest of this session without changing already blocked items."
+        )
+    }
+
+    private func extendActionButton(_ active: FlintActiveSession, fixedSingleLine: Bool) -> some View {
+        let disabledHint = extendDisabledHint(for: active)
+        return Button {
+            extendSessionID = active.id
+            showExtendSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.badge.plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text("Extend session")
+                    .fixedSize(horizontal: fixedSingleLine, vertical: false)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(GhostButtonStyle(height: 44))
+        .disabled(disabledHint != nil)
+        .accessibilityIdentifier("session.extend.button")
+        .accessibilityLabel("Extend session")
+        .accessibilityHint(
+            disabledHint
+                ?? "Adds more time to this session without shortening or weakening it."
+        )
+    }
+
+    func extendDisabledHint(for active: FlintActiveSession) -> String? {
+        if vm.ordinaryBreak != nil || vm.resumingBreak || showsActiveBreakStatus {
+            return "Resume your session before extending it."
+        }
+        switch liveGate {
+        case .enforcing:
+            break
+        case .pausedUnauthorized:
+            return "Restore Screen Time access before extending this session."
+        case .suspendedRecovery:
+            return "Resume protection before extending this session."
+        case .unavailable:
+            return "Protection state unavailable right now."
+        }
+        let guardOff = vm.activeRemovalGuardOffPending
+        if guardOff.pending {
+            return SessionViewModel.extendErrorText(for: .removalGuardOffPending(until: guardOff.until))
+        }
+        if FlintSessionExtensionMath.maxAddableMinutes(for: active, clock: vm.sessionClock) < 1 {
+            return "This session is already at the 23h 59m maximum."
+        }
+        return nil
     }
 
     private func tightenDisabledHint(for active: FlintActiveSession) -> String? {
@@ -592,6 +706,11 @@ struct SessionView: View {
                 .monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("session.break.status")
+                .accessibilityLabel(
+                    vm.ordinaryBreak?.applicationPending == true
+                        ? "Applying break"
+                        : "Break, \(Self.spoken(vm.breakRemaining)) left"
+                )
             let resumeButton = Button("Resume now", action: vm.resumeBreakNow)
                 .buttonStyle(GhostButtonStyle(height: 44))
             ViewThatFits(in: .horizontal) {

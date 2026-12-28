@@ -41,6 +41,7 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
     let headsUpEnvironment: FlintHeadsUpNotificationEnvironment
     let queue = DispatchQueue(label: "app.flint.completionNotifications")
     private var generations: [String: UUID] = [:]
+    private var pendingRequests: [String: (token: UUID, request: UNNotificationRequest)] = [:]
     private var terminalSessions: Set<String> = []
     let headsUp = FlintHeadsUpState()
 
@@ -63,6 +64,7 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
         if !enabled {
             queue.async { [self] in
                 generations.removeAll()
+                pendingRequests.removeAll()
                 center.pendingIdentifiers { [weak self] ids in
                     guard let self else { return }
                     self.queue.async {
@@ -101,6 +103,7 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
         queue.async { [self] in
             switch event.unannotated {
             case let .started(session, _, _): schedule(session)
+            case let .extended(session, _, _): reschedule(session)
             case let .ended(session, route, _):
                 terminalSessions.insert(session.id)
                 if route.isEarly { cancel(session.id) }
@@ -115,6 +118,7 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
 
     private func cancel(_ sessionID: String) {
         generations.removeValue(forKey: sessionID)
+        pendingRequests.removeValue(forKey: sessionID)
         center.cancel([Self.identifierPrefix + sessionID])
     }
 
@@ -122,14 +126,36 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
         terminalSessions.formUnion(persistedTerminalIDs())
         guard !terminalSessions.contains(session.id) else { return }
         guard isEnabled, generations[session.id] == nil, let end = session.endsAt, end > clock() else { return }
+        enqueue(session: session, end: end)
+    }
+
+    private func reschedule(_ session: FlintActiveSession) {
+        terminalSessions.formUnion(persistedTerminalIDs())
+        guard !terminalSessions.contains(session.id) else { return }
+        // Always cancel any stale prior-end notification and clear stale pending state BEFORE
+        // early-returning on disabled preference, expiry, or revoked authorization (Adjustment 2).
+        generations.removeValue(forKey: session.id)
+        pendingRequests.removeValue(forKey: session.id)
+        center.cancel([Self.identifierPrefix + session.id])
+        guard isEnabled, let end = session.endsAt, end > clock() else { return }
+        enqueue(session: session, end: end)
+    }
+
+    private func enqueue(session: FlintActiveSession, end: Date) {
         let token = UUID()
         generations[session.id] = token
         center.authorizationStatus { [weak self] status in
             guard let self else { return }
             self.queue.async { [self] in
+                guard self.generations[session.id] == token else { return }
                 guard Self.isAuthorized(status), self.isEnabled,
                       !self.terminalSessions.contains(session.id),
-                      self.generations[session.id] == token, end > self.clock() else { return }
+                      end > self.clock() else {
+                    self.generations.removeValue(forKey: session.id)
+                    self.pendingRequests.removeValue(forKey: session.id)
+                    self.center.cancel([Self.identifierPrefix + session.id])
+                    return
+                }
                 let content = UNMutableNotificationContent()
                 content.title = "Planned focus time ended"
                 content.body = "Your focus session has reached its planned end."
@@ -141,15 +167,29 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
                 components.calendar = calendar; components.timeZone = calendar.timeZone
                 let request = UNNotificationRequest(identifier: Self.identifierPrefix + session.id, content: content,
                     trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
-                self.center.add(request) { [weak self] error in
-                    guard let self else { return }
-                    self.queue.async {
-                        // An early end can win while the OS is accepting the request.
-                        if self.generations[session.id] != token || !self.isEnabled {
-                            self.center.cancel([request.identifier])
-                        } else if error != nil {
-                            self.generations.removeValue(forKey: session.id)
-                        }
+                self.pendingRequests[session.id] = (token: token, request: request)
+                self.dispatchAdd(request, sessionID: session.id, token: token)
+            }
+        }
+    }
+
+    private func dispatchAdd(_ request: UNNotificationRequest, sessionID: String, token: UUID) {
+        center.add(request) { [weak self] error in
+            guard let self else { return }
+            self.queue.async { [self] in
+                // Cancel only when no active generation remains, notifications are disabled,
+                // or the session has terminated. If a newer generation superseded this in-flight
+                // `add`, never cancel the shared identifier; re-dispatch the newer request so
+                // the extended `endsAt` deterministically wins (Adjustment 2).
+                if self.generations[sessionID] == nil || !self.isEnabled || self.terminalSessions.contains(sessionID) {
+                    self.pendingRequests.removeValue(forKey: sessionID)
+                    self.center.cancel([request.identifier])
+                } else if let current = self.pendingRequests[sessionID], current.token != token {
+                    self.dispatchAdd(current.request, sessionID: sessionID, token: current.token)
+                } else if error != nil {
+                    if self.generations[sessionID] == token {
+                        self.generations.removeValue(forKey: sessionID)
+                        self.pendingRequests.removeValue(forKey: sessionID)
                     }
                 }
             }

@@ -15,6 +15,8 @@ enum SessionTightenPreviewFixture {
         let ordinaryBreak: FlintOrdinaryGrantState.Record?
         let groups: [FlintAppGroup]?
         let sleepAllowGroupID: String?
+        let clockOverride: FlintClock?
+        let removalGuardOffPending: Bool
     }
 
     static func syntheticToken<Token: Decodable>(_ sentinel: String) -> Token? {
@@ -39,17 +41,63 @@ enum SessionTightenPreviewFixture {
 
         let now = Date()
         let allowList = arguments.contains("-FlintUIPreviewSessionAllowList")
+        let openEnded = arguments.contains("-FlintUIPreviewSessionOpenEnded")
+        let endNearMidnight = arguments.contains("-FlintUIPreviewSessionEndNearMidnight")
+        let removalGuardOffPending = arguments.contains("-FlintUIPreviewRemovalGuardOffPending")
+        let remainingMinutesOverride = value(after: "-FlintUIPreviewSessionRemainingMinutes", in: arguments).flatMap(Int.init)
         let nilSelection = arguments.contains("-FlintUIPreviewSessionNilSelection")
         let draftMode = value(after: "-FlintUIPreviewTightenDraft", in: arguments)
         let pomoMode = value(after: "-FlintUIPreviewSessionPomodoro", in: arguments)
         let groupsMode = value(after: "-FlintUIPreviewSessionGroups", in: arguments)
         let hasOrdinaryBreak = arguments.contains("-FlintUIPreviewSessionOrdinaryBreak")
 
+        var clockOverride: FlintClock?
         var pomodoro: FlintPomodoroPlan?
         var startedAt = now.addingTimeInterval(-13 * 60)
-        var endsAt = now.addingTimeInterval(32 * 60 + 18)
+        var endsAt: Date? = now.addingTimeInterval(32 * 60 + 18)
         var phase: FlintPomodoroPlan.Phase?
         var phaseRemaining: TimeInterval = 0
+
+        if endNearMidnight {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            var comps = calendar.dateComponents([.year, .month, .day], from: now)
+            comps.hour = 23
+            comps.minute = 15
+            comps.second = 0
+            let fixedNow = calendar.date(from: comps) ?? now
+            startedAt = fixedNow.addingTimeInterval(-15 * 60)
+            endsAt = fixedNow.addingTimeInterval(30 * 60) // 11:45 PM local time
+            clockOverride = FlintClock(
+                now: { fixedNow },
+                monotonic: { 5_000 },
+                bootSessionID: { "preview-boot" },
+                calendar: { calendar }
+            )
+        } else if openEnded {
+            endsAt = nil
+        } else if let remainingMinutesOverride {
+            let clamped = max(1, remainingMinutesOverride)
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+            let fixedNow = calendar.date(from: DateComponents(
+                timeZone: calendar.timeZone,
+                year: 2026,
+                month: 6,
+                day: 15,
+                hour: 12,
+                minute: 0,
+                second: 0
+            )) ?? Date(timeIntervalSince1970: 1_781_524_800)
+            startedAt = fixedNow.addingTimeInterval(-10 * 60)
+            endsAt = fixedNow.addingTimeInterval(TimeInterval(clamped) * 60)
+            clockOverride = FlintClock(
+                now: { fixedNow },
+                monotonic: { 5_000 },
+                bootSessionID: { "preview-boot" },
+                calendar: { calendar }
+            )
+        }
 
         if let pomoMode {
             let plan = FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 3, longRestMinutes: 15, longRestEvery: 2)
@@ -81,7 +129,8 @@ enum SessionTightenPreviewFixture {
             endsAt: endsAt,
             breakLevel: level,
             monitorName: "preview",
-            plannedDuration: endsAt.timeIntervalSince(startedAt),
+            plannedDuration: endsAt.map { $0.timeIntervalSince(startedAt) },
+            removalGuard: removalGuardOffPending ? true : nil,
             pomodoro: pomodoro,
             allowListMode: allowList ? true : nil
         )
@@ -134,8 +183,27 @@ enum SessionTightenPreviewFixture {
             phaseRemaining: phaseRemaining,
             ordinaryBreak: ordinaryBreak,
             groups: groups,
-            sleepAllowGroupID: sleepAllowGroupID
+            sleepAllowGroupID: sleepAllowGroupID,
+            clockOverride: clockOverride,
+            removalGuardOffPending: removalGuardOffPending
         )
+    }
+
+    static func extendOutcomeOverride(
+        session: FlintActiveSession,
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> FlintSessionExtendOutcome? {
+        guard let mode = value(after: "-FlintUIPreviewExtendOutcome", in: arguments) else { return nil }
+        switch mode {
+        case "armingFailed":
+            return .armingFailed
+        case "removalGuardOffPending":
+            return .removalGuardOffPending(until: session.endsAt)
+        case "sessionEnded":
+            return .sessionEnded
+        default:
+            return nil
+        }
     }
 
     static func initialDraftAdditions(arguments: [String] = ProcessInfo.processInfo.arguments) -> FamilyActivitySelection {

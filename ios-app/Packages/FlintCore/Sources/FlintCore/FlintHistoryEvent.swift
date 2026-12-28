@@ -125,6 +125,19 @@ public struct FlintHistoryEvent: Codable, Equatable, Sendable, Identifiable {
                       id: Self.lifecycleID(.started, session: s.id), timeZone: timeZone,
                       plannedEnd: s.endsAt, tier: s.breakLevel.rawValue,
                       source: source.rawValue, name: s.name, rounds: s.pomodoro?.rounds)
+        case let .extended(s, _, at):
+            // Unique per-extension ID so consecutive extensions (+15m then +30m) both persist
+            // in order without emitting duplicate `.started` events (Adjustment 1).
+            self.init(
+                type: .rescheduled,
+                session: s.id,
+                at: at,
+                timeZone: timeZone,
+                plannedEnd: s.endsAt,
+                observedAt: at,
+                timeConfidence: s.remainingCheckpoint?.timeUncertain == true
+                    ? .uncertain(reason: "time_uncertain") : nil
+            )
         case let .ended(s, route, at):
             let type: FlintHistoryEventType = route == .completed ? .completed : .endedEarly
             self.init(type: type, session: s.id, at: at,

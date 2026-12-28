@@ -289,6 +289,43 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
         )
     }
 
+    /// The same session with a strictly extended end time, planned duration, fresh auto-clear
+    /// registration, and remaining checkpoint. Preserves every immutable commitment field
+    /// (`id`, `name`, `startedAt`, `breakLevel`, `monotonicStart`, `bootSessionID`,
+    /// `contractVersion`, `origin`, `ownerID`, `startRequestID`, `removalGuard`,
+    /// `allFiniteGuard`, `hardcoreGeneration`, `pomodoro`, `allowListMode`).
+    func extended(
+        endsAt newEnd: Date,
+        plannedDuration newPlannedDuration: TimeInterval,
+        monitorName newMonitorName: String,
+        plan: FlintSessionAutoClearPlan,
+        checkpoint: FlintSessionRemainingCheckpoint,
+        lastRearmAt: Date
+    ) -> FlintActiveSession {
+        FlintActiveSession(
+            id: id, name: name, startedAt: startedAt, endsAt: newEnd, breakLevel: breakLevel,
+            monitorName: newMonitorName, monotonicStart: monotonicStart, bootSessionID: bootSessionID,
+            autoClearTimeZoneID: plan.timeZoneIdentifier, autoClearUTCOffset: plan.utcOffsetAtEnd,
+            usesEndWarning: plan.usesEndWarning,
+            rearmCount: rearmCount,
+            lastRearmAt: lastRearmAt,
+            contractVersion: contractVersion,
+            origin: origin,
+            ownerID: ownerID,
+            plannedDuration: newPlannedDuration,
+            startRequestID: startRequestID,
+            clockRearmCount: clockRearmCount,
+            remainingCheckpoint: checkpoint,
+            naturalEndObservedAt: naturalEndObservedAt,
+            removalGuard: removalGuard,
+            allFiniteGuard: allFiniteGuard,
+            hardcoreGeneration: hardcoreGeneration,
+            pomodoro: pomodoro,
+            pomodoroObservedPhase: pomodoroObservedPhase,
+            allowListMode: allowListMode
+        )
+    }
+
     /// The same session with a new planned-rest observation marker (F01). History dedup only:
     /// it never changes what the session commits or enforces.
     public func observingPomodoroPhase(_ index: Int?) -> FlintActiveSession {
