@@ -259,14 +259,21 @@ extension FlintProtectionStatus {
                 active: current != nil, enforcing: openEnforcing[rule.id] == true,
                 opensAllowed: rule.opensAllowed)
         }
+        let preset = (state?.instagram?.token).flatMap { try? JSONDecoder().decode(ApplicationToken.self, from: $0) }
         if let cycle = state?.instagram, !cycle.installing, !cycle.retired, cycle.disabled != true,
            let window = InstagramCycle.occurrence(now, calendar: clock.calendar()) {
+            let tokenValid = preset != nil
             let end = cycle.shieldEnd(instant, calendar: clock.calendar())
             let required = InstagramRegistration(cycle, calendar: clock.calendar(), now: now).required
             rules.append(.init(id: InstagramCycle.ruleID, kind: .timeLimit, displayName: "Instagram preset",
-                tier: .hardcore, armed: !cycle.needsRepair && cycle.pending != true, observed: required.isSubset(of: activities),
+                tier: .hardcore,
+                armed: !cycle.needsRepair && cycle.pending != true && !cycle.wakeUnavailable,
+                observed: required.isSubset(of: activities),
+                available: tokenValid,
                 currentWindow: .init(start: window.start, end: end ?? window.end),
-                active: true, thresholdReached: end != nil, nextBoundary: end))
+                active: true,
+                thresholdReached: tokenValid ? (end != nil) : nil,
+                nextBoundary: end))
         }
         if cooldownsValid, let cooldowns = state?.usageCooldowns {
             for rule in cooldowns.enabledRules {
@@ -361,7 +368,6 @@ extension FlintProtectionStatus {
             authorized: environment.authorized(),
             pass: projectedPass, timeIntegrity: verdict, available: defaults != nil,
             timeIntegrityApplies: timeIntegrityApplies, recoveryApplying: applying)
-        let preset = (state?.instagram?.token).flatMap { try? JSONDecoder().decode(ApplicationToken.self, from: $0) }
         if let token = preset {
             result.instagramTarget = targetKey(for: token)
         }
