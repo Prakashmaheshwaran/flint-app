@@ -132,30 +132,31 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
               stored.remainingCheckpoint?.isValid != false else { return nil }
         let canonical = latest.session
         // An interrupted Pomodoro carrier repair can commit an incremented `clockRearmCount`
-        // to the ledger before UserDefaults saves. Accept a lagging projection whose remaining
-        // commitment matches, and always preserve canonical's higher count so `resolve` heals
-        // UserDefaults cleanly without locking out reads or Emergency Pass scope.
+        // to the ledger before UserDefaults saves. Accept a lagging non-negative projection
+        // whose remaining commitment matches, and always preserve canonical's higher count so
+        // `resolve` heals UserDefaults cleanly without locking out reads or Emergency Pass scope.
         let storedRearmCount = stored.clockRearmCount ?? 0
         let canonicalRearmCount = canonical.clockRearmCount ?? 0
-        guard storedRearmCount <= canonicalRearmCount else { return nil }
+        guard storedRearmCount >= 0, storedRearmCount <= canonicalRearmCount else { return nil }
         let normalizedStored = stored.clockRearmCount == canonical.clockRearmCount
             ? stored : stored.withClockRearmCount(canonical.clockRearmCount)
         guard let committed = Self.commitmentData(canonical),
               committed == Self.commitmentData(normalizedStored) else { return nil }
+        let currentBoot = clock.bootSessionID()
+        let nowMonotonic = clock.monotonic()
         // Corrupt future monotonic timestamp on the exact current boot must always fail closed.
         if let saved = canonical.remainingCheckpoint,
-           let currentBoot = clock.bootSessionID(),
+           let currentBoot,
            saved.bootID == currentBoot,
-           saved.monotonic > clock.monotonic() {
+           saved.monotonic > nowMonotonic {
             return nil
         }
         var selected = canonical
         if let observed = normalizedStored.remainingCheckpoint {
             let saved = canonical.remainingCheckpoint
-            let ceiling = saved?.remaining ?? canonical.plannedDuration
+            let plannedCeiling = canonical.plannedDuration
                 ?? canonical.endsAt.map { max(0, $0.timeIntervalSince(canonical.startedAt)) }
-            let currentBoot = clock.bootSessionID()
-            let nowMonotonic = clock.monotonic()
+            let ceiling = saved?.remaining ?? plannedCeiling
             let savedInCurrentBoot = saved.map { saved in
                 currentBoot.map {
                     FlintClock.isSameBootCandidate(saved.bootID, $0) && saved.monotonic <= nowMonotonic
@@ -166,24 +167,21 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
                (!FlintClock.isSameBootCandidate(observed.bootID, currentBoot)
                 || observed.monotonic < saved.monotonic
                 || observed.monotonic > nowMonotonic
-                || (saved.timeUncertain && (!observed.timeUncertain || observed.bootID != saved.bootID)
-                    && observed.remaining > saved.remaining)) {
+                || (saved.timeUncertain
+                    && (!observed.timeUncertain || observed.bootID != saved.bootID)
+                    && observed.remaining >= saved.remaining
+                    && plannedCeiling.map({ observed.remaining <= $0 + 0.000_001 }) != false)) {
                 // The durable observation is in this boot (including across an iOS 27 `boottime:`
                 // shift with non-decreasing monotonic time); the projection predates it (or is a
                 // pre-reboot `boottime:` checkpoint left behind by a crash before UserDefaults
-                // save). Wall timestamps cannot order boots after a rollback. Never restore its
-                // duration.
+                // save, including a wall-rollback or zero-delta reboot where remaining is equal).
+                // Wall timestamps cannot order boots after a rollback. Never restore its duration.
             } else if let saved, FlintClock.isSameBootCandidate(observed.bootID, saved.bootID),
                       observed.monotonic >= saved.monotonic {
                 guard ceiling.map({ observed.remaining <= $0 + 0.000_001 }) != false else { return nil }
                 let oldDeadline = saved.monotonic + saved.remaining - saved.overrun
                 let newDeadline = observed.monotonic + observed.remaining - observed.overrun
-                let deadlineMatches = abs(oldDeadline - newDeadline) < 0.000_001
-                let rebootReducedRemaining = observed.bootID != saved.bootID
-                    && observed.timeUncertain && !saved.timeUncertain
-                    && observed.remaining > 0
-                    && normalizedStored.naturalEndObservedAt == nil
-                guard deadlineMatches || rebootReducedRemaining else { return nil }
+                guard abs(oldDeadline - newDeadline) < 0.000_001 else { return nil }
                 if observed.monotonic > saved.monotonic
                     || observed.bootID == saved.bootID
                     || !savedInCurrentBoot {
@@ -192,16 +190,44 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
             } else if let saved, !savedInCurrentBoot,
                       FlintClock.isSameBootCandidate(observed.bootID, saved.bootID),
                       observed.monotonic < saved.monotonic,
-                      !(observed.timeUncertain && !saved.timeUncertain) {
-                // Stale pre-crash projection from the same boot as `saved` when the current boot
-                // is unknown or after another reboot: never let it restore remaining duration.
+                      (!(observed.bootID?.hasPrefix(FlintClock.fallbackIDPrefix) == true
+                         && saved.bootID?.hasPrefix(FlintClock.fallbackIDPrefix) == true)
+                       || !observed.timeUncertain
+                       || observed.remaining > saved.remaining
+                       || (observed.remaining == 0 && saved.remaining == 0 && observed.overrun < saved.overrun)) {
+                // Stale pre-crash projection from the same boot as `saved` (or a pre-reboot
+                // projection with `timeUncertain == false`) when the current boot is unknown or
+                // after another reboot: only dual-`boottime:` fallback pairs can represent a
+                // second reboot under `observed.monotonic < saved.monotonic`. Never let a real-UUID
+                // earlier-monotonic projection bypass Branch 3 or restore remaining duration.
             } else {
                 guard ceiling.map({ observed.remaining <= $0 + 0.000_001 }) != false else { return nil }
+                if let currentBoot, observed.bootID == currentBoot, observed.monotonic > nowMonotonic {
+                    return nil
+                }
+                if saved == nil,
+                   let start = canonical.monotonicStart,
+                   FlintClock.isSameBootCandidate(canonical.bootSessionID, currentBoot),
+                   start <= nowMonotonic {
+                    guard FlintClock.isSameBootCandidate(observed.bootID, currentBoot) else { return nil }
+                }
                 if saved == nil, FlintClock.isSameBootCandidate(observed.bootID, canonical.bootSessionID),
-                   let start = canonical.monotonicStart, let planned = ceiling,
-                   observed.monotonic >= start {
-                    guard abs(start + planned - (observed.monotonic + observed.remaining - observed.overrun))
-                        < 0.000_001 else { return nil }
+                   let start = canonical.monotonicStart, let planned = ceiling {
+                    let isPostRebootFallbackOutage = nowMonotonic < start
+                        && observed.timeUncertain
+                        && observed.monotonic < start
+                        && observed.bootID?.hasPrefix(FlintClock.fallbackIDPrefix) == true
+                        && canonical.bootSessionID?.hasPrefix(FlintClock.fallbackIDPrefix) == true
+                    if !isPostRebootFallbackOutage {
+                        guard observed.monotonic >= start,
+                              abs(start + planned - (observed.monotonic + observed.remaining - observed.overrun))
+                                < 0.000_001 else { return nil }
+                        if FlintClock.isSameBootCandidate(observed.bootID, currentBoot),
+                           start <= nowMonotonic,
+                           observed.monotonic > nowMonotonic {
+                            return nil
+                        }
+                    }
                 }
                 if FlintClock.isSameBootCandidate(observed.bootID, currentBoot),
                    observed.monotonic <= nowMonotonic {

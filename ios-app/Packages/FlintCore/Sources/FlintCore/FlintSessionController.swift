@@ -522,9 +522,29 @@ public final class FlintSessionController {
             }
             persistence.drainAcceptedInstallation()
             // Crash recovery re-registers a chain's parent end; its rest carriers come back here
-            // too, so a recovered chain never runs without its disclosed rests.
-            if let store = env.store(), let session = store.loadActiveSession(), let plan = session.pomodoro,
-               session.naturalEndObservedAt == nil, !isOver(session) {
+            // too, so a recovered chain never runs without its disclosed rests. Resolve any
+            // lagging projection against authority first so `clockRearmCount` matches canonical.
+            if let store = env.store(), let raw = store.loadActiveSession(), let plan = raw.pomodoro {
+                let session: FlintActiveSession
+                if let ledger = env.ledger() {
+                    guard case let .success(state) = ledger.peek() else { return }
+                    if let authority = state.sessionAuthority {
+                        if authority.latest != nil {
+                            guard !authority.provesIdle,
+                                  let observed = authority.observedSession(matching: raw, clock: env.clock) else { return }
+                            session = observed
+                        } else {
+                            session = raw
+                        }
+                    } else if state.sessionAuthorityVersion != nil {
+                        return
+                    } else {
+                        session = raw
+                    }
+                } else {
+                    session = raw
+                }
+                guard session.naturalEndObservedAt == nil, !isOver(session) else { return }
                 repairPomodoroCarriers(session, plan: plan, in: store, now: env.clock.now(), wallMoved: false)
             }
         }
@@ -1468,7 +1488,21 @@ public final class FlintSessionController {
             guard current != nil || !store.hasActiveSessionRecord() else { return false }
             guard current == nil || (current?.id == committed.id && current?.startedAt == committed.startedAt) else { return false }
             // A repaired registration may have changed its name; retire that actual owner.
-            guard self.end(current ?? committed, route: .emergencyPass, at: acceptedAt, in: store,
+            // Normalize any lagging projection (such as an interrupted Pomodoro carrier repair
+            // whose incremented `clockRearmCount` committed before UserDefaults saved) against
+            // authority so `persistence.terminate` does not fail with `.generationMismatch`.
+            let candidate = current ?? committed
+            let target: FlintActiveSession
+            if let authority = self.persistence.authority(in: store), !authority.provesIdle {
+                guard let observed = authority.observedSession(matching: candidate, clock: self.env.clock) else {
+                    _ = self.persistence.unavailable()
+                    return false
+                }
+                target = observed
+            } else {
+                target = candidate
+            }
+            guard self.end(target, route: .emergencyPass, at: acceptedAt, in: store,
                           allowMissingProjection: true) else { return false }
             // A repaired registration may have changed the parent's name; the pass ends the
             // chain, so every planned rest carrier of the committed record stops too.
@@ -1767,7 +1801,10 @@ public final class FlintSessionController {
         guard registeredAny, !wallMoved else { return }
         // Spend one clock re-arm so the repair loop stays bounded across launches, preserving
         // every commitment field (including `allowListMode`) and keeping ledger + store aligned.
-        guard store.loadActiveSession() == session else { return }
+        guard let stored = store.loadActiveSession(),
+              stored.id == session.id,
+              stored.monitorName == session.monitorName,
+              stored.startedAt == session.startedAt else { return }
         let bounded = session.withClockRearmCount((session.clockRearmCount ?? 0) + 1)
         if let ledger = env.ledger() {
             guard case .success = ledger.transaction({ state in
