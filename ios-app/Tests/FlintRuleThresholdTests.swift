@@ -483,6 +483,11 @@ extension FlintRuleThresholdTests {
             XCTAssertEqual(readOnlyScope.rules.first { $0.id == "timeLimit:\(legacy.id)" }?.wasEnforcing, true,
                            "unmigrated legacy shielded limit must stay enforced")
 
+            // Use the supported inline legacy backup. A file reference would point
+            // at an App Group directory unavailable to this unsigned test host.
+            let backup = try XCTUnwrap(f.harness.defaults.data(forKey: FlintRuleStoreKey.limits.rawValue))
+            f.harness.defaults.set(backup, forKey: FlintRuleStoreKey.limits.original)
+            XCTAssertTrue(f.harness.defaults.synchronize())
             let pass = f.passController()
             let preview = try pass.preview().get()
             XCTAssertEqual(preview.scope.rules.first { $0.id == "timeLimit:\(legacy.id)" }?.wasEnforcing, true,
