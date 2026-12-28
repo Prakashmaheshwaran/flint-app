@@ -70,6 +70,10 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
     /// everything else Screen Time can shield (an Allow List session). Missing/absent means a
     /// block list, so every record saved before allow lists decodes unchanged.
     public let allowListMode: Bool?
+    /// Disclosed opt-in typing-check friction for Harder early stops, frozen at session start.
+    /// Always nil for Easy and Hardcore; decoded with `decodeIfPresent` so older records decode
+    /// as nil (disabled).
+    public let typingChallenge: Bool?
 
     public static let currentContractVersion = 1
 
@@ -100,7 +104,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
         hardcoreGeneration: UUID? = nil,
         pomodoro: FlintPomodoroPlan? = nil,
         pomodoroObservedPhase: Int? = nil,
-        allowListMode: Bool? = nil
+        allowListMode: Bool? = nil,
+        typingChallenge: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -129,10 +134,16 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
         self.pomodoro = pomodoro
         self.pomodoroObservedPhase = pomodoroObservedPhase
         self.allowListMode = allowListMode
+        self.typingChallenge = typingChallenge
     }
 
     /// True only for a positively recorded Allow List session. A missing field is a block list.
     public var isAllowList: Bool { allowListMode == true }
+
+    /// True only for a Harder session that froze the opt-in typing challenge at start.
+    public var requiresTypingChallenge: Bool {
+        breakLevel == .harder && typingChallenge == true
+    }
 
     /// Time left on the commitment, by the clock ADR-012 §9 trusts: within the boot that started
     /// the latest checkpoint, monotonic elapsed time governs. At the first observation after a
@@ -207,7 +218,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             clockRearmCount: clockRearmCount, remainingCheckpoint: checkpoint,
             naturalEndObservedAt: naturalEndObservedAt ?? self.naturalEndObservedAt,
             removalGuard: removalGuard, allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration, pomodoro: pomodoro,
-            pomodoroObservedPhase: pomodoroObservedPhase, allowListMode: allowListMode)
+            pomodoroObservedPhase: pomodoroObservedPhase, allowListMode: allowListMode,
+            typingChallenge: typingChallenge)
     }
 
     /// Whether the commitment is over by `logicalRemaining` (allowing `slack` for the whole-second
@@ -285,7 +297,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             removalGuard: removalGuard, allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
             pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoroObservedPhase,
-            allowListMode: allowListMode
+            allowListMode: allowListMode,
+            typingChallenge: typingChallenge
         )
     }
 
@@ -293,7 +306,7 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
     /// registration, and remaining checkpoint. Preserves every immutable commitment field
     /// (`id`, `name`, `startedAt`, `breakLevel`, `monotonicStart`, `bootSessionID`,
     /// `contractVersion`, `origin`, `ownerID`, `startRequestID`, `removalGuard`,
-    /// `allFiniteGuard`, `hardcoreGeneration`, `pomodoro`, `allowListMode`).
+    /// `allFiniteGuard`, `hardcoreGeneration`, `pomodoro`, `allowListMode`, `typingChallenge`).
     func extended(
         endsAt newEnd: Date,
         plannedDuration newPlannedDuration: TimeInterval,
@@ -322,7 +335,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             hardcoreGeneration: hardcoreGeneration,
             pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoroObservedPhase,
-            allowListMode: allowListMode
+            allowListMode: allowListMode,
+            typingChallenge: typingChallenge
         )
     }
 
@@ -339,11 +353,12 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             clockRearmCount: clockRearmCount, remainingCheckpoint: remainingCheckpoint,
             naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard,
             allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
-            pomodoro: pomodoro, pomodoroObservedPhase: index, allowListMode: allowListMode)
+            pomodoro: pomodoro, pomodoroObservedPhase: index, allowListMode: allowListMode,
+            typingChallenge: typingChallenge)
     }
 
     /// The same session with an updated clock-rearm counter, preserving every commitment field
-    /// (including `allowListMode`, removal guards, and the frozen Pomodoro plan).
+    /// (including `allowListMode`, `typingChallenge`, removal guards, and the frozen Pomodoro plan).
     func withClockRearmCount(_ count: Int?) -> FlintActiveSession {
         FlintActiveSession(
             id: id, name: name, startedAt: startedAt, endsAt: endsAt, breakLevel: breakLevel,
@@ -356,7 +371,7 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard,
             allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
             pomodoro: pomodoro, pomodoroObservedPhase: pomodoroObservedPhase,
-            allowListMode: allowListMode)
+            allowListMode: allowListMode, typingChallenge: typingChallenge)
     }
 
     // MARK: Pomodoro phase (F01)

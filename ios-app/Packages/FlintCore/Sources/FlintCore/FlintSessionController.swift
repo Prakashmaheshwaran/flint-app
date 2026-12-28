@@ -914,7 +914,8 @@ public final class FlintSessionController {
         confirmed: Bool = false,
         replacementConfirmed: Bool? = nil,
         pomodoro: FlintPomodoroPlan? = nil,
-        allowList: Bool = false
+        allowList: Bool = false,
+        typingChallenge: Bool = false
     ) throws -> FlintActiveSession {
         Self.lock.lock(); defer { Self.lock.unlock() }
         guard let transition = beginTransition() else { throw FlintSessionError.protectionStateUnavailable }
@@ -1120,7 +1121,8 @@ public final class FlintSessionController {
             hardcoreGeneration: removalGuard ? FlintRemovalGuardSettings.hardcoreGeneration(env.healthDefaults()) : nil,
             pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoro.map { _ in 0 },
-            allowListMode: allowList ? true : nil
+            allowListMode: allowList ? true : nil,
+            typingChallenge: breakLevel == .harder && typingChallenge ? true : nil
         ).checkpointed(clock: env.clock)
         let previous = current
         let previousSelection = previous.flatMap { store.loadSessionSelection(sessionID: $0.id) }

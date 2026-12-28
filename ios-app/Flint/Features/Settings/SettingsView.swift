@@ -59,6 +59,7 @@ struct SettingsView: View {
                                 .padding(.horizontal, 4)
                                 .accessibilityAddTraits(.isHeader)
                             EditDelaySettingsRow()
+                            HarderTypingChallengeSetting(activeSession: activeSession)
                             FlintLiveActivitySetting()
                             FlintRemovalGuardSetting()
                         }
@@ -107,6 +108,7 @@ struct SettingsView: View {
                 showPass = true
             }
             .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: .flintProtectionConfigurationChanged)) { _ in refreshSyncState() }
             .sheet(isPresented: $showPass, onDismiss: refresh) {
                 EmergencyPassSheet(onKeep: { showPass = false }, onApplied: refresh)
             }
@@ -756,6 +758,61 @@ struct SettingsView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(SettingsAccessibilityHelpers.checkAccessibilityLabel(ok: ok, text: text))
+    }
+}
+
+/// Opt-in Harder early-stop typing-check card in You -> Rule protection.
+/// Off by default; locks ON while an active Harder session has frozen `typingChallenge == true`.
+struct HarderTypingChallengeSetting: View {
+    let activeSession: FlintActiveSession?
+    @AppStorage(FlintTypingChallengePreference.key) private var enabled = false
+
+    init(activeSession: FlintActiveSession? = nil) {
+        self.activeSession = activeSession
+    }
+
+    private var isLockedOn: Bool {
+        !FlintTypingChallengePreference.canDisable(activeSession: activeSession)
+    }
+
+    private var toggleValue: Bool {
+        isLockedOn ? true : enabled
+    }
+
+    static let idleCaption = "After the Harder wait, type a short phrase before ending early. Off by default."
+    static let lockedCaption = "Locked on while your Harder session is running."
+
+    var body: some View {
+        FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: Binding(
+                    get: { toggleValue },
+                    set: { next in
+                        guard next || !isLockedOn else { return }
+                        enabled = next
+                    }
+                )) {
+                    Text("Typing check for Harder early stop")
+                        .flintRowTitle()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .toggleStyle(EmberToggleStyle())
+                .frame(minHeight: 44)
+                .disabled(isLockedOn)
+                .accessibilityIdentifier("settings.harderTypingChallenge")
+                .accessibilityHint(
+                    isLockedOn
+                        ? Self.lockedCaption
+                        : "After the Harder wait, type a short phrase before ending early."
+                )
+
+                Text(isLockedOn ? Self.lockedCaption : Self.idleCaption)
+                    .font(FlintFont.text(12))
+                    .foregroundStyle(isLockedOn ? FlintBrand.emberText : FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.harderTypingChallenge.caption")
+            }
+        }
     }
 }
 

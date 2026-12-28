@@ -22,6 +22,7 @@ struct StartFocusSheet: View {
     @State private var showSaveGroup = false
     @State private var groupName = ""
     @State private var editingDuration: RuleNumberDraft?
+    @AppStorage(FlintTypingChallengePreference.key) private var harderTypingChallengeEnabled = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
 
@@ -105,6 +106,9 @@ struct StartFocusSheet: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .lineSpacing(3)
                                     .padding(.horizontal, 4)
+                                if vm.breakLevel == .harder {
+                                    harderTypingChallengeRow
+                                }
                             }
                             .padding(.horizontal, gutter)
 
@@ -857,6 +861,46 @@ struct StartFocusSheet: View {
         case .easy: "Flexible"
         case .harder: "Recommended"
         case .hardcore: "Free in Flint"
+        }
+    }
+
+    private var typingChallengeLockedOn: Bool {
+        !FlintTypingChallengePreference.canDisable(activeSession: vm.active)
+    }
+
+    private var harderTypingChallengeRow: some View {
+        let locked = typingChallengeLockedOn
+        return FlintCard(radius: 16, padding: EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)) {
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(isOn: Binding(
+                    get: { locked ? true : harderTypingChallengeEnabled },
+                    set: { next in
+                        guard next || !locked else { return }
+                        harderTypingChallengeEnabled = next
+                    }
+                )) {
+                    Text("Add a typing check to end early")
+                        .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(FlintBrand.bone)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .toggleStyle(EmberToggleStyle())
+                .frame(minHeight: 44)
+                .disabled(locked)
+                .accessibilityIdentifier("startFocus.typingChallenge")
+                .accessibilityHint(
+                    locked
+                        ? "Locked on while your Harder session is running."
+                        : "After the Harder wait, type a short phrase before ending early."
+                )
+
+                if locked {
+                    Text("Locked on while your Harder session is running.")
+                        .font(FlintFont.text(12))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 

@@ -440,7 +440,8 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
             hardcoreGeneration: latest.session.hardcoreGeneration,
             pomodoro: latest.session.pomodoro,
             pomodoroObservedPhase: latest.session.pomodoroObservedPhase,
-            allowListMode: latest.session.allowListMode
+            allowListMode: latest.session.allowListMode,
+            typingChallenge: latest.session.typingChallenge
         )
         guard Self.sameCommitment(baseline, session) else {
             throw FlintSessionAuthorityError.generationMismatch
@@ -526,7 +527,8 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
             hardcoreGeneration: latest.session.hardcoreGeneration,
             pomodoro: latest.session.pomodoro,
             pomodoroObservedPhase: latest.session.pomodoroObservedPhase,
-            allowListMode: latest.session.allowListMode
+            allowListMode: latest.session.allowListMode,
+            typingChallenge: latest.session.typingChallenge
         )
         guard Self.sameCommitment(baseline, extended) else {
             throw FlintSessionAuthorityError.generationMismatch

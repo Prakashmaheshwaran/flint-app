@@ -110,6 +110,18 @@ final class SessionViewModel: ObservableObject {
     private var breakReconcilePending = false
     private let observesLifecycle: Bool
 
+    var activeRequiresTypingChallenge: Bool {
+        active?.requiresTypingChallenge == true
+    }
+
+    static func harderStopPreview(waitMinutes: Int, requiresTypingChallenge: Bool) -> String {
+        let unit = waitMinutes == 1 ? "minute" : "minutes"
+        if requiresTypingChallenge {
+            return "Wait \(waitMinutes) \(unit), then type a short phrase to end early."
+        }
+        return "Wait \(waitMinutes) \(unit), then confirm End early."
+    }
+
     var stopPreview: String {
         guard let active else { return "Not running" }
         switch active.breakLevel {
@@ -118,7 +130,10 @@ final class SessionViewModel: ObservableObject {
         case .harder:
             guard case let .success(state)? = FlintProtectionLedger.appGroup()?.peek() else { return "Protection state unavailable" }
             let wait = FlintProtectionPolicy.harderWait(forCount: state.harder[active.id]?.committedCount ?? 0)
-            return "Wait \(Int(wait / 60)) minutes, then confirm End early."
+            return Self.harderStopPreview(
+                waitMinutes: Int(wait / 60),
+                requiresTypingChallenge: active.requiresTypingChallenge
+            )
         }
     }
 
@@ -716,7 +731,8 @@ final class SessionViewModel: ObservableObject {
                 allFiniteGuard: previewSession.allFiniteGuard,
                 hardcoreGeneration: previewSession.hardcoreGeneration,
                 pomodoro: previewSession.pomodoro,
-                allowListMode: previewSession.allowListMode
+                allowListMode: previewSession.allowListMode,
+                typingChallenge: previewSession.typingChallenge
             )
             active = updated
             remaining = updated.logicalRemaining(clock: sessionClock) ?? eval.newRemaining
@@ -903,6 +919,7 @@ final class SessionViewModel: ObservableObject {
         let level: BreakLevel
         let source: FlintSessionSource
         let allowList: Bool
+        let typingChallenge: Bool
         let token: FlintSessionStartToken
         let pomodoro: FlintPomodoroPlan?
     }
@@ -943,7 +960,9 @@ final class SessionViewModel: ObservableObject {
                     route: "app-ui.session", operationID: startRequestID,
                     pomodoro: plan, allowList: allowListMode)
                 startAttempt = StartAttempt(selection: startSelection, duration: duration, level: breakLevel,
-                    source: source, allowList: allowListMode, token: token, pomodoro: plan)
+                    source: source, allowList: allowListMode,
+                    typingChallenge: breakLevel == .harder && FlintTypingChallengePreference.isEnabled,
+                    token: token, pomodoro: plan)
             }
             guard let attempt = startAttempt else { return }
             active = try controller.startBlockNow(
@@ -957,7 +976,8 @@ final class SessionViewModel: ObservableObject {
                 expectedRevision: attempt.token.expectedRevision,
                 confirmed: confirmed,
                 pomodoro: attempt.pomodoro,
-                allowList: attempt.allowList
+                allowList: attempt.allowList,
+                typingChallenge: attempt.typingChallenge
             )
             if let plan = attempt.pomodoro { savePomodoroCadence(plan) }
             startRequestID = UUID().uuidString

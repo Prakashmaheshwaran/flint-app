@@ -59,6 +59,8 @@ struct SessionView: View {
     @State private var lastObservedBreakID: String?
     @State private var breakHydrated = false
     @State private var confirmingEndSessionDuringBreak = false
+    @State private var typingChallengePhrase: String?
+    @State private var lastTypingChallengePhrase: String?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var colorScheme
@@ -135,9 +137,31 @@ struct SessionView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .fullScreenCover(isPresented: Binding(get: { vm.harderStop != nil }, set: { if !$0 { vm.cancelStop() } })) {
+        .fullScreenCover(isPresented: Binding(get: { vm.harderStop != nil }, set: { if !$0 { cancelHarderStopFlow() } })) {
             if let wait = vm.harderStop {
-                BreakWaitView(wait: wait, onBack: vm.cancelStop, onStop: vm.confirmStop)
+                if vm.activeRequiresTypingChallenge, let phrase = typingChallengePhrase {
+                    HarderTypingChallengeView(
+                        phrase: phrase,
+                        onBack: cancelHarderStopFlow,
+                        onConfirmStop: confirmHarderStopAfterTyping
+                    )
+                } else if vm.activeRequiresTypingChallenge {
+                    BreakWaitView(
+                        wait: wait,
+                        onBack: cancelHarderStopFlow,
+                        onStop: beginTypingChallengeIfReady,
+                        finalAction: "Continue to typing check",
+                        explanation: "After the wait, type a short phrase to end early. If the urge has passed, go back — that doesn't count against you.",
+                        readyExplanation: "Your wait is complete. Continue to the typing check to end early, or go back to keep focusing."
+                    )
+                } else {
+                    BreakWaitView(wait: wait, onBack: vm.cancelStop, onStop: vm.confirmStop)
+                }
+            }
+        }
+        .onChange(of: vm.harderStop) { wait in
+            if wait == nil {
+                typingChallengePhrase = nil
             }
         }
         .fullScreenCover(isPresented: Binding(get: { vm.breakWait != nil }, set: { if !$0 { vm.cancelBreak() } })) {
@@ -668,10 +692,36 @@ struct SessionView: View {
         return parts.joined(separator: " · ")
     }
 
+    private func beginTypingChallengeIfReady() {
+        guard vm.activeRequiresTypingChallenge, let wait = vm.harderStop else { return }
+        switch wait {
+        case let .waiting(until, _):
+            guard until <= Date() else { return }
+        case .ready:
+            break
+        }
+        let next = FlintTypingChallenge.nextPhrase(excluding: lastTypingChallengePhrase)
+        lastTypingChallengePhrase = next
+        typingChallengePhrase = next
+    }
+
+    private func cancelHarderStopFlow() {
+        typingChallengePhrase = nil
+        vm.cancelStop()
+    }
+
+    private func confirmHarderStopAfterTyping() {
+        typingChallengePhrase = nil
+        vm.confirmStop()
+    }
+
     private func levelDetail(_ active: FlintActiveSession) -> String {
         switch active.breakLevel {
         case .easy: return "You can stop whenever you like."
-        case .harder: return "Each early stop waits a few minutes first."
+        case .harder:
+            return active.requiresTypingChallenge
+                ? "Each early stop waits a few minutes, then asks for a short phrase."
+                : "Each early stop waits a few minutes first."
         case .hardcore:
             if let endsAt = active.endsAt {
                 return "Hardcore runs until \(FlintDisplayText.clockTime(endsAt)) unless you use Emergency Pass."
