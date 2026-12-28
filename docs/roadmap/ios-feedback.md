@@ -30,24 +30,25 @@ The improvements below are implemented on `ios/continuous-improvement` and verif
 - **Opt-in heads-up notifications:** Optionally receive a local heads-up before a scheduled block starts or when an Easy break is about to end.
 - **Lock Screen & StandBy privacy:** Live Activities and Lock Screen / StandBy widgets stay indistinguishable when locked and never expose blocked app details or recovery states.
 - **Spotlight-safe Stop & Safari coupling clarity:** Remove the one-tap Spotlight Stop pill, require confirmation and post-confirmation App Lock checks for Easy Shortcut stops, keep Lock Screen Shortcut speech generic, and explain Apple's app-to-Safari domain coupling in Web & Safari and Help.
-- **Everyday UX & accessibility repairs:** Improved VoiceOver labels, spoken durations in Insights, disabled action hints, Pomodoro stepper bounds, Dynamic Type reflow at large text sizes, narrow-screen layouts, and contrast across core and secondary sheets.
+- **Shortcuts status, repair, and counter refresh:** Read-only "Check Focus Status" Shortcut, one-tap monotonic "Re-apply rules" repair action, and immediate foreground refresh for break and open-credit counters.
+- **Break-state hierarchy & iOS hardening checklist:** Visually separate **Resume block now** from **End session** during Easy breaks, and add a collapsible, factual "Harden iOS Settings" checklist in Help (with the travel/auto-timezone caveat).
+- **Duplicate saved schedule:** Tap **Duplicate** on any saved schedule to open an independent draft pre-filled with its apps, days, times, and strictness (explicit Save required; editing the copy never alters the original).
+- **Everyday UX, accessibility & durability hardening:** Follow-up removal-guard, open-credit clock, arming-health locking, and Shield extension fail-closed repairs, plus PIN setup VoiceOver save-error announcements, Sleep dial large-text reflow, disabled weekday dimming, and spoken timezone summaries.
 
 ## In progress on this branch
 
 These items are specified or in verification on `ios/continuous-improvement` and will move to **On this branch** once simulator and review checks pass:
 
-- **Shortcuts status, repair, and counter refresh:** Read-only "Check Focus Status" Shortcut, one-tap monotonic "Re-apply rules" repair action, and immediate foreground refresh for break and open-credit counters.
-- **Break-state hierarchy & iOS hardening checklist:** Visually separate **Resume block** from **End session** during Easy breaks, and add a collapsible, factual "Harden iOS Settings" checklist in Help (with the travel/auto-timezone caveat).
-- **Recovery, concurrency, and durability hardening:** Follow-up removal-guard, open-credit clock, arming-health locking, and Shield extension fail-closed repairs.
+- **Back-to-back schedule handover clarity:** Label adjacent handoffs in the 7-day preview and verify monotonic handoff without gaps across callback orderings, midnight, and DST.
+- **Calm 7-day focus consistency & local CSV export:** Show an "Active focus days (last 7 days)" summary and optional local-only 13-column CSV export of durations and breaks without app names or Screen Time tokens.
 
 ## Next candidates under review
 
 | Priority and need | Proposed change | Acceptance check |
 | --- | --- | --- |
-| 1. [Copy an existing schedule without rebuilding from scratch](https://github.com/foqos-community/foqos/issues/356) | Add **Duplicate** on a saved schedule to open an independent draft pre-filled with its apps, days, times, and strictness. | Explicit Save is required. Cancelling leaves existing rules untouched. Editing the copy never alters the original. |
-| 2. [Take a planned holiday or day off without losing a recurring schedule](https://github.com/foqos-community/foqos/issues/694) | Allow skipping one upcoming occurrence of an idle recurring schedule, with automatic resumption on the next scheduled day. | Blocked while the schedule is active, routed through Voluntary Edit Delay when enabled, limited to one future occurrence, and never weakens active sessions or Pro cooldowns. |
-| 3. [Confirm back-to-back schedule handovers leave no gap](https://github.com/foqos-community/foqos/issues/603) | Label adjacent handoffs in the 7-day preview and verify monotonic handoff when one schedule ends as the next begins. | An expiring schedule callback cannot clear the next schedule's shield. Adjacent windows stay visually distinct in the 7-day view. |
-| 4. [See calm local focus consistency without punitive streaks or accounts](https://github.com/foqos-community/foqos/issues/268) and [export local break history](https://github.com/foqos-community/foqos/pull/664) | Show an "Active focus days (last 7 days)" count that credits multi-day sessions, plus an optional local CSV export of durations and break intervals only. | Multi-day sessions credit each covered calendar day. Export never includes Screen Time app tokens, app names, or network uploads. |
+| 1. [Take a planned holiday or day off without losing a recurring schedule](https://github.com/foqos-community/foqos/issues/694) | Allow skipping one upcoming occurrence of an idle recurring schedule, with automatic resumption on the next scheduled day. | Blocked while the schedule is active, routed through Voluntary Edit Delay when enabled, limited to one future occurrence, and never weakens active sessions or Pro cooldowns. |
+| 2. [Confirm back-to-back schedule handovers leave no gap](https://github.com/foqos-community/foqos/issues/603) | Label adjacent handoffs in the 7-day preview and verify monotonic handoff when one schedule ends as the next begins. | An expiring schedule callback cannot clear the next schedule's shield. Adjacent windows stay visually distinct in the 7-day view. |
+| 3. [See calm local focus consistency without punitive streaks or accounts](https://github.com/foqos-community/foqos/issues/268) and [export local break history](https://github.com/foqos-community/foqos/pull/664) | Show an "Active focus days (last 7 days)" count that credits multi-day sessions, plus an optional local CSV export of durations and break intervals only. | Multi-day sessions credit each covered calendar day. Export never includes Screen Time app tokens, app names, or network uploads. |
 
 ## Changes requiring more evidence or deferred
 
