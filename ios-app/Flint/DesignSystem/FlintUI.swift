@@ -210,22 +210,47 @@ struct QuietButtonStyle: ButtonStyle {
     }
 }
 
-/// Hairline capsule, 44 tall.
+/// Hairline button, 44 tall. Keeps a continuous rounded-rectangle shape and stronger border at
+/// accessibility sizes so wrapped labels never crowd the corners.
 struct GhostButtonStyle: ButtonStyle {
     var tint: Color = FlintBrand.bone
     var height: CGFloat = 44
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+
+    static func cornerRadius(for height: CGFloat, accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 18 : height / 2
+    }
+
+    static func horizontalPadding(accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 20 : 16
+    }
+
+    static func verticalPadding(accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 10 : 8
+    }
+
+    static func borderWidth(accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 1.5 : 1
+    }
+
     func makeBody(configuration: Configuration) -> some View {
+        let ax = typeSize.isAccessibilitySize
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius(for: height, accessibilitySize: ax),
+                                     style: .continuous)
         configuration.label
             .font(FlintFont.text(13, weight: .semibold))
-            .foregroundStyle(tint)
+            .foregroundStyle(isEnabled ? tint : FlintBrand.faint)
             .multilineTextAlignment(.center)
-            // Wrapped labels at accessibility sizes keep clear of the capsule's rounded ends.
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, Self.horizontalPadding(accessibilitySize: ax))
+            .padding(.vertical, Self.verticalPadding(accessibilitySize: ax))
             .frame(minHeight: height)
-            .overlay(Capsule().strokeBorder(FlintBrand.controlBorder))
-            .contentShape(Capsule())
-            .modifier(PressScale(pressed: configuration.isPressed))
+            .background(shape.fill(isEnabled ? FlintBrand.bone(0.06) : FlintBrand.bone(0.03)))
+            .overlay(shape.strokeBorder(isEnabled ? FlintBrand.controlBorder : FlintBrand.border,
+                                        lineWidth: Self.borderWidth(accessibilitySize: ax)))
+            .contentShape(shape)
+            .modifier(PressScale(pressed: configuration.isPressed && isEnabled))
     }
 }
 

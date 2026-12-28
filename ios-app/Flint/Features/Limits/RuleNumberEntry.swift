@@ -34,6 +34,28 @@ struct RuleNumberDraft: Identifiable, Equatable {
     }
 }
 
+enum RuleNumberEntryCopy {
+    static func unitLabel(for unit: RuleCountControl.Unit) -> String {
+        unit == .minutes ? "minutes" : "opens"
+    }
+
+    static func instructions(for draft: RuleNumberDraft, unit: RuleCountControl.Unit, canEdit: Bool) -> String {
+        if !canEdit { return "This rule changed or can’t be edited. Close this screen to review it." }
+        let limits = "\(draft.range.lowerBound) to \(draft.range.upperBound)"
+        let unitWord = unitLabel(for: unit)
+        if draft.step > 1 { return "Enter \(limits) \(unitWord) in steps of \(draft.step)." }
+        return "Enter \(limits) \(unitWord)."
+    }
+
+    static func invalidMessage(for draft: RuleNumberDraft, unit: RuleCountControl.Unit) -> String {
+        let limits = "\(draft.range.lowerBound) to \(draft.range.upperBound)"
+        if draft.step > 1 {
+            return "Use a whole number from \(limits) in steps of \(draft.step)."
+        }
+        return "Use a whole number from \(limits)."
+    }
+}
+
 struct RuleNumberEntry: View {
     let draft: RuleNumberDraft
     let title: String
@@ -46,12 +68,8 @@ struct RuleNumberEntry: View {
 
     private var canEdit: Bool { editable && value == draft.original }
     private var result: Int? { draft.applying(text, current: value, enabled: editable) }
-
     private var instructions: String {
-        let limits = "\(draft.range.lowerBound) to \(draft.range.upperBound)"
-        if !canEdit { return "This rule changed or can’t be edited. Close this screen to review it." }
-        if draft.step > 1 { return "Enter \(limits) minutes in steps of \(draft.step)." }
-        return unit == .minutes ? "Enter \(limits) minutes." : "Enter \(limits) opens."
+        RuleNumberEntryCopy.instructions(for: draft, unit: unit, canEdit: canEdit)
     }
 
     var body: some View {
@@ -79,7 +97,8 @@ struct RuleNumberEntry: View {
                         .foregroundStyle(!canEdit || (!text.isEmpty && result == nil) ? FlintBrand.danger : FlintBrand.mist)
                         .fixedSize(horizontal: false, vertical: true)
                     if canEdit, !text.isEmpty, result == nil {
-                        Label("Use a whole number in this range.", systemImage: "exclamationmark.circle")
+                        Label(RuleNumberEntryCopy.invalidMessage(for: draft, unit: unit),
+                              systemImage: "exclamationmark.circle")
                             .flintSection(FlintBrand.danger)
                             .fixedSize(horizontal: false, vertical: true)
                     }

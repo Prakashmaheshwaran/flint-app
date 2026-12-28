@@ -64,7 +64,7 @@ struct SavedRuleGroup: View {
         } label: {
             Label("Use a saved group", systemImage: "square.stack")
                 .font(FlintFont.text(15, weight: .semibold, relativeTo: .subheadline))
-                .foregroundStyle(FlintBrand.emberText)
+                .foregroundStyle(isEnabled ? FlintBrand.emberText : FlintBrand.faint)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(minHeight: 44, alignment: .leading)
                 .padding(.horizontal, 4)
@@ -99,8 +99,10 @@ private struct SavedRuleGroupList: View {
                             groupCard(group)
                         }
                     } else if groups == nil {
-                        Text(RuleGroupDraft.Problem.unavailable.message).flintSecondary(16)
-                        Button("Try again", action: refresh).buttonStyle(GhostButtonStyle())
+                        RuleReadFailureCard(list: .groups, retry: refresh)
+                        Text("Your selection is unchanged.")
+                            .flintSecondary(14)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("No saved groups yet").flintTitle(24)
                         Text("In Start focus, choose apps and tap Save as group. You can reuse the same group in schedules, limits and cooldowns.")
@@ -214,11 +216,19 @@ struct RuleGroupLabel: View {
     let counts: SelectionCounts
     let problem: RuleGroupDraft.Problem?
     let selected: Bool
+    @ScaledMetric(relativeTo: .title3) private var iconSize: CGFloat = 21
+
+    static func statusSymbol(problem: RuleGroupDraft.Problem?, selected: Bool) -> String {
+        if problem != nil { return "exclamationmark.circle" }
+        return selected ? "circle.inset.filled" : "circle"
+    }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(name).flintRowTitle()
+                Text(name)
+                    .font(FlintFont.text(15, weight: .semibold))
+                    .foregroundStyle(problem == nil ? FlintBrand.bone : FlintBrand.mist)
                 if counts.total > 0 { Text(counts.summary).flintSecondary(14) }
                 if let problem {
                     Text(problem.message)
@@ -228,13 +238,15 @@ struct RuleGroupLabel: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            Image(systemName: problem == nil ? (selected ? "checkmark.circle.fill" : "circle") : "info.circle")
-                .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(selected ? FlintBrand.emberText : FlintBrand.mist)
+            Image(systemName: Self.statusSymbol(problem: problem, selected: selected))
+                .font(.system(size: min(iconSize, 36), weight: .medium))
+                .foregroundStyle(problem == nil && selected ? FlintBrand.emberText : FlintBrand.mist)
+                .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([name, counts.spokenSummary, problem?.message ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityValue(problem == nil && selected ? "Selected to review" : "")
     }
 }

@@ -41,7 +41,7 @@ struct ScheduleWeekView: View {
                         }
                         ForEach(week.days) { day in
                             if !overlapsOnly || week.overlapDays == 0 || day.hasOverlap {
-                                ScheduleDayCard(day: day)
+                                ScheduleDayCard(day: day, now: vm.timeline.now)
                             }
                         }
                     }
@@ -96,9 +96,26 @@ struct ScheduleWeekHeading: View {
     }
 }
 
+enum ScheduleDayBarMetrics {
+    static func showsBar(for typeSize: DynamicTypeSize) -> Bool {
+        !typeSize.isAccessibilitySize
+    }
+
+    static func elapsedFraction(for day: ScheduleWeek.Day, now: Date?) -> Double? {
+        guard day.window.duration > 0 else { return nil }
+        let reference = now ?? day.visibleFrom
+        guard reference > day.window.start, reference < day.window.end else { return nil }
+        return min(max(reference.timeIntervalSince(day.window.start) / day.window.duration, 0), 1)
+    }
+}
+
 struct ScheduleDayCard: View {
     let day: ScheduleWeek.Day
+    var now: Date? = nil
     @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .body) private var overlapIconSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .body) private var dotIconSize: CGFloat = 7
+    @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 15
 
     var body: some View {
         FlintCard {
@@ -111,7 +128,9 @@ struct ScheduleDayCard: View {
                 if day.entries.isEmpty {
                     Text("No times to show").flintSecondary(14)
                 } else {
-                    bar
+                    if ScheduleDayBarMetrics.showsBar(for: typeSize) {
+                        bar
+                    }
                     if day.hasOverlap {
                         Label("Overlap · \(day.overlapTimes.joined(separator: ", "))",
                               systemImage: "square.on.square")
@@ -129,10 +148,21 @@ struct ScheduleDayCard: View {
     }
 
     private var bar: some View {
-        VStack(spacing: 5) {
+        let elapsed = ScheduleDayBarMetrics.elapsedFraction(for: day, now: now)
+        return VStack(spacing: 5) {
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(FlintBrand.bone(0.09)).frame(height: 7)
+                    Capsule()
+                        .fill(FlintBrand.bone(0.09))
+                        .overlay(alignment: .leading) {
+                            if let elapsed, elapsed > 0 {
+                                Rectangle()
+                                    .fill(FlintBrand.bone(0.22))
+                                    .frame(width: max(1, proxy.size.width * elapsed))
+                            }
+                        }
+                        .clipShape(Capsule())
+                        .frame(height: 7)
                     ForEach(day.periods) { period in
                         let start = period.window.start.timeIntervalSince(day.window.start) / day.window.duration
                         let width = period.window.duration / day.window.duration
@@ -146,30 +176,35 @@ struct ScheduleDayCard: View {
                             .frame(width: 1, height: 14)
                             .offset(x: proxy.size.width * tick)
                     }
+                    if let elapsed, elapsed > 0 {
+                        let tickX = min(max(0, proxy.size.width * elapsed - 1), max(0, proxy.size.width - 2))
+                        Capsule()
+                            .fill(FlintBrand.bone)
+                            .frame(width: 2, height: 14)
+                            .offset(x: tickX)
+                    }
                 }
                 .frame(width: proxy.size.width, height: 14, alignment: .leading)
                 .clipped()
             }
             .frame(height: 14)
-            if !typeSize.isAccessibilitySize {
-                HStack {
-                    Text("00:00")
-                    Spacer()
-                    Text("24:00")
-                }
-                .overlay {
-                    if day.ticks.count == 3 {
-                        GeometryReader { proxy in
-                            Text("12:00")
-                                .fixedSize()
-                                .position(x: proxy.size.width * day.ticks[1], y: proxy.size.height / 2)
-                        }
+            HStack {
+                Text("00:00")
+                Spacer()
+                Text("24:00")
+            }
+            .overlay {
+                if day.ticks.count == 3 {
+                    GeometryReader { proxy in
+                        Text("12:00")
+                            .fixedSize()
+                            .position(x: proxy.size.width * day.ticks[1], y: proxy.size.height / 2)
                     }
                 }
-                .font(FlintFont.text(11, weight: .medium, relativeTo: .caption2))
-                .monospacedDigit()
-                .foregroundStyle(FlintBrand.mist)
             }
+            .font(FlintFont.text(11, weight: .medium, relativeTo: .caption2))
+            .monospacedDigit()
+            .foregroundStyle(FlintBrand.mist)
         }
         .accessibilityHidden(true)
     }
@@ -186,9 +221,9 @@ struct ScheduleDayCard: View {
             .fixedSize(horizontal: false, vertical: true)
         return HStack(alignment: .firstTextBaseline, spacing: 9) {
             Image(systemName: item.overlaps ? "square.on.square" : "circle.fill")
-                .font(.system(size: item.overlaps ? 12 : 7, weight: .semibold))
+                .font(.system(size: min(item.overlaps ? overlapIconSize : dotIconSize, 22), weight: .semibold))
                 .foregroundStyle(item.overlaps ? FlintBrand.emberText : FlintBrand.mist)
-                .frame(width: 15)
+                .frame(width: min(iconColumnWidth, 26))
                 .accessibilityHidden(true)
             ViewThatFits(in: .horizontal) {
                 if !typeSize.isAccessibilitySize {

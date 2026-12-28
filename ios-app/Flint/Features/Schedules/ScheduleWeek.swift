@@ -26,6 +26,7 @@ struct ScheduleWeek {
         var id: Date { window.start }
         let window: DateInterval
         let title: String
+        let visibleFrom: Date
         let entries: [Entry]
         let periods: [Period]
         let overlapTimes: [String]
@@ -104,7 +105,7 @@ struct ScheduleWeek {
                       tick > day.start, tick < day.end else { return nil }
                 return tick.timeIntervalSince(day.start) / day.duration
             }
-            result.append(Day(window: day, title: title, entries: entries, periods: periods,
+            result.append(Day(window: day, title: title, visibleFrom: from, entries: entries, periods: periods,
                               overlapTimes: overlaps.map { Self.range($0, calendar: calendar, midnight: day.end) },
                               ticks: ticks))
             cursor = day.end

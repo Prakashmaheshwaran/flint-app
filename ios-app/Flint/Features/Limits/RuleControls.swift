@@ -124,13 +124,28 @@ struct RuleCountControl: View {
     private var label: some View {
         Text(title)
             .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-            .foregroundStyle(FlintBrand.bone)
+            .foregroundStyle(isEnabled ? FlintBrand.bone : FlintBrand.mist)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityHidden(true)
     }
 
-    private var count: some View {
-        RuleValueButton(title: title, display: display, spoken: spoken) { editing = draft }
+    @ViewBuilder private var count: some View {
+        if isEnabled {
+            RuleValueButton(title: title, display: display, spoken: spoken) { editing = draft }
+        } else {
+            Text(display)
+                .font(FlintFont.display(18, relativeTo: .headline))
+                .monospacedDigit()
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .frame(minWidth: 44, minHeight: 44)
+                .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(FlintBrand.bone(0.06)))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(title)
+                .accessibilityValue(spoken)
+        }
     }
 
     @ViewBuilder private var stepper: some View {
