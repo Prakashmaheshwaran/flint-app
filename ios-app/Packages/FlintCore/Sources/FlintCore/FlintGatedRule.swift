@@ -17,6 +17,7 @@ protocol FlintGatedRule: Codable, Equatable, Identifiable where ID == String {
     var kind: FlintCauseState.Kind { get }
     var window: FlintSchedule? { get }
     var absoluteWindow: FlintRuleWindow? { get }
+    var skippedWindow: FlintRuleWindow? { get }
     var allowList: Bool { get }
     var budget: Int? { get }
     var legacyTierNeedsReview: Bool { get }
@@ -26,17 +27,42 @@ extension FlintGatedRule {
     static var storedKeys: Set<String> {
         let common: Set<String> = ["id", "name", "enabled", "breakLevel", "selection", "protection"]
         switch domain {
-        case .schedules: return common.union(["schedule", "allowListMode", "oneShot"])
+        case .schedules: return common.union(["schedule", "allowListMode", "oneShot", "skippedOccurrence"])
         case .limits: return common.union(["thresholdMinutes", "tierNeedsReview"])
         case .openLimits: return common.union(["opensAllowed", "tierNeedsReview"])
         }
     }
     var revision: Int { protection?.revision ?? 0 }
     var absoluteWindow: FlintRuleWindow? { nil }
+    var skippedWindow: FlintRuleWindow? { nil }
     var allowList: Bool { false }
     var legacyTierNeedsReview: Bool { false }
     var zone: TimeZone { TimeZone(identifier: protection?.timeZoneID ?? TimeZone.current.identifier) ?? .current }
     var ruleCalendar: Calendar { var c = Calendar(identifier: .gregorian); c.timeZone = zone; return c }
+
+    /// Fail-closed validation of a persisted single-occurrence skip: only honored for enabled
+    /// recurring non-sleep schedules when the window is finite, <= 26h, and matches a real
+    /// resolved occurrence in the rule's saved `protection.timeZoneID`.
+    var validSkippedWindow: FlintRuleWindow? {
+        guard Self.domain == .schedules,
+              enabled,
+              absoluteWindow == nil,
+              !id.hasPrefix("sleep."),
+              let window,
+              let skipped = skippedWindow,
+              skipped.start.timeIntervalSinceReferenceDate.isFinite,
+              skipped.end.timeIntervalSinceReferenceDate.isFinite,
+              skipped.isValid,
+              skipped.end.timeIntervalSince(skipped.start) <= FlintProtectionConstants.maximumOccurrenceDuration else {
+            return nil
+        }
+        guard let resolved = FlintScheduleWindow.resolve(window, at: skipped.start, calendar: ruleCalendar)?.current,
+              resolved.start == skipped.start,
+              resolved.end == skipped.end else {
+            return nil
+        }
+        return skipped
+    }
 
     /// Current commitment, including an unspent budget / live credit. Never uses shield visibility.
     func occurrence(at now: Date, clock: FlintClock? = nil) -> FlintRuleWindow? {
@@ -54,7 +80,11 @@ extension FlintGatedRule {
             return .init(start: day.start, end: day.end)
         }
         guard let interval = FlintScheduleWindow.resolve(window, at: now, calendar: calendar)?.current else { return nil }
-        return .init(start: interval.start, end: interval.end)
+        let candidate = FlintRuleWindow(start: interval.start, end: interval.end)
+        if let skipped = validSkippedWindow, candidate == skipped {
+            return nil
+        }
+        return candidate
     }
 
     func previewWindow(at wall: Date, clock: FlintClock? = nil) -> FlintRuleWindow? {
@@ -64,8 +94,19 @@ extension FlintGatedRule {
         if let current = occurrence(at: wall, clock: resolved) { return current }
         if let absoluteWindow { return absoluteWindow.end > now ? absoluteWindow : nil }
         if let current = templateOccurrence(at: now) { return current }
-        guard let window, let next = FlintScheduleWindow.resolve(window, at: now, calendar: ruleCalendar)?.next else { return nil }
-        return .init(start: next.start, end: next.end)
+        guard let window, let resolvedWindows = FlintScheduleWindow.resolve(window, at: now, calendar: ruleCalendar) else { return nil }
+        let skipped = validSkippedWindow
+        if let next = resolvedWindows.upcoming.first(where: { interval in
+            guard let skipped else { return true }
+            return FlintRuleWindow(start: interval.start, end: interval.end) != skipped
+        }) {
+            return .init(start: next.start, end: next.end)
+        }
+        if let skipped,
+           let afterSkip = FlintScheduleWindow.resolve(window, at: skipped.end, calendar: ruleCalendar)?.next {
+            return .init(start: afterSkip.start, end: afterSkip.end)
+        }
+        return nil
     }
 
     func snapshot(end: Date?) throws -> FlintProtectionSnapshot<String> {
@@ -93,6 +134,11 @@ extension FlintGatedRule {
             guard let before = old.absoluteWindow, let after = absoluteWindow,
                   before.start == after.start, after.end >= before.end else { return .weaken }
         }
+        var skipStrengthened = false
+        if skippedWindow != old.skippedWindow {
+            if skippedWindow != nil { return .weaken }
+            skipStrengthened = true
+        }
         var windowStrengthened = false
         if let a = old.window, let b = window, a != b {
             let oldDays = a.daysOfWeek.isEmpty ? Set(1...7) : a.daysOfWeek
@@ -103,9 +149,13 @@ extension FlintGatedRule {
         } else if (old.window == nil) != (window == nil) { return .weaken }
         var resolved = clock ?? .system; resolved.now = { now }
         let timeline = FlintRuleOccurrenceClock.date(for: old, clock: resolved)
-        let impact = FlintProtectionPolicy.editImpact(from: try old.snapshot(end: old.occurrence(at: now, clock: resolved)?.end),
-            to: try snapshot(end: templateOccurrence(at: timeline)?.end ?? old.occurrence(at: now, clock: resolved)?.end))
-        if impact == .cosmetic, windowStrengthened { return .strengthen }
+        let oldEnd = old.occurrence(at: now, clock: resolved)?.end
+        let newEnd = (oldEnd == nil && skipStrengthened)
+            ? nil
+            : (templateOccurrence(at: timeline)?.end ?? oldEnd)
+        let impact = FlintProtectionPolicy.editImpact(from: try old.snapshot(end: oldEnd),
+            to: try snapshot(end: newEnd))
+        if impact == .cosmetic, windowStrengthened || skipStrengthened { return .strengthen }
         return impact
     }
 
@@ -124,6 +174,9 @@ extension FlintGatedRule {
         }
         if let absoluteWindow {
             parts += [String(absoluteWindow.start.timeIntervalSince1970), String(absoluteWindow.end.timeIntervalSince1970)]
+        }
+        if let skippedWindow {
+            parts += ["skipped", String(skippedWindow.start.timeIntervalSince1970), String(skippedWindow.end.timeIntervalSince1970)]
         }
         parts += ["applications"] + (try keys(selection.applicationTokens))
         parts += ["categories"] + (try keys(selection.categoryTokens))
@@ -188,6 +241,7 @@ extension FlintScheduleRule: FlintGatedRule {
     var kind: FlintCauseState.Kind { id.hasPrefix("sleep.") ? .sleep : (oneShot == nil ? .recurringSchedule : .oneShotSchedule) }
     var window: FlintSchedule? { schedule }
     var absoluteWindow: FlintRuleWindow? { oneShot }
+    var skippedWindow: FlintRuleWindow? { skippedOccurrence }
     var allowList: Bool { allowListMode }
     var budget: Int? { nil }
 

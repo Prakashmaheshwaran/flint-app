@@ -83,6 +83,40 @@ public final class FlintSchedulesController {
             enabled: enabled, revision: revision, confirmation: confirmation, origin: origin)
     }
 
+    /// Plan a single-occurrence skip for the next upcoming window of an idle, enabled recurring
+    /// schedule. Routes through `FlintRuleArbiter` and Voluntary Edit Delay when armed.
+    @discardableResult
+    public func skipNextOccurrence(
+        _ ruleID: String,
+        revision: Int,
+        confirmation: FlintRuleConfirmation? = nil,
+        origin: FlintRuleMutationOrigin = .interactive
+    ) -> FlintRuleMutationResult {
+        FlintRuleArbiter(environment: environment).skipNextOccurrence(
+            id: ruleID,
+            revision: revision,
+            confirmation: confirmation,
+            origin: origin
+        )
+    }
+
+    /// Cancel a planned one-time skip immediately (classified `.strengthen`, bypasses Voluntary
+    /// Edit Delay, and immediately applies shielding if cancelled mid-window).
+    @discardableResult
+    public func cancelSkippedOccurrence(
+        _ ruleID: String,
+        revision: Int,
+        confirmation: FlintRuleConfirmation? = nil,
+        origin: FlintRuleMutationOrigin = .interactive
+    ) -> FlintRuleMutationResult {
+        FlintRuleArbiter(environment: environment).cancelSkippedOccurrence(
+            id: ruleID,
+            revision: revision,
+            confirmation: confirmation,
+            origin: origin
+        )
+    }
+
     public func cancelPendingChange(_ ruleID: String, confirmation: FlintRuleConfirmation? = nil) {
         guard let confirmation else { return }
         _ = FlintRuleArbiter(environment: environment).cancel(FlintScheduleRule.self, id: ruleID, confirmation: confirmation)

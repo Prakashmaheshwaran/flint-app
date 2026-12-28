@@ -384,6 +384,19 @@ struct FlintRuleReloadEnvironment {
             // freeze the old template's successor across a due queue or invalidate its blob.
             if let queue = next[index].protection?.queuedChange,
                FlintRuleOccurrenceClock.isOver(queue.window, for: next[index], clock: clock) { continue }
+            var ruleChanged = false
+            // Auto-clear expired single-occurrence skips once the rule's trusted timeline
+            // reaches or passes `skippedOccurrence.end`.
+            if var schedule = next[index] as? FlintScheduleRule,
+               let skipped = schedule.skippedOccurrence,
+               skipped.isValid,
+               FlintRuleOccurrenceClock.isOver(skipped, for: schedule, clock: clock) {
+                schedule.skippedOccurrence = nil
+                if let updated = schedule as? Rule {
+                    next[index] = updated
+                    ruleChanged = true
+                }
+            }
             let current = next[index].occurrence(at: clock.now(), clock: clock)
             if next[index].protection?.occurrence != current {
                 if next[index].protection?.occurrence?.identity != current?.identity {
@@ -395,6 +408,9 @@ struct FlintRuleReloadEnvironment {
                     next[index].protection?.allFiniteGuard = current.flatMap { FlintRemovalGuardSettings.captureFinite(defaults: defaults, start: $0.start) }
                 }
                 next[index].protection?.occurrence = current
+                ruleChanged = true
+            }
+            if ruleChanged {
                 changed.append(next[index])
             }
         }

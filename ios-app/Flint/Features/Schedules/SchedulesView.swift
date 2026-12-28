@@ -84,6 +84,28 @@ final class SchedulesViewModel: RuleReadSource {
         guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
+    func skipNextOccurrence(_ rule: FlintScheduleRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
+        let result = controller.skipNextOccurrence(
+            rule.id,
+            revision: rule.protection?.revision ?? 0,
+            confirmation: confirmation,
+            origin: .interactive
+        )
+        refresh()
+        return result
+    }
+    func cancelSkippedOccurrence(_ rule: FlintScheduleRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
+        let result = controller.cancelSkippedOccurrence(
+            rule.id,
+            revision: rule.protection?.revision ?? 0,
+            confirmation: confirmation,
+            origin: .interactive
+        )
+        refresh()
+        return result
+    }
     func commitPendingEditDelays() {
         guard !readFailed else { return }
         _ = controller.commitPendingEditDelays()
@@ -114,6 +136,7 @@ struct RulesView: View {
     @State private var duplicating: DuplicatedScheduleDraft?
     @State private var pendingDuplicateFromEditor: FlintScheduleRule?
     @State private var duplicateFailure: ScheduleDuplication.Problem?
+    @State private var confirmingSkipRule: FlintScheduleRule?
     @State private var startingTemplate: FlintRoutinePreset?
     @State private var now = Date()
     @State private var sleep: FlintSleepConfig?
@@ -205,9 +228,12 @@ struct RulesView: View {
             }) { rule in
                 ScheduleEditor(
                     rule: rule,
+                    projection: vm.timeline[rule],
                     onSave: { vm.save($0, confirmation: $1) },
                     onDelete: { vm.delete(rule, confirmation: $0) },
-                    onDuplicate: { source in pendingDuplicateFromEditor = source }
+                    onDuplicate: { source in pendingDuplicateFromEditor = source },
+                    onSkipNext: { vm.skipNextOccurrence(rule, confirmation: $0) },
+                    onCancelSkip: { vm.cancelSkippedOccurrence(rule, confirmation: $0) }
                 )
                 .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
             }
@@ -231,6 +257,35 @@ struct RulesView: View {
                 Button("OK") { duplicateFailure = nil }
             } message: {
                 Text(duplicateFailure?.message ?? "")
+            }
+            .alert(
+                ScheduleSkipPresentation.confirmationTitle,
+                isPresented: Binding(get: { confirmingSkipRule != nil }, set: { if !$0 { confirmingSkipRule = nil } })
+            ) {
+                Button(ScheduleSkipPresentation.cancelButtonTitle, role: .cancel) {
+                    confirmingSkipRule = nil
+                }
+                Button(ScheduleSkipPresentation.confirmButtonTitle) {
+                    if let target = confirmingSkipRule {
+                        confirmingSkipRule = nil
+                        executeSkip(target)
+                    }
+                }
+            } message: {
+                if let target = confirmingSkipRule,
+                   case let .eligible(next, resumes) = ScheduleSkipPresentation.eligibility(
+                       for: target,
+                       projection: vm.timeline[target],
+                       now: now
+                   ) {
+                    Text(ScheduleSkipPresentation.confirmationMessage(
+                        ruleName: target.name,
+                        next: next,
+                        resumes: resumes,
+                        now: now,
+                        timeZone: ScheduleSkipPresentation.timeZone(for: target)
+                    ))
+                }
             }
             .onAppear(perform: refresh)
             .onChange(of: scenePhase) { phase in
@@ -293,6 +348,62 @@ struct RulesView: View {
         case let .failure(problem):
             refresh()
             duplicateFailure = problem
+        }
+    }
+
+    private func requestSkip(_ rule: FlintScheduleRule) {
+        if FlintEditDelayStore().readState().isArmedOrUnavailable {
+            executeSkip(rule)
+        } else {
+            confirmingSkipRule = rule
+        }
+    }
+
+    private func executeSkip(_ rule: FlintScheduleRule) {
+        let eligibility = ScheduleSkipPresentation.eligibility(for: rule, projection: vm.timeline[rule], now: now)
+        let resumes: DateInterval? = {
+            if case let .eligible(_, r) = eligibility { return r }
+            return nil
+        }()
+        let zone = ScheduleSkipPresentation.timeZone(for: rule)
+        let referenceNow = now
+        flow.run(
+            scope: rule.name,
+            operation: { vm.skipNextOccurrence(rule, confirmation: $0) },
+            cancel: { vm.cancel(rule.id, confirmation: $0) },
+            onSaved: {
+                if case .applied = flow.result {
+                    UIAccessibility.post(
+                        notification: .announcement,
+                        argument: ScheduleSkipPresentation.skipSavedAnnouncement(
+                            ruleName: rule.name,
+                            resumes: resumes,
+                            now: referenceNow,
+                            timeZone: zone
+                        )
+                    )
+                }
+            }
+        )
+        if case let .invalid(reason) = flow.result {
+            UIAccessibility.post(notification: .announcement, argument: reason)
+        }
+    }
+
+    private func executeCancelSkip(_ rule: FlintScheduleRule) {
+        flow.run(
+            scope: rule.name,
+            operation: { vm.cancelSkippedOccurrence(rule, confirmation: $0) },
+            cancel: { vm.cancel(rule.id, confirmation: $0) },
+            onSaved: {
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: ScheduleSkipPresentation.skipCancelledAnnouncement(ruleName: rule.name)
+                )
+            }
+        )
+        if case let .invalid(reason) = flow.result {
+            UIAccessibility.post(notification: .announcement, argument: reason)
         }
     }
 
@@ -608,6 +719,8 @@ struct RulesView: View {
         let statePill = pillText(rule, phase: phase, current: current, status: status, liveGate: liveGate)
         let picks = rule.selection.scheduleSelection(allowList: rule.allowListMode)
         let total = picks.applicationTokens.count + picks.categoryTokens.count + picks.webDomainTokens.count
+        let skipEligibility = ScheduleSkipPresentation.eligibility(for: rule, projection: vm.timeline[rule], now: now)
+        let ruleZone = ScheduleSkipPresentation.timeZone(for: rule)
 
         let iconName: String = {
             if active { return "lock.fill" }
@@ -701,6 +814,11 @@ struct RulesView: View {
         .scheduleDuplicateAccessibilityAction(enabled: !vm.readFailed) {
             duplicate(rule)
         }
+        .scheduleSkipAccessibilityAction(
+            eligibility: vm.readFailed ? .ineligible : skipEligibility,
+            onSkipNext: { requestSkip(rule) },
+            onCancelSkip: { executeCancelSkip(rule) }
+        )
 
         let toggleControl = Toggle(
             FlintVoiceOverCopy.scheduleSwitch(rawName: rule.name),
@@ -745,6 +863,25 @@ struct RulesView: View {
                     .font(FlintFont.text(12))
                     .foregroundStyle(FlintBrand.danger)
             }
+            if case let .skipped(skippedWindow, resumes) = skipEligibility {
+                ScheduleSkipBanner(
+                    status: ScheduleSkipPresentation.cardStatus(
+                        skipped: skippedWindow,
+                        resumes: resumes,
+                        now: now,
+                        timeZone: ruleZone
+                    ),
+                    spokenStatus: ScheduleSkipPresentation.spokenStatus(
+                        skipped: skippedWindow,
+                        resumes: resumes,
+                        now: now,
+                        timeZone: ruleZone
+                    ),
+                    buttonIdentifier: "schedule.card.cancelSkip"
+                ) {
+                    executeCancelSkip(rule)
+                }
+            }
             if let protection = rule.protection,
                protection.queuedChange != nil || protection.pendingEditDelay != nil {
                 QueuedRuleChangeView(
@@ -776,6 +913,22 @@ struct RulesView: View {
         )
         .contextMenu {
             if !vm.readFailed {
+                switch skipEligibility {
+                case .eligible:
+                    Button {
+                        requestSkip(rule)
+                    } label: {
+                        Label(ScheduleSkipPresentation.skipActionTitle, systemImage: "forward.end")
+                    }
+                case .skipped:
+                    Button {
+                        executeCancelSkip(rule)
+                    } label: {
+                        Label(ScheduleSkipPresentation.cancelSkipActionTitle, systemImage: "arrow.uturn.backward")
+                    }
+                case .active, .ineligible:
+                    EmptyView()
+                }
                 Button {
                     duplicate(rule)
                 } label: {
@@ -1257,9 +1410,12 @@ struct ScheduleEditor: View {
     private let existingID: String?
     private let existingEnabled: Bool
     private let original: FlintScheduleRule?
+    private let projection: FlintScheduleProjection?
     private let onSave: (FlintScheduleRule, FlintRuleConfirmation?) -> FlintRuleMutationResult
     private let onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)?
     private let onDuplicate: ((FlintScheduleRule) -> Void)?
+    private let onSkipNext: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)?
+    private let onCancelSkip: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)?
     @StateObject private var flow = RuleMutationFlow()
 
     @State private var mode: ScheduleMode
@@ -1273,6 +1429,7 @@ struct ScheduleEditor: View {
     @State private var selection: FamilyActivitySelection
     @State private var showPicker = false
     @State private var editingTime: TimeField?
+    @State private var showSkipConfirmation = false
     @StateObject private var deletionGuard = RuleDeletionGuardMonitor()
     @State private var showDeletionGuardSheet = false
     @Environment(\.scenePhase) private var scenePhase
@@ -1285,17 +1442,23 @@ struct ScheduleEditor: View {
 
     init(rule: FlintScheduleRule?, asNew: Bool = false, copiedFromSchedule: Bool = false,
          initialSelection: FamilyActivitySelection? = nil,
+         projection: FlintScheduleProjection? = nil,
          onSave: @escaping (FlintScheduleRule, FlintRuleConfirmation?) -> FlintRuleMutationResult,
          onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
-         onDuplicate: ((FlintScheduleRule) -> Void)? = nil) {
+         onDuplicate: ((FlintScheduleRule) -> Void)? = nil,
+         onSkipNext: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
+         onCancelSkip: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil) {
         self.copiedBlockList = rule == nil && initialSelection != nil
         self.copiedFromSchedule = asNew && copiedFromSchedule
         self.existingID = asNew ? nil : rule?.id
         self.existingEnabled = rule?.enabled ?? true
         self.original = asNew ? nil : rule
+        self.projection = asNew ? nil : projection
         self.onSave = onSave
         self.onDelete = asNew ? nil : onDelete
         self.onDuplicate = asNew ? nil : onDuplicate
+        self.onSkipNext = asNew ? nil : onSkipNext
+        self.onCancelSkip = asNew ? nil : onCancelSkip
         let zone = rule?.protection.flatMap { TimeZone(identifier: $0.timeZoneID) } ?? .current
         self.zone = zone
         var savedCalendar = Calendar(identifier: .gregorian)
@@ -1499,6 +1662,11 @@ struct ScheduleEditor: View {
                             RuleCompanion(source: .schedule(original)).padding(.top, 16)
                         }
 
+                        if let original, onSkipNext != nil || onCancelSkip != nil {
+                            editorSkipSection(for: original)
+                                .padding(.top, 16)
+                        }
+
                         if let original, let onDuplicate {
                             ScheduleDuplicateButton {
                                 onDuplicate(original)
@@ -1560,6 +1728,26 @@ struct ScheduleEditor: View {
             }
         }
         .ruleMutationFlow(flow)
+        .alert(
+            ScheduleSkipPresentation.confirmationTitle,
+            isPresented: $showSkipConfirmation
+        ) {
+            Button(ScheduleSkipPresentation.cancelButtonTitle, role: .cancel) {}
+            Button(ScheduleSkipPresentation.confirmButtonTitle) {
+                executeEditorSkip()
+            }
+        } message: {
+            if let original,
+               case let .eligible(next, resumes) = editorSkipEligibility(for: original) {
+                Text(ScheduleSkipPresentation.confirmationMessage(
+                    ruleName: original.name,
+                    next: next,
+                    resumes: resumes,
+                    now: Date(),
+                    timeZone: zone
+                ))
+            }
+        }
         .onAppear { deletionGuard.refresh() }
         .onChange(of: scenePhase) { if $0 == .active { deletionGuard.refresh() } }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in deletionGuard.refresh() }
@@ -1788,11 +1976,141 @@ struct ScheduleEditor: View {
             selection: selection,
             allowListMode: allowList,
             enabled: existingEnabled,
-            protection: original?.protection ?? .init(timeZoneID: zone.identifier), oneShot: window
+            protection: original?.protection ?? .init(timeZoneID: zone.identifier),
+            oneShot: window,
+            skippedOccurrence: isOneTime ? nil : original?.skippedOccurrence
         )
         flow.run(scope: rule.name, operation: { onSave(rule, $0) },
             cancel: { ticket in if let existingID { FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket) } },
             onSaved: { dismiss() })
+    }
+
+    private func editorSkipEligibility(for rule: FlintScheduleRule) -> ScheduleSkipPresentation.Eligibility {
+        let resolvedProjection = projection ?? rule.displaySchedule(at: Date())
+        return ScheduleSkipPresentation.eligibility(for: rule, projection: resolvedProjection, now: Date())
+    }
+
+    @ViewBuilder
+    private func editorSkipSection(for rule: FlintScheduleRule) -> some View {
+        let now = Date()
+        switch editorSkipEligibility(for: rule) {
+        case let .eligible(next, resumes):
+            if onSkipNext != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        if FlintEditDelayStore().readState().isArmedOrUnavailable {
+                            executeEditorSkip()
+                        } else {
+                            showSkipConfirmation = true
+                        }
+                    } label: {
+                        Label {
+                            Text(ScheduleSkipPresentation.skipActionTitle)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "forward.end")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("schedule.editor.skipNext")
+
+                    Text(ScheduleSkipPresentation.editorSubtitle(
+                        next: next,
+                        resumes: resumes,
+                        now: now,
+                        timeZone: zone
+                    ))
+                    .flintSecondary(12)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
+                }
+            }
+        case let .skipped(skippedWindow, resumes):
+            if let onCancelSkip {
+                ScheduleSkipBanner(
+                    status: ScheduleSkipPresentation.cardStatus(
+                        skipped: skippedWindow,
+                        resumes: resumes,
+                        now: now,
+                        timeZone: zone
+                    ),
+                    spokenStatus: ScheduleSkipPresentation.spokenStatus(
+                        skipped: skippedWindow,
+                        resumes: resumes,
+                        now: now,
+                        timeZone: zone
+                    ),
+                    buttonIdentifier: "schedule.editor.cancelSkip"
+                ) {
+                    let displayName = rule.name
+                    flow.run(
+                        scope: displayName,
+                        operation: onCancelSkip,
+                        cancel: { ticket in
+                            if let existingID {
+                                FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket)
+                            }
+                        },
+                        onSaved: {
+                            UIAccessibility.post(
+                                notification: .announcement,
+                                argument: ScheduleSkipPresentation.skipCancelledAnnouncement(ruleName: displayName)
+                            )
+                            dismiss()
+                        }
+                    )
+                    if case let .invalid(reason) = flow.result {
+                        UIAccessibility.post(notification: .announcement, argument: reason)
+                    }
+                }
+            }
+        case .active:
+            Text(ScheduleSkipPresentation.activeUnavailableNote)
+                .flintSecondary(13)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+        case .ineligible:
+            EmptyView()
+        }
+    }
+
+    private func executeEditorSkip() {
+        guard let original, let onSkipNext else { return }
+        let now = Date()
+        let resumes: DateInterval? = {
+            if case let .eligible(_, r) = editorSkipEligibility(for: original) { return r }
+            return nil
+        }()
+        flow.run(
+            scope: original.name,
+            operation: onSkipNext,
+            cancel: { ticket in
+                if let existingID {
+                    FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket)
+                }
+            },
+            onSaved: {
+                if case .applied = flow.result {
+                    UIAccessibility.post(
+                        notification: .announcement,
+                        argument: ScheduleSkipPresentation.skipSavedAnnouncement(
+                            ruleName: original.name,
+                            resumes: resumes,
+                            now: now,
+                            timeZone: zone
+                        )
+                    )
+                }
+                dismiss()
+            }
+        )
+        if case let .invalid(reason) = flow.result {
+            UIAccessibility.post(notification: .announcement, argument: reason)
+        }
     }
 }
 
@@ -1903,6 +2221,22 @@ private extension View {
         if enabled {
             self.accessibilityAction(named: Text("Duplicate"), action)
         } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func scheduleSkipAccessibilityAction(
+        eligibility: ScheduleSkipPresentation.Eligibility,
+        onSkipNext: @escaping () -> Void,
+        onCancelSkip: @escaping () -> Void
+    ) -> some View {
+        switch eligibility {
+        case .eligible:
+            self.accessibilityAction(named: Text(ScheduleSkipPresentation.skipActionTitle), onSkipNext)
+        case .skipped:
+            self.accessibilityAction(named: Text(ScheduleSkipPresentation.cancelSkipActionTitle), onCancelSkip)
+        case .active, .ineligible:
             self
         }
     }

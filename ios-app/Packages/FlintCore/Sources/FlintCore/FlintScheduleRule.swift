@@ -19,6 +19,9 @@ public struct FlintScheduleRule: Codable, Identifiable, Equatable {
     public var protection: FlintRuleProtection?
     /// Absolute one-shot window; absent for a recurring rule. An ended one-shot never repeats.
     public var oneShot: FlintRuleWindow?
+    /// Planned single upcoming occurrence to skip on an idle recurring rule. Fail-closed:
+    /// ignored unless it matches a valid resolved occurrence in the saved `protection.timeZoneID`.
+    public var skippedOccurrence: FlintRuleWindow?
 
     public init(
         id: String = String(UUID().uuidString.prefix(8)),
@@ -29,7 +32,8 @@ public struct FlintScheduleRule: Codable, Identifiable, Equatable {
         allowListMode: Bool = false,
         enabled: Bool = true,
         protection: FlintRuleProtection? = .init(),
-        oneShot: FlintRuleWindow? = nil
+        oneShot: FlintRuleWindow? = nil,
+        skippedOccurrence: FlintRuleWindow? = nil
     ) {
         self.id = id
         self.name = name
@@ -40,6 +44,7 @@ public struct FlintScheduleRule: Codable, Identifiable, Equatable {
         self.enabled = enabled
         self.protection = protection
         self.oneShot = oneShot
+        self.skippedOccurrence = skippedOccurrence
     }
 
     /// The `DeviceActivityName` used to register this rule's schedule.
@@ -56,7 +61,7 @@ public struct FlintScheduleRule: Codable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, schedule, breakLevel, selection, allowListMode, enabled, protection, oneShot
+        case id, name, schedule, breakLevel, selection, allowListMode, enabled, protection, oneShot, skippedOccurrence
     }
 
     public init(from decoder: Decoder) throws {
@@ -70,6 +75,7 @@ public struct FlintScheduleRule: Codable, Identifiable, Equatable {
         enabled = try c.decode(Bool.self, forKey: .enabled)
         protection = c.contains(.protection) ? try c.decode(FlintRuleProtection.self, forKey: .protection) : nil
         oneShot = try c.decodeIfPresent(FlintRuleWindow.self, forKey: .oneShot)
+        skippedOccurrence = try c.decodeIfPresent(FlintRuleWindow.self, forKey: .skippedOccurrence)
     }
 }
 #endif

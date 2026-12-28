@@ -8,9 +8,27 @@ public struct FlintScheduleProjection: Equatable, Sendable {
     public let upcoming: [DateInterval]
     public let finished: Bool
     public let unresolved: Bool
+    public let skipped: DateInterval?
+
+    public init(
+        current: DateInterval?,
+        upcoming: [DateInterval],
+        finished: Bool,
+        unresolved: Bool,
+        skipped: DateInterval? = nil
+    ) {
+        self.current = current
+        self.upcoming = upcoming
+        self.finished = finished
+        self.unresolved = unresolved
+        self.skipped = skipped
+    }
 
     public var next: DateInterval? { upcoming.first }
-    public var nextBoundary: Date? { current?.end ?? next?.start }
+    public var nextBoundary: Date? {
+        if let current { return current.end }
+        return [skipped?.end, next?.start].compactMap { $0 }.min()
+    }
 }
 
 extension FlintScheduleRule {
@@ -45,12 +63,28 @@ extension FlintScheduleRule {
         guard let windows = FlintScheduleWindow.resolve(schedule, at: timeline, calendar: ruleCalendar) else {
             return .init(current: current, upcoming: [], finished: false, unresolved: true)
         }
-        let upcoming = windows.upcoming.compactMap { window -> DateInterval? in
+        let activeSkip: FlintRuleWindow? = {
+            guard let valid = validSkippedWindow, valid.end > timeline else { return nil }
+            return valid
+        }()
+        let displayedSkip = activeSkip.map(displayed)
+        var upcoming = windows.upcoming.compactMap { window -> DateInterval? in
+            if let activeSkip, window.start == activeSkip.start && window.end == activeSkip.end {
+                return nil
+            }
             let interval = displayed(.init(start: window.start, end: window.end))
             if let current, interval.start < current.end { return nil }
             return interval
         }
-        return .init(current: current, upcoming: upcoming, finished: false, unresolved: false)
+        if upcoming.isEmpty, let activeSkip,
+           let afterSkip = FlintScheduleWindow.resolve(schedule, at: activeSkip.end, calendar: ruleCalendar)?.upcoming {
+            upcoming = afterSkip.compactMap { window -> DateInterval? in
+                let interval = displayed(.init(start: window.start, end: window.end))
+                if let current, interval.start < current.end { return nil }
+                return interval
+            }
+        }
+        return .init(current: current, upcoming: upcoming, finished: false, unresolved: false, skipped: displayedSkip)
     }
 }
 #endif

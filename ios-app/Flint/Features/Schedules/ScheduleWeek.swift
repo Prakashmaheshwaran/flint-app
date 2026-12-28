@@ -104,14 +104,17 @@ struct ScheduleWeek {
                 continue
             }
             if rule.protection?.queuedChange != nil { deferred.append(name) }
-            let windows = [projection.current].compactMap { $0 } + projection.upcoming
+            let windows = [projection.current].compactMap { $0 }
+                + [projection.skipped].compactMap { $0 }
+                + projection.upcoming
             for window in windows where window.end > now {
+                let skipped = (projection.skipped == window) || isOccurrenceSkipped(rule, window)
                 planned.append(.init(
                     rule: rule.id,
                     name: name,
                     window: window,
                     once: rule.oneShot != nil,
-                    isSkipped: isOccurrenceSkipped(rule, window)
+                    isSkipped: skipped
                 ))
             }
         }

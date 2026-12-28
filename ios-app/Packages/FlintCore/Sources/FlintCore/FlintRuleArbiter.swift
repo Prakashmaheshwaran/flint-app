@@ -41,6 +41,84 @@ final class FlintRuleArbiter {
         }
     }
 
+    func skipNextOccurrence(
+        id: String,
+        revision: Int,
+        confirmation: FlintRuleConfirmation?,
+        origin: FlintRuleMutationOrigin = .interactive
+    ) -> FlintRuleMutationResult {
+        withLock {
+            guard self.applyQueued(FlintScheduleRule.self),
+                  let all = self.load(FlintScheduleRule.self, freezing: true) else { return .unavailable }
+            guard let old = all.first(where: { $0.id == id }) else {
+                return .invalid("That schedule couldn’t be found.")
+            }
+            guard old.revision == revision else { return .staleRevision }
+            guard old.validationIssue == nil else { return .unavailable }
+            guard old.enabled else {
+                return .invalid("Turn this schedule on before skipping its next occurrence.")
+            }
+            guard old.oneShot == nil else {
+                return .invalid("One-time schedules can’t skip an occurrence.")
+            }
+            guard !old.id.hasPrefix("sleep.") else {
+                return .invalid("Sleep schedules can’t skip an occurrence.")
+            }
+            let now = self.env.clock.now()
+            let timeline = FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock)
+            if old.occurrence(at: now, clock: self.env.clock) != nil || old.templateOccurrence(at: timeline) != nil {
+                return .invalid("Wait until this schedule ends to skip a future time.")
+            }
+            if old.protection?.queuedChange != nil || old.protection?.pendingEditDelay != nil {
+                return .invalid("Cancel the pending change before skipping an occurrence.")
+            }
+            if let existing = old.validSkippedWindow, existing.end > timeline {
+                return .invalid("Only one upcoming occurrence can be skipped at a time.")
+            }
+            guard let next = FlintScheduleWindow.resolve(old.schedule, at: timeline, calendar: old.ruleCalendar)?.next else {
+                return .invalid("Check this schedule’s times before skipping an occurrence.")
+            }
+            let nextWindow = FlintRuleWindow(start: next.start, end: next.end)
+            guard nextWindow.isValid,
+                  nextWindow.end.timeIntervalSince(nextWindow.start) <= FlintProtectionConstants.maximumOccurrenceDuration else {
+                return .invalid("Check this schedule’s times before skipping an occurrence.")
+            }
+            var proposed = old
+            proposed.skippedOccurrence = nextWindow
+            return self.mutate(
+                [Mutation(id: id, proposed: proposed, action: .edit, expectedRevision: revision)],
+                confirmation: confirmation,
+                origin: origin
+            )
+        }
+    }
+
+    func cancelSkippedOccurrence(
+        id: String,
+        revision: Int,
+        confirmation: FlintRuleConfirmation?,
+        origin: FlintRuleMutationOrigin = .interactive
+    ) -> FlintRuleMutationResult {
+        withLock {
+            guard self.applyQueued(FlintScheduleRule.self),
+                  let all = self.load(FlintScheduleRule.self, freezing: true) else { return .unavailable }
+            guard let old = all.first(where: { $0.id == id }) else {
+                return .invalid("That schedule couldn’t be found.")
+            }
+            guard old.revision == revision else { return .staleRevision }
+            guard old.skippedOccurrence != nil else {
+                return .invalid("This schedule doesn’t have a skipped occurrence to cancel.")
+            }
+            var proposed = old
+            proposed.skippedOccurrence = nil
+            return self.mutate(
+                [Mutation(id: id, proposed: proposed, action: .edit, expectedRevision: revision)],
+                confirmation: confirmation,
+                origin: origin
+            )
+        }
+    }
+
     func mutate<Rule: FlintGatedRule>(_ mutations: [Mutation<Rule>],
                                       confirmation: FlintRuleConfirmation?, context: String = "",
                                       origin: FlintRuleMutationOrigin = .interactive,
@@ -136,6 +214,34 @@ final class FlintRuleArbiter {
                             return .invalid(issue.message)
                         }
                     }
+                    if proposed.skippedWindow != old?.skippedWindow, let proposedSkip = proposed.skippedWindow {
+                        guard Rule.domain == .schedules, let old else {
+                            return .invalid("Only existing recurring schedules can skip an occurrence.")
+                        }
+                        guard old.enabled && proposed.enabled else {
+                            return .invalid("Turn this schedule on before skipping its next occurrence.")
+                        }
+                        guard old.absoluteWindow == nil && proposed.absoluteWindow == nil else {
+                            return .invalid("One-time schedules can’t skip an occurrence.")
+                        }
+                        guard !old.id.hasPrefix("sleep.") else {
+                            return .invalid("Sleep schedules can’t skip an occurrence.")
+                        }
+                        let timeline = FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock)
+                        if old.occurrence(at: now, clock: self.env.clock) != nil || old.templateOccurrence(at: timeline) != nil {
+                            return .invalid("Wait until this schedule ends to skip a future time.")
+                        }
+                        if let existingSkip = old.validSkippedWindow, existingSkip.end > timeline {
+                            return .invalid("Only one upcoming occurrence can be skipped at a time.")
+                        }
+                        guard let schedule = proposed.window,
+                              let next = FlintScheduleWindow.resolve(schedule, at: timeline, calendar: proposed.ruleCalendar)?.next,
+                              proposedSkip.isValid,
+                              proposedSkip.end.timeIntervalSince(proposedSkip.start) <= FlintProtectionConstants.maximumOccurrenceDuration,
+                              FlintRuleWindow(start: next.start, end: next.end) == proposedSkip else {
+                            return .invalid("Check this schedule’s times before skipping an occurrence.")
+                        }
+                    }
                     if proposed.enabled, let issue = self.env.validateSelection(proposed.selection,
                         Rule.domain == .openLimits ? .openLimit : (proposed.allowList ? .allowList : .blockList)) {
                         return .invalid(issue.message)
@@ -184,7 +290,15 @@ final class FlintRuleArbiter {
                 } else if let old, let proposed = mutation.proposed {
                     guard let impact = try? proposed.impact(comparedTo: old, at: now, clock: self.env.clock) else { return .unavailable }
                     let action: FlintProtectionAction = impact == .cosmetic ? .editCosmetic : (impact == .strengthen ? .editStrengthen : .editWeaken)
-                    decision = FlintProtectionPolicy.decide(action, for: cause)
+                    if impact == .strengthen,
+                       Self.isSkipOnlyChange(from: old, to: proposed),
+                       old.skippedWindow != nil && proposed.skippedWindow == nil {
+                        // Cancelling a planned one-time skip restores the already-confirmed
+                        // recurring schedule immediately without a secondary confirmation sheet.
+                        decision = .allow(confirm: false)
+                    } else {
+                        decision = FlintProtectionPolicy.decide(action, for: cause)
+                    }
                     if occurrence == nil && impact == .weaken && !(!old.enabled && proposed.enabled) {
                         requiresEditDelay = true
                     }
@@ -222,6 +336,20 @@ final class FlintRuleArbiter {
                 hasCorruptPendingEditDelay ? FlintEditDelayDuration.safetyFallback : editDelayState.requiredDelaySeconds
             )
             let hasActiveEditDelay = requiredEditDelay != nil && !editDelayIndices.isEmpty
+            // Pre-start feasibility guard: reject a skip immediately if Voluntary Edit Delay
+            // would finish at or after the target occurrence starts rather than queuing a doomed skip.
+            if let delaySeconds = requiredEditDelay, delaySeconds > 0, !editDelayIndices.isEmpty {
+                for index in editDelayIndices {
+                    guard let proposed = mutations[index].proposed,
+                          let old = all.first(where: { $0.id == mutations[index].id }),
+                          proposed.skippedWindow != old.skippedWindow,
+                          let targetSkip = proposed.skippedWindow else { continue }
+                    let timeline = FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock)
+                    if timeline.addingTimeInterval(delaySeconds) >= targetSkip.start {
+                        return .invalid("Your Edit Delay finishes after this occurrence starts, so it can’t be skipped.")
+                    }
+                }
+            }
 
             let policyDeferrals = decisions.compactMap { if case let .deferUntil(end) = $0 { return end }; return nil }
             var deferredEnds = nextOccurrenceEnds
@@ -624,7 +752,16 @@ final class FlintRuleArbiter {
                       next.protection?.queuedChange == nil,
                       (try? next.fingerprint(action: queue.action.rawValue)) == queue.fingerprint else { return failed() }
                 next.protection?.timeAnchor = old.protection?.timeAnchor
-                let nextOccurrence = next.templateOccurrence(at: FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock))
+                let timeline = FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock)
+                if var nextSchedule = next as? FlintScheduleRule,
+                   let oldSchedule = old as? FlintScheduleRule,
+                   nextSchedule.skippedOccurrence != oldSchedule.skippedOccurrence,
+                   let queuedSkip = nextSchedule.skippedOccurrence,
+                   timeline >= queuedSkip.start || nextSchedule.validSkippedWindow != queuedSkip {
+                    nextSchedule.skippedOccurrence = nil
+                    if let stripped = nextSchedule as? Rule { next = stripped }
+                }
+                let nextOccurrence = next.templateOccurrence(at: timeline)
                 if nextOccurrence?.identity != old.protection?.occurrence?.identity {
                     let capture = nextOccurrence.map { _ in
                         next.breakLevel == .hardcore && self.env.captureRemovalGuard(self.env.defaults)
@@ -753,6 +890,20 @@ final class FlintRuleArbiter {
                 rule.occurrence(at: now, clock: env.clock) != nil
                 || rule.templateOccurrence(at: timeline) != nil
             )
+            // Maturation guard for queued one-time skips: if the target occurrence has already
+            // started (or the rule is active or skip no longer resolves), discard the queued skip
+            // rather than interrupting an active block or saving a stale skip.
+            if pending.action == .edit,
+               let data = pending.snapshot,
+               let candidate = try? JSONDecoder().decode(Rule.self, from: data),
+               candidate.skippedWindow != rule.skippedWindow,
+               let queuedSkip = candidate.skippedWindow,
+               (isActiveNow || timeline >= queuedSkip.start || candidate.validSkippedWindow != queuedSkip) {
+                meta.pendingEditDelay = nil
+                all[index].protection = meta
+                checkpointMutated = true
+                continue
+            }
             if isActiveNow {
                 if didCheckpoint || pending.status != .deferredToActiveOccurrence {
                     pending.status = .deferredToActiveOccurrence
@@ -778,8 +929,12 @@ final class FlintRuleArbiter {
                     }
                     continue
                 }
+                let skipOnly = Self.isSkipOnlyChange(from: rule, to: next)
                 next.protection?.revision = rule.revision + 1
-                next.protection?.activityRevision = rule.revision + 1
+                next.protection?.activityRevision = skipOnly ? meta.activityRevision : rule.revision + 1
+                if skipOnly {
+                    next.protection?.usesLegacyActivityName = meta.usesLegacyActivityName
+                }
                 next.protection?.pendingEditDelay = nil
                 next.protection?.queuedChange = nil
                 next.protection?.timeAnchor = meta.timeAnchor
@@ -1381,9 +1536,10 @@ final class FlintRuleArbiter {
         var metadata = old?.protection ?? .init(timeZoneID: next.protection?.timeZoneID ?? TimeZone.current.identifier,
             requiresTierReview: next.protection?.requiresTierReview ?? false)
         let impact = old.flatMap { try? next.impact(comparedTo: $0, at: now, clock: env.clock) }
+        let skipOnly = old.map { Self.isSkipOnlyChange(from: $0, to: next) } ?? false
         let timeline = old.map { FlintRuleOccurrenceClock.date(for: $0, clock: env.clock) } ?? now
         metadata.revision = (old?.revision ?? 0) + 1
-        if impact != .cosmetic || old?.enabled != next.enabled {
+        if (impact != .cosmetic && !skipOnly) || old?.enabled != next.enabled {
             metadata.activityRevision = metadata.revision; metadata.usesLegacyActivityName = false
         }
         metadata.contractVersion = 12
@@ -1531,6 +1687,7 @@ final class FlintRuleArbiter {
             let movesToInactiveWindow = replacement?.enabled == true
                 && (replacement?.window != nil || replacement?.absoluteWindow != nil)
                 && replacement?.occurrence(at: now, clock: env.clock) == nil
+                && (replacement?.activityName != previous.activityName || previous.occurrence(at: now, clock: env.clock) != nil)
             let resetsLimitBudget = resetTimeBudget
                 && (replacement as? FlintLimitRule).map { $0.enabled && $0.thresholdMinutes > 0 } == true
             guard disablesOrDeletes || movesToInactiveWindow || resetsLimitBudget else { return nil }
@@ -1655,6 +1812,22 @@ final class FlintRuleArbiter {
     }
     static func causeID<Rule: FlintGatedRule>(_ rule: Rule, window: FlintRuleWindow?) -> String {
         "\(Rule.domain.rawValue):\(rule.id):\(rule.protection?.incarnation ?? "legacy")@\(window?.identity ?? "inactive")"
+    }
+
+    private static func isSkipOnlyChange<Rule: FlintGatedRule>(from old: Rule, to next: Rule) -> Bool {
+        guard let oldSchedule = old as? FlintScheduleRule,
+              let nextSchedule = next as? FlintScheduleRule,
+              oldSchedule.skippedOccurrence != nextSchedule.skippedOccurrence else {
+            return false
+        }
+        var strippedOld = oldSchedule
+        strippedOld.skippedOccurrence = nil
+        strippedOld.protection = nil
+        var strippedNext = nextSchedule
+        strippedNext.skippedOccurrence = nil
+        strippedNext.protection = nil
+        return strippedOld == strippedNext
+            && oldSchedule.protection?.timeZoneID == nextSchedule.protection?.timeZoneID
     }
 }
 #endif

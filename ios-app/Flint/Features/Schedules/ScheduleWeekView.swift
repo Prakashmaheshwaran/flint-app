@@ -21,7 +21,14 @@ struct ScheduleWeekView: View {
                     if vm.readFailed {
                         RuleReadFailureCard(list: .schedules, retry: refresh)
                     } else {
-                        let week = ScheduleWeek(rules: vm.rules, timeline: vm.timeline, locale: locale)
+                        let week = ScheduleWeek(
+                            rules: vm.rules,
+                            timeline: vm.timeline,
+                            locale: locale,
+                            isOccurrenceSkipped: { rule, window in
+                                vm.timeline[rule]?.skipped == window
+                            }
+                        )
                         ScheduleWeekHeading(week: week)
                         if let count = dailyLimitCount {
                             if count > 0 {
@@ -304,36 +311,72 @@ struct ScheduleDayCard: View {
     }
 
     static func entryAccessibilityValue(for item: ScheduleWeek.Entry) -> String {
+        if item.isSkipped { return "" }
         if item.overlaps { return "Overlaps another schedule" }
         if let at = item.handsOffAt { return "Hands off to next schedule at \(at), no gap" }
         return ""
     }
 
+    static func skippedEntryAccessibilityLabel(for item: ScheduleWeek.Entry) -> String {
+        "\(item.name), \(item.time), skipped for this day"
+    }
+
     private func entry(_ item: ScheduleWeek.Entry) -> some View {
         let name = Text(item.name)
             .font(FlintFont.text(16, weight: .semibold, relativeTo: .body))
-            .foregroundStyle(FlintBrand.bone)
+            .foregroundStyle(item.isSkipped ? FlintBrand.mist : FlintBrand.bone)
             .fixedSize(horizontal: false, vertical: true)
         let timing = Text(item.once ? "\(item.time) · once" : item.time)
             .font(FlintFont.text(14, weight: .medium, relativeTo: .subheadline))
             .monospacedDigit()
-            .foregroundStyle(FlintBrand.mist)
+            .foregroundStyle(item.isSkipped ? FlintBrand.stone : FlintBrand.mist)
             .fixedSize(horizontal: false, vertical: true)
-        return HStack(alignment: .firstTextBaseline, spacing: 9) {
-            Image(systemName: item.overlaps ? "square.on.square" : "circle.fill")
-                .font(.system(size: min(item.overlaps ? overlapIconSize : dotIconSize, 22), weight: .semibold))
-                .foregroundStyle(item.overlaps ? FlintBrand.emberText : FlintBrand.mist)
+        let skippedTag = Text("Skipped")
+            .font(FlintFont.text(12, weight: .semibold, relativeTo: .caption))
+            .foregroundStyle(FlintBrand.mist)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule(style: .continuous).fill(FlintBrand.bone(0.06)))
+            .overlay(Capsule(style: .continuous).strokeBorder(FlintBrand.border))
+            .fixedSize(horizontal: false, vertical: true)
+        let iconName = item.isSkipped ? "circle.dashed" : (item.overlaps ? "square.on.square" : "circle.fill")
+        let iconColor = item.isSkipped ? FlintBrand.stone : (item.overlaps ? FlintBrand.emberText : FlintBrand.mist)
+        let iconSize = item.isSkipped || item.overlaps ? overlapIconSize : dotIconSize
+
+        let row = HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Image(systemName: iconName)
+                .font(.system(size: min(iconSize, 22), weight: .semibold))
+                .foregroundStyle(iconColor)
                 .frame(width: min(iconColumnWidth, 26))
                 .accessibilityHidden(true)
             ViewThatFits(in: .horizontal) {
                 if !typeSize.isAccessibilitySize {
-                    HStack(spacing: 10) { name.fixedSize(); Spacer(minLength: 0); timing.fixedSize() }
+                    HStack(spacing: 10) {
+                        name.fixedSize()
+                        if item.isSkipped { skippedTag.fixedSize() }
+                        Spacer(minLength: 0)
+                        timing.fixedSize()
+                    }
                 }
-                VStack(alignment: .leading, spacing: 3) { name; timing }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    name
+                    timing
+                    if item.isSkipped { skippedTag }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityValue(Self.entryAccessibilityValue(for: item))
+        return Group {
+            if item.isSkipped {
+                row
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Self.skippedEntryAccessibilityLabel(for: item))
+                    .accessibilityIdentifier("scheduleWeek.entry.skipped")
+            } else {
+                row
+                    .accessibilityElement(children: .combine)
+                    .accessibilityValue(Self.entryAccessibilityValue(for: item))
+            }
+        }
     }
 }

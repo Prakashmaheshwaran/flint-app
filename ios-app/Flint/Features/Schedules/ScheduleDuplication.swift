@@ -122,7 +122,8 @@ enum ScheduleDuplication {
             allowListMode: expected.allowListMode,
             enabled: true,
             protection: FlintRuleProtection(timeZoneID: sourceZone.identifier),
-            oneShot: projectedOneShot
+            oneShot: projectedOneShot,
+            skippedOccurrence: nil
         )
         return .success(draft)
     }
