@@ -1510,6 +1510,8 @@ final class FlintRemovalGuardAntiBypassTests: XCTestCase {
                 name: "Work",
                 schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 19),
                 breakLevel: .hardcore,
+                selection: try rig.appSelection("r1-work"),
+                enabled: true,
                 protection: .init(timeZoneID: "UTC")
             )
             guard case let .confirmationRequired(ticket, _) = arbiter.upsert(schedule, creating: true) else {
@@ -1630,7 +1632,10 @@ final class FlintRemovalGuardAntiBypassTests: XCTestCase {
             let schedule = FlintScheduleRule(
                 id: "sched-r2", name: "Schedule",
                 schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 19),
-                breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")
+                breakLevel: .hardcore,
+                selection: try rig.appSelection("sched-r2"),
+                enabled: true,
+                protection: .init(timeZoneID: "UTC")
             )
             guard case let .confirmationRequired(sTicket, _) = arbiter.upsert(schedule, creating: true) else {
                 return XCTFail("Expected schedule confirmation")
@@ -1692,7 +1697,10 @@ final class FlintRemovalGuardAntiBypassTests: XCTestCase {
         let schedule = FlintScheduleRule(
             id: "r3-work", name: "Work",
             schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 19),
-            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")
+            breakLevel: .hardcore,
+            selection: try rig.appSelection("r3-work"),
+            enabled: true,
+            protection: .init(timeZoneID: "UTC")
         )
         guard case let .confirmationRequired(ticket, _) = arbiter.upsert(schedule, creating: true) else {
             return XCTFail()

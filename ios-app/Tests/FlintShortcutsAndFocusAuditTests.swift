@@ -1064,7 +1064,8 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             invalidBlockMsg,
             "Choose a block duration between \(FlintDelayedBlock.minBlockMinutes) and \(FlintDelayedBlock.maxBlockMinutes) minutes."
         )
-        XCTAssertFalse(invalidBlockMsg.contains("lock duration"))
+        XCTAssertTrue(invalidBlockMsg.contains("block duration"))
+        XCTAssertFalse(invalidBlockMsg.contains(" lock duration"))
 
         let regFailedMsg = try XCTUnwrap(FlintDelayedBlockError.registrationFailed.errorDescription)
         XCTAssertEqual(
