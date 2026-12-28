@@ -723,6 +723,21 @@ final class FlintUIRefreshPresentationTests: XCTestCase {
         XCTAssertEqual(pausedCard.pill, "Paused")
     }
 
+    func testTodayKeepsUnavailableCooldownsDistinctFromAnEmptyList() {
+        let snapshot = TodayView.captureLiveProtection(
+            readRecoveryGate: { .enforcing },
+            readSchedules: { [] },
+            readCooldownRules: { nil },
+            readCooldownStatuses: { _, _ in
+                XCTFail("Unavailable rules must not be projected")
+                return []
+            },
+            readDelayedBlock: { _ in nil }
+        )
+        XCTAssertNil(snapshot.cooldownRules)
+        XCTAssertTrue(snapshot.cooldownStatuses.isEmpty)
+    }
+
     func testTodayLiveProtectionCaptureSamplesFreshWallTimeBeforeReadingProjections() {
         let staleNow = Date(timeIntervalSince1970: 1_800_000_000)
         let freshNow = staleNow.addingTimeInterval(600) // 10 minutes later after foreground resume
@@ -748,7 +763,8 @@ final class FlintUIRefreshPresentationTests: XCTestCase {
             readRecoveryGate: { .enforcing },
             readSchedules: { [] },
             readCooldownRules: { [rule] },
-            readCooldownStatuses: { sampled in
+            readCooldownStatuses: { saved, sampled in
+                XCTAssertEqual(saved.map(\.id), [rule.id])
                 cooldownReadDate = sampled
                 let instant = FlintLedgerInstant(wall: sampled, monotonic: 1_600, bootID: "boot-1")
                 let projectedEnd = rule.projectedCooldownEnd(at: instant)

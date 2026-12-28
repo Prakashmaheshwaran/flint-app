@@ -100,6 +100,7 @@ struct RulesView: View {
     @State private var sleep: FlintSleepConfig?
     @State private var limits: [FlintLimitRule] = []
     @State private var openLimitCount = 0
+    @State private var cooldownReadFailed = false
     @State private var cooldownRules: [FlintUsageCooldownRule] = []
     @State private var cooldownStatuses: [String: FlintUsageCooldownRuleStatus] = [:]
     @State private var groups: [FlintAppGroup] = []
@@ -206,8 +207,10 @@ struct RulesView: View {
         limits = FlintLimitsController().limits()
         openLimitCount = FlintOpenLimitsController().rules().count
         let cooldownController = FlintUsageCooldownController()
-        cooldownRules = cooldownController.rules()
-        let statuses = cooldownController.statuses(at: now)
+        let saved = cooldownController.rulesIfAvailable()
+        cooldownReadFailed = saved == nil
+        cooldownRules = saved ?? []
+        let statuses = cooldownController.statuses(for: cooldownRules, at: now)
         cooldownStatuses = Dictionary(uniqueKeysWithValues: statuses.map { ($0.id, $0) })
         groups = FlintGroupStore()?.loadAppGroups() ?? []
         activeSession = FlintSessionController().activeSession
@@ -405,7 +408,8 @@ struct RulesView: View {
     }
 
     private var restingCountText: String {
-        activeSession?.isAllowList == true
+        if cooldownReadFailed { return "count unavailable" }
+        return activeSession?.isAllowList == true
             ? "everything else blocked"
             : FlintDisplayText.itemCount(restingSummary.totalCount)
     }
@@ -743,7 +747,7 @@ struct RulesView: View {
                 HStack(spacing: 6) {
                     Text("Usage cooldowns").flintSection().accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Text(cooldownRules.isEmpty ? "Set up" : "All (\(cooldownRules.count))")
+                    Text(cooldownReadFailed ? "Unavailable" : cooldownRules.isEmpty ? "Set up" : "All (\(cooldownRules.count))")
                         .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
                         .foregroundStyle(FlintBrand.emberText)
                     FlintChevron()
@@ -754,7 +758,9 @@ struct RulesView: View {
             }
             .buttonStyle(.plain)
 
-            if grouped.isEmpty {
+            if cooldownReadFailed {
+                CooldownReadFailureCard { refresh() }
+            } else if grouped.isEmpty {
                 FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                     Text("No usage cooldowns yet")
                         .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))

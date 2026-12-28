@@ -2,6 +2,7 @@ import XCTest
 import FamilyControls
 import ManagedSettings
 @testable import FlintCore
+@testable import Flint
 
 final class FlintUsageCooldownPolicyTests: XCTestCase {
     private var directory: URL!
@@ -150,6 +151,53 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
         XCTAssertEqual(entries.count, 30)
         XCTAssertEqual(entries.suffix(3).compactMap(\.threshold), [.primary, .repair, .unmatched])
         XCTAssertEqual(Set(entries.suffix(3).compactMap(\.meterAlias)).count, 1)
+    }
+
+    @MainActor
+    func testCooldownListShowsReadFailureAndRecoversWithoutReplacingRules() throws {
+        let ctrl = controller()
+        let vm = UsageCooldownsViewModel(controller: ctrl)
+        XCTAssertTrue(vm.readFailed)
+        XCTAssertNil(vm.capacity)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ledger().fileURL.path))
+
+        _ = try ledger().read().get()
+        vm.refresh(at: now)
+        XCTAssertFalse(vm.readFailed)
+        XCTAssertTrue(vm.rules.isEmpty)
+        XCTAssertNotNil(vm.capacity)
+
+        let rule = try ctrl.addRule(name: "Feed", selection: selection("feed"), usageMinutes: 5, cooldownMinutes: 25).get()
+        let saved = try Data(contentsOf: ledger().fileURL)
+        vm.refresh(at: now)
+        XCTAssertEqual(vm.rules.map(\.id), [rule.id])
+        XCTAssertNotNil(vm.statuses[rule.id])
+        let previousInventory = allInventory()
+        let corrupt = Data("invalid".utf8)
+        try corrupt.write(to: ledger().fileURL)
+        vm.refresh(at: now)
+        XCTAssertTrue(vm.readFailed)
+        XCTAssertTrue(vm.rules.isEmpty)
+        XCTAssertTrue(vm.statuses.isEmpty)
+        XCTAssertNil(vm.capacity)
+        XCTAssertThrowsError(try vm.delete(rule).get()) { error in
+            XCTAssertEqual(error as? FlintUsageCooldownError, .stateUnavailable)
+        }
+        XCTAssertEqual(try Data(contentsOf: ledger().fileURL), corrupt)
+        XCTAssertEqual(allInventory(), previousInventory)
+
+        try saved.write(to: ledger().fileURL)
+        vm.refresh(at: now)
+        XCTAssertFalse(vm.readFailed)
+        XCTAssertEqual(vm.rules.map(\.id), [rule.id])
+        XCTAssertNotNil(vm.statuses[rule.id])
+        XCTAssertEqual(try Data(contentsOf: ledger().fileURL), saved)
+    }
+
+    func testCooldownListWithoutAppGroupIsUnavailable() {
+        var env = makeEnv()
+        env.ledger = { nil }
+        XCTAssertNil(FlintUsageCooldownController(environment: env).rulesIfAvailable())
     }
 
     func testMissingCorruptAndValidEmptyLedgerHealth() throws {

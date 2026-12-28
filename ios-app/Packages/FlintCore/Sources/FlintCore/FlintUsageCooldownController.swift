@@ -356,19 +356,29 @@ public final class FlintUsageCooldownController {
         activityName.hasPrefix(FlintUsageCooldownRule.activityPrefix)
     }
 
-    /// Read-only list of saved cooldown rules (no lock write).
+    /// A missing or unreadable ledger cannot establish that the list is empty.
+    public func rulesIfAvailable() -> [FlintUsageCooldownRule]? {
+        guard let ledger = env.ledger(), case .success(let state) = ledger.peek() else { return nil }
+        return state.usageCooldowns?.rules ?? []
+    }
+
     public func rules() -> [FlintUsageCooldownRule] {
-        (try? env.ledger()?.peek().get().usageCooldowns?.rules) ?? []
+        rulesIfAvailable() ?? []
     }
 
     public func statuses(at date: Date? = nil) -> [FlintUsageCooldownRuleStatus] {
+        statuses(for: rules(), at: date)
+    }
+
+    /// Project the same rules the caller just read, even if an extension writes meanwhile.
+    public func statuses(for rules: [FlintUsageCooldownRule], at date: Date? = nil) -> [FlintUsageCooldownRuleStatus] {
         let now = FlintLedgerInstant(
             wall: date ?? env.clock.now(),
             monotonic: env.clock.monotonic(),
             bootID: env.clock.bootSessionID()
         )
         let authorized = env.isAuthorizedForEnforcement()
-        return rules().map { Self.makeStatus(for: $0, at: now, authorized: authorized) }
+        return rules.map { Self.makeStatus(for: $0, at: now, authorized: authorized) }
     }
 
     public func status(for ruleID: String, at date: Date? = nil) -> FlintUsageCooldownRuleStatus? {

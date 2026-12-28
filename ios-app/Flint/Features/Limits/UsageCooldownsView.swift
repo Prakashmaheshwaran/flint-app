@@ -4,28 +4,41 @@ import FlintCore
 
 @MainActor
 final class UsageCooldownsViewModel: ObservableObject {
+    @Published private(set) var readFailed = false
     @Published private(set) var rules: [FlintUsageCooldownRule] = []
     @Published private(set) var statuses: [String: FlintUsageCooldownRuleStatus] = [:]
     @Published private(set) var capacity: FlintUsageCooldownRegistration.CapacityReport?
     @Published var errorMessage: String?
     @Published var busy = false
 
-    private let controller = FlintUsageCooldownController()
+    private let controller: FlintUsageCooldownController
 
-    init() {
+    init(controller: FlintUsageCooldownController = FlintUsageCooldownController()) {
+        self.controller = controller
         refresh()
     }
 
     func refresh(at now: Date = Date()) {
-        let loaded = controller.rules()
+        guard let loaded = controller.rulesIfAvailable() else {
+            readFailed = true
+            rules = []
+            statuses = [:]
+            capacity = nil
+            return
+        }
+        readFailed = false
         rules = loaded
-        let list = controller.statuses(at: now)
+        let list = controller.statuses(for: loaded, at: now)
         statuses = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
         capacity = controller.capacityReport()
     }
 
     func checkAgain() {
         guard !busy else { return }
+        if readFailed {
+            refresh()
+            return
+        }
         busy = true
         errorMessage = nil
         Task {
@@ -44,6 +57,7 @@ final class UsageCooldownsViewModel: ObservableObject {
         usageMinutes: Int,
         cooldownMinutes: Int
     ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
+        guard !readFailed else { return .failure(.stateUnavailable) }
         let result: Result<FlintUsageCooldownRule, FlintUsageCooldownError>
         if let existingID {
             result = controller.updateRule(
@@ -71,6 +85,7 @@ final class UsageCooldownsViewModel: ObservableObject {
     }
 
     func setEnabled(_ rule: FlintUsageCooldownRule, enabled: Bool) {
+        guard !readFailed else { return }
         let result = controller.setEnabled(id: rule.id, enabled: enabled)
         refresh()
         if case let .failure(err) = result {
@@ -81,6 +96,7 @@ final class UsageCooldownsViewModel: ObservableObject {
     }
 
     func delete(_ rule: FlintUsageCooldownRule) -> Result<Void, FlintUsageCooldownError> {
+        guard !readFailed else { return .failure(.stateUnavailable) }
         let result = controller.deleteRule(id: rule.id)
         refresh()
         if case let .failure(err) = result {
@@ -92,6 +108,7 @@ final class UsageCooldownsViewModel: ObservableObject {
     }
 
     func queueRemovalAfterCooldown(_ rule: FlintUsageCooldownRule) {
+        guard !readFailed else { return }
         let result = controller.queueRemovalAfterCooldown(id: rule.id)
         refresh()
         if case let .failure(err) = result {
@@ -99,6 +116,53 @@ final class UsageCooldownsViewModel: ObservableObject {
         } else {
             errorMessage = nil
         }
+    }
+}
+
+struct CooldownReadFailureCard: View {
+    let retry: () -> Void
+
+    var body: some View {
+        FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+            Label("Cooldowns unavailable", systemImage: "exclamationmark.triangle")
+                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                .foregroundStyle(FlintBrand.emberText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text("Flint can’t read your saved cooldowns right now. Blocks may still be active. Try again before making changes.")
+                .flintSecondary(14)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Try again", action: retry)
+                .buttonStyle(GhostButtonStyle(height: 44))
+                .accessibilityLabel("Reload saved cooldowns")
+                .padding(.top, 8)
+        }
+    }
+}
+
+/// Keep the editor and its draft mounted while saved data is temporarily unavailable.
+private struct CooldownEditorReadGuard: ViewModifier {
+    @ObservedObject var vm: UsageCooldownsViewModel
+    let retry: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(vm.readFailed)
+            .accessibilityHidden(vm.readFailed)
+            .overlay {
+                if vm.readFailed {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            CooldownReadFailureCard(retry: retry)
+                            Button("Close without saving", role: .destructive) { dismiss() }
+                                .frame(minHeight: 44)
+                        }
+                        .padding(20)
+                    }
+                    .background(FlintBrand.ground.ignoresSafeArea())
+                }
+            }
     }
 }
 
@@ -152,6 +216,7 @@ struct UsageCooldownsView: View {
                         }
                         .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
                         .accessibilityLabel("New usage cooldown")
+                        .disabled(vm.readFailed)
                     }
                     .padding(.top, 4)
                 } else {
@@ -165,6 +230,7 @@ struct UsageCooldownsView: View {
                         }
                         .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
                         .accessibilityLabel("New usage cooldown")
+                        .disabled(vm.readFailed)
                     }
                     .padding(.top, 4)
                 }
@@ -191,7 +257,9 @@ struct UsageCooldownsView: View {
                     }
                 }
 
-                if vm.rules.isEmpty {
+                if vm.readFailed {
+                    CooldownReadFailureCard { refreshState() }
+                } else if vm.rules.isEmpty {
                     FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                         Text("No usage cooldowns yet")
                             .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
@@ -236,10 +304,12 @@ struct UsageCooldownsView: View {
                         .foregroundStyle(FlintBrand.stone)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 2)
-                    Button(vm.busy ? "Checking…" : "Check again") { vm.checkAgain() }
-                        .buttonStyle(GhostButtonStyle(height: 44))
-                        .disabled(vm.busy)
-                        .padding(.top, 8)
+                    if !vm.readFailed {
+                        Button(vm.busy ? "Checking…" : "Check again") { vm.checkAgain() }
+                            .buttonStyle(GhostButtonStyle(height: 44))
+                            .disabled(vm.busy)
+                            .padding(.top, 8)
+                    }
                 }
             }
             .padding(.horizontal, 20)
@@ -254,6 +324,7 @@ struct UsageCooldownsView: View {
                 vm.save(existingID: nil, name: name, selection: selection,
                         usageMinutes: useMins, cooldownMinutes: cooldownMins)
             }
+            .modifier(CooldownEditorReadGuard(vm: vm, retry: refreshState))
         }
         .sheet(item: $editing) { rule in
             UsageCooldownEditor(
@@ -266,11 +337,13 @@ struct UsageCooldownsView: View {
                 vm.save(existingID: rule.id, name: name, selection: selection,
                         usageMinutes: useMins, cooldownMinutes: cooldownMins)
             }
+            .modifier(CooldownEditorReadGuard(vm: vm, retry: refreshState))
         }
         .onAppear {
             refreshState()
             guard !didConsumeInitialRoute else { return }
             didConsumeInitialRoute = true
+            guard !vm.readFailed else { return }
             if let targetID = initialEditingRuleID,
                let match = vm.rules.first(where: { $0.id == targetID }) {
                 editing = match

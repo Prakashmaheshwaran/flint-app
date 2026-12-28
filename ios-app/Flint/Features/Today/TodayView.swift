@@ -14,6 +14,7 @@ struct TodayView: View {
 
     @State private var now = Date()
     @State private var rules: [FlintScheduleRule] = []
+    @State private var cooldownReadFailed = false
     @State private var cooldownRules: [FlintUsageCooldownRule] = []
     @State private var cooldownStatuses: [FlintUsageCooldownRuleStatus] = []
     @State private var delayedBlock: FlintDelayedBlockStatus?
@@ -108,7 +109,11 @@ struct TodayView: View {
                 now = date
                 recoveryGate = readRecoveryGate()
                 delayedBlock = FlintDelayedBlockController().status(at: date)
-                cooldownStatuses = FlintUsageCooldownController().statuses(at: date)
+                let controller = FlintUsageCooldownController()
+                let saved = controller.rulesIfAvailable()
+                cooldownReadFailed = saved == nil
+                cooldownRules = saved ?? []
+                cooldownStatuses = controller.statuses(for: cooldownRules, at: date)
                 if history.summary?.sessions.contains(where: \.isInProgress) == true || date.timeIntervalSince(lastHistoryRefresh) >= 300 {
                     refreshHistory(at: date)
                 }
@@ -854,7 +859,8 @@ struct TodayView: View {
     }
 
     private var cooldownsSummarySubtitle: String {
-        FlintUsageCooldownSummary.quickLinkSubtitle(
+        if cooldownReadFailed { return "Saved cooldowns unavailable" }
+        return FlintUsageCooldownSummary.quickLinkSubtitle(
             rules: cooldownRules,
             statuses: cooldownStatuses,
             liveGate: liveGate
@@ -1266,7 +1272,7 @@ struct TodayView: View {
         let sampledAt: Date
         let recoveryGate: FlintPassRecoveryGate
         let rules: [FlintScheduleRule]?
-        let cooldownRules: [FlintUsageCooldownRule]
+        let cooldownRules: [FlintUsageCooldownRule]?
         let cooldownStatuses: [FlintUsageCooldownRuleStatus]
         let delayedBlock: FlintDelayedBlockStatus?
     }
@@ -1277,17 +1283,18 @@ struct TodayView: View {
         now: () -> Date = Date.init,
         readRecoveryGate: () -> FlintPassRecoveryGate,
         readSchedules: () -> [FlintScheduleRule]?,
-        readCooldownRules: () -> [FlintUsageCooldownRule],
-        readCooldownStatuses: (Date) -> [FlintUsageCooldownRuleStatus],
+        readCooldownRules: () -> [FlintUsageCooldownRule]?,
+        readCooldownStatuses: ([FlintUsageCooldownRule], Date) -> [FlintUsageCooldownRuleStatus],
         readDelayedBlock: (Date) -> FlintDelayedBlockStatus?
     ) -> LiveProtectionSnapshot {
         let sample = now()
+        let saved = readCooldownRules()
         return LiveProtectionSnapshot(
             sampledAt: sample,
             recoveryGate: readRecoveryGate(),
             rules: readSchedules(),
-            cooldownRules: readCooldownRules(),
-            cooldownStatuses: readCooldownStatuses(sample),
+            cooldownRules: saved,
+            cooldownStatuses: saved.map { readCooldownStatuses($0, sample) } ?? [],
             delayedBlock: readDelayedBlock(sample)
         )
     }
@@ -1313,8 +1320,8 @@ struct TodayView: View {
             now: { date },
             readRecoveryGate: readRecoveryGate,
             readSchedules: { FlintSchedulesController().rulesIfAvailable() },
-            readCooldownRules: { cooldownController.rules() },
-            readCooldownStatuses: { cooldownController.statuses(at: $0) },
+            readCooldownRules: { cooldownController.rulesIfAvailable() },
+            readCooldownStatuses: { cooldownController.statuses(for: $0, at: $1) },
             readDelayedBlock: { FlintDelayedBlockController().status(at: $0) }
         )
         now = snapshot.sampledAt
@@ -1322,7 +1329,8 @@ struct TodayView: View {
         recoveryGate = snapshot.recoveryGate
         scheduleReadFailed = snapshot.rules == nil
         rules = snapshot.rules ?? []
-        cooldownRules = snapshot.cooldownRules
+        cooldownReadFailed = snapshot.cooldownRules == nil
+        cooldownRules = snapshot.cooldownRules ?? []
         cooldownStatuses = snapshot.cooldownStatuses
         delayedBlock = snapshot.delayedBlock
     }
@@ -1335,10 +1343,11 @@ struct TodayView: View {
     // MARK: Idle Copy (real rules only — preserved for FlintFixtureUITests)
 
     private var headline: String {
-        "A quiet day so far."
+        cooldownReadFailed ? "Cooldowns unavailable" : "A quiet day so far."
     }
 
     private var subline: String {
+        if cooldownReadFailed { return "Blocks may still be active. Open Usage cooldowns to retry." }
         var parts: [String] = []
         if let next = FlintTodaySchedule.next(in: rules, at: now) {
             let name = FlintDisplayText.trimmedName(next.name, fallback: "Schedule")

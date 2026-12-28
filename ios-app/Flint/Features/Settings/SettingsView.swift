@@ -555,7 +555,7 @@ struct SettingsView: View {
         guard let schedules = store?.loadRules()?.filter(\.enabled).count else { return nil }
         let limits = (store?.loadLimits() ?? []).filter(\.enabled).count
         let opens = FlintOpenLimitRule.loadAll().filter(\.enabled).count
-        let cooldowns = FlintUsageCooldownController().rules().filter(\.enabled).count
+        guard let cooldowns = FlintUsageCooldownController().rulesIfAvailable()?.filter(\.enabled).count else { return nil }
         return schedules + limits + opens + cooldowns
     }
 
