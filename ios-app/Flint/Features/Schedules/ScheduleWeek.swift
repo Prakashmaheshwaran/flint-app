@@ -50,12 +50,13 @@ struct ScheduleWeek {
     var scheduledDays: Int { days.filter { !$0.entries.isEmpty }.count }
     var overlapDays: Int { days.filter(\.hasOverlap).count }
 
-    init(rules: [FlintScheduleRule], timeline: ScheduleTimeline) {
+    init(rules: [FlintScheduleRule], timeline: ScheduleTimeline, locale: Locale = .autoupdatingCurrent) {
         let calendar = timeline.calendar
         let now = timeline.now
+        let timeFormatter = Self.makeTimeFormatter(for: locale, calendar: calendar)
         location = (calendar.timeZone.identifier.split(separator: "/").last.map(String.init)
             ?? calendar.timeZone.identifier).replacingOccurrences(of: "_", with: " ")
-        startingAt = Self.time(now, calendar: calendar)
+        startingAt = Self.time(now, calendar: calendar, formatter: timeFormatter)
         var planned: [Occurrence] = []
         var deferred: [String] = []
         var unknown: [String] = []
@@ -83,6 +84,7 @@ struct ScheduleWeek {
 
         var result: [Day] = []
         let formatter = DateFormatter()
+        formatter.locale = locale
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.setLocalizedDateFormatFromTemplate("EEE MMM d")
@@ -96,7 +98,7 @@ struct ScheduleWeek {
             let entries = visible.map { item in
                 let crosses = overlaps.contains { item.window.start < $0.end && item.window.end > $0.start }
                 return Entry(id: .init(rule: item.rule, start: item.window.start), name: item.name,
-                    time: Self.label(for: item.window, on: day, calendar: calendar),
+                    time: Self.label(for: item.window, on: day, calendar: calendar, formatter: timeFormatter),
                     once: item.once, overlaps: crosses)
             }
             let title = (index == 0 ? "Today · " : "") + formatter.string(from: day.start)
@@ -106,7 +108,9 @@ struct ScheduleWeek {
                 return tick.timeIntervalSince(day.start) / day.duration
             }
             result.append(Day(window: day, title: title, visibleFrom: from, entries: entries, periods: periods,
-                              overlapTimes: overlaps.map { Self.range($0, calendar: calendar, midnight: day.end) },
+                              overlapTimes: overlaps.map {
+                                  Self.range($0, calendar: calendar, midnight: day.end, formatter: timeFormatter)
+                              },
                               ticks: ticks))
             cursor = day.end
         }
@@ -131,9 +135,31 @@ struct ScheduleWeek {
         return result
     }
 
-    private static func time(_ date: Date, calendar: Calendar, showZone: Bool = false) -> String {
-        let value = String(format: "%02d:%02d", calendar.component(.hour, from: date),
+    private static func makeTimeFormatter(for locale: Locale, calendar: Calendar) -> DateFormatter? {
+        guard !ScheduleDayBarMetrics.uses24HourClock(for: locale) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.setLocalizedDateFormatFromTemplate("jm")
+        return formatter
+    }
+
+    private static func time(
+        _ date: Date,
+        calendar: Calendar,
+        formatter: DateFormatter?,
+        showZone: Bool = false
+    ) -> String {
+        let value: String
+        if let formatter {
+            value = formatter.string(from: date)
+                .replacingOccurrences(of: "\u{202F}", with: " ")
+                .replacingOccurrences(of: "\u{00A0}", with: " ")
+        } else {
+            value = String(format: "%02d:%02d", calendar.component(.hour, from: date),
                            calendar.component(.minute, from: date))
+        }
         guard showZone || isRepeatedHour(date, calendar: calendar) else { return value }
         let zone = calendar.timeZone.abbreviation(for: date) ?? calendar.timeZone.identifier
         return "\(value) \(zone)"
@@ -150,22 +176,32 @@ struct ScheduleWeek {
         return first != last
     }
 
-    private static func range(_ window: DateInterval, calendar: Calendar, midnight: Date) -> String {
+    private static func range(
+        _ window: DateInterval,
+        calendar: Calendar,
+        midnight: Date,
+        formatter: DateFormatter?
+    ) -> String {
         let zone = calendar.timeZone
         let change = zone.secondsFromGMT(for: window.start) != zone.secondsFromGMT(for: window.end)
-        let start = time(window.start, calendar: calendar, showZone: change)
-        let end = window.end == midnight ? "midnight" : time(window.end, calendar: calendar, showZone: change)
+        let start = time(window.start, calendar: calendar, formatter: formatter, showZone: change)
+        let end = window.end == midnight ? "midnight" : time(window.end, calendar: calendar, formatter: formatter, showZone: change)
         return "\(start) – \(end)"
     }
 
-    private static func label(for window: DateInterval, on day: DateInterval, calendar: Calendar) -> String {
+    private static func label(
+        for window: DateInterval,
+        on day: DateInterval,
+        calendar: Calendar,
+        formatter: DateFormatter?
+    ) -> String {
         if window.start < day.start {
             if window.end > day.end { return "All day · from yesterday" }
             let change = calendar.timeZone.secondsFromGMT(for: day.start) != calendar.timeZone.secondsFromGMT(for: window.end)
-            let end = window.end == day.end ? "midnight" : time(window.end, calendar: calendar, showZone: change)
+            let end = window.end == day.end ? "midnight" : time(window.end, calendar: calendar, formatter: formatter, showZone: change)
             return "Until \(end) · from yesterday"
         }
-        let timing = range(window, calendar: calendar, midnight: day.end)
+        let timing = range(window, calendar: calendar, midnight: day.end, formatter: formatter)
         return window.end > day.end ? "\(timing) next day" : timing
     }
 }

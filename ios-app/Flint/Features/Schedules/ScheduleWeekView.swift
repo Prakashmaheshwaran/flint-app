@@ -5,6 +5,7 @@ struct ScheduleWeekView: View {
     @ObservedObject var vm: SchedulesViewModel
     let refresh: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @State private var overlapsOnly = false
     @State private var dailyLimitCount: Int?
     @Environment(\.scenePhase) private var scenePhase
@@ -20,7 +21,7 @@ struct ScheduleWeekView: View {
                     if vm.readFailed {
                         RuleReadFailureCard(list: .schedules, retry: refresh)
                     } else {
-                        let week = ScheduleWeek(rules: vm.rules, timeline: vm.timeline)
+                        let week = ScheduleWeek(rules: vm.rules, timeline: vm.timeline, locale: locale)
                         ScheduleWeekHeading(week: week)
                         if let count = dailyLimitCount {
                             if count > 0 {
@@ -123,6 +124,12 @@ struct ScheduleWeekHeading: View {
     }
 }
 
+struct ScheduleDayAxisLabels: Equatable {
+    let start: String
+    let midday: String
+    let end: String
+}
+
 enum ScheduleDayBarMetrics {
     static func showsBar(for typeSize: DynamicTypeSize) -> Bool {
         !typeSize.isAccessibilitySize
@@ -134,12 +141,52 @@ enum ScheduleDayBarMetrics {
         guard reference > day.window.start, reference < day.window.end else { return nil }
         return min(max(reference.timeIntervalSince(day.window.start) / day.window.duration, 0), 1)
     }
+
+    static func uses24HourClock(for locale: Locale) -> Bool {
+        let format = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale) ?? "HH"
+        var inQuote = false
+        for character in format {
+            if character == "'" {
+                inQuote.toggle()
+            } else if !inQuote && (character == "a" || character == "h" || character == "K") {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func axisLabels(for locale: Locale) -> ScheduleDayAxisLabels {
+        if uses24HourClock(for: locale) {
+            return ScheduleDayAxisLabels(start: "00:00", midday: "12:00", end: "24:00")
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        let utc = TimeZone(secondsFromGMT: 0) ?? .gmt
+        calendar.timeZone = utc
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = utc
+        formatter.setLocalizedDateFormatFromTemplate("j")
+
+        let midnightDate = calendar.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: 0, minute: 0))
+            ?? Date(timeIntervalSince1970: 0)
+        let noonDate = calendar.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: 12, minute: 0))
+            ?? Date(timeIntervalSince1970: 12 * 3_600)
+        let normalize: (String) -> String = {
+            $0.replacingOccurrences(of: "\u{202F}", with: " ")
+                .replacingOccurrences(of: "\u{00A0}", with: " ")
+        }
+        let midnight = normalize(formatter.string(from: midnightDate))
+        let noon = normalize(formatter.string(from: noonDate))
+        return ScheduleDayAxisLabels(start: midnight, midday: noon, end: midnight)
+    }
 }
 
 struct ScheduleDayCard: View {
     let day: ScheduleWeek.Day
     var now: Date? = nil
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.locale) private var locale
     @ScaledMetric(relativeTo: .body) private var overlapIconSize: CGFloat = 12
     @ScaledMetric(relativeTo: .body) private var dotIconSize: CGFloat = 7
     @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 15
@@ -176,6 +223,7 @@ struct ScheduleDayCard: View {
 
     private var bar: some View {
         let elapsed = ScheduleDayBarMetrics.elapsedFraction(for: day, now: now)
+        let axisLabels = ScheduleDayBarMetrics.axisLabels(for: locale)
         return VStack(spacing: 5) {
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
@@ -216,14 +264,14 @@ struct ScheduleDayCard: View {
             }
             .frame(height: 14)
             HStack {
-                Text("00:00")
+                Text(axisLabels.start)
                 Spacer()
-                Text("24:00")
+                Text(axisLabels.end)
             }
             .overlay {
                 if day.ticks.count == 3 {
                     GeometryReader { proxy in
-                        Text("12:00")
+                        Text(axisLabels.midday)
                             .fixedSize()
                             .position(x: proxy.size.width * day.ticks[1], y: proxy.size.height / 2)
                     }

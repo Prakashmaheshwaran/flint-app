@@ -18,6 +18,12 @@ struct WebRestrictionsView: View {
         _savedConfig = State(initialValue: nil)
     }
 
+    init(initialRestrictions: FlintWebRestrictions) {
+        _restrictions = State(initialValue: initialRestrictions)
+        _savedConfig = State(initialValue: initialRestrictions)
+        _readState = State(initialValue: .available(initialRestrictions))
+    }
+
     var body: some View {
         Form {
             if readState == .busy {
@@ -254,42 +260,128 @@ struct WebRestrictionsView: View {
     }
 }
 
-/// An editable, validated list of domains: existing rows (swipe to delete) plus an add field that
-/// normalizes free-form input ("https://www.X.com/y" → "x.com") and rejects non-hostnames.
-private struct DomainListSection: View {
+/// Inline validation reason when a non-empty domain entry cannot be added.
+enum WebDomainAddIssue: Equatable {
+    case invalidDomain
+    case duplicate(String)
+    case limitReached(Int)
+
+    var message: String {
+        switch self {
+        case .invalidDomain:
+            return "Enter a valid website address, like example.com."
+        case let .duplicate(domain):
+            return "\(domain) is already listed."
+        case let .limitReached(cap):
+            return "List limit reached (\(cap) sites). Remove a site before adding another."
+        }
+    }
+}
+
+/// Pure helpers shared by `DomainListSection` and regression tests so non-swipe removal
+/// and swipe `.onDelete` mutate the exact same bound draft (preserving protection guards).
+enum WebDomainListLogic {
+    static func addIssue(
+        input: String,
+        existingDomains: [String],
+        cap: Int = FlintShieldLimits.tokenCap
+    ) -> WebDomainAddIssue? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let candidate = FlintWebRestrictions.normalizedDomain(trimmed) else {
+            return .invalidDomain
+        }
+        let normalized = FlintWebRestrictions.normalizedDomains(existingDomains)
+        if normalized.contains(candidate) {
+            return .duplicate(candidate)
+        }
+        if normalized.count >= cap {
+            return .limitReached(cap)
+        }
+        return nil
+    }
+
+    static func canAdd(
+        input: String,
+        existingDomains: [String],
+        cap: Int = FlintShieldLimits.tokenCap
+    ) -> Bool {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return addIssue(input: trimmed, existingDomains: existingDomains, cap: cap) == nil
+    }
+
+    @discardableResult
+    static func remove(domain: String, from domains: inout [String]) -> Bool {
+        guard let index = domains.firstIndex(of: domain) else { return false }
+        domains.remove(at: index)
+        return true
+    }
+
+    static let removeAccessibilityHint = "Removes this website from the list."
+
+    static func remove(atOffsets offsets: IndexSet, from domains: inout [String]) {
+        domains.remove(atOffsets: offsets)
+    }
+}
+
+/// An editable, validated list of domains: existing rows (visible Remove button + swipe to delete)
+/// plus an add field that normalizes free-form input ("https://www.X.com/y" → "x.com"), explains
+/// why non-empty invalid/duplicate/at-cap input cannot be added, and reflows cleanly at AX5.
+struct DomainListSection: View {
     let title: String
     let footer: String
     let addPrompt: String
     @Binding var domains: [String]
 
-    @State private var input = ""
+    @State private var input: String
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    init(
+        title: String,
+        footer: String,
+        addPrompt: String,
+        domains: Binding<[String]>,
+        initialInput: String = ""
+    ) {
+        self.title = title
+        self.footer = footer
+        self.addPrompt = addPrompt
+        self._domains = domains
+        self._input = State(initialValue: initialInput)
+    }
 
     private var normalizedInput: String? { FlintWebRestrictions.normalizedDomain(input) }
+    private var addIssue: WebDomainAddIssue? {
+        WebDomainListLogic.addIssue(input: input, existingDomains: domains)
+    }
     private var canAdd: Bool {
-        guard let candidate = normalizedInput else { return false }
-        let normalized = FlintWebRestrictions.normalizedDomains(domains)
-        return normalized.count < FlintShieldLimits.tokenCap && !normalized.contains(candidate)
+        WebDomainListLogic.canAdd(input: input, existingDomains: domains)
     }
 
     var body: some View {
         Section {
             ForEach(domains, id: \.self) { domain in
-                Text(domain)
+                domainRow(domain)
             }
-            .onDelete { offsets in domains.remove(atOffsets: offsets) }
+            .onDelete { offsets in
+                WebDomainListLogic.remove(atOffsets: offsets, from: &domains)
+            }
 
-            HStack {
-                TextField(addPrompt, text: $input)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .submitLabel(.done)
-                    .onSubmit(add)
-                Button(action: add) {
-                    Image(systemName: "plus.circle.fill")
+            VStack(alignment: .leading, spacing: 6) {
+                addRowLayout {
+                    addField
+                    addButton
                 }
-                .disabled(!canAdd)
-                .tint(FlintBrand.emberText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let addIssue {
+                    Text(addIssue.message)
+                        .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
+                        .foregroundStyle(FlintBrand.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("webRestrictions.addIssue")
+                }
             }
         } header: {
             Text(title)
@@ -299,6 +391,89 @@ private struct DomainListSection: View {
                 Text("Limit: \(FlintShieldLimits.tokenCap) sites per list. Remove a site before adding another.")
             }
         }
+    }
+
+    private var addRowLayout: AnyLayout {
+        typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(spacing: 10))
+    }
+
+    private func domainRow(_ domain: String) -> some View {
+        let domainText = Text(domain)
+            .foregroundStyle(FlintBrand.bone)
+            .fixedSize(horizontal: false, vertical: true)
+
+        return ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack(spacing: 12) {
+                    domainText
+                    Spacer(minLength: 8)
+                    removeButton(for: domain, stacked: false).fixedSize()
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                domainText
+                removeButton(for: domain, stacked: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func removeButton(for domain: String, stacked: Bool) -> some View {
+        Button(role: .destructive) {
+            WebDomainListLogic.remove(domain: domain, from: &domains)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: 16, weight: .medium))
+                    .accessibilityHidden(true)
+                Text("Remove")
+                    .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+            }
+            .foregroundStyle(FlintBrand.danger)
+            .padding(.leading, stacked ? 0 : 6)
+            .padding(.trailing, 6)
+            .frame(minWidth: 44, minHeight: 44, alignment: stacked ? .leading : .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Remove \(domain)")
+        .accessibilityHint(WebDomainListLogic.removeAccessibilityHint)
+        .accessibilityInputLabels([Text("Remove \(domain)"), Text("Remove")])
+    }
+
+    private var addField: some View {
+        TextField(addPrompt, text: $input)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.URL)
+            .submitLabel(.done)
+            .onSubmit(add)
+            .frame(minHeight: 44)
+    }
+
+    private var addButton: some View {
+        Button(action: add) {
+            Group {
+                if typeSize.isAccessibilitySize {
+                    Label("Add site", systemImage: "plus.circle.fill")
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                } else {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 22, weight: .medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .fixedSize()
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(!canAdd)
+        .foregroundStyle(canAdd ? FlintBrand.emberText : FlintBrand.mist.opacity(0.45))
+        .accessibilityLabel("Add site")
+        .accessibilityHint(addIssue?.message ?? "Adds this website to \(title.lowercased()).")
     }
 
     private func add() {

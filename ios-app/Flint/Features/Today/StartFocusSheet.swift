@@ -2,6 +2,16 @@ import SwiftUI
 import FamilyControls
 import FlintCore
 
+enum StartFocusDurationEntry {
+    static let range: ClosedRange<Int> = 5...240
+    static let step: Int = 1
+    static let stepperIncrement: Int = 5
+
+    static func draft(current: Int) -> RuleNumberDraft {
+        RuleNumberDraft(original: current, range: range, step: step)
+    }
+}
+
 /// The Start focus sheet: selection -> duration presets/custom (or Pomodoro) -> strictness and
 /// release terms -> pinned Start focus action.
 struct StartFocusSheet: View {
@@ -11,6 +21,7 @@ struct StartFocusSheet: View {
     @State private var showPicker = false
     @State private var showSaveGroup = false
     @State private var groupName = ""
+    @State private var editingDuration: RuleNumberDraft?
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
 
@@ -185,6 +196,15 @@ struct StartFocusSheet: View {
                 onDismiss: { vm.blockedGroupDeletion = nil }
             )
         }
+        .sheet(item: $editingDuration) { snapshot in
+            RuleNumberEntry(
+                draft: snapshot,
+                title: "Focus duration",
+                unit: .minutes,
+                editable: true,
+                value: $vm.durationMinutes
+            )
+        }
         .onAppear { vm.refreshGroups() }
     }
 
@@ -262,25 +282,50 @@ struct StartFocusSheet: View {
     }
 
     private var durationValue: some View {
-        VStack(spacing: 2) {
-            Text("\(vm.durationMinutes)")
-                .font(FlintFont.display(72, relativeTo: .largeTitle))
-                .tracking(-1.8)
-                .monospacedDigit()
-                .foregroundStyle(FlintBrand.bone)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-            Text("MINUTES")
-                .font(FlintFont.text(11.5, weight: .semibold, relativeTo: .caption))
-                .tracking(2)
-                .foregroundStyle(FlintBrand.mist)
-                .fixedSize(horizontal: false, vertical: true)
+        Button {
+            editingDuration = StartFocusDurationEntry.draft(current: vm.durationMinutes)
+        } label: {
+            VStack(spacing: 2) {
+                Text("\(vm.durationMinutes)")
+                    .font(FlintFont.display(72, relativeTo: .largeTitle))
+                    .tracking(-1.8)
+                    .monospacedDigit()
+                    .foregroundStyle(FlintBrand.bone)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                HStack(spacing: 5) {
+                    Text("MINUTES")
+                        .font(FlintFont.text(11.5, weight: .semibold, relativeTo: .caption))
+                        .tracking(2)
+                        .foregroundStyle(FlintBrand.mist)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(FlintBrand.bone(0.05)))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-        .accessibilityElement(children: .combine)
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Focus duration")
+        .accessibilityValue("\(vm.durationMinutes) minutes")
+        .accessibilityHint("Double tap to enter custom minutes")
+        .accessibilityIdentifier("startFocus.durationValue")
     }
 
     private var lessTime: some View {
-        Button { vm.durationMinutes = max(5, vm.durationMinutes - 5) } label: {
+        Button {
+            vm.durationMinutes = max(
+                StartFocusDurationEntry.range.lowerBound,
+                vm.durationMinutes - StartFocusDurationEntry.stepperIncrement
+            )
+        } label: {
             Image(systemName: "minus").font(.system(size: 17, weight: .medium))
         }
         .buttonStyle(CircleIconButtonStyle(size: 48))
@@ -288,7 +333,12 @@ struct StartFocusSheet: View {
     }
 
     private var moreTime: some View {
-        Button { vm.durationMinutes = min(240, vm.durationMinutes + 5) } label: {
+        Button {
+            vm.durationMinutes = min(
+                StartFocusDurationEntry.range.upperBound,
+                vm.durationMinutes + StartFocusDurationEntry.stepperIncrement
+            )
+        } label: {
             Image(systemName: "plus").font(.system(size: 17, weight: .medium))
         }
         .buttonStyle(CircleIconButtonStyle(size: 48))

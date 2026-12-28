@@ -11,6 +11,14 @@ enum EmergencyPassSheetLayout {
         accessibilitySize ? 18 : 26
     }
 
+    static func passTileValueLineLimit(accessibilitySize: Bool) -> Int {
+        accessibilitySize ? 2 : 1
+    }
+
+    static func passTileValueMinimumScaleFactor(accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 1.0 : 0.6
+    }
+
     static func successAnnouncement(isRecovering: Bool, needsApplication: Bool = false) -> String {
         if isRecovering {
             return needsApplication
@@ -149,24 +157,7 @@ struct EmergencyPassSheet: View {
     }
 
     private func passTile(value: String, label: String, ember: Bool) -> some View {
-        VStack(spacing: 3) {
-            Text(value)
-                .font(FlintFont.display(22, relativeTo: .title2))
-                .foregroundStyle(ember ? FlintBrand.emberText : FlintBrand.bone)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-            Text(label)
-                .font(FlintFont.text(12))
-                .foregroundStyle(FlintBrand.mist)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .fill(ember ? FlintBrand.ember.opacity(0.10) : FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .strokeBorder(ember ? FlintBrand.emberText.opacity(0.45) : FlintBrand.border))
+        EmergencyPassTileView(value: value, label: label, ember: ember)
     }
 
     private func confirmation(_ preview: FlintPassPreview) -> some View {
@@ -359,6 +350,39 @@ struct EmergencyPassSheet: View {
                 if status?.pass.isRecovering != true { error = failure.localizedDescription }
             }
         }
+    }
+}
+
+/// Individual summary tile in `EmergencyPassSheet`. Wraps up to 2 lines at accessibility sizes
+/// instead of shrinking toward 60% on 375pt AX5 layouts.
+struct EmergencyPassTileView: View {
+    let value: String
+    let label: String
+    let ember: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let isAccessibility = typeSize.isAccessibilitySize
+        VStack(spacing: 3) {
+            Text(value)
+                .font(FlintFont.display(22, relativeTo: .title2))
+                .foregroundStyle(ember ? FlintBrand.emberText : FlintBrand.bone)
+                .multilineTextAlignment(.center)
+                .lineLimit(EmergencyPassSheetLayout.passTileValueLineLimit(accessibilitySize: isAccessibility))
+                .minimumScaleFactor(EmergencyPassSheetLayout.passTileValueMinimumScaleFactor(accessibilitySize: isAccessibility))
+                .fixedSize(horizontal: false, vertical: isAccessibility)
+            Text(label)
+                .font(FlintFont.text(12))
+                .foregroundStyle(FlintBrand.mist)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .fill(ember ? FlintBrand.ember.opacity(0.10) : FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(ember ? FlintBrand.emberText.opacity(0.45) : FlintBrand.border))
     }
 }
 

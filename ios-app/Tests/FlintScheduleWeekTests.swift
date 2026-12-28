@@ -4,11 +4,11 @@ import XCTest
 
 final class FlintScheduleWeekTests: XCTestCase {
     private func sample(_ rules: [FlintScheduleRule], at date: String = "2026-12-28T08:00:00Z",
-                        zone: String = "UTC") throws -> ScheduleWeek {
+                        zone: String = "UTC", locale: Locale = Locale(identifier: "en_GB")) throws -> ScheduleWeek {
         let now = try XCTUnwrap(ISO8601DateFormatter().date(from: date))
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
-        return ScheduleWeek(rules: rules, timeline: .init(rules: rules, at: now, calendar: calendar))
+        return ScheduleWeek(rules: rules, timeline: .init(rules: rules, at: now, calendar: calendar), locale: locale)
     }
 
     private func rule(_ id: String, from start: Int, to end: Int, days: Set<Int> = [2],
@@ -133,5 +133,70 @@ final class FlintScheduleWeekTests: XCTestCase {
         XCTAssertEqual(week.days.flatMap(\.entries).count, 1)
         XCTAssertEqual(week.days[0].periods.first?.window.end, window.end)
         XCTAssertEqual(saved, before)
+    }
+
+    func testScheduleWeekLocalizesHeadingEntriesAndOverlapsAcross12HourAnd24HourLocales() throws {
+        let rules = [
+            rule("overnight", from: 22, to: 10, days: [1, 2]),
+            rule("reading", from: 8, to: 14),
+            rule("desk", from: 9, to: 17),
+            rule("late", from: 23, to: 0),
+        ]
+
+        let us = Locale(identifier: "en_US")
+        let planUS = try sample(rules, locale: us)
+        let todayUS = try XCTUnwrap(planUS.days.first)
+        XCTAssertEqual(planUS.startingAt, "8:00 AM")
+        XCTAssertEqual(
+            todayUS.entries.map(\.time),
+            [
+                "Until 10:00 AM · from yesterday",
+                "8:00 AM – 2:00 PM",
+                "9:00 AM – 5:00 PM",
+                "10:00 PM – 10:00 AM next day",
+                "11:00 PM – midnight",
+            ]
+        )
+        XCTAssertEqual(todayUS.overlapTimes, ["8:00 AM – 2:00 PM", "11:00 PM – midnight"])
+        XCTAssertEqual(
+            ScheduleDayBarMetrics.axisLabels(for: us),
+            ScheduleDayAxisLabels(start: "12 AM", midday: "12 PM", end: "12 AM")
+        )
+
+        for id in ["en_GB", "fr_FR", "en_US@hours=h23"] {
+            let locale = Locale(identifier: id)
+            let plan24 = try sample(rules, locale: locale)
+            let today24 = try XCTUnwrap(plan24.days.first)
+            XCTAssertEqual(plan24.startingAt, "08:00", id)
+            XCTAssertEqual(
+                today24.entries.map(\.time),
+                [
+                    "Until 10:00 · from yesterday",
+                    "08:00 – 14:00",
+                    "09:00 – 17:00",
+                    "22:00 – 10:00 next day",
+                    "23:00 – midnight",
+                ],
+                id
+            )
+            XCTAssertEqual(today24.overlapTimes, ["08:00 – 14:00", "23:00 – midnight"], id)
+            XCTAssertEqual(
+                ScheduleDayBarMetrics.axisLabels(for: locale),
+                ScheduleDayAxisLabels(start: "00:00", midday: "12:00", end: "24:00"),
+                id
+            )
+        }
+
+        // Repeated DST hour in 12h locale still distinguishes EDT vs EST.
+        let dstDate = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-01T05:15:00Z"))
+        var first = rule("first", from: 1, to: 2)
+        first.oneShot = .init(start: dstDate, end: dstDate.addingTimeInterval(1_800))
+        var second = rule("second", from: 1, to: 2)
+        second.oneShot = .init(start: dstDate.addingTimeInterval(3_600), end: dstDate.addingTimeInterval(5_400))
+        let dstUS = try sample([second, first], at: "2026-11-01T04:00:00Z", zone: "America/New_York", locale: us)
+        let dstEntries = dstUS.days.flatMap(\.entries)
+        XCTAssertEqual(dstEntries.map(\.name), ["first", "second"])
+        XCTAssertEqual(Set(dstEntries.map(\.time)).count, 2)
+        XCTAssertTrue(dstEntries.allSatisfy { $0.time.contains("1:15 AM") && $0.time.contains("1:45 AM") })
     }
 }
