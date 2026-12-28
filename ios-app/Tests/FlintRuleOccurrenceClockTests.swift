@@ -474,3 +474,19 @@ private final class TrustedRuleWebWriter: FlintWebRestrictionWriting {
     func apply(_ config: FlintWebRestrictions, toStore storeName: String) { applied.append(storeName) }
     func clear(store storeName: String) { cleared.append(storeName) }
 }
+
+extension FlintRuleOccurrenceClockTests {
+    func testExtremeFiniteWallAnchorRetainsFrozenOccurrenceAndReportsUncertainty() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T10:00:00Z")!
+        var rule = h.install(h.schedule(tier: .hardcore))
+        let frozen = try XCTUnwrap(rule.protection?.occurrence)
+        let anchor = try XCTUnwrap(rule.protection?.timeAnchor)
+        rule.protection?.timeAnchor = .init(timeline: anchor.timeline, wall: Date(timeIntervalSince1970: 1e25),
+            monotonic: anchor.monotonic, bootID: anchor.bootID, deviceZoneID: anchor.deviceZoneID)
+        let note = FlintRuleOccurrenceClock.observe(&rule, clock: h.clock)
+        XCTAssertTrue(note?.contains("time_uncertain") == true)
+        XCTAssertEqual(rule.protection?.timeAnchor?.timeline, frozen.start)
+        XCTAssertEqual(rule.protection?.occurrence, frozen)
+    }
+}

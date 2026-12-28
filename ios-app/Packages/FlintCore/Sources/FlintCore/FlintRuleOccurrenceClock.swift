@@ -14,7 +14,7 @@ public struct FlintRuleTimeAnchor: Codable, Equatable, Sendable {
         monotonic: -1, bootID: nil, deviceZoneID: "unavailable")
 
     var isValid: Bool {
-        timeline.timeIntervalSinceReferenceDate.isFinite && wall.timeIntervalSinceReferenceDate.isFinite
+        timeline >= .distantPast && timeline <= .distantFuture && wall >= .distantPast && wall <= .distantFuture
             && monotonic.isFinite && monotonic >= 0
     }
 }
@@ -50,7 +50,8 @@ enum FlintRuleOccurrenceClock {
         if let elapsed = checkpoint.elapsed(until: instant) {
             // With missing boot identity, an undetected reboot can only under-count elapsed.
             // Keep that conservative timeline for finite restrictions as well as counters.
-            return anchor.timeline.addingTimeInterval(elapsed)
+            let projected = anchor.timeline.addingTimeInterval(elapsed)
+            return projected >= .distantPast && projected <= .distantFuture ? projected : anchor.timeline
         }
         // Daily counts preserve the last checkpoint's remaining-to-reset across reboot. No
         // powered-off time or new wall date proves a refill (PC-60). Finite schedules instead
@@ -106,9 +107,13 @@ enum FlintRuleOccurrenceClock {
             let verdict = FlintTimeIntegrity.verdict(wallStart: previous.wall, monotonicStart: previous.monotonic,
                 bootSessionID: previous.bootID, now: clock.now(), monotonicNow: clock.monotonic(),
                 currentBootSessionID: clock.bootSessionID())
+            func duration(_ seconds: TimeInterval) -> String {
+                guard let value = Int(exactly: seconds.rounded(.towardZero)) else { return "an unknown duration" }
+                return "\(value)s"
+            }
             switch verdict {
-            case let .wallAhead(seconds): note = "wallAhead: device clock advanced \(Int(seconds))s; rule boundaries kept on trusted time."
-            case let .wallBehind(seconds): note = "wallBehind: device clock moved back \(Int(seconds))s; rule boundaries kept on trusted time."
+            case let .wallAhead(seconds): note = "wallAhead: device clock advanced \(duration(seconds)); rule boundaries kept on trusted time."
+            case let .wallBehind(seconds): note = "wallBehind: device clock moved back \(duration(seconds)); rule boundaries kept on trusted time."
             case .unverifiable: note = "time_uncertain: reboot or unavailable boot identity; bounded rule fallback applied."
             case .consistent:
                 note = previous.deviceZoneID != clock.calendar().timeZone.identifier

@@ -162,3 +162,24 @@ final class FlintArmingHealthTests: XCTestCase {
         // Nothing to assert beyond "didn't crash" — recording must never break arming.
     }
 }
+
+extension FlintArmingHealthTests {
+    func testCorruptLegacyAndCurrentCountersKeepHealthyPeersReadable() throws {
+        let failure = FlintArmingHealth.Failure(activityName: "limits", reason: "Test")
+        let legacy = LegacyArmingDomainReport(attempted: .min, failures: [failure], updatedAt: Date())
+        let data = try JSONEncoder().encode(legacy)
+        let report = try JSONDecoder().decode(FlintArmingHealth.DomainReport.self, from: data)
+        XCTAssertEqual(report.recordUnreadable, true)
+        XCTAssertEqual(report.armed, 0)
+        let bad = FlintArmingHealth.DomainReport(attempted: .min, failures: [failure])
+        let huge = FlintArmingHealth.DomainReport(enabled: .max, attempted: .max, armed: .max, failures: [])
+        let good = FlintArmingHealth.DomainReport(enabled: 1, attempted: 0, armed: 1, failures: [])
+        var health = FlintArmingHealth(domains: ["a": bad, "b": huge, "c": good])
+        XCTAssertFalse(health.isHealthy)
+        XCTAssertEqual(health.armedTotal, 1)
+        XCTAssertEqual(health.enabledTotal, 1)
+        XCTAssertEqual(health.attemptedTotal, 0)
+        health.domains["b"]?.armed = .max
+        XCTAssertEqual(health.armedTotal, Int.max)
+    }
+}

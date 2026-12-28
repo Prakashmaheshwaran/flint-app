@@ -70,6 +70,7 @@ public struct FlintArmingHealth: Codable, Equatable {
             self.rearmFailed = rearmFailed
             self.recordUnreadable = recordUnreadable
             self.suspendedUntil = suspendedUntil
+            validateCounts()
         }
 
         /// Source-compatible initializer for callers that only know the pre-funnel model. Old
@@ -79,7 +80,7 @@ public struct FlintArmingHealth: Codable, Equatable {
             self.init(
                 enabled: attempted,
                 attempted: attempted,
-                armed: max(0, attempted - failures.count),
+                armed: max(0, max(0, attempted) - failures.count),
                 failures: failures,
                 updatedAt: updatedAt
             )
@@ -99,12 +100,24 @@ public struct FlintArmingHealth: Codable, Equatable {
             updatedAt = try values.decode(Date.self, forKey: .updatedAt)
             enabled = try values.decodeIfPresent(Int.self, forKey: .enabled) ?? attempted
             armed = try values.decodeIfPresent(Int.self, forKey: .armed)
-                ?? max(0, attempted - failures.count)
+                ?? max(0, max(0, attempted) - failures.count)
             observedActivities = try values.decodeIfPresent([String].self, forKey: .observedActivities)
             notAuthorized = try values.decodeIfPresent(Bool.self, forKey: .notAuthorized)
             rearmFailed = try values.decodeIfPresent(Bool.self, forKey: .rearmFailed)
             recordUnreadable = try values.decodeIfPresent(Bool.self, forKey: .recordUnreadable)
             suspendedUntil = try values.decodeIfPresent(Date.self, forKey: .suspendedUntil)
+            validateCounts()
+        }
+
+        private mutating func validateCounts() {
+            guard enabled < 0 || attempted < 0 || armed < 0 || enabled > Int(Int32.max)
+                    || attempted > Int(Int32.max) || armed > Int(Int32.max) else { return }
+            enabled = 0
+            attempted = 0
+            armed = 0
+            observedActivities = nil
+            recordUnreadable = true
+            failures.append(.init(activityName: "health", reason: "Registration counts unavailable. Check protection again."))
         }
     }
 
@@ -128,17 +141,24 @@ public struct FlintArmingHealth: Codable, Equatable {
 
     /// Total enabled activity owners; web and removal settings reuse those owners.
     public var enabledTotal: Int {
-        activityDomains.values.reduce(0) { $0 + $1.enabled }
+        total(\.enabled)
     }
 
     /// Total registrations attempted across all recorded domains at their last reload.
     public var attemptedTotal: Int {
-        activityDomains.values.reduce(0) { $0 + $1.attempted }
+        total(\.attempted)
     }
 
     /// Total registrations successfully armed; web and removal settings register no activities.
     public var armedTotal: Int {
-        activityDomains.values.reduce(0) { $0 + $1.armed }
+        total(\.armed)
+    }
+
+    private func total(_ key: KeyPath<DomainReport, Int>) -> Int {
+        activityDomains.values.reduce(0) { sum, report in
+            let addition = sum.addingReportingOverflow(max(0, report[keyPath: key]))
+            return addition.overflow ? Int.max : addition.partialValue
+        }
     }
 
     private var activityDomains: [String: DomainReport] {
