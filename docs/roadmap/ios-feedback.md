@@ -16,6 +16,8 @@ These are individual requests, reviews and support cases. They identify problems
 
 ## Next improve everyday use
 
+**On this branch** · In Rules, choose Next 7 days to see when schedules overlap. Filter by days with overlapping times. The preview includes overnight carryover and uses local time, including repeated hours on clock-change days. See [the verification record](../verification/ios-continuous.md).
+
 | Priority and need | Proposed change | Acceptance check |
 | --- | --- | --- |
 | 1. [See how multiple daily schedules fit together](https://github.com/awaseem/foqos/issues/377) and [understand overlaps](https://github.com/foqos-community/foqos/issues/496) | Seven-day plan in the phone’s local time. Mark overlapping periods and each end time. | Weekdays, overnight tails, one-time sessions, travel and daylight saving agree with the rule clock. Adjacent windows stay distinct. A plan never claims a shield is active. |

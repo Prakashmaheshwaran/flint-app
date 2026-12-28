@@ -7,6 +7,42 @@ import FlintCore
 /// Offscreen production components, with synthetic values only. No permission or shared store.
 @MainActor
 final class FlintRuleLayoutTests: XCTestCase {
+    func testWeekPlanFitsBothWidthsAndKeepsOverlapsLegibleAtAccessibilitySizes() throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-28T08:00:00Z"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let protection = FlintRuleProtection(timeZoneID: calendar.timeZone.identifier)
+        let rules = [
+            FlintScheduleRule(name: "Morning reading", schedule: .init(daysOfWeek: [2, 4, 6], startHour: 7, endHour: 10),
+                              protection: protection),
+            FlintScheduleRule(name: "Deep work", schedule: .init(daysOfWeek: [2, 3, 4, 5, 6], startHour: 9, endHour: 12),
+                              protection: protection),
+            FlintScheduleRule(name: "Wind down", schedule: .init(startHour: 22, endHour: 6),
+                              protection: protection),
+        ]
+        let week = ScheduleWeek(rules: rules, timeline: .init(rules: rules, at: now, calendar: calendar))
+        let first = try XCTUnwrap(week.days.first)
+        let second = try XCTUnwrap(week.days.dropFirst().first)
+        let sample = VStack(alignment: .leading, spacing: 16) {
+            ScheduleWeekHeading(week: week)
+            ScheduleDayCard(day: first)
+            ScheduleDayCard(day: second)
+        }
+        for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
+            try capture(sample, name: "Week", width: width, scheme: scheme)
+            try capture(ScheduleDayCard(day: first), name: "WeekDay", width: width, scheme: scheme,
+                        size: .accessibility5)
+        }
+        for width: CGFloat in [270, 302, 335, 366] {
+            let normal = measure(ScheduleDayCard(day: first), width: width, size: .large)
+            let expanded = measure(ScheduleDayCard(day: first), width: width, size: .accessibility5)
+            XCTAssertGreaterThan(normal.height, 180)
+            XCTAssertGreaterThan(expanded.height, normal.height)
+            XCTAssertLessThanOrEqual(normal.width, width + 0.5)
+            XCTAssertLessThanOrEqual(expanded.width, width + 0.5)
+        }
+    }
+
     func testWeekdayPickerFitsFullWidthWithoutShrinkingTouchTargets() throws {
         for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
             let view = ScheduleWeekdays(days: .constant(ScheduleDraftDays.weekdays))

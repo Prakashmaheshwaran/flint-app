@@ -104,6 +104,7 @@ struct RulesView: View {
     @StateObject private var vm = SchedulesViewModel()
     @StateObject private var flow = RuleMutationFlow()
     @State private var showAdd = false
+    @State private var showWeek = false
     @State private var editing: FlintScheduleRule?
     @State private var startingTemplate: FlintRoutinePreset?
     @State private var now = Date()
@@ -182,6 +183,9 @@ struct RulesView: View {
                 .flintTabBarInset()
             }
             .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showWeek) {
+                ScheduleWeekView(vm: vm, refresh: refresh)
+            }
             .sheet(isPresented: $showAdd) {
                 ScheduleEditor(rule: nil, onSave: { vm.save($0, confirmation: $1, creating: true) })
                     .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
@@ -502,6 +506,19 @@ struct RulesView: View {
                         .padding(.top, 8)
                 }
             } else if !vm.rules.isEmpty {
+                Button { showWeek = true } label: {
+                    HStack(spacing: 10) {
+                        Label("Next 7 days", systemImage: "calendar")
+                            .font(FlintFont.text(15, weight: .semibold, relativeTo: .body))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").accessibilityHidden(true)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText))
+                .accessibilityHint("Review schedule times and overlaps on this iPhone.")
                 VStack(spacing: 12) {
                     ForEach(vm.rules) { rule in
                         scheduleCard(rule)
