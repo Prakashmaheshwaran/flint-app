@@ -367,14 +367,17 @@ enum FlintShortcutsRunner {
         pinStorageState: () -> FlintPINStorageState = { FlintGroupStore()?.pinStorageState() ?? .unavailable },
         confirm: (IntentDialog) async throws -> Void
     ) async throws -> FlintSessionStopOutcome {
-        switch pinStorageState() {
-        case .unavailable:
-            throw FlintShortcutsError.stateUnavailable
-        case .set:
-            throw FlintShortcutsError.appLockRequired
-        case .notSet:
-            break
+        func requireUnlockedPIN() throws {
+            switch pinStorageState() {
+            case .unavailable:
+                throw FlintShortcutsError.stateUnavailable
+            case .set:
+                throw FlintShortcutsError.appLockRequired
+            case .notSet:
+                break
+            }
         }
+        try requireUnlockedPIN()
         func mapOutcome(_ outcome: FlintSessionStopOutcome) throws -> FlintSessionStopOutcome {
             switch outcome {
             case .stopped:
@@ -395,6 +398,7 @@ enum FlintShortcutsRunner {
         switch initial {
         case .needsConfirmation:
             try await confirm(IntentDialog("\(easyStopConfirmationText)"))
+            try requireUnlockedPIN()
             return try mapOutcome(controller.requestStop(route: .shortcutStop, confirmed: true))
         default:
             return try mapOutcome(initial)

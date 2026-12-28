@@ -632,11 +632,29 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
     func testAppShortcutsProviderExposesThreeStartShortcutsAndExcludesStopSHRTU01() {
         let shortcuts = FlintShortcuts.appShortcuts
         XCTAssertEqual(shortcuts.count, 3)
-        let descriptions = shortcuts.map { String(reflecting: $0) }
-        XCTAssertTrue(descriptions.contains { $0.contains("StartSessionIntent") })
-        XCTAssertTrue(descriptions.contains { $0.contains("StartPomodoroIntent") })
-        XCTAssertTrue(descriptions.contains { $0.contains("StartDelayedBlockIntent") })
-        XCTAssertFalse(descriptions.contains { $0.contains("StopSessionIntent") })
+
+        let intentTypes: [Any.Type] = shortcuts.compactMap { shortcut in
+            guard let prepared = Mirror(reflecting: shortcut).children
+                .first(where: { $0.label == "preparedIntent" })?.value,
+                  let intent = Mirror(reflecting: prepared).children
+                .first(where: { $0.label == "intent" })?.value
+            else { return nil }
+            return type(of: intent)
+        }
+        XCTAssertEqual(intentTypes.count, 3)
+        XCTAssertTrue(intentTypes.contains { $0 == StartSessionIntent.self })
+        XCTAssertTrue(intentTypes.contains { $0 == StartPomodoroIntent.self })
+        XCTAssertTrue(intentTypes.contains { $0 == StartDelayedBlockIntent.self })
+        XCTAssertFalse(intentTypes.contains { $0 == StopSessionIntent.self })
+
+        let shortTitleKeys: [String] = shortcuts.compactMap { shortcut in
+            let raw = Mirror(reflecting: shortcut).children
+                .first(where: { $0.label == "shortTitle" })?.value
+            return (raw as? LocalizedStringResource)?.key
+        }
+        XCTAssertEqual(shortTitleKeys, ["Start Session", "Start Pomodoro", "Start Delayed Block"])
+        XCTAssertFalse(shortTitleKeys.contains("Stop Session"))
+
         if #available(iOS 17.0, *) {
             XCTAssertTrue(StopSessionIntent.isDiscoverable)
         }
@@ -702,6 +720,88 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         }
         XCTAssertEqual(confirmCalls, 0)
         XCTAssertEqual(harness.store.active?.id, active.id)
+    }
+
+    /// SHRT-F2: Re-checking PIN storage after Easy confirmation resumes blocks the stop with zero
+    /// mutation if a PIN becomes `.set` or storage degrades to `.unavailable` mid-prompt.
+    func testStopActiveSessionReChecksPINStorageAfterEasyConfirmationSHRTF2() async throws {
+        let harness = try ShortcutBoundaryHarness()
+        defer { harness.tearDown() }
+        let selection = try sampleSelection("pin-toctou")
+        let active = try harness.controller.startBlockNow(
+            selection: selection, duration: 30 * 60, breakLevel: .easy,
+            name: "Focus", source: .manual, origin: .appUI, confirmed: true
+        )
+        let baselineRevision = harness.controller.sessionRevision
+        let baselineClears = harness.shield.clearCount
+        let baselineStopped = harness.registrar.stopped.count
+        let record = FlintPINRecord(
+            version: 2,
+            algorithm: .pbkdf2SHA256,
+            hash: String(repeating: "a", count: 64),
+            salt: "0123456789abcdef0123456789abcdef",
+            iterations: 100_000
+        )
+
+        func assertNoMutation(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertEqual(harness.store.active, active, "\(label): active session mutated", file: file, line: line)
+            XCTAssertEqual(harness.controller.sessionRevision, baselineRevision, "\(label): revision mutated", file: file, line: line)
+            XCTAssertEqual(harness.shield.clearCount, baselineClears, "\(label): shield cleared", file: file, line: line)
+            XCTAssertEqual(harness.registrar.stopped.count, baselineStopped, "\(label): monitor stopped", file: file, line: line)
+        }
+
+        // PIN configured while Easy confirmation prompt is open -> .appLockRequired, zero mutation.
+        var currentPINState: FlintPINStorageState = .notSet
+        var pinReads = 0
+        var confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: {
+                    pinReads += 1
+                    return currentPINState
+                },
+                confirm: { _ in
+                    confirmCalls += 1
+                    currentPINState = .set(record)
+                }
+            )
+            XCTFail("Expected .appLockRequired")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .appLockRequired)
+            XCTAssertEqual(error.errorDescription, "Flint is locked with a PIN. Open Flint to unlock and end this session.")
+        }
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(pinReads, 2)
+        assertNoMutation("PIN configured during confirm")
+
+        // PIN storage degrades to .unavailable while Easy confirmation prompt is open -> .stateUnavailable, zero mutation.
+        currentPINState = .notSet
+        pinReads = 0
+        confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: {
+                    pinReads += 1
+                    return currentPINState
+                },
+                confirm: { _ in
+                    confirmCalls += 1
+                    currentPINState = .unavailable
+                }
+            )
+            XCTFail("Expected .stateUnavailable")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .stateUnavailable)
+            XCTAssertEqual(
+                error.errorDescription,
+                "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
+            )
+        }
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(pinReads, 2)
+        assertNoMutation("PIN unavailable during confirm")
     }
 
     /// SHRT-U05 & SHRT-U06: Active Easy session prompts with generic stop dialog; declining
