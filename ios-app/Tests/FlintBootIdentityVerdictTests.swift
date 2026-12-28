@@ -4,7 +4,8 @@ import XCTest
 /// iOS 27 denies `kern.bootsessionuuid`, so `FlintClock.readBootSessionID()` falls back to the
 /// wall-clock-derived `boottime:` identity. A clock change moves that identity, so it must not be
 /// read as a reboot that silently resets anchors; the anomaly it produces is still reported
-/// (ADR-012 §9 "never silent"), while `elapsed` keeps refusing to credit the moved boot.
+/// (ADR-012 §9 "never silent"), while `elapsed` keeps trusting non-decreasing monotonic time
+/// across the shift until monotonic resets.
 final class FlintBootIdentityVerdictTests: XCTestCase {
     private let wall = Date(timeIntervalSince1970: 1_800_000_000)
     private let monotonicStart: TimeInterval = 50_000
@@ -55,7 +56,7 @@ final class FlintBootIdentityVerdictTests: XCTestCase {
 
     /// A forward skew under a moved fallback identity is a possible clock change. It is reported
     /// rather than turned into a silent `.unverifiable`; the moved identity alone never resets an
-    /// anchor, because `elapsed` still refuses to credit that boot.
+    /// anchor, because `elapsed` keeps trusting non-decreasing monotonic time across the shift.
     func testMovedFallbackIdentityStillReportsAForwardClockChange() {
         XCTAssertEqual(verdict(secondsElapsed: 20, wallDelta: 3_620,
             anchoredBoot: "boottime:1000", currentBoot: "boottime:4600"), .wallAhead(seconds: 3_600),
@@ -108,5 +109,32 @@ final class FlintBootIdentityVerdictTests: XCTestCase {
             bootSessionID: { "boot-real" }, calendar: { Calendar(identifier: .gregorian) })
         XCTAssertNil(checkpoint.elapsed(clock: mixed),
             "a mixed real/fallback boot id cannot assume the same boot")
+    }
+
+    /// Small NTP adjustments (±1s) shift the `boottime:` integer without crossing the
+    /// discontinuity threshold, and backward wall jumps shift `boottime:` down; both keep
+    /// trusting monotonic elapsed time on the same boot.
+    func testFallbackIdentityHandlesNTPJitterAndBackwardWallJump() {
+        let checkpoint = FlintSessionRemainingCheckpoint(remaining: 600, wall: wall,
+            monotonic: monotonicStart, bootID: "boottime:1000")
+
+        // NTP +1s and -1s jitter stay consistent and trust monotonic elapsed time.
+        for jitter in [1.0, -1.0] {
+            let boot = "boottime:\(1000 + Int(jitter))"
+            XCTAssertEqual(verdict(secondsElapsed: 30, wallDelta: 30 + jitter,
+                anchoredBoot: "boottime:1000", currentBoot: boot), .consistent)
+            let jitterClock = FlintClock(now: { self.wall.addingTimeInterval(30 + jitter) },
+                monotonic: { self.monotonicStart + 30 },
+                bootSessionID: { boot }, calendar: { Calendar(identifier: .gregorian) })
+            XCTAssertEqual(checkpoint.elapsed(clock: jitterClock), 30)
+        }
+
+        // Backward wall jump (-1h) shifts boottime: down, reports .wallBehind, and keeps monotonic elapsed.
+        XCTAssertEqual(verdict(secondsElapsed: 20, wallDelta: -3_580,
+            anchoredBoot: "boottime:1000", currentBoot: "boottime:0"), .wallBehind(seconds: 3_600))
+        let backClock = FlintClock(now: { self.wall.addingTimeInterval(-3_580) },
+            monotonic: { self.monotonicStart + 20 },
+            bootSessionID: { "boottime:0" }, calendar: { Calendar(identifier: .gregorian) })
+        XCTAssertEqual(checkpoint.elapsed(clock: backClock), 20)
     }
 }

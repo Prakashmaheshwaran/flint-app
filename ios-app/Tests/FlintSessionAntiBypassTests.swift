@@ -458,6 +458,454 @@ final class FlintSessionAntiBypassTests: XCTestCase {
         XCTAssertNotEqual(upgraded.id, running.id)
         XCTAssertNil(store.active?.pomodoro)
     }
+
+    // MARK: - Blocker 1a: Post-reboot iOS 27 boottime: crash recovery & future monotonic fail-closed
+
+    func testPostRebootIOS27BootTimeCrashBetweenLedgerAndStoreRecoversWithoutLockout() throws {
+        let c = controller(removalGuard: true)
+        let session = try c.startBlockNow(
+            selection: try appSelection("social"),
+            duration: 1800,
+            breakLevel: .hardcore,
+            origin: .appUI,
+            confirmed: true
+        )
+        let preRebootStored = try XCTUnwrap(store.active)
+        XCTAssertEqual(preRebootStored.remainingCheckpoint?.monotonic, 50_000)
+        XCTAssertEqual(preRebootStored.remainingCheckpoint?.remaining, 1800)
+
+        // Reboot on iOS 27: old mono 50_000 -> new mono 10, wall +120s, shifted boottime:.
+        clock.rebootIOS27(wallDelta: 120, newUptime: 10)
+        let postRebootSaved = preRebootStored.checkpointed(clock: clock.flintClock)
+        XCTAssertEqual(postRebootSaved.remainingCheckpoint?.remaining, 1680)
+        XCTAssertEqual(postRebootSaved.remainingCheckpoint?.monotonic, 10)
+        XCTAssertEqual(postRebootSaved.remainingCheckpoint?.timeUncertain, true)
+
+        // Simulate crash between ledger.transaction(checkpoint) and store.saveActiveSession:
+        // ledger has postRebootSaved; store still holds preRebootStored (mono 50_000, rem 1800).
+        try ledger().transaction { state in
+            try state.sessionAuthority?.checkpoint(postRebootSaved)
+        }.get()
+        XCTAssertEqual(store.active, preRebootStored)
+
+        // Immediately after reboot (mono 11 < old mono 50_000): must remain readable and heal.
+        clock.advance(1)
+        let authority = try XCTUnwrap(try ledger().peek().get().sessionAuthority)
+        let observed = try XCTUnwrap(
+            authority.observedSession(matching: preRebootStored, clock: clock.flintClock),
+            "post-reboot crash projection must not return nil / permanently lock out"
+        )
+        XCTAssertEqual(observed.remainingCheckpoint, postRebootSaved.remainingCheckpoint)
+        XCTAssertEqual(observed.logicalRemaining(clock: clock.flintClock), 1679)
+        XCTAssertFalse(FlintSessionAuthority.recordIsUnavailable(
+            preRebootStored, recordPresent: true, authority: authority, clock: clock.flintClock))
+
+        // Also stays readable even if uptime later exceeds pre-reboot monotonic (55_000 > 50_000),
+        // so an expired post-reboot session completes instead of locking shields forever.
+        clock.advance(55_000)
+        let observedLate = try XCTUnwrap(
+            authority.observedSession(matching: preRebootStored, clock: clock.flintClock),
+            "must still recover when new boot uptime exceeds pre-reboot monotonic"
+        )
+        XCTAssertTrue(observedLate.isLogicallyExpired(clock: clock.flintClock))
+
+        let report = c.reconcile()
+        XCTAssertEqual(report.outcome, .finishedExpired)
+        XCTAssertFalse(report.recordUnreadable)
+        XCTAssertNil(store.active)
+        XCTAssertEqual(shield.clearCount, 1)
+        XCTAssertEqual(session.id, preRebootStored.id)
+    }
+
+    func testCorruptFutureSavedMonotonicStillFailsClosed() throws {
+        let wall = clock.now
+        let realBootClock = FlintClock(now: { wall }, monotonic: { 50_000 },
+                                       bootSessionID: { "boot-real-1" }, calendar: { self.clock.flintClock.calendar() })
+        let base = FlintActiveSession(
+            id: "S-corrupt", name: "Focus", startedAt: wall, endsAt: wall.addingTimeInterval(1800),
+            breakLevel: .hardcore, monitorName: "flint.session.corrupt",
+            monotonicStart: 50_000, bootSessionID: "boot-real-1", plannedDuration: 1800, startRequestID: "req.corrupt"
+        )
+        let corruptSaved = FlintActiveSession(
+            id: base.id, name: base.name, startedAt: base.startedAt, endsAt: base.endsAt,
+            breakLevel: base.breakLevel, monitorName: base.monitorName,
+            monotonicStart: base.monotonicStart, bootSessionID: base.bootSessionID,
+            plannedDuration: base.plannedDuration, startRequestID: base.startRequestID,
+            remainingCheckpoint: FlintSessionRemainingCheckpoint(
+                remaining: 1700, wall: wall, monotonic: 60_000, bootID: "boot-real-1"
+            )
+        )
+        var authority = FlintSessionAuthority(initializedAt: wall)
+        authority.adopt(corruptSaved)
+
+        let priorBootStored = FlintActiveSession(
+            id: base.id, name: base.name, startedAt: base.startedAt, endsAt: base.endsAt,
+            breakLevel: base.breakLevel, monitorName: base.monitorName,
+            monotonicStart: base.monotonicStart, bootSessionID: base.bootSessionID,
+            plannedDuration: base.plannedDuration, startRequestID: base.startRequestID,
+            remainingCheckpoint: FlintSessionRemainingCheckpoint(
+                remaining: 1800, wall: wall, monotonic: 100, bootID: "boot-real-0"
+            )
+        )
+        XCTAssertNil(authority.observedSession(matching: priorBootStored, clock: realBootClock),
+                     "corrupt future saved.monotonic on real boot ID must fail closed")
+        XCTAssertTrue(FlintSessionAuthority.recordIsUnavailable(
+            priorBootStored, recordPresent: true, authority: authority, clock: realBootClock))
+
+        // Exact-matching boottime: with corrupt future saved.monotonic also fails closed.
+        let bootTimeClock = FlintClock(now: { wall }, monotonic: { 50_000 },
+                                       bootSessionID: { "boottime:1000" }, calendar: { self.clock.flintClock.calendar() })
+        let corruptBootTime = FlintActiveSession(
+            id: base.id, name: base.name, startedAt: base.startedAt, endsAt: base.endsAt,
+            breakLevel: base.breakLevel, monitorName: base.monitorName,
+            monotonicStart: 50_000, bootSessionID: "boottime:1000",
+            plannedDuration: base.plannedDuration, startRequestID: base.startRequestID,
+            remainingCheckpoint: FlintSessionRemainingCheckpoint(
+                remaining: 1700, wall: wall, monotonic: 60_000, bootID: "boottime:1000"
+            )
+        )
+        var bootTimeAuthority = FlintSessionAuthority(initializedAt: wall)
+        bootTimeAuthority.adopt(corruptBootTime)
+        XCTAssertNil(bootTimeAuthority.observedSession(matching: corruptBootTime, clock: bootTimeClock))
+    }
+
+    // MARK: - Blocker 1b: Shifted boottime: anti-tamper deadline & legacy start+planned checks
+
+    func testTamperedZeroRemainingAndNaturalEndWithShiftedBootTimeIsRejected() throws {
+        let c = controller(removalGuard: true)
+        _ = try c.startBlockNow(
+            selection: try appSelection("social"),
+            duration: 1800,
+            breakLevel: .hardcore,
+            origin: .appUI,
+            confirmed: true
+        )
+        let canonical = try XCTUnwrap(store.active)
+        let authority = try XCTUnwrap(try ledger().peek().get().sessionAuthority)
+
+        // Jump wall +1h (shifts boottime:) with +10s real monotonic time.
+        clock.jumpWallIOS27(wallDelta: 3600, realElapsed: 10)
+        let shiftedBoot = try XCTUnwrap(clock.boot)
+        XCTAssertNotEqual(shiftedBoot, canonical.remainingCheckpoint?.bootID)
+
+        // Craft tampered UserDefaults projection: remaining=0 + naturalEndObservedAt,
+        // shifted boottime:, observed.monotonic > saved.monotonic (both timeUncertain=false and true).
+        for uncertain in [false, true] {
+            let tampered = FlintActiveSession(
+                id: canonical.id, name: canonical.name, startedAt: canonical.startedAt,
+                endsAt: canonical.endsAt, breakLevel: canonical.breakLevel,
+                monitorName: canonical.monitorName, monotonicStart: canonical.monotonicStart,
+                bootSessionID: canonical.bootSessionID, autoClearTimeZoneID: canonical.autoClearTimeZoneID,
+                autoClearUTCOffset: canonical.autoClearUTCOffset, usesEndWarning: canonical.usesEndWarning,
+                rearmCount: canonical.rearmCount, lastRearmAt: canonical.lastRearmAt,
+                contractVersion: canonical.contractVersion, origin: canonical.origin, ownerID: canonical.ownerID,
+                plannedDuration: canonical.plannedDuration, startRequestID: canonical.startRequestID,
+                clockRearmCount: canonical.clockRearmCount,
+                remainingCheckpoint: FlintSessionRemainingCheckpoint(
+                    remaining: 0, wall: clock.now, monotonic: clock.monotonic,
+                    bootID: shiftedBoot, overrun: 0, timeUncertain: uncertain
+                ),
+                naturalEndObservedAt: clock.now,
+                removalGuard: canonical.removalGuard, allFiniteGuard: canonical.allFiniteGuard,
+                hardcoreGeneration: canonical.hardcoreGeneration, pomodoro: canonical.pomodoro,
+                pomodoroObservedPhase: canonical.pomodoroObservedPhase, allowListMode: canonical.allowListMode
+            )
+            XCTAssertNil(authority.observedSession(matching: tampered, clock: clock.flintClock),
+                         "tampered remaining=0 + naturalEndObservedAt (timeUncertain=\(uncertain)) must be rejected")
+            store.active = tampered
+            let report = c.reconcile()
+            XCTAssertEqual(report.outcome, .running)
+            XCTAssertTrue(report.recordUnreadable)
+            XCTAssertEqual(shield.clearCount, 0, "tampered projection must never clear shields or terminate session")
+        }
+
+        // Legacy uncheckpointed canonical (saved == nil) also rejects tampered shifted boottime:.
+        let legacyCanonical = FlintActiveSession(
+            id: "S-legacy", name: "Legacy", startedAt: Date(timeIntervalSince1970: 1_793_206_800),
+            endsAt: Date(timeIntervalSince1970: 1_793_206_800 + 1800), breakLevel: .hardcore,
+            monitorName: "flint.session.legacy", monotonicStart: 50_000,
+            bootSessionID: "boottime:1793156800", plannedDuration: 1800
+        )
+        var legacyAuthority = FlintSessionAuthority(initializedAt: legacyCanonical.startedAt)
+        legacyAuthority.adopt(legacyCanonical)
+        let tamperedLegacy = FlintActiveSession(
+            id: legacyCanonical.id, name: legacyCanonical.name, startedAt: legacyCanonical.startedAt,
+            endsAt: legacyCanonical.endsAt, breakLevel: legacyCanonical.breakLevel,
+            monitorName: legacyCanonical.monitorName, monotonicStart: legacyCanonical.monotonicStart,
+            bootSessionID: legacyCanonical.bootSessionID, plannedDuration: legacyCanonical.plannedDuration,
+            remainingCheckpoint: FlintSessionRemainingCheckpoint(
+                remaining: 0, wall: clock.now, monotonic: clock.monotonic, bootID: shiftedBoot
+            ),
+            naturalEndObservedAt: clock.now
+        )
+        XCTAssertNil(legacyAuthority.observedSession(matching: tamperedLegacy, clock: clock.flintClock))
+    }
+
+    func testSameBootShiftedObservedBootIDMatchesCurrentBootDuringLedgerOutage() throws {
+        let initialWall = clock.now
+        let canonical = FlintActiveSession(
+            id: "S-outage", name: "Focus", startedAt: initialWall,
+            endsAt: initialWall.addingTimeInterval(1800), breakLevel: .hardcore,
+            monitorName: "flint.session.outage", monotonicStart: 50_000,
+            bootSessionID: "boottime:1793156800", plannedDuration: 1800,
+            remainingCheckpoint: FlintSessionRemainingCheckpoint(
+                remaining: 1800, wall: initialWall, monotonic: 50_000, bootID: "boottime:1793156800"
+            )
+        )
+        var authority = FlintSessionAuthority(initializedAt: initialWall)
+        authority.adopt(canonical)
+
+        // Reboot with wall rollback during ledger outage: observed.remaining == saved.remaining (1800),
+        // then wall jumps +2h shifting boottime: — only line :164 isSameBootCandidate selects stored.
+        clock.rebootIOS27(wallDelta: -3600, newUptime: 10)
+        let outageObserved = canonical.checkpointed(clock: clock.flintClock)
+        XCTAssertEqual(outageObserved.remainingCheckpoint?.remaining, 1800)
+        clock.jumpWallIOS27(wallDelta: 7200, realElapsed: 15)
+
+        let recovered = try XCTUnwrap(authority.observedSession(matching: outageObserved, clock: clock.flintClock))
+        XCTAssertEqual(recovered.remainingCheckpoint, outageObserved.remainingCheckpoint)
+        XCTAssertEqual(recovered.logicalRemaining(clock: clock.flintClock), 1785)
+    }
+
+    // MARK: - Blocker 2: Interrupted Pomodoro carrier repair recovery & commitment mutation guard
+
+    func testInterruptedPomodoroCarrierRepairRecoversWithoutLockoutAndRejectsMutations() throws {
+        let c = controller(removalGuard: true)
+        let plan = FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 4)!
+        let session = try c.startBlockNow(
+            selection: try appSelection("phone"),
+            duration: plan.totalDuration,
+            breakLevel: .hardcore,
+            source: .pomodoro,
+            origin: .appUI,
+            confirmed: true,
+            pomodoro: plan,
+            allowList: true
+        )
+        let staleStored = try XCTUnwrap(store.active)
+        XCTAssertNil(staleStored.clockRearmCount)
+
+        // Simulate crash between ledger.transaction(recordPomodoroCarrierRepair) and store.saveActiveSession:
+        let ledgerUpdated = staleStored.withClockRearmCount(1)
+        try ledger().transaction { state in
+            try state.sessionAuthority?.recordPomodoroCarrierRepair(ledgerUpdated)
+        }.get()
+        XCTAssertNil(store.active?.clockRearmCount, "UserDefaults still has prior count before healing")
+
+        // Authority must accept staleStored (keeping canonical's count=1) without lockout.
+        let authority = try XCTUnwrap(try ledger().peek().get().sessionAuthority)
+        let observed = try XCTUnwrap(authority.observedSession(matching: staleStored, clock: clock.flintClock))
+        XCTAssertEqual(observed.clockRearmCount, 1)
+        XCTAssertEqual(observed.allowListMode, true)
+        XCTAssertFalse(FlintSessionAuthority.recordIsUnavailable(
+            staleStored, recordPresent: true, authority: authority, clock: clock.flintClock))
+
+        // Reconcile heals UserDefaults back to clockRearmCount = 1 cleanly.
+        let report = c.reconcile()
+        XCTAssertEqual(report.outcome, .running)
+        XCTAssertFalse(report.recordUnreadable)
+        XCTAssertEqual(store.active?.clockRearmCount, 1)
+        XCTAssertEqual(store.active?.allowListMode, true)
+
+        // Tampered upward clockRearmCount > canonical is rejected.
+        XCTAssertNil(authority.observedSession(matching: staleStored.withClockRearmCount(2), clock: clock.flintClock))
+
+        // recordPomodoroCarrierRepair must reject any non-clockRearmCount commitment mutation.
+        var mutatedAuthority = authority
+        let droppedAllowList = FlintActiveSession(
+            id: session.id, name: session.name, startedAt: session.startedAt, endsAt: session.endsAt,
+            breakLevel: session.breakLevel, monitorName: session.monitorName,
+            monotonicStart: session.monotonicStart, bootSessionID: session.bootSessionID,
+            autoClearTimeZoneID: session.autoClearTimeZoneID, autoClearUTCOffset: session.autoClearUTCOffset,
+            usesEndWarning: session.usesEndWarning, rearmCount: session.rearmCount,
+            lastRearmAt: session.lastRearmAt, contractVersion: session.contractVersion,
+            origin: session.origin, ownerID: session.ownerID, plannedDuration: session.plannedDuration,
+            startRequestID: session.startRequestID, clockRearmCount: 2,
+            remainingCheckpoint: ledgerUpdated.remainingCheckpoint,
+            removalGuard: session.removalGuard, allFiniteGuard: session.allFiniteGuard,
+            hardcoreGeneration: session.hardcoreGeneration, pomodoro: session.pomodoro,
+            pomodoroObservedPhase: session.pomodoroObservedPhase, allowListMode: nil
+        )
+        XCTAssertThrowsError(try mutatedAuthority.recordPomodoroCarrierRepair(droppedAllowList)) {
+            XCTAssertEqual($0 as? FlintSessionAuthorityError, .generationMismatch)
+        }
+        let skippedCount = ledgerUpdated.withClockRearmCount(3)
+        XCTAssertThrowsError(try mutatedAuthority.recordPomodoroCarrierRepair(skippedCount)) {
+            XCTAssertEqual($0 as? FlintSessionAuthorityError, .generationMismatch)
+        }
+        XCTAssertEqual(mutatedAuthority, authority)
+    }
+
+    // MARK: - P2: Pomodoro wallAhead single-charge & deferred reconcile cap
+
+    func testWallAheadMonitorEventChargesClockRearmOnceForPomodoro() throws {
+        let c = controller(removalGuard: true)
+        let plan = FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 4)!
+        var current = try c.startBlockNow(
+            selection: try appSelection("social"),
+            duration: plan.totalDuration,
+            breakLevel: .hardcore,
+            source: .pomodoro,
+            origin: .appUI,
+            confirmed: true,
+            pomodoro: plan
+        )
+        for jump in 1...FlintSessionController.maximumClockChangeRearms {
+            clock.jumpWallIOS27(wallDelta: 3600, realElapsed: 5)
+            c.handleMonitorEvent(.intervalDidEnd, activity: current.monitorName)
+            current = try XCTUnwrap(store.active)
+            XCTAssertEqual(current.clockRearmCount, jump,
+                           "jump \(jump) must charge clockRearmCount once, not double-charge")
+            XCTAssertEqual(current.rearmCount ?? 0, 0)
+        }
+        // Next forward jump (9th) falls back to misfire budget after all 8 clock-change re-arms.
+        clock.jumpWallIOS27(wallDelta: 3600, realElapsed: 5)
+        c.handleMonitorEvent(.intervalDidEnd, activity: current.monitorName)
+        XCTAssertEqual(store.active?.rearmCount, 1)
+    }
+
+    func testDeferredReconcileDoesNotIncrementClockRearmCountUnboundedly() throws {
+        let c = controller(removalGuard: true)
+        let plan = FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 4)!
+        _ = try c.startBlockNow(
+            selection: try appSelection("social"),
+            duration: plan.totalDuration,
+            breakLevel: .hardcore,
+            source: .pomodoro,
+            origin: .appUI,
+            confirmed: true,
+            pomodoro: plan
+        )
+        // First small forward drift (> 5s threshold) re-arms and stamps lastRearmAt.
+        clock.jumpWallIOS27(wallDelta: 20, realElapsed: 5)
+        let first = c.reconcile()
+        XCTAssertTrue(first.rearmed)
+        XCTAssertEqual(store.active?.clockRearmCount ?? 0, 0)
+
+        // Second small forward drift within 60s repairInterval: rearm(.repair) returns .deferred.
+        clock.jumpWallIOS27(wallDelta: 20, realElapsed: 5)
+        let startsBefore = registrar.started.count
+        for _ in 0..<15 {
+            let report = c.reconcile()
+            XCTAssertEqual(report.outcome, .running)
+            XCTAssertFalse(report.rearmed)
+        }
+        XCTAssertEqual(store.active?.clockRearmCount ?? 0, 0,
+                       "deferred reconcile must not increment clockRearmCount unboundedly")
+        XCTAssertEqual(registrar.started.count, startsBefore,
+                       "deferred reconcile must not repeatedly re-register carriers")
+    }
+
+    // MARK: - Additional coverage: backward jump + NTP jitter, Harder replacementScope, legacy Codable
+
+    func testBackwardWallJumpAndNTPJitterKeepRunningSessionConsistentAndReadable() throws {
+        let c = controller(removalGuard: true)
+        let session = try c.startBlockNow(
+            selection: try appSelection("social"),
+            duration: 3600,
+            breakLevel: .hardcore,
+            origin: .appUI,
+            confirmed: true
+        )
+
+        // NTP ±1s boottime: jitter stays consistent and readable.
+        clock.jumpWallIOS27(wallDelta: 1, realElapsed: 10)
+        let ntpReport = c.reconcile()
+        XCTAssertEqual(ntpReport.outcome, .running)
+        XCTAssertEqual(ntpReport.timeVerdict, .consistent)
+        XCTAssertEqual(store.active?.logicalRemaining(clock: clock.flintClock), 3590)
+
+        clock.jumpWallIOS27(wallDelta: -1, realElapsed: 10)
+        let ntpBackReport = c.reconcile()
+        XCTAssertEqual(ntpBackReport.outcome, .running)
+        XCTAssertEqual(ntpBackReport.timeVerdict, .consistent)
+        XCTAssertEqual(store.active?.logicalRemaining(clock: clock.flintClock), 3580)
+
+        // Backward wall jump (-1h) shifts boottime: backward, reports .wallBehind, keeps remaining.
+        clock.jumpWallIOS27(wallDelta: -3600, realElapsed: 10)
+        let backReport = c.reconcile()
+        XCTAssertEqual(backReport.outcome, .running)
+        XCTAssertEqual(backReport.timeVerdict, .wallBehind(seconds: 3600))
+        XCTAssertEqual(store.active?.id, session.id)
+        XCTAssertEqual(store.active?.logicalRemaining(clock: clock.flintClock), 3570)
+    }
+
+    func testHarderPomodoroReplacementScopeDistinguishesCadencesAndRestartsWait() throws {
+        let planA = FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 4)!
+        let planB = FlintPomodoroPlan(focusMinutes: 15, restMinutes: 10, rounds: 4,
+                                      longRestMinutes: 20, longRestEvery: 2)!
+        let continuousScope = FlintSessionController.replacementScope(
+            tier: .harder, duration: planA.totalDuration, targets: "T", allowList: false, pomodoro: nil
+        )
+        let scopeA = FlintSessionController.replacementScope(
+            tier: .harder, duration: planA.totalDuration, targets: "T", allowList: false, pomodoro: planA
+        )
+        let scopeB = FlintSessionController.replacementScope(
+            tier: .harder, duration: planA.totalDuration, targets: "T", allowList: false, pomodoro: planB
+        )
+        XCTAssertNotEqual(continuousScope, scopeA)
+        XCTAssertNotEqual(scopeA, scopeB)
+        XCTAssertTrue(scopeB.contains("pomodoro:15:10:4:20:2"))
+
+        // Switching requested Pomodoro cadence while a Harder session runs restarts the Harder wait.
+        let c = controller(removalGuard: false)
+        let targets = try appSelection("social")
+        _ = try c.startBlockNow(
+            selection: targets, duration: 2 * 3600, breakLevel: .harder,
+            origin: .appUI, confirmed: true
+        )
+        XCTAssertThrowsError(try c.startBlockNow(
+            selection: targets, duration: planA.totalDuration, breakLevel: .harder,
+            source: .pomodoro, origin: .appUI, replacing: true, confirmed: true, pomodoro: planA
+        )) { error in
+            guard case let FlintSessionError.replacementWaiting(remaining) = error else {
+                return XCTFail("expected replacementWaiting, got \(error)")
+            }
+            XCTAssertEqual(remaining, 60, accuracy: 1)
+        }
+        clock.advance(45)
+        // Requesting a different Pomodoro cadence must start a fresh 60s wait, not inherit 15s left.
+        XCTAssertThrowsError(try c.startBlockNow(
+            selection: targets, duration: planB.totalDuration, breakLevel: .harder,
+            source: .pomodoro, origin: .appUI, replacing: true, confirmed: true, pomodoro: planB
+        )) { error in
+            guard case let FlintSessionError.replacementWaiting(remaining) = error else {
+                return XCTFail("expected replacementWaiting, got \(error)")
+            }
+            XCTAssertEqual(remaining, 60, accuracy: 1)
+        }
+    }
+
+    func testProtectionSnapshotLegacyCodableDecodeWithoutPlannedRests() throws {
+        let end = Date(timeIntervalSince1970: 1_800_003_600)
+        let snapshot = FlintProtectionSnapshot<String>(
+            mode: .blockList(applications: ["A"], categories: [], webDomains: []),
+            tier: .hardcore,
+            end: end,
+            budget: 3
+        )
+        let encoded = try JSONEncoder().encode(snapshot)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(json["plannedRests"], "empty plannedRests omits key for wire compatibility")
+        json.removeValue(forKey: "plannedRests")
+        let legacyData = try JSONSerialization.data(withJSONObject: json)
+        let decoded = try JSONDecoder().decode(FlintProtectionSnapshot<String>.self, from: legacyData)
+        XCTAssertEqual(decoded, snapshot)
+        XCTAssertTrue(decoded.plannedRests.isEmpty)
+
+        // Non-empty plannedRests round-trips cleanly.
+        let withRests = FlintProtectionSnapshot<String>(
+            mode: .allowList(allowedApplications: ["Phone"]),
+            tier: .hardcore,
+            end: end,
+            plannedRests: [FlintPlannedRestWindow(start: end.addingTimeInterval(-600), end: end.addingTimeInterval(-300))]
+        )
+        let roundTripped = try JSONDecoder().decode(
+            FlintProtectionSnapshot<String>.self,
+            from: JSONEncoder().encode(withRests)
+        )
+        XCTAssertEqual(roundTripped, withRests)
+    }
 }
 
 // MARK: - Test Fakes

@@ -1664,6 +1664,7 @@ public final class FlintSessionController {
 
         var zoneMoved = false
         var drifted = false
+        var rearmDeferred = false
         if let store, session.endsAt != nil {
             zoneMoved = !FlintSessionAutoClearPlan.isCurrent(for: session, in: env.clock.calendar())
             let missing = !env.registrar.registeredActivityNames().contains(session.monitorName)
@@ -1677,7 +1678,7 @@ public final class FlintSessionController {
                 switch rearm(session, in: store, now: now, reason: .repair) {
                 case .rearmed: report.rearmed = true
                 case .failed: report.rearmFailed = true
-                case .deferred: break
+                case .deferred: rearmDeferred = true
                 }
             }
         }
@@ -1699,9 +1700,10 @@ public final class FlintSessionController {
             }
             if let plan = current.pomodoro {
                 // A time-zone change or forward clock jump moved the rest carriers' wall
-                // instants: re-register the future ones from logical time, bounded by the
-                // existing clock-rearm budget (design §4).
-                repairPomodoroCarriers(current, plan: plan, in: store, now: now, wallMoved: zoneMoved || drifted)
+                // instants: re-register the future ones from logical time once the parent repair
+                // is not deferred (design §4).
+                repairPomodoroCarriers(current, plan: plan, in: store, now: now,
+                                       wallMoved: (zoneMoved || drifted) && !rearmDeferred)
                 if let updated = store.loadActiveSession(), updated.id == current.id {
                     observePlannedRests(updated, plan: plan, in: store, now: now)
                 }
@@ -1759,7 +1761,10 @@ public final class FlintSessionController {
                 }
             }
         }
-        guard registeredAny else { return }
+        // In-place re-timing for a time-zone change or wall drift reuses the existing carrier
+        // names (no extra pool slots) and `rearm(.clockChange)` already accounts for wall-ahead
+        // jumps. Only charge `clockRearmCount` when replacing missing carriers iOS dropped.
+        guard registeredAny, !wallMoved else { return }
         // Spend one clock re-arm so the repair loop stays bounded across launches, preserving
         // every commitment field (including `allowListMode`) and keeping ledger + store aligned.
         guard store.loadActiveSession() == session else { return }
