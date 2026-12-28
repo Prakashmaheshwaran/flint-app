@@ -1651,6 +1651,7 @@ public final class FlintDelayedBlockController {
                                 || repairOutcome.gateUnavailable
                                 || repairOutcome.exhaustedRetries
                                 || shieldUnverified {
+                                latchNeedsRepairIfUnverified()
                                 return .unconfirmed
                             }
                             let conclusivelyUnviable = repairOutcome.committedBlockID == created.id

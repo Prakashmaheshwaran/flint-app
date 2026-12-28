@@ -4168,6 +4168,84 @@ extension FlintDelayedBlockTests {
         XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
     }
 
+    func testObserveArmedRepairBusyExitLockLatchesNeedsRepair() throws {
+        // Sister site to R1: Pass 1 commits needsRepair = true (skipping Pass 2), Worker B arms
+        // created cleanly before retireCreated(), confirmLiveStart misses on a 1-shot monitor
+        // flicker, and repairOutcome wipes flint.db then fails exit restore under a busy ledger
+        // lock (skipping exit's post-loop needsRepair write). Before returning .unconfirmed from
+        // .observeArmed, retireCreated() must latch needsRepair = true on the unshielded block.
+        var heldFD: Int32?
+        defer { if let fd = heldFD { releaseLedgerLock(fd) } }
+
+        var env = makeEnv()
+        env.ledger = { self.shortLockLedger() }
+        let apply = env.applyShield
+        let readMonitors = env.registeredActivities
+        var recordHealthCalls = 0
+        var workerBArmed = false
+        var flickerCount = 0
+        var wipedInRepair = false
+        var failedExitRestores = 0
+        var releasedLock = false
+
+        env.ensureMonitor = { _, _ in false }
+        env.registeredActivities = {
+            if workerBArmed && flickerCount < 2 {
+                flickerCount += 1
+                return []
+            }
+            return readMonitors()
+        }
+        env.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, workerBArmed {
+                if data == nil, !wipedInRepair {
+                    wipedInRepair = true
+                    let ok = apply(name, nil)
+                    do { heldFD = try self.holdLedgerLock() }
+                    catch { XCTFail("Expected ledger lock for observeArmed busy exit: \(error)") }
+                    return ok
+                }
+                if wipedInRepair, data != nil {
+                    failedExitRestores += 1
+                    return false
+                }
+            }
+            return apply(name, data)
+        }
+        env.recordHealth = { _, _ in
+            recordHealthCalls += 1
+            if recordHealthCalls == 1 {
+                let bReport = self.controller().reconcile()
+                XCTAssertEqual(bReport.armed, 1)
+                workerBArmed = true
+            } else if wipedInRepair, let fd = heldFD {
+                self.releaseLedgerLock(fd)
+                heldFD = nil
+                releasedLock = true
+            }
+        }
+
+        let result = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "ObserveArmedSister", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+
+        XCTAssertTrue(workerBArmed)
+        XCTAssertEqual(flickerCount, 2)
+        XCTAssertTrue(wipedInRepair)
+        XCTAssertEqual(failedExitRestores, 3)
+        XCTAssertTrue(releasedLock)
+        XCTAssertEqual(result, .failure(.stateUnavailable))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        let saved = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertFalse(saved.finished)
+        XCTAssertTrue(saved.needsRepair, "retireCreated .observeArmed .unconfirmed must latch needsRepair = true")
+        let status = try XCTUnwrap(try controller().statusResult().get())
+        XCTAssertTrue(status.needsRepair, "statusResult() must never report needsRepair: false over an empty shield")
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], saved.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+    }
+
     func testTriggerPreservesConcurrentArmAcrossTransientRecheckFailureAndRetiresOnPersistentMonitorLoss() throws {
         // Subcase A (RB-2a transient monitor flicker when report.armed == 0):
         // Caller A exhausts retries while Worker B arms `created` and Caller B observes `.alreadyActive`.
