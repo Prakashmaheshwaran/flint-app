@@ -5,8 +5,7 @@ enum RuleResetDescription {
     static func message(timeZoneID: String?, current: TimeZone = .current) -> String {
         let id = timeZoneID ?? current.identifier
         guard let zone = TimeZone(identifier: id) else { return "Check this rule’s time zone before relying on its reset." }
-        let name = (zone.identifier.split(separator: "/").last.map(String.init) ?? zone.identifier)
-            .replacingOccurrences(of: "_", with: " ")
+        let name = FlintTimeZoneFormatting.displayCityName(zone.identifier)
         return "Resets at midnight in \(name) time. Other blocks can still apply."
     }
 }

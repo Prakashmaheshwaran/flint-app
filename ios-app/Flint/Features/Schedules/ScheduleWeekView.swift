@@ -7,11 +7,34 @@ struct ScheduleWeekView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
     @State private var overlapsOnly = false
-    @State private var dailyLimitCount: Int?
+    @State private var dailyLimits: [FlintLimitRule]?
+    @State private var openLimits: [FlintOpenLimitRule]?
+    @State private var currentTimeZone: TimeZone = .current
+    @State private var dismissedTimeZoneID: String? = FlintTravelTimeZoneDismissal.dismissedZoneID()
+    @State private var editDelayState: FlintEditDelayReadState = .absent
+    @State private var showTravelTimeZoneSheet = false
     @Environment(\.scenePhase) private var scenePhase
 
+    private var dailyLimitCount: Int? {
+        dailyLimits?.filter(\.enabled).count
+    }
+
+    private var travelTimeZoneSummary: FlintTravelTimeZoneSummary {
+        FlintTravelTimeZoneSummary.evaluate(
+            schedules: vm.readFailed ? nil : vm.rules,
+            limits: dailyLimits,
+            openLimits: openLimits,
+            at: vm.timeline.now,
+            currentTimeZone: currentTimeZone
+        )
+    }
+
     private func refreshLimits() {
-        dailyLimitCount = FlintLimitsController().limitsIfAvailable()?.filter(\.enabled).count
+        dailyLimits = FlintLimitsController().limitsIfAvailable()
+        openLimits = FlintOpenLimitsController().rulesIfAvailable()
+        currentTimeZone = .current
+        dismissedTimeZoneID = FlintTravelTimeZoneDismissal.dismissedZoneID()
+        editDelayState = FlintEditDelayStore().readState()
     }
 
     var body: some View {
@@ -30,6 +53,17 @@ struct ScheduleWeekView: View {
                             }
                         )
                         ScheduleWeekHeading(week: week)
+                        if case let .mismatch(mismatch) = travelTimeZoneSummary,
+                           travelTimeZoneSummary.shouldShowBanner(dismissedZoneID: dismissedTimeZoneID) {
+                            TravelTimeZoneBanner(
+                                mismatch: mismatch,
+                                onReview: { showTravelTimeZoneSheet = true },
+                                onDismiss: {
+                                    FlintTravelTimeZoneDismissal.dismiss(for: mismatch.currentTimeZoneID)
+                                    dismissedTimeZoneID = mismatch.currentTimeZoneID
+                                }
+                            )
+                        }
                         if let count = dailyLimitCount {
                             if count > 0 {
                                 Text(count == 1
@@ -90,11 +124,31 @@ struct ScheduleWeekView: View {
                 }
             }
         }
+        .sheet(isPresented: $showTravelTimeZoneSheet) {
+            if case let .mismatch(mismatch) = travelTimeZoneSummary {
+                TravelTimeZoneSheet(
+                    mismatch: mismatch,
+                    editDelayState: editDelayState,
+                    onRebase: { ids, target in
+                        let outcome = vm.rebaseIdleTimeZone(ruleIDs: ids, to: target)
+                        refresh()
+                        refreshLimits()
+                        return outcome
+                    }
+                )
+            } else {
+                TravelTimeZoneAlignedSheet()
+            }
+        }
         .onAppear {
             refresh()
             refreshLimits()
         }
         .onChange(of: scenePhase) { if $0 == .active { refreshLimits() } }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            refresh()
+            refreshLimits()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refreshLimits() }
     }
 }

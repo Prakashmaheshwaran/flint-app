@@ -237,18 +237,7 @@ enum SleepPresentation {
     }
 
     static func spokenTimeZoneName(_ timeZoneID: String, locale: Locale = .current) -> String {
-        let trimmed = timeZoneID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if let localized = TimeZone(identifier: trimmed)?.localizedName(for: .generic, locale: locale)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !localized.isEmpty,
-           !localized.contains("/"),
-           !localized.contains("_") {
-            return localized
-        }
-        return trimmed
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "/", with: ", ")
+        FlintTimeZoneFormatting.spokenName(timeZoneID, locale: locale)
     }
 
     static func spokenTimeSummary(

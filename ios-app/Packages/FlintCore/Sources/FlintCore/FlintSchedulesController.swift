@@ -131,6 +131,144 @@ public final class FlintSchedulesController {
         FlintRuleArbiter(environment: environment).applyQueued(FlintScheduleRule.self, allowHostDeletes: true)
     }
 
+    /// Safely rebases strictly idle, enabled, recurring schedules (including idle Sleep Mode
+    /// windows) to `targetTimeZone`.
+    ///
+    /// Re-verifies every anti-bypass invariant inside `FlintRuleStoreLock` (TOCTOU-safe) and
+    /// routes through `FlintRuleArbiter.mutate` so `.weaken` classification, Voluntary Edit Delay
+    /// queueing, Sleep intent checks, and monitor re-registration stay unified. Fails closed if
+    /// rule storage or `FlintEditDelayStore` is unreadable, or if `origin != .interactive`.
+    @discardableResult
+    public func rebaseIdleTimeZone(
+        ruleIDs: [String],
+        to targetTimeZone: TimeZone = .current,
+        origin: FlintRuleMutationOrigin = .interactive
+    ) -> FlintTimeZoneRebaseOutcome {
+        guard origin == .interactive else { return .interactiveOriginRequired }
+        let targetID = targetTimeZone.identifier
+        guard !targetID.isEmpty, TimeZone(identifier: targetID) != nil else { return .unavailable }
+
+        var uniqueIDs: [String] = []
+        var seen: Set<String> = []
+        for id in ruleIDs where seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        guard !uniqueIDs.isEmpty else { return .noEligibleRules(skipped: []) }
+
+        return FlintRuleStoreLock.withLock(environment: environment) {
+            let arbiter = FlintRuleArbiter(environment: environment)
+            guard arbiter.applyQueued(FlintScheduleRule.self),
+                  let observed = environment.observedRules(FlintScheduleRule.self),
+                  let frozen = environment.freezeOccurrences(observed) else {
+                return .unavailable
+            }
+
+            let editDelayRead = FlintEditDelayStore.readState(
+                defaults: environment.defaults,
+                ledger: environment.ledger(),
+                clock: environment.clock
+            )
+            guard editDelayRead != .unavailable else {
+                return .unavailable
+            }
+
+            let now = environment.clock.now()
+            let rulesByID = Dictionary(uniqueKeysWithValues: frozen.map { ($0.id, $0) })
+            var mutations: [FlintRuleArbiter.Mutation<FlintScheduleRule>] = []
+            var eligibleIDs: [String] = []
+            var skipped: [FlintTimeZoneRebaseSkip] = []
+
+            for id in uniqueIDs {
+                guard let old = rulesByID[id] else {
+                    skipped.append(.init(ruleID: id, reason: .notFound))
+                    continue
+                }
+                guard old.validationIssue == nil else {
+                    return .unavailable
+                }
+                if let rejection = FlintTravelTimeZoneRebasePlanner.rejectionReason(
+                    enabled: old.enabled,
+                    isOneShot: old.oneShot != nil,
+                    isActiveNow: FlintTravelTimeZone.isScheduleActive(old, at: now, clock: environment.clock),
+                    hasQueuedOrPendingEditDelay: old.protection?.queuedChange != nil || old.protection?.pendingEditDelay != nil,
+                    hasPendingSkippedOccurrence: FlintTravelTimeZone.hasPendingSkippedOccurrence(old, clock: environment.clock),
+                    savedTimeZoneID: old.protection?.timeZoneID,
+                    targetTimeZoneID: targetID
+                ) {
+                    skipped.append(.init(ruleID: id, reason: rejection))
+                    continue
+                }
+
+                var proposed = old
+                var protection = old.protection ?? FlintRuleProtection(timeZoneID: targetID)
+                protection.timeZoneID = targetID
+                proposed.protection = protection
+                mutations.append(
+                    FlintRuleArbiter.Mutation(
+                        id: old.id,
+                        proposed: proposed,
+                        action: .edit,
+                        expectedRevision: old.revision
+                    )
+                )
+                eligibleIDs.append(old.id)
+            }
+
+            guard !mutations.isEmpty else {
+                return .noEligibleRules(skipped: skipped)
+            }
+
+            let firstResult = arbiter.mutate(
+                mutations,
+                confirmation: nil,
+                context: "travelTimeZone.rebase",
+                origin: origin
+            )
+            switch firstResult {
+            case .applied:
+                return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
+            case let .queued(until):
+                return .queued(
+                    queuedIDs: eligibleIDs,
+                    skipped: skipped,
+                    targetTimeZoneID: targetID,
+                    delaySeconds: editDelayRead.requiredDelaySeconds ?? 0,
+                    until: until
+                )
+            case let .editDelayRequired(ticket, duration, _):
+                // Explicit interactive confirmation from the Travel Time-Zone review sheet routes
+                // through the arbiter's Voluntary Edit Delay queue while keeping the old zone active
+                // until the monotonic countdown matures.
+                let confirmed = arbiter.mutate(
+                    mutations,
+                    confirmation: ticket,
+                    context: "travelTimeZone.rebase",
+                    origin: origin
+                )
+                switch confirmed {
+                case let .queued(until):
+                    return .queued(
+                        queuedIDs: eligibleIDs,
+                        skipped: skipped,
+                        targetTimeZoneID: targetID,
+                        delaySeconds: duration,
+                        until: until
+                    )
+                case .applied:
+                    return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
+                case let .invalid(message):
+                    return .failed(message: message, skipped: skipped)
+                default:
+                    return .unavailable
+                }
+            case let .invalid(message):
+                return .failed(message: message, skipped: skipped)
+            default:
+                return .unavailable
+            }
+        } ?? .unavailable
+    }
+
     @discardableResult
     public func applyBatch(_ rules: [FlintScheduleRule], deleting: [FlintScheduleRule] = [],
                            confirmation: FlintRuleConfirmation? = nil, origin: FlintRuleMutationOrigin = .background) -> FlintRuleMutationResult {

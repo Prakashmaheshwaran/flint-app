@@ -111,6 +111,16 @@ final class SchedulesViewModel: RuleReadSource {
         _ = controller.commitPendingEditDelays()
         refresh()
     }
+    func rebaseIdleTimeZone(ruleIDs: [String], to targetTimeZone: TimeZone = .current) -> FlintTimeZoneRebaseOutcome {
+        guard !readFailed else { return .unavailable }
+        let outcome = controller.rebaseIdleTimeZone(
+            ruleIDs: ruleIDs,
+            to: targetTimeZone,
+            origin: .interactive
+        )
+        refresh()
+        return outcome
+    }
 }
 
 /// The Rules tab: resting rail, full-width adaptive schedules, timing-grouped usage cooldowns,
@@ -141,7 +151,9 @@ struct RulesView: View {
     @State private var now = Date()
     @State private var sleep: FlintSleepConfig?
     @State private var limits: [FlintLimitRule] = []
+    @State private var openLimits: [FlintOpenLimitRule] = []
     @State private var openLimitCount: Int?
+    @State private var openLimitReadFailed = false
     @State private var limitReadFailed = false
     @State private var groupReadFailed = false
     @State private var cooldownReadFailed = false
@@ -151,11 +163,25 @@ struct RulesView: View {
     @State private var activeSession = FlintSessionController().activeSession
     @State private var restingSelection: FamilyActivitySelection?
     @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
+    @State private var currentTimeZone: TimeZone = .current
+    @State private var dismissedTimeZoneID: String? = FlintTravelTimeZoneDismissal.dismissedZoneID()
+    @State private var editDelayState: FlintEditDelayReadState = .absent
+    @State private var showTravelTimeZoneSheet = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var liveGate: FlintLiveProtectionGate {
         FlintLiveProtectionGate.evaluate(authorized: auth.isApproved, recoveryGate: recoveryGate)
+    }
+
+    private var travelTimeZoneSummary: FlintTravelTimeZoneSummary {
+        FlintTravelTimeZoneSummary.evaluate(
+            schedules: vm.readFailed ? nil : vm.rules,
+            limits: limitReadFailed ? nil : limits,
+            openLimits: openLimitReadFailed ? nil : openLimits,
+            at: now,
+            currentTimeZone: currentTimeZone
+        )
     }
 
     var body: some View {
@@ -180,6 +206,19 @@ struct RulesView: View {
                         if !vm.armFailures.isEmpty {
                             armFailures
                                 .padding(.horizontal, gutter)
+                        }
+
+                        if case let .mismatch(mismatch) = travelTimeZoneSummary,
+                           travelTimeZoneSummary.shouldShowBanner(dismissedZoneID: dismissedTimeZoneID) {
+                            TravelTimeZoneBanner(
+                                mismatch: mismatch,
+                                onReview: { showTravelTimeZoneSheet = true },
+                                onDismiss: {
+                                    FlintTravelTimeZoneDismissal.dismiss(for: mismatch.currentTimeZoneID)
+                                    dismissedTimeZoneID = mismatch.currentTimeZoneID
+                                }
+                            )
+                            .padding(.horizontal, gutter)
                         }
 
                         schedulesSection
@@ -214,8 +253,23 @@ struct RulesView: View {
                 .flintTabBarInset()
             }
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(isPresented: $showWeek) {
+            .sheet(isPresented: $showWeek, onDismiss: refresh) {
                 ScheduleWeekView(vm: vm, refresh: refresh)
+            }
+            .sheet(isPresented: $showTravelTimeZoneSheet) {
+                if case let .mismatch(mismatch) = travelTimeZoneSummary {
+                    TravelTimeZoneSheet(
+                        mismatch: mismatch,
+                        editDelayState: editDelayState,
+                        onRebase: { ids, target in
+                            let outcome = vm.rebaseIdleTimeZone(ruleIDs: ids, to: target)
+                            refresh()
+                            return outcome
+                        }
+                    )
+                } else {
+                    TravelTimeZoneAlignedSheet()
+                }
             }
             .sheet(isPresented: $showAdd) {
                 ScheduleEditor(rule: nil, onSave: { vm.save($0, confirmation: $1, creating: true) })
@@ -320,7 +374,13 @@ struct RulesView: View {
         let savedLimits = FlintLimitsController().limitsIfAvailable()
         limitReadFailed = savedLimits == nil
         limits = savedLimits ?? []
-        openLimitCount = FlintOpenLimitsController().rulesIfAvailable()?.count
+        let savedOpenLimits = FlintOpenLimitsController().rulesIfAvailable()
+        openLimitReadFailed = savedOpenLimits == nil
+        openLimits = savedOpenLimits ?? []
+        openLimitCount = savedOpenLimits?.count
+        currentTimeZone = .current
+        dismissedTimeZoneID = FlintTravelTimeZoneDismissal.dismissedZoneID()
+        editDelayState = FlintEditDelayStore().readState()
         let cooldownController = FlintUsageCooldownController()
         let saved = cooldownController.rulesIfAvailable()
         cooldownReadFailed = saved == nil
