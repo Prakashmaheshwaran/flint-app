@@ -130,6 +130,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private let controller = FlintSessionController()
+    private let notificationCenter: NotificationCenter
     private var timer: Timer?
     /// The saved group last applied, so a start from an unchanged preset is reported as one.
     private var appliedGroupSelection: FamilyActivitySelection?
@@ -138,6 +139,8 @@ final class SessionViewModel: ObservableObject {
     private var configurationChanged: AnyCancellable?
 
     init(initialSession: FlintActiveSession? = nil, observeLifecycle: Bool = true,
+         observeConfigurationChanges: Bool? = nil,
+         notificationCenter: NotificationCenter = .default,
          breakStatus: @escaping () -> FlintOrdinaryBreakStatus = FlintOrdinaryBreaks.status,
          breakPreview: @escaping () -> FlintOrdinaryBreakPreview = FlintOrdinaryBreaks.previewForCurrentSession,
          readNoticeAcknowledgement: @escaping () -> String? = { UserDefaults.standard.string(forKey: "flint.ordinaryBreak.acknowledgedNotice") },
@@ -155,6 +158,7 @@ final class SessionViewModel: ObservableObject {
          extendSession: ((String, Int) -> FlintSessionExtendOutcome)? = nil,
          readRemovalGuardOffPending: ((FlintActiveSession) -> (pending: Bool, until: Date?))? = nil,
          loadSleepAllowGroupID: (() -> String?)? = nil) {
+        self.notificationCenter = notificationCenter
         readBreakStatus = breakStatus; readBreakPreview = breakPreview; observesLifecycle = observeLifecycle
         self.readNoticeAcknowledgement = readNoticeAcknowledgement; self.saveNoticeAcknowledgement = saveNoticeAcknowledgement
         self.resumeOrdinaryBreak = resumeOrdinaryBreak
@@ -199,6 +203,9 @@ final class SessionViewModel: ObservableObject {
             active = initialSession
             activeSelection = initialSession.flatMap { selectionLoader($0.id) }
             remaining = initialSession?.logicalRemaining(clock: sessionClock) ?? 0
+            if observeConfigurationChanges == true {
+                subscribeToConfigurationChanges()
+            }
             return
         }
         if let saved = FlintGroupStore()?.loadSelection() { selection = saved }
@@ -245,10 +252,26 @@ final class SessionViewModel: ObservableObject {
             .sink { [weak self] _ in Task { @MainActor in self?.syncActive(); self?.refreshCompletion() } }
         // A session ended elsewhere — the locked gate's Emergency Pass, a Shortcut, the monitor —
         // must not linger on screen as a phantom countdown.
-        reconciled = NotificationCenter.default.publisher(for: .flintProtectionReconciled)
+        reconciled = notificationCenter.publisher(for: .flintProtectionReconciled)
             .sink { [weak self] _ in Task { @MainActor in self?.syncActive() } }
-        configurationChanged = NotificationCenter.default.publisher(for: .flintProtectionConfigurationChanged)
-            .sink { [weak self] _ in Task { @MainActor in self?.refreshRemovalGuardOffPending() } }
+        if observeConfigurationChanges ?? true {
+            subscribeToConfigurationChanges()
+        }
+    }
+
+    private func subscribeToConfigurationChanges() {
+        configurationChanged = notificationCenter.publisher(for: .flintProtectionConfigurationChanged)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                let isSelf = (notification.object as AnyObject?) === self
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshRemovalGuardOffPending()
+                    if !isSelf {
+                        self.refreshBreakStatus()
+                    }
+                }
+            }
     }
 
     private func syncActive() {
@@ -997,7 +1020,7 @@ final class SessionViewModel: ObservableObject {
         guard let ordinaryBreak else { return }
         let outcome = resumeOrdinaryBreak(ordinaryBreak.grant.id)
         refreshBreakStatus()
-        NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+        notificationCenter.post(name: .flintProtectionConfigurationChanged, object: self)
         switch outcome {
         case .ended: break
         case .applying: resumingBreak = true
@@ -1072,19 +1095,38 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
-    func refreshBreakStatus() {
+    func refreshBreakStatus(
+        preservingActiveBreak preservedBreak: (record: FlintOrdinaryGrantState.Record, remaining: TimeInterval)? = nil
+    ) {
         guard active?.monitorName != "preview" else { return }
         let status = readBreakStatus()
-        ordinaryBreak = status.record
-        #if DEBUG
-        if !debugActiveBreakPreview {
-            breakRemaining = ordinaryBreak?.remaining(at: .init(clock: .system)) ?? 0
+        let preview = readBreakPreview()
+        if let record = status.record {
+            ordinaryBreak = record
+            #if DEBUG
+            if !debugActiveBreakPreview {
+                breakRemaining = record.remaining(at: .init(clock: sessionClock))
+            }
+            #else
+            breakRemaining = record.remaining(at: .init(clock: sessionClock))
+            #endif
+        } else if let preservedBreak, preview == .unavailable || preview.kind == .activeGrant {
+            // Transient ledger `.busy` lock contention or split-read right after confirming a break
+            // must not wipe the freshly confirmed active break or hide "Resume now".
+            ordinaryBreak = preservedBreak.record
+            breakRemaining = preservedBreak.remaining
+        } else {
+            ordinaryBreak = nil
+            #if DEBUG
+            if !debugActiveBreakPreview {
+                breakRemaining = 0
+            }
+            #else
+            breakRemaining = 0
+            #endif
         }
-        #else
-        breakRemaining = ordinaryBreak?.remaining(at: .init(clock: .system)) ?? 0
-        #endif
-        breakPreview = readBreakPreview()
-        projectCooldownFromPreview(breakPreview)
+        breakPreview = preview
+        projectCooldownFromPreview(preview)
         resumingBreak = status.isRestoring
         if let notice = status.notice, let id = status.noticeID, id != readNoticeAcknowledgement() {
             breakNotice = notice.message; breakNoticeID = id
@@ -1096,7 +1138,7 @@ final class SessionViewModel: ObservableObject {
         breakNotice = nil; breakNoticeID = nil
     }
 
-    private func applyBreak(_ outcome: FlintBreakOutcome) {
+    func applyBreak(_ outcome: FlintBreakOutcome) {
         errorText = nil
         switch outcome {
         case let .waiting(request, remaining, total):
@@ -1110,15 +1152,22 @@ final class SessionViewModel: ObservableObject {
         case let .active(record, remaining):
             breakRequest = nil; breakWait = nil; confirmingBreak = false
             ordinaryBreak = record; breakRemaining = remaining
-            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+            refreshBreakStatus(preservingActiveBreak: (record, remaining))
+            notificationCenter.post(name: .flintProtectionConfigurationChanged, object: self)
         case let .ended(reason):
             breakRequest = nil; breakWait = nil; confirmingBreak = false
             if reason != .reboot && reason != .carrierFailed { errorText = reason.message }
             refreshBreakStatus()
-            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+            notificationCenter.post(name: .flintProtectionConfigurationChanged, object: self)
         case let .refused(error):
             errorText = error.localizedDescription
             if error == .pendingMismatch || error == .expiredRequest { cancelBreak() }
+            switch error {
+            case .easyCooldown, .easyBudgetExhausted:
+                refreshBreakStatus()
+            default:
+                break
+            }
         }
     }
 

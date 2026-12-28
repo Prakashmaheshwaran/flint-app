@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var refreshTask: Task<Void, Never>?
     @State private var recheckTask: Task<Void, Never>?
     @State private var announcementGate = SettingsRecheckAnnouncementGate()
+    @State private var reapplyFeedback: SettingsReapplyFeedback?
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var appearance: FlintAppearancePreference {
@@ -422,12 +423,14 @@ struct SettingsView: View {
         }
     }
 
-    private func recheckProtection() {
+    private func recheckProtection(trigger: FlintProtectionTrigger = .manualRepair) {
         guard passRefresh.beginRecheck() else { return }
-        announcementGate.markManualRecheckStarted()
+        if trigger != .manualRepair {
+            announcementGate.markManualRecheckStarted()
+        }
         recheckTask?.cancel()
         recheckTask = Task { @MainActor in
-            await FlintProtectionReconciler.shared.reconcile(trigger: .foreground)
+            let updatedObservation = await FlintProtectionReconciler.shared.reconcile(trigger: trigger)
             guard !Task.isCancelled else { return }
             refreshSyncState()
             let request = passRefresh.beginRefresh()
@@ -437,10 +440,24 @@ struct SettingsView: View {
             _ = passRefresh.finishRefresh(try? result.get(), id: request)
             refreshSyncState()
             passRefresh.finishRecheck()
-            postPendingRecheckAnnouncementIfReady(
-                canAnnounceFromThisCompletion: true,
-                isTaskCancelled: Task.isCancelled
-            )
+            if trigger == .manualRepair {
+                let storageReadable = FlintGroupStore()?.isProtectionStateReadable() ?? false
+                let feedback = SettingsReapplyPresentation.feedbackMessage(
+                    observation: updatedObservation,
+                    allowsScreenTime: authStatus.flintAllowsScreenTime,
+                    storageReadable: storageReadable,
+                    recovery: recovery,
+                    activeSession: activeSession != nil,
+                    sessionHasCurrentIssue: sessionHasCurrentIssue
+                )
+                reapplyFeedback = feedback
+                UIAccessibility.post(notification: .announcement, argument: feedback.text)
+            } else {
+                postPendingRecheckAnnouncementIfReady(
+                    canAnnounceFromThisCompletion: true,
+                    isTaskCancelled: Task.isCancelled
+                )
+            }
         }
     }
 
@@ -472,7 +489,6 @@ struct SettingsView: View {
     private var showsWarningChrome: Bool {
         RuleRecoveryStatus.showsWarningChrome(during: recovery, healthy: evidenceHealthy)
     }
-    private var showsRepairActions: Bool { passRefresh.showsRecheckProgress || showsWarningChrome }
     private var evidenceHealthy: Bool {
         let currentFailures = health.domains.flatMap { domain, report in
             report.failures.filter {
@@ -577,18 +593,29 @@ struct SettingsView: View {
                         .font(FlintFont.text(12))
                         .foregroundStyle(FlintBrand.emberText)
                 }
+                Text(SettingsReapplyPresentation.lastCheckedLine(observation: observation))
+                    .font(FlintFont.text(12))
+                    .foregroundStyle(FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.health.lastChecked")
             }
 
-            if showsRepairActions {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        repairActions
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        repairActions
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    repairActions
                 }
-                .padding(.top, 4)
+                VStack(alignment: .leading, spacing: 8) {
+                    repairActions
+                }
+            }
+            .padding(.top, 4)
+
+            if let feedback = reapplyFeedback {
+                Text(feedback.text)
+                    .font(FlintFont.text(12))
+                    .foregroundStyle(feedback.isError ? FlintBrand.danger : FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.health.reapplyFeedback")
             }
         }
         .padding(16)
@@ -601,13 +628,22 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var repairActions: some View {
-        Button(passRefresh.isCheckInProgress ? "Checking…" : "Check protection") {
-            recheckProtection()
+        let isReapplying = passRefresh.showsRecheckProgress
+        let isCheckInProgress = passRefresh.isCheckInProgress
+        let allowsScreenTime = authStatus.flintAllowsScreenTime
+        Button(SettingsReapplyPresentation.buttonTitle(isRunning: isReapplying, healthy: healthy)) {
+            recheckProtection(trigger: .manualRepair)
         }
         .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
-        .disabled(passRefresh.isCheckInProgress)
+        .disabled(SettingsReapplyPresentation.isButtonDisabled(isRunning: isCheckInProgress, allowsScreenTime: allowsScreenTime))
+        .accessibilityIdentifier("settings.health.reapply")
+        .accessibilityHint(SettingsReapplyPresentation.disabledAccessibilityHint(
+            allowsScreenTime: allowsScreenTime,
+            isReapplying: isReapplying,
+            isCheckInProgress: isCheckInProgress
+        ))
 
-        if !authStatus.flintAllowsScreenTime {
+        if !allowsScreenTime {
             SettingsOpenSettingsLink(url: URL(string: UIApplication.openSettingsURLString)!)
         }
     }
@@ -1278,5 +1314,116 @@ struct CompletionNotificationSettingsRow: View {
                 .foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+struct SettingsReapplyFeedback: Equatable, Sendable {
+    let text: String
+    let isError: Bool
+}
+
+enum SettingsReapplyPresentation {
+    static func lastCheckedLine(observation: FlintProtectionObservation?) -> String {
+        if let observedAt = observation?.observedAt {
+            return "Last checked: \(observedAt.formatted(date: .omitted, time: .shortened))"
+        }
+        return "Not checked yet"
+    }
+
+    static func buttonTitle(isRunning: Bool, healthy: Bool) -> String {
+        if isRunning { return "Re-applying rules…" }
+        return healthy ? "Re-apply active rules" : "Check & re-apply rules"
+    }
+
+    static func isButtonDisabled(isRunning: Bool, allowsScreenTime: Bool) -> Bool {
+        isRunning || !allowsScreenTime
+    }
+
+    static func disabledAccessibilityHint(
+        allowsScreenTime: Bool,
+        isReapplying: Bool,
+        isCheckInProgress: Bool
+    ) -> String {
+        if !allowsScreenTime {
+            return "Allow Screen Time access in Settings before re-applying rules."
+        }
+        if isReapplying {
+            return "Re-applying active rules now."
+        }
+        if isCheckInProgress {
+            return "Checking protection status now."
+        }
+        return ""
+    }
+
+    static func feedbackMessage(
+        observation: FlintProtectionObservation,
+        allowsScreenTime: Bool,
+        storageReadable: Bool,
+        recovery: RuleRecoveryStatus? = nil,
+        activeSession: Bool = false,
+        sessionHasCurrentIssue: Bool = false
+    ) -> SettingsReapplyFeedback {
+        let hasNotAuthorized = observation.domains.values.contains { $0.notAuthorized == true }
+        if !allowsScreenTime || hasNotAuthorized {
+            return SettingsReapplyFeedback(
+                text: "Screen Time access is off. Turn it on in Settings, then re-apply active rules.",
+                isError: true
+            )
+        }
+        let hasRecoveryFailure = observation.domains.values.contains { report in
+            report.failures.contains { $0.reason.localizedCaseInsensitiveContains("recovery") }
+        }
+        if !storageReadable || hasRecoveryFailure || recovery == .unavailable {
+            return SettingsReapplyFeedback(
+                text: "Couldn’t read saved rules right now. Your existing blocks weren’t changed. Try again in a moment.",
+                isError: true
+            )
+        }
+        if recovery == .applying {
+            return SettingsReapplyFeedback(
+                text: "Emergency Pass recovery is still finishing. Try again in a moment.",
+                isError: true
+            )
+        }
+        let domainSuspendedUntil = observation.domains.values.compactMap(\.suspendedUntil).max()
+        let pausedUntil: Date?
+        if case let .paused(until)? = recovery {
+            pausedUntil = until
+        } else if recovery != .enforcing {
+            pausedUntil = domainSuspendedUntil
+        } else {
+            pausedUntil = nil
+        }
+        if let pausedUntil {
+            let resumeTime = pausedUntil.formatted(date: .omitted, time: .shortened)
+            return SettingsReapplyFeedback(
+                text: "Protection is paused for Emergency Pass recovery until \(resumeTime). Active rules weren’t re-applied.",
+                isError: false
+            )
+        }
+        let hasCurrentFailure = observation.domains.contains { domain, report in
+            report.failures.contains { failure in
+                domain != "session"
+                    || failure.activityName == "session"
+                    || (activeSession && failure.activityName != "session.lastAttempt")
+            }
+        }
+        let hasDomainIssue = hasCurrentFailure || sessionHasCurrentIssue || observation.domains.values.contains { report in
+            report.rearmFailed == true
+                || report.recordUnreadable == true
+                || (report.suspendedUntil != nil && recovery == .enforcing)
+        }
+        if hasDomainIssue {
+            return SettingsReapplyFeedback(
+                text: "Some rules still need attention. Review the items above.",
+                isError: true
+            )
+        }
+        let time = observation.observedAt.formatted(date: .omitted, time: .shortened)
+        return SettingsReapplyFeedback(
+            text: "Active rules re-applied. Last checked at \(time).",
+            isError: false
+        )
     }
 }

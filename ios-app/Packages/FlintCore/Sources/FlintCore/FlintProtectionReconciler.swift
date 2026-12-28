@@ -1,9 +1,9 @@
 import Foundation
 
 public enum FlintProtectionTrigger: String, Codable, CaseIterable {
-    case launch, foreground, significantTimeChange, timeZoneChange, configEdit
+    case launch, foreground, significantTimeChange, timeZoneChange, configEdit, manualRepair
 
-    var reappliesOpenLimitShields: Bool { self == .launch }
+    public var reappliesOpenLimitShields: Bool { self == .launch || self == .manualRepair }
 }
 
 @MainActor
