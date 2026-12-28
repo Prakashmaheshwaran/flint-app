@@ -33,7 +33,8 @@ public struct FlintOrdinaryBreakStatus {
         // expiry result without requiring an operation replay or mutating protection.
         if let record = grants.records.last(where: {
             $0.endReason == .reboot || ($0.endReason == nil &&
-                ($0.grant.acceptedAt.bootID != now.bootID || now.monotonic < $0.grant.acceptedAt.monotonic))
+                (!FlintLedgerInstant.isSameBootWithinTolerance($0.grant.acceptedAt.bootID, now.bootID)
+                 || now.monotonic < $0.grant.acceptedAt.monotonic))
         }) {
             return .init(record: active, notice: .reboot, noticeID: record.grant.id + ".reboot", isRestoring: restoring || record.applicationPending)
         }
@@ -241,7 +242,7 @@ public enum FlintOrdinaryBreaks {
             }
         }, registered: { center.activities.contains(.init($0)) && center.schedule(for: .init($0)) != nil },
         stop: { FlintScheduling.stopMonitoring([$0]) }, apply: apply,
-        gate: { FlintPassRecoveryGate.read().permitsApplication },
+        gate: { FlintPassRecoveryGate.read() },
         reportFailure: { recordHealthFailure($0, reason: $1) }, reportRecovery: { clearHealthFailures(activeActivities: $0) },
         history: FlintProtectionHistoryProjection.liveBreakAppend)
     }
@@ -274,8 +275,10 @@ public enum FlintOrdinaryBreaks {
     private static func context(_ state: FlintLedgerState, at now: FlintLedgerInstant) -> FlintBreakContext? {
         guard let defaults = UserDefaults.flintGroup, let group = FlintGroupStore(),
               group.isProtectionStateReadable(), FlintOrdinaryGrantState.validObservation(now),
-              let schedules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults,
-                  at: now.wall, migrating: false, ledgerState: { state }),
+              let schedules = FlintSleepPair.access(defaults, recover: false, readOnlyScope: true, {
+                  FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults,
+                      at: now.wall, migrating: false, ledgerState: { state })
+              }) ?? nil,
               let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults,
                   at: now.wall, migrating: false, ledgerState: { state }),
               let opens = FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: defaults,
@@ -344,6 +347,22 @@ public enum FlintOrdinaryBreaks {
                 registered: { DeviceActivityCenter().schedule(for: .init($0)) != nil })
             guard append(adjusted) else { return nil }
         }
+        let tokenEncoder = JSONEncoder(); tokenEncoder.outputFormatting = [.sortedKeys]
+        guard let ledgerOwners = FlintBreakContext.ledgerTimerOwners(
+            from: state,
+            at: now,
+            calendar: clock.calendar(),
+            decodeSelection: { data in
+                guard let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) else { return nil }
+                return try? scope(selection)
+            },
+            decodeAppToken: { data in
+                guard let token = try? JSONDecoder().decode(ApplicationToken.self, from: data),
+                      let canonical = try? tokenEncoder.encode(token) else { return nil }
+                return .init(kind: .application, token: canonical)
+            }
+        ) else { return nil }
+        owners.append(contentsOf: ledgerOwners)
         // A domain token cannot prove membership in a content-filter exception. A known
         // content filter therefore contributes unknown domain/category coverage, failing
         // such requests closed while keeping application-only breaks usable.
@@ -354,7 +373,11 @@ public enum FlintOrdinaryBreaks {
 
     private static func apply(_ records: [FlintOrdinaryGrantState.Record], _ context: FlintBreakContext?,
                               _ now: FlintLedgerInstant) throws {
-        guard FlintPassRecoveryGate.read().permitsApplication else { return }
+        switch FlintPassRecoveryGate.read() {
+        case .enforcing: break
+        case .suspended: return
+        case .unavailable: throw FlintOrdinaryBreakError.unavailable
+        }
         let center = DeviceActivityCenter()
         if let context {
             let affectedStores = Set(records.flatMap { $0.authorities.map(\.storeName) })
@@ -397,8 +420,9 @@ public enum FlintOrdinaryBreaks {
             return current! == sessionID
         }
         for record in records {
-            for owner in record.authorities where owner.logicalEnd == nil ||
-                owner.logicalEnd.map({ $0.bootID == now.bootID && $0.monotonic > now.monotonic }) == true {
+            for owner in record.authorities where FlintOrdinaryBreakService.shouldRestoreUnavailableAuthority(
+                logicalEnd: owner.logicalEnd, at: now
+            ) {
                 if let sessionID = owner.focusSessionID {
                     if !isCurrent(sessionID) { continue }
                 } else if owner.storeName == "flint" { continue }

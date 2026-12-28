@@ -38,7 +38,7 @@ public struct FlintPassCommitment: Codable, Equatable, Sendable, Identifiable {
         func contains(_ date: Date) -> Bool { naturalStart <= date && date < naturalEnd }
         guard let checkpoint = trustedRuleTime else { return contains(acceptedAt.wall) }
         guard hasValidTrustedRuleTime else { return false }
-        guard let boot = checkpoint.bootID, let acceptedBoot = acceptedAt.bootID, boot == acceptedBoot else {
+        guard FlintLedgerInstant.isSameBootWithinTolerance(checkpoint.bootID, acceptedAt.bootID) else {
             // A genuine reboot has no trustworthy elapsed mapping. Keep the legacy bounded
             // saved-wall-window fallback, never carry an old boot's uptime into this one.
             return contains(acceptedAt.wall)
@@ -54,7 +54,7 @@ public struct FlintPassCommitment: Codable, Equatable, Sendable, Identifiable {
         guard let checkpoint = trustedRuleTime else { return true }
         return checkpoint.wall.timeIntervalSinceReferenceDate.isFinite
             && checkpoint.monotonic.isFinite && checkpoint.monotonic >= 0
-            && checkpoint.bootID?.isEmpty != true
+            && checkpoint.hasValidBootID
             && naturalStart <= checkpoint.wall && checkpoint.wall < naturalEnd
     }
 }
@@ -514,7 +514,7 @@ public final class FlintEmergencyPassController {
             guard FlintPassRecovery(operationID: "status", at: now, scope: scope,
                 carrierName: Self.carrierPrefix + "status").isValid else { return .failure(.scopeUnavailable) }
         }
-        if now.bootID == nil {
+        if !now.hasValidBootID {
             switch status.pass.eligibility {
             case .available, .nothingToRecover:
                 FlintStorageDiagnostics.note("Pass boot identity unavailable"); return .failure(.unavailable)
@@ -531,7 +531,7 @@ public final class FlintEmergencyPassController {
     private func previewLocked() -> Result<FlintPassPreview, FlintEmergencyPassError> {
         guard let ledger = env.ledger() else { return .failure(.unavailable) }
         let initialInstant = FlintLedgerInstant(clock: env.clock)
-        guard initialInstant.bootID != nil, initialInstant.wall.timeIntervalSinceReferenceDate.isFinite,
+        guard initialInstant.hasValidBootID, initialInstant.wall.timeIntervalSinceReferenceDate.isFinite,
               initialInstant.monotonic.isFinite, initialInstant.monotonic >= 0,
               case let .success(initial) = ledger.read(), Self.hasValidRecovery(initial) else { return .failure(.unavailable) }
         let initialStatus = initial.pass.status(at: initialInstant, hasActiveCommitment: true)
@@ -543,7 +543,7 @@ public final class FlintEmergencyPassController {
         do { try env.prepareScope() } catch { return .failure(.scopeUnavailable) }
         let result = ledger.transaction { state -> Result<FlintPassPreview, FlintEmergencyPassError> in
             let now = FlintLedgerInstant(clock: env.clock)
-            guard now.bootID != nil, now.monotonic.isFinite, now.monotonic >= 0 else { return .failure(.unavailable) }
+            guard now.hasValidBootID, now.monotonic.isFinite, now.monotonic >= 0 else { return .failure(.unavailable) }
             guard Self.hasValidRecovery(state) else { return .failure(.unavailable) }
             state.pass.checkpoint(at: now)
             guard Self.hasValidRecovery(state) else { return .failure(.unavailable) }
@@ -586,12 +586,12 @@ public final class FlintEmergencyPassController {
             if let refusal = Self.refusal(status) { return .failure(refusal) }
         }
         let beforePreparation = FlintLedgerInstant(clock: env.clock)
-        guard beforePreparation.bootID != nil, beforePreparation.wall.timeIntervalSinceReferenceDate.isFinite,
+        guard beforePreparation.hasValidBootID, beforePreparation.wall.timeIntervalSinceReferenceDate.isFinite,
               beforePreparation.monotonic.isFinite, beforePreparation.monotonic >= 0 else { return .failure(.unavailable) }
         env.prepareAcceptedSession()
         do { try env.prepareScope() } catch { return .failure(.scopeUnavailable) }
         let instant = FlintLedgerInstant(clock: env.clock)
-        guard instant.bootID != nil, instant.monotonic.isFinite, instant.monotonic >= 0,
+        guard instant.hasValidBootID, instant.monotonic.isFinite, instant.monotonic >= 0,
               case let .success(before) = ledger.peek(), Self.hasValidRecovery(before) else { return .failure(.unavailable) }
         guard let beforeScope = try? env.scope(before, instant) else { return .failure(.scopeUnavailable) }
         if let refusal = Self.refusal(before.pass.status(at: instant, hasActiveCommitment: beforeScope.hasActiveCommitment)) {
@@ -612,7 +612,7 @@ public final class FlintEmergencyPassController {
             guard Self.hasValidRecovery(state) else { return .failure(.unavailable) }
             guard state.emergencyRecovery?.operationID != operationID else { return .success(false) }
             let fresh = FlintLedgerInstant(clock: env.clock)
-            guard fresh.bootID == instant.bootID else { return .failure(.unavailable) }
+            guard FlintLedgerInstant.isSameBootWithinTolerance(instant.bootID, fresh.bootID) else { return .failure(.unavailable) }
             guard let scope = try? env.scope(state, fresh) else { return .failure(.scopeUnavailable) }
             if let refusal = Self.refusal(state.pass.status(at: fresh, hasActiveCommitment: scope.hasActiveCommitment)) {
                 return .failure(refusal)
@@ -710,7 +710,8 @@ public final class FlintEmergencyPassController {
                   now.wall.timeIntervalSinceReferenceDate.isFinite, now.monotonic.isFinite, now.monotonic >= 0,
                   let recovery = state.emergencyRecovery, recovery.resumePending,
                   !recovery.needsApplication(isRecovering: true),
-                  let boot = recovery.acceptedAt.bootID, !boot.isEmpty, state.pass.checkpoint?.bootID == boot,
+                  let boot = recovery.acceptedAt.bootID, !boot.isEmpty,
+                  FlintLedgerInstant.isSameBootWithinTolerance(boot, state.pass.checkpoint?.bootID),
                   state.pass.recoveryRemaining > 0,
                   state.sessionAuthority.map({ $0.provesIdle || $0.latest?.phase != .installing }) != false,
                   (try? env.readScope(state, now)) != nil else {
@@ -729,7 +730,7 @@ public final class FlintEmergencyPassController {
     private func resumeNowLocked() -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
         guard let ledger = env.ledger(), case .success = ledger.transaction({ state in
             let now = FlintLedgerInstant(clock: env.clock)
-            guard now.bootID != nil, Self.hasValidRecovery(state) else { throw FlintEmergencyPassError.unavailable }
+            guard now.hasValidBootID, Self.hasValidRecovery(state) else { throw FlintEmergencyPassError.unavailable }
             state.endRecovery(at: now)
         }) else { return .failure(.unavailable) }
         env.publish()
@@ -853,7 +854,7 @@ public final class FlintEmergencyPassController {
         // A durable read-back precedes all effects even immediately after a reported commit.
         let checkpoint = ledger.transaction { state -> FlintLedgerState in
             let instant = FlintLedgerInstant(clock: env.clock)
-            guard instant.bootID != nil,
+            guard instant.hasValidBootID,
                   Self.hasValidRecovery(state), instant.monotonic.isFinite, instant.monotonic >= 0,
                   instant.wall.timeIntervalSinceReferenceDate.isFinite else { throw FlintEmergencyPassError.unavailable }
             state.pass.checkpoint(at: instant); return state

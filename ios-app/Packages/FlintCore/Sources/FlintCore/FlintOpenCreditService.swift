@@ -125,11 +125,13 @@ public final class FlintOpenCreditService {
             guard context.blockedBy == nil, context.authorizes(grant) else {
                 return .failure(.denied(.applying))
             }
+            var didRegister = false
             do {
                 let now = FlintLedgerInstant(clock: self.clock)
                 if !self.registered(grant.activityName) || Self.clockMoved(state.openCredits.carrierCheckpoints[grant.targetKey], to: now) {
                     try self.register(grant, grant.remaining(at: FlintLedgerInstant(clock: self.clock)))
                     state.openCredits.carrierCheckpoints[grant.targetKey] = now
+                    didRegister = true
                 }
             } catch { return .failure(.denied(.applying)) }
             let fresh = FlintLedgerInstant(clock: self.clock)
@@ -137,9 +139,13 @@ public final class FlintOpenCreditService {
                 _ = state.reconcileOpenCredits(at: fresh, targetKeys: context.targetKeys, reshield: self.reshieldAndStop)
                 return .failure(.denied(.applying))
             }
-            guard let current = self.context(), current.blockedBy == nil,
-                  current.authorizes(grant) else {
-                return .failure(.denied(.applying))
+            // Only re-read context after slow OS registration ran; on the normal path the
+            // same ledger lock has been held continuously since the first context read above.
+            if didRegister {
+                guard let current = self.context(), current.blockedBy == nil,
+                      current.authorizes(grant) else {
+                    return .failure(.denied(.applying))
+                }
             }
             // Native store writes occur while the same lock used by expiry is held.
             do { try self.release(grant) } catch { return .failure(.denied(.applying)) }

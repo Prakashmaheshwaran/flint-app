@@ -53,6 +53,73 @@ public struct FlintOpenCreditBlocking: Equatable {
     }
 }
 
+public struct FlintOpenCreditStoreRef: Equatable, Hashable, Sendable {
+    public let kind: FlintOpenCreditContributorKind
+    public let storeName: String
+    public init(kind: FlintOpenCreditContributorKind, storeName: String) {
+        self.kind = kind
+        self.storeName = storeName
+    }
+}
+
+/// Resolves all non-Open stores that may currently hold a shield for an Open target,
+/// including ledger-persisted Hardcore timers (and their unconfirmed/pending teardown
+/// states) and `FlintRetainedProtection` receipts. Fails closed (`nil`) when ledger state,
+/// retained protection, or timer structure/ownership is unavailable.
+enum FlintOpenCreditContributorStores {
+    static func resolve(
+        base: [(kind: FlintOpenCreditContributorKind, storeName: String)],
+        ledgerState: FlintLedgerState?,
+        retained: FlintRetainedProtection.Read,
+        activeOpenRuleIDs: Set<String> = []
+    ) -> [FlintOpenCreditStoreRef]? {
+        guard let ledgerState, case let .available(retainedReceipts) = retained else { return nil }
+        var refs: [FlintOpenCreditStoreRef] = base.map { .init(kind: $0.kind, storeName: $0.storeName) }
+
+        if ledgerState.instagram != nil {
+            refs.append(.init(kind: .schedule, storeName: InstagramCycle.nightStore))
+            refs.append(.init(kind: .timeLimit, storeName: InstagramCycle.cycleStore))
+        }
+
+        if let cooldowns = ledgerState.usageCooldowns {
+            guard cooldowns.ownsRetainedResources else { return nil }
+            for rule in cooldowns.rules {
+                if (rule.enabled && !rule.retired) || rule.pending || rule.needsRepair {
+                    refs.append(.init(kind: .timeLimit, storeName: rule.storeName))
+                }
+            }
+            for retiredStore in cooldowns.retiredStores.sorted() {
+                refs.append(.init(kind: .timeLimit, storeName: retiredStore))
+            }
+        }
+
+        if let block = ledgerState.delayedBlock {
+            guard block.hasValidStructure else { return nil }
+            if !block.finished || block.needsRepair {
+                refs.append(.init(kind: .schedule, storeName: FlintDelayedBlock.storeName))
+            }
+        }
+
+        for activity in retainedReceipts.keys.sorted() {
+            guard let domain = FlintRuleStoreKey.allCases.first(where: { activity.hasPrefix($0.prefix) }),
+                  let id = FlintRuleActivity.ruleID(activity, prefix: domain.prefix) else { return nil }
+            switch domain {
+            case .schedules:
+                refs.append(.init(kind: .schedule, storeName: "flint." + id))
+            case .limits:
+                refs.append(.init(kind: .timeLimit, storeName: "flintL." + id))
+            case .openLimits:
+                if retainedReceipts[activity]?.cleared != true, !activeOpenRuleIDs.contains(id) {
+                    refs.append(.init(kind: .timeLimit, storeName: "flintO." + id))
+                }
+            }
+        }
+
+        var seen = Set<FlintOpenCreditStoreRef>()
+        return refs.filter { seen.insert($0).inserted }
+    }
+}
+
 /// Whether an exhausted Open Limit's only in-Flint exit is the Emergency Pass: every
 /// covering cause must deny or defer each ordinary weakening right now (§2). A covering Easy
 /// or Harder rule or a live legacy right (§12) allows an ordinary exit, so the shield then

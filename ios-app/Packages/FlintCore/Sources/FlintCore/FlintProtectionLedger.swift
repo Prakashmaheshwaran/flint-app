@@ -52,26 +52,97 @@ public struct FlintLedgerInstant: Codable, Equatable, Sendable {
 
     /// Elapsed seconds for **release intervals** (pass recovery, access grants) — never less
     /// than may have passed, so a release can only end early, not late — or nil when that can't
-    /// be shown (the release then ends conservatively, §9). With matching known boot ids the
-    /// monotonic delta is exact. Without a boot id an undetected reboot under-counts monotonic
-    /// time and a wall clock moved back under-counts wall time; the larger delta is safe unless
-    /// both happened, so a wall clock that fell behind the monotonic delta (rollback evidence)
-    /// yields nil.
+    /// be shown (the release then ends conservatively, §9). Only matching *real* kernel boot
+    /// session UUIDs trust the monotonic delta alone. Without a verified boot UUID (nil or
+    /// iOS 27's wall-derived `boottime:` fallback), an undetected reboot under-counts monotonic
+    /// time and a wall clock moved back under-counts wall time: a shifted `boottime:` outside
+    /// NTP jitter tolerance or a wall clock that fell behind the monotonic delta yields nil,
+    /// and otherwise the larger delta governs so releases never extend.
     public func elapsedForRelease(until now: FlintLedgerInstant) -> TimeInterval? {
         guard isSameBootCandidate(now) else { return nil }
         let monotonicDelta = now.monotonic - monotonic
-        if bootID != nil, now.bootID != nil { return monotonicDelta }
+        if hasVerifiedBootID, now.hasVerifiedBootID { return monotonicDelta }
+        if let oldBoot = Self.fallbackBootTime(bootID), let newBoot = Self.fallbackBootTime(now.bootID) {
+            guard abs(TimeInterval(newBoot - oldBoot)) <= Self.rollbackTolerance else { return nil }
+        }
         let wallDelta = now.wall.timeIntervalSince(wall)
         if wallDelta < monotonicDelta - Self.rollbackTolerance { return nil }
         return max(monotonicDelta, wallDelta)
     }
 
-    /// Wall-vs-monotonic disagreement treated as a clock change (ADR-012 §9's threshold).
+    /// Wall-vs-monotonic disagreement treated as a clock change (ADR-012 §9's threshold),
+    /// also used as the NTP jitter bound for iOS 27's whole-second `boottime:` fallback.
     static let rollbackTolerance: TimeInterval = 5
+
+    /// True when `bootID` is a real kernel boot session UUID rather than absent, empty, or
+    /// the wall-clock-derived iOS 27 `boottime:` fallback.
+    var hasVerifiedBootID: Bool {
+        guard let bootID, !bootID.isEmpty else { return false }
+        return !bootID.hasPrefix(FlintClock.fallbackIDPrefix)
+    }
+
+    /// True when `bootID` is present and syntactically valid (either a non-empty real boot
+    /// UUID or a well-formed `boottime:<positive-int>` fallback).
+    var hasValidBootID: Bool {
+        guard let bootID, !bootID.isEmpty else { return false }
+        if bootID.hasPrefix(FlintClock.fallbackIDPrefix) {
+            return Self.fallbackBootTime(bootID) != nil
+        }
+        return true
+    }
+
+    static func fallbackBootTime(_ bootID: String?) -> Int64? {
+        guard let bootID, bootID.hasPrefix(FlintClock.fallbackIDPrefix) else { return nil }
+        let raw = bootID.dropFirst(FlintClock.fallbackIDPrefix.count)
+        guard !raw.isEmpty, let value = Int64(raw), value > 0, String(value) == raw else { return nil }
+        return value
+    }
+
+    /// Whether two boot IDs can belong to the same boot for cooldowns, waits, and shield
+    /// restoration: matching non-empty real UUIDs, or two well-formed `boottime:` fallbacks.
+    /// Aligns with `FlintClock.isSameBootCandidate` while rejecting malformed `boottime:` values.
+    static func isSameBootCandidate(_ saved: String?, _ current: String?) -> Bool {
+        guard let saved, !saved.isEmpty, let current, !current.isEmpty else { return false }
+        let savedFallback = saved.hasPrefix(FlintClock.fallbackIDPrefix)
+        let currentFallback = current.hasPrefix(FlintClock.fallbackIDPrefix)
+        if savedFallback || currentFallback {
+            return savedFallback && currentFallback
+                && fallbackBootTime(saved) != nil && fallbackBootTime(current) != nil
+        }
+        return saved == current
+    }
+
+    /// Whether two boot IDs match within release / NTP jitter tolerance: exact real UUID
+    /// match, or two well-formed `boottime:` fallbacks within `rollbackTolerance` seconds.
+    static func isSameBootWithinTolerance(_ saved: String?, _ current: String?) -> Bool {
+        guard let saved, !saved.isEmpty, let current, !current.isEmpty else { return false }
+        let savedFallback = saved.hasPrefix(FlintClock.fallbackIDPrefix)
+        let currentFallback = current.hasPrefix(FlintClock.fallbackIDPrefix)
+        if savedFallback || currentFallback {
+            guard savedFallback, currentFallback,
+                  let oldBoot = fallbackBootTime(saved), let newBoot = fallbackBootTime(current) else { return false }
+            return abs(TimeInterval(newBoot - oldBoot)) <= rollbackTolerance
+        }
+        return saved == current
+    }
+
+    /// Canonical boot token for wait-scope hashing: real UUIDs hash verbatim; valid `boottime:`
+    /// fallbacks normalize to the prefix so NTP ±1s jitter does not invalidate a pending wait.
+    var waitScopeBootKey: String {
+        guard let bootID, !bootID.isEmpty else { return "unknown" }
+        if bootID.hasPrefix(FlintClock.fallbackIDPrefix) {
+            return Self.fallbackBootTime(bootID) != nil ? FlintClock.fallbackIDPrefix : "invalid-boottime"
+        }
+        return bootID
+    }
 
     private func isSameBootCandidate(_ now: FlintLedgerInstant) -> Bool {
         guard now.monotonic >= monotonic else { return false }
-        if let bootID, let other = now.bootID { return bootID == other }
+        if let bootID, let other = now.bootID {
+            return Self.isSameBootCandidate(bootID, other)
+        }
+        if bootID != nil, !hasValidBootID { return false }
+        if now.bootID != nil, !now.hasValidBootID { return false }
         return true
     }
 }

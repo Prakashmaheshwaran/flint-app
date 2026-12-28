@@ -12,19 +12,21 @@ public enum FlintOpenCredit {
     public static let shieldAcceptanceEnabled = true
 
     public static func preview(for token: ApplicationToken) -> FlintOpenCreditPreview {
-        preview(target: FlintOpenLimit.key(for: token), blockedBy: { blocking(application: token) })
+        preview(target: FlintOpenLimit.key(for: token), blockedBy: { blocking(application: token, activeOpenRuleIDs: $0) })
     }
     public static func preview(for token: WebDomainToken) -> FlintOpenCreditPreview {
-        preview(target: FlintOpenLimit.key(for: token), blockedBy: { blocking(webDomain: token) })
+        preview(target: FlintOpenLimit.key(for: token), blockedBy: { blocking(webDomain: token, activeOpenRuleIDs: $0) })
     }
     public static func accept(for token: ApplicationToken, operationID: String = UUID().uuidString)
         -> Result<FlintOpenCreditReceipt, FlintOpenCreditRefusal> {
-        accept(target: FlintOpenLimit.key(for: token), operationID: operationID, blockedBy: { blocking(application: token) },
+        accept(target: FlintOpenLimit.key(for: token), operationID: operationID,
+               blockedBy: { blocking(application: token, activeOpenRuleIDs: $0) },
                restoration: { .make(kind: .application, token: token, storeNames: $0) })
     }
     public static func accept(for token: WebDomainToken, operationID: String = UUID().uuidString)
         -> Result<FlintOpenCreditReceipt, FlintOpenCreditRefusal> {
-        accept(target: FlintOpenLimit.key(for: token), operationID: operationID, blockedBy: { blocking(webDomain: token) },
+        accept(target: FlintOpenLimit.key(for: token), operationID: operationID,
+               blockedBy: { blocking(webDomain: token, activeOpenRuleIDs: $0) },
                restoration: { .make(kind: .webDomain, token: token, storeNames: $0) })
     }
 
@@ -47,7 +49,7 @@ public enum FlintOpenCredit {
             }
             // Unknown rules keep the frozen grant. Positive observed rule restoration also
             // takes the transition so it cannot race a newly committed release.
-            guard let service = service(target: nil, blockedBy: { .init(reason: nil, contributors: []) }) else {
+            guard let service = service(target: nil, blockedBy: { _ in .init(reason: nil, contributors: []) }) else {
                 restoreObservedRules()
                 return false
             }
@@ -165,11 +167,11 @@ public enum FlintOpenCredit {
         }
     }
 
-    private static func preview(target: String, blockedBy: @escaping () -> FlintOpenCreditBlocking) -> FlintOpenCreditPreview {
+    private static func preview(target: String, blockedBy: @escaping (Set<String>) -> FlintOpenCreditBlocking) -> FlintOpenCreditPreview {
         service(target: target, blockedBy: blockedBy)?.preview(target: target) ??
             .init(remaining: nil, cap: nil, blockedBy: .unavailable)
     }
-    private static func accept(target: String, operationID: String, blockedBy: @escaping () -> FlintOpenCreditBlocking,
+    private static func accept(target: String, operationID: String, blockedBy: @escaping (Set<String>) -> FlintOpenCreditBlocking,
                                restoration: @escaping (Set<String>) -> FlintOpenCreditRestoration?)
         -> Result<FlintOpenCreditReceipt, FlintOpenCreditRefusal> {
         FlintSessionController().withTransition { () -> Result<FlintOpenCreditReceipt, FlintOpenCreditRefusal> in
@@ -181,7 +183,7 @@ public enum FlintOpenCredit {
         } ?? .failure(.denied(.unavailable))
     }
 
-    private static func service(target: String?, blockedBy: @escaping () -> FlintOpenCreditBlocking,
+    private static func service(target: String?, blockedBy: @escaping (Set<String>) -> FlintOpenCreditBlocking,
                                 restoration: @escaping (Set<String>) -> FlintOpenCreditRestoration? = { _ in nil }) -> FlintOpenCreditService? {
         guard let ledger = FlintProtectionLedger.appGroup() else { return nil }
         let center = DeviceActivityCenter()
@@ -200,7 +202,7 @@ public enum FlintOpenCredit {
             }), let scopes = try? Dictionary(uniqueKeysWithValues: covering.map {
                 ($0.id, try effectiveFingerprint(for: $0, includingCap: false))
             }) else { return nil }
-            let blocked = blockedBy()
+            let blocked = blockedBy(Set(rules.filter(\.enabled).map(\.id)))
             return .init(coveringCaps: Dictionary(uniqueKeysWithValues: covering.map { ($0.id, $0.opensAllowed) }),
                          targetKeys: targetKeys(rules), blockedBy:
                             target == "flint.openLimit.unencodable" ? .identityNeedsReselection : blocked.reason,
@@ -380,24 +382,26 @@ public enum FlintOpenCredit {
             schedules.map { (.schedule, $0.storeName) } + limits.map { (.timeLimit, $0.storeName) }
     }
 
-    private static func otherStores() -> [FlintOpenCreditContributor]? {
-        guard let schedules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: .flintGroup, migrating: false),
-              let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: .flintGroup, migrating: false) else { return nil }
-        var stores = contributorStores(schedules: schedules, limits: limits)
-        if let ledgerState = try? FlintProtectionLedger.appGroup()?.peek().get() {
-            if ledgerState.instagram != nil {
-                stores += [(.schedule, InstagramCycle.nightStore), (.timeLimit, InstagramCycle.cycleStore)]
-            }
-            if let cooldowns = ledgerState.usageCooldowns {
-                stores += cooldowns.enabledRules.map { (.timeLimit, $0.storeName) }
-            }
-            if let block = ledgerState.delayedBlock, !block.finished {
-                stores.append((.schedule, FlintDelayedBlock.storeName))
-            }
-        }
-        return stores.map { kind, storeName in
-            let store = ManagedSettingsStore(named: .init(storeName))
-            return .init(kind: kind,
+    private static func otherStores(activeOpenRuleIDs: Set<String> = []) -> [FlintOpenCreditContributor]? {
+        guard let defaults = UserDefaults.flintGroup,
+              // Use read-only pair access so reading `.schedules` under `ledger.lock` never
+              // fails with `EWOULDBLOCK` or inverts lock order against `flint-sleep-pair.lock`.
+              let schedules = FlintSleepPair.access(defaults, recover: false, readOnlyScope: true, {
+                  FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults, migrating: false)
+              }) ?? nil,
+              let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults, migrating: false) else { return nil }
+        let base = contributorStores(schedules: schedules, limits: limits)
+        let ledgerState = try? FlintProtectionLedger.appGroup()?.peek().get()
+        let retained = FlintRetainedProtection.load(from: defaults)
+        guard let stores = FlintOpenCreditContributorStores.resolve(
+            base: base,
+            ledgerState: ledgerState,
+            retained: retained,
+            activeOpenRuleIDs: activeOpenRuleIDs
+        ) else { return nil }
+        return stores.map { ref in
+            let store = ManagedSettingsStore(named: .init(ref.storeName))
+            return .init(kind: ref.kind,
                 applications: Set((store.shield.applications ?? []).map { FlintOpenLimit.key(for: $0) }),
                 webDomains: Set((store.shield.webDomains ?? []).map { FlintOpenLimit.key(for: $0) }),
                 applicationCategoryExceptions: categoryExceptions(store.shield.applicationCategories, key: { FlintOpenLimit.key(for: $0) }),
@@ -405,11 +409,11 @@ public enum FlintOpenCredit {
                 webContentMayBlock: store.webContent.blockedByFilter != nil)
         }
     }
-    private static func blocking(application token: ApplicationToken) -> FlintOpenCreditBlocking {
-        .query(target: FlintOpenLimit.key(for: token), kind: .application, stores: otherStores())
+    private static func blocking(application token: ApplicationToken, activeOpenRuleIDs: Set<String> = []) -> FlintOpenCreditBlocking {
+        .query(target: FlintOpenLimit.key(for: token), kind: .application, stores: otherStores(activeOpenRuleIDs: activeOpenRuleIDs))
     }
-    private static func blocking(webDomain token: WebDomainToken) -> FlintOpenCreditBlocking {
-        .query(target: FlintOpenLimit.key(for: token), kind: .webDomain, stores: otherStores())
+    private static func blocking(webDomain token: WebDomainToken, activeOpenRuleIDs: Set<String> = []) -> FlintOpenCreditBlocking {
+        .query(target: FlintOpenLimit.key(for: token), kind: .webDomain, stores: otherStores(activeOpenRuleIDs: activeOpenRuleIDs))
     }
     private static func categoryExceptions<Activity>(
         _ policy: ShieldSettings.ActivityCategoryPolicy<Activity>?, key: (Token<Activity>) -> String

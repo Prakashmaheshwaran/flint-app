@@ -16,6 +16,7 @@ public enum FlintPassRecoveryGate: Equatable, Sendable {
 
     public static func evaluate(_ state: FlintLedgerState, at instant: FlintLedgerInstant) -> Self {
         guard instant.wall.timeIntervalSinceReferenceDate.isFinite, instant.monotonic.isFinite, instant.monotonic >= 0,
+              instant.bootID == nil || instant.hasValidBootID,
               state.hasValidPassRecovery else { return .unavailable }
         let status = state.pass.status(at: instant, hasActiveCommitment: true)
         guard status.eligibility != .unavailable else { return .unavailable }

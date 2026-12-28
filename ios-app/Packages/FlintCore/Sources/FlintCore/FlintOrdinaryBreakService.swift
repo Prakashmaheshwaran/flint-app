@@ -28,6 +28,142 @@ public struct FlintBreakContext {
             .map { try .init(contributor: $0.contributor, storeName: $0.storeName) }
     }
 
+    /// Build Hardcore break contributors for the three ledger-persisted strict timers
+    /// (`instagram`, `usageCooldowns`, `delayedBlock`), validating their structure and
+    /// decoding their selections so Ordinary Breaks cannot bypass or drop strict protection.
+    /// Returns `nil` (fail closed) whenever any timer is structurally invalid, installing,
+    /// has uncleared retired stores, or has undecodable targets.
+    static func ledgerTimerOwners(
+        from state: FlintLedgerState,
+        at now: FlintLedgerInstant,
+        calendar: Calendar,
+        decodeSelection: (Data) -> FlintBreakScope?,
+        decodeAppToken: (Data) -> FlintBreakScope.Target?
+    ) -> [Owner]? {
+        var owners: [Owner] = []
+
+        if let cycle = state.instagram {
+            guard !cycle.installing,
+                  cycle.anchor.monotonic.isFinite, cycle.anchor.monotonic >= 0,
+                  cycle.anchor.wall.timeIntervalSinceReferenceDate.isFinite,
+                  cycle.carried.isFinite, cycle.carried >= 0 else { return nil }
+            let live = !cycle.retired && cycle.disabled != true
+            let pendingCleanup = (cycle.retired || cycle.disabled == true) && (cycle.pending == true || cycle.needsRepair)
+            if live || pendingCleanup {
+                guard let target = decodeAppToken(cycle.token) else { return nil }
+                let frozen = FlintBreakScope(targets: [target])
+                guard frozen.isValid else { return nil }
+                if pendingCleanup {
+                    let end = FlintLedgerInstant(wall: now.wall.addingTimeInterval(1),
+                                                 monotonic: now.monotonic + 1, bootID: now.bootID)
+                    owners.append(.init(.init(
+                        cause: .init(causeID: InstagramCycle.ruleID, occurrenceID: cycle.generation.uuidString,
+                                     revision: 0, kind: .timeLimit, tier: .hardcore, isActive: true, end: end.wall),
+                        selection: .blockList(frozen), logicalEnd: end, timeKnown: true, harder: nil
+                    ), storeName: InstagramCycle.cycleStore))
+                } else {
+                    let nightActive = InstagramCycle.isNight(now.wall, calendar: calendar)
+                    let cooldownRemaining = cycle.cooling ? max(0, InstagramCycle.cooldown - cycle.elapsed(at: now)) : 0
+                    let enforcing = nightActive || cooldownRemaining > 0
+                    let logicalEnd: FlintLedgerInstant?
+                    if enforcing {
+                        guard let endDate = cycle.shieldEnd(now, calendar: calendar) else { return nil }
+                        let remaining = endDate.timeIntervalSince(now.wall)
+                        guard remaining.isFinite, remaining > 0 else { return nil }
+                        logicalEnd = FlintLedgerInstant(wall: endDate,
+                                                        monotonic: now.monotonic + remaining, bootID: now.bootID)
+                    } else {
+                        logicalEnd = nil
+                    }
+                    owners.append(.init(.init(
+                        cause: .init(causeID: InstagramCycle.ruleID, occurrenceID: cycle.generation.uuidString,
+                                     revision: 0, kind: .timeLimit, tier: .hardcore,
+                                     isActive: enforcing, end: logicalEnd?.wall),
+                        selection: .blockList(frozen), logicalEnd: logicalEnd, timeKnown: true, harder: nil
+                    ), storeName: nightActive ? InstagramCycle.nightStore : InstagramCycle.cycleStore))
+                }
+            }
+        }
+
+        if let cooldowns = state.usageCooldowns {
+            guard cooldowns.hasValidStructure, cooldowns.retiredStores.isEmpty else { return nil }
+            for rule in cooldowns.rules {
+                let activeRule = rule.enabled && !rule.retired
+                let pendingInactive = !activeRule && (rule.pending || rule.needsRepair)
+                guard activeRule || pendingInactive else { continue }
+                guard let frozen = decodeSelection(rule.selectionData), frozen.isValid else { return nil }
+                let remaining = activeRule && rule.cooling ? rule.remainingCooldown(at: now) : 0
+                let enforcing = pendingInactive || (activeRule && rule.cooling)
+                let logicalEnd: FlintLedgerInstant?
+                if enforcing {
+                    let span = remaining > 0 ? remaining : 1
+                    logicalEnd = FlintLedgerInstant(wall: now.wall.addingTimeInterval(span),
+                                                    monotonic: now.monotonic + span, bootID: now.bootID)
+                } else {
+                    logicalEnd = nil
+                }
+                owners.append(.init(.init(
+                    cause: .init(causeID: rule.commitmentID, occurrenceID: rule.generation.uuidString,
+                                 revision: 0, kind: .timeLimit, tier: .hardcore,
+                                 isActive: enforcing, end: logicalEnd?.wall),
+                    selection: .blockList(frozen), logicalEnd: logicalEnd, timeKnown: true, harder: nil
+                ), storeName: rule.storeName))
+            }
+        }
+
+        if let block = state.delayedBlock {
+            guard block.hasValidStructure else { return nil }
+            if block.finished {
+                if block.needsRepair {
+                    guard let frozen = decodeSelection(block.selectionData), frozen.isValid else { return nil }
+                    let end = FlintLedgerInstant(wall: now.wall.addingTimeInterval(1),
+                                                 monotonic: now.monotonic + 1, bootID: now.bootID)
+                    owners.append(.init(.init(
+                        cause: .init(causeID: FlintDelayedBlock.commitmentID, occurrenceID: block.generation.uuidString,
+                                     revision: 0, kind: .oneShotSchedule, tier: .hardcore,
+                                     isActive: true, end: end.wall),
+                        selection: .blockList(frozen), logicalEnd: end, timeKnown: true, harder: nil
+                    ), storeName: FlintDelayedBlock.storeName))
+                }
+            } else {
+                guard let frozen = decodeSelection(block.selectionData), frozen.isValid else { return nil }
+                let phase = block.phase(at: now)
+                switch phase {
+                case .grace:
+                    owners.append(.init(.init(
+                        cause: .init(causeID: FlintDelayedBlock.commitmentID, occurrenceID: block.generation.uuidString,
+                                     revision: 0, kind: .oneShotSchedule, tier: .hardcore,
+                                     isActive: false, end: block.blockEnd),
+                        selection: .blockList(frozen), logicalEnd: nil, timeKnown: true, harder: nil
+                    ), storeName: FlintDelayedBlock.storeName))
+                case let .blocking(until):
+                    let remaining = until.timeIntervalSince(now.wall)
+                    guard remaining.isFinite, remaining > 0 else { return nil }
+                    let end = FlintLedgerInstant(wall: until,
+                                                 monotonic: now.monotonic + remaining, bootID: now.bootID)
+                    owners.append(.init(.init(
+                        cause: .init(causeID: FlintDelayedBlock.commitmentID, occurrenceID: block.generation.uuidString,
+                                     revision: 0, kind: .oneShotSchedule, tier: .hardcore,
+                                     isActive: true, end: until),
+                        selection: .blockList(frozen), logicalEnd: end, timeKnown: true, harder: nil
+                    ), storeName: FlintDelayedBlock.storeName))
+                case .finished:
+                    // Elapsed on clock but `finished == false` means shield clear is still pending.
+                    let end = FlintLedgerInstant(wall: now.wall.addingTimeInterval(1),
+                                                 monotonic: now.monotonic + 1, bootID: now.bootID)
+                    owners.append(.init(.init(
+                        cause: .init(causeID: FlintDelayedBlock.commitmentID, occurrenceID: block.generation.uuidString,
+                                     revision: 0, kind: .oneShotSchedule, tier: .hardcore,
+                                     isActive: true, end: end.wall),
+                        selection: .blockList(frozen), logicalEnd: end, timeKnown: true, harder: nil
+                    ), storeName: FlintDelayedBlock.storeName))
+                }
+            }
+        }
+
+        return owners
+    }
+
     /// Re-resolve ALL contributors for each target, including revision-zero session ends.
     /// An unknown/category overlap never proves release. Returned scope only shrinks.
     func authorizedTargets(for record: FlintOrdinaryGrantState.Record, at now: FlintLedgerInstant)
@@ -73,7 +209,7 @@ public final class FlintOrdinaryBreakService {
     private let registered: (String) -> Bool
     private let stop: (String) -> Void
     private let apply: ([FlintOrdinaryGrantState.Record], FlintBreakContext?, FlintLedgerInstant) throws -> Void
-    private let gate: () -> Bool
+    private let gate: () -> FlintPassRecoveryGate
     private let reportFailure: (String, String) -> Void
     private let reportRecovery: ([String]) -> Void
     private let history: FlintProtectionHistoryProjection.BreakAppend?
@@ -84,7 +220,7 @@ public final class FlintOrdinaryBreakService {
                 register: @escaping (FlintOrdinaryGrantState.Record, TimeInterval) throws -> Void,
                 registered: @escaping (String) -> Bool, stop: @escaping (String) -> Void,
                 apply: @escaping ([FlintOrdinaryGrantState.Record], FlintBreakContext?, FlintLedgerInstant) throws -> Void,
-                gate: @escaping () -> Bool = { true },
+                gate: @escaping () -> FlintPassRecoveryGate = { .enforcing },
                 reportFailure: @escaping (String, String) -> Void = { _, _ in },
                 reportRecovery: @escaping ([String]) -> Void = { _ in },
                 history: FlintProtectionHistoryProjection.BreakAppend? = nil) {
@@ -98,7 +234,7 @@ public final class FlintOrdinaryBreakService {
     public func request(scope: FlintBreakScope, operationID: String? = nil) -> FlintBreakOutcome {
         var answer: FlintBreakOutcome = .refused(.unavailable)
         guard transition({
-            guard self.gate(), self.reconcileLocked() else { return }
+            guard self.gate().permitsApplication, self.reconcileLocked() else { return }
             let result = self.ledger.transaction { state -> FlintBreakOutcome in
                 let now = FlintLedgerInstant(clock: self.clock)
                 guard let context = self.context(state, now), scope.isValid,
@@ -146,7 +282,7 @@ public final class FlintOrdinaryBreakService {
     public func confirm(_ request: FlintBreakAuthorization.Request) -> FlintBreakOutcome {
         var answer: FlintBreakOutcome = .refused(.unavailable)
         guard transition({
-            guard self.gate() else { return }
+            guard self.gate().permitsApplication else { return }
             guard self.reconcileLocked() else {
                 if case let .success(state) = self.ledger.peek(),
                    let record = state.ordinaryGrants?.records.first(where: {
@@ -270,7 +406,8 @@ public final class FlintOrdinaryBreakService {
             let context = self.context(state, now)
             for i in grants.records.indices where grants.records[i].endReason == nil {
                 let record = grants.records[i]
-                if record.grant.acceptedAt.bootID != now.bootID || now.monotonic < record.grant.acceptedAt.monotonic {
+                if !FlintLedgerInstant.isSameBootWithinTolerance(record.grant.acceptedAt.bootID, now.bootID)
+                    || now.monotonic < record.grant.acceptedAt.monotonic {
                     grants.records[i].end(.reboot, at: now)
                 } else if record.remaining(at: now) == 0 {
                     grants.records[i].end(.deadline, at: now)
@@ -321,13 +458,26 @@ public final class FlintOrdinaryBreakService {
         }
         guard case let .success(records) = result else { return false }
         if let activity, !records.contains(where: { $0.activityName == activity }) { stop(activity) }
-        guard !records.isEmpty else { reportRecovery([]); return true }
+        if records.isEmpty {
+            guard gate() != .unavailable else { return false }
+            reportRecovery([])
+            return true
+        }
         // Native application follows a fresh durable snapshot while the outer transition
         // still excludes callbacks and policy changes. Deadlines are checked again here.
         guard case let .success(state) = ledger.peek() else { return false }
         let now = FlintLedgerInstant(clock: clock)
         let current = context(state, now)
-        do { if gate() { try apply(records, current, now) } } catch { return false }
+        switch gate() {
+        case .enforcing:
+            do { try apply(records, current, now) } catch { return false }
+        case .suspended:
+            // Active Emergency Pass owns shield release; do not re-apply shields during recovery.
+            break
+        case .unavailable:
+            // Fail closed: never stop carriers, clear applicationPending, archive, or clear arming health.
+            return false
+        }
         for record in records where record.endReason != nil {
             stop(record.activityName)
             if record.endReason == .carrierFailed { reportFailure(record.activityName, FlintBreakEndReason.carrierFailed.message) }
@@ -352,6 +502,16 @@ public final class FlintOrdinaryBreakService {
             success = FlintProtectionHistoryProjection.drainOrdinaryBreaks(ledger: self.ledger, append: append)
         }) else { return false }
         return success
+    }
+
+    /// Whether an unavailable-context fallback should still restore an authority's shield:
+    /// untimed Easy owners always restore; finite owners restore while on the same boot
+    /// candidate (including iOS 27 `boottime:` NTP/wall shifts) before their monotonic end.
+    static func shouldRestoreUnavailableAuthority(logicalEnd: FlintLedgerInstant?,
+                                                  at now: FlintLedgerInstant) -> Bool {
+        guard let logicalEnd else { return true }
+        return FlintLedgerInstant.isSameBootCandidate(logicalEnd.bootID, now.bootID)
+            && logicalEnd.monotonic > now.monotonic
     }
 
     private func denied(_ reason: FlintBreakAuthorization.Denial, grants: FlintOrdinaryGrantState,

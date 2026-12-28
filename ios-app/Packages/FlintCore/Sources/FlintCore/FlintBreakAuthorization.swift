@@ -117,7 +117,9 @@ public enum FlintBreakAuthorization {
         guard let end = contributor.logicalEnd else {
             return contributor.cause?.tier == .easy && contributor.cause?.end == nil
         }
-        return FlintBreakGrant.validInstant(end) && end.bootID == now.bootID && end.monotonic > now.monotonic
+        return FlintBreakGrant.validInstant(end)
+            && FlintLedgerInstant.isSameBootCandidate(end.bootID, now.bootID)
+            && end.monotonic > now.monotonic
     }
     private static func affectedContributors(_ contributors: [FlintBreakContributor],
                                              resolution: FlintBreakScopeResolution.Result) -> [FlintBreakContributor] {
@@ -142,7 +144,7 @@ public enum FlintBreakAuthorization {
             parts.append(bytes.base64EncodedString())
             if let end = contributor.logicalEnd {
                 // Bind revision-zero session end changes without binding editable wall time.
-                parts += [end.bootID ?? "unknown", String((end.monotonic * 100).rounded() / 100)]
+                parts += [end.waitScopeBootKey, String((end.monotonic * 100).rounded() / 100)]
             } else { parts.append("unbounded") }
             switch contributor.selection {
             case let .blockList(frozen): parts += ["block"] + frozen.targets.map(\.key).sorted()
@@ -179,7 +181,7 @@ public enum FlintBreakAuthorization {
             guard let cause = contributor.cause, let harder = contributor.harder else { return .denied(.unavailable) }
             guard let pending = harder.pending, pending.operationID == request.operationID,
                   pending.kind == "break", pending.scope == scope,
-                  pending.requestedAt.bootID == now.bootID else { return .pendingMismatch }
+                  FlintLedgerInstant.isSameBootCandidate(pending.requestedAt.bootID, now.bootID) else { return .pendingMismatch }
             guard FlintBreakGrant.validInstant(pending.requestedAt), pending.wait.isFinite,
                   pending.wait >= FlintProtectionPolicy.harderWait(forCount: harder.committedCount) else {
                 return .denied(.unavailable)

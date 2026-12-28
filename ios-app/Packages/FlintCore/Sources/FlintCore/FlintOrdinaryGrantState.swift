@@ -53,7 +53,8 @@ public struct FlintBreakAuthority: Codable, Equatable, Sendable {
         switch (logicalEnd, other.logicalEnd) {
         case (nil, nil): return true
         case let (old?, new?):
-            return old.bootID == new.bootID && abs(old.monotonic - new.monotonic) < 0.01
+            return FlintLedgerInstant.isSameBootWithinTolerance(old.bootID, new.bootID)
+                && abs(old.monotonic - new.monotonic) < 0.01
         default: return false
         }
     }
@@ -168,7 +169,9 @@ public struct FlintOrdinaryGrantState: Codable, Equatable, Sendable {
             guard endReason == nil else { return }
             endReason = reason; applicationPending = true
             let elapsed = grant.acceptedAt.elapsedForRelease(until: now)
-            let trusted = now.bootID != nil && now.bootID == grant.acceptedAt.bootID && elapsed != nil
+            let trusted = now.hasValidBootID
+                && FlintLedgerInstant.isSameBootWithinTolerance(grant.acceptedAt.bootID, now.bootID)
+                && elapsed != nil
             let logicalDate: Date
             if trusted {
                 logicalDate = reason == .deadline ? grant.deadline.wall : grant.acceptedAt.wall.addingTimeInterval(elapsed!)
@@ -292,7 +295,8 @@ extension FlintLedgerState {
                   increment.nextCount == increment.expectedCount + 1,
                   !hasCommittedHarderWait(cause: increment.ledgerKey, operationID: request.operationID),
                   let pending = entry.pending, pending.operationID == request.operationID,
-                  pending.kind == "break", pending.scope == scope, pending.requestedAt.bootID == now.bootID,
+                  pending.kind == "break", pending.scope == scope,
+                  FlintLedgerInstant.isSameBootCandidate(pending.requestedAt.bootID, now.bootID),
                   FlintBreakGrant.validInstant(pending.requestedAt), pending.wait.isFinite,
                   pending.wait >= FlintProtectionPolicy.harderWait(forCount: entry.committedCount),
                   pending.requestedAt.elapsed(until: now).map({ $0 >= pending.wait }) == true else {

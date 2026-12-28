@@ -59,10 +59,11 @@ public struct FlintBreakGrant: Codable, Equatable, Sendable, Identifiable {
     }
     static func validInstant(_ instant: FlintLedgerInstant) -> Bool {
         instant.wall.timeIntervalSince1970.isFinite && instant.monotonic.isFinite && instant.monotonic >= 0 &&
-            instant.bootID.map { !$0.isEmpty } == true
+            instant.hasValidBootID
     }
     public func remaining(at now: FlintLedgerInstant) -> TimeInterval {
-        guard isValid, Self.validInstant(now), acceptedAt.bootID == now.bootID,
+        guard isValid, Self.validInstant(now),
+              FlintLedgerInstant.isSameBootWithinTolerance(acceptedAt.bootID, now.bootID),
               let elapsed = acceptedAt.elapsedForRelease(until: now) else { return 0 }
         return max(0, deadline.monotonic - acceptedAt.monotonic - elapsed)
     }

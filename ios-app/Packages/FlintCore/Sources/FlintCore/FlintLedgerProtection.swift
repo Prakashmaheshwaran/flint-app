@@ -21,7 +21,7 @@ extension FlintLedgerState.Pass {
     /// powered-off interval never shortens the cooldown.
     public mutating func checkpoint(at now: FlintLedgerInstant) {
         if let last = checkpoint {
-            if last.bootID == nil || now.bootID == nil || last.bootID != now.bootID
+            if !FlintLedgerInstant.isSameBootWithinTolerance(last.bootID, now.bootID)
                 || last.elapsed(until: now).map({ abs(now.wall.timeIntervalSince(last.wall) - $0) > 5 }) != false {
                 timeUncertain = true
             }
@@ -30,9 +30,9 @@ extension FlintLedgerState.Pass {
             if let elapsed = last.elapsed(until: now) {
                 cooldownRemaining = max(0, cooldownRemaining - elapsed)
             }
-            // Global recovery requires a positively identified boot. An unavailable boot
+            // Global recovery requires a valid boot identity. An unavailable or malformed boot
             // identity closes access conservatively (§9), even if uptime still increased.
-            if last.bootID != nil, now.bootID != nil, let released = last.elapsedForRelease(until: now) {
+            if last.hasValidBootID, now.hasValidBootID, let released = last.elapsedForRelease(until: now) {
                 recoveryRemaining = max(0, recoveryRemaining - released)
             } else {
                 recoveryRemaining = 0

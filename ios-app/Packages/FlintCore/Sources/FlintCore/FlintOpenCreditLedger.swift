@@ -133,7 +133,8 @@ public struct FlintOpenCreditGrant: Codable, Equatable, Sendable {
         coveredFingerprints.values.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) &&
         coveredScopes.values.allSatisfy({ !$0.isEmpty && $0.count <= 128 }) &&
         duration.isFinite && duration > 0 && duration <= 300 && grantedAt.monotonic.isFinite &&
-        grantedAt.monotonic >= 0 && deadline.timeIntervalSince1970.isFinite &&
+        grantedAt.monotonic >= 0 && (grantedAt.bootID == nil || grantedAt.hasValidBootID) &&
+        deadline.timeIntervalSince1970.isFinite &&
         abs(deadline.timeIntervalSince(grantedAt.wall) - duration) < 0.001 &&
         restoration.isValid(target: targetKey, coveredCauses: coveredCauses)
     }
@@ -419,7 +420,7 @@ extension FlintLedgerState {
                      duration: grant?.remaining(at: now) ?? min(300, openCredits.resetRemaining),
                      resetAtEstimate: now.wall.addingTimeInterval(openCredits.resetRemaining),
                      quotaZone: openCredits.quotaZone,
-                     timeUncertain: now.bootID == nil || abs(now.wall.timeIntervalSince(openCredits.trustedWall!)) > 5)
+                     timeUncertain: !now.hasValidBootID || abs(now.wall.timeIntervalSince(openCredits.trustedWall!)) > 5)
     }
 
     /// One atomic acceptance. `register` must succeed before consumption; failure spends
