@@ -1252,6 +1252,319 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
             XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.limit.", from: h.defaults).isEmpty)
         }
     }
+
+    func testPrunedActivityMonitorRecoveryViaPendingCleanupAndRetainedStorePreservesGuards() throws {
+        // 1. Pruned activity (isRegistered == false) recovers via hasPendingCleanup across end/start/threshold.
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            var limit = h.install(FlintLimitRule(id: "pruned-pending-limit", name: "Limit", thresholdMinutes: 15,
+                breakLevel: .easy, protection: .init(timeZoneID: "UTC")))
+            let oldActivity = limit.activityName
+            limit.enabled = false
+            limit.protection?.revision += 1
+            limit.protection?.activityRevision += 1
+            limit.protection?.occurrence = nil
+            XCTAssertTrue(FlintDesiredRules.save([limit], key: .limits, to: h.defaults))
+            h.center.held.removeAll() // OS pruned the activity (isRegistered == false)
+            FlintPendingRuleCleanup.record([oldActivity], in: h.defaults)
+
+            var clearedThresholds: [String] = []
+            var env = h.environment
+            env.storeHasAppliedSettings = { _ in false }
+            env.clearLimitThreshold = { clearedThresholds.append($0) }
+
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.threshold(limit.eventName), activity: oldActivity))
+            XCTAssertEqual(h.cleared, [limit.storeName],
+                           "pruned activity with pending cleanup receipt must clear orphaned limit store")
+            XCTAssertEqual(clearedThresholds, [limit.id])
+            XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.limit.", from: h.defaults).isEmpty)
+        }
+
+        // 2. Pruned activity (isRegistered == false) recovers via hasRetainedStore without a receipt,
+        //    while never clearing an active replacement owner's shared store.
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            var schedule = h.install(h.schedule(tier: .easy))
+            let oldActivity = schedule.activityName
+            schedule.enabled = false
+            schedule.protection?.revision += 1
+            schedule.protection?.activityRevision += 1
+            schedule.protection?.occurrence = nil
+            XCTAssertTrue(FlintDesiredRules.save([schedule], key: .schedules, to: h.defaults))
+            h.center.held.removeAll() // isRegistered == false
+
+            var retainedStores: Set<String> = [schedule.storeName]
+            var env = h.environment
+            env.storeHasAppliedSettings = { retainedStores.contains($0) }
+            env.clearStore = { store in
+                h.cleared.append(store)
+                retainedStores.remove(store)
+            }
+
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.start, activity: oldActivity))
+            XCTAssertEqual(h.cleared, [schedule.storeName],
+                           "pruned disabled schedule with retained store must clear orphaned store")
+
+            // Active replacement owner with retained store must NEVER be cleared by a pruned stale callback.
+            var activeReplacement = h.schedule(tier: .hardcore)
+            activeReplacement.id = schedule.id
+            activeReplacement.protection?.revision = schedule.revision + 1
+            activeReplacement.protection?.activityRevision = schedule.revision + 1
+            let activeOccurrence = activeReplacement.templateOccurrence(at: h.now)
+            activeReplacement.protection?.occurrence = activeOccurrence
+            FlintRuleOccurrenceClock.observe(&activeReplacement, clock: h.clock)
+            XCTAssertTrue(FlintDesiredRules.save([activeReplacement], key: .schedules, to: h.defaults))
+            retainedStores.insert(activeReplacement.storeName)
+            h.cleared.removeAll()
+
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.end, activity: oldActivity))
+            XCTAssertTrue(h.cleared.isEmpty,
+                          "pruned callback with hasRetainedStore must never clear active replacement owner")
+            XCTAssertTrue(retainedStores.contains(activeReplacement.storeName))
+        }
+
+        // 3. Unheld foreign probe (isRegistered == false, no pending cleanup, no retained store)
+        //    must still be ignored (preserving cfb1cd60 guard).
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
+            XCTAssertTrue(FlintDesiredRules.save([] as [FlintLimitRule], key: .limits, to: h.defaults))
+            var env = h.environment
+            env.storeHasAppliedSettings = { _ in false }
+
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.start, activity: "flint.limit.foreign.r1"))
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.threshold("flint.limit.foreign.r1.threshold"), activity: "flint.limit.foreign.r1"))
+            XCTAssertTrue(h.cleared.isEmpty,
+                          "unheld foreign start/threshold probes without pending cleanup or retained store must not clear")
+        }
+    }
+
+    func testMonitorBeforeReloadRolloverCrashClearsOrphanedLimitWithoutLockingDay2Budget() throws {
+        // Test both still-registered (.end) and pruned (.threshold) stale oldActivity callbacks before reload().
+        for prunedOldActivity in [false, true] {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-10-27T23:00:00Z"))
+            var day1Limit = FlintLimitRule(id: "rollover-day2", name: "Social", thresholdMinutes: 15,
+                breakLevel: .hardcore, protection: .init(timeZoneID: "UTC"))
+            day1Limit = h.install(day1Limit)
+            let oldActivity = day1Limit.activityName
+            FlintLimitThresholds.markReached(day1Limit, at: h.now, in: h.defaults, clock: h.clock)
+            XCTAssertTrue(FlintLimitThresholds.hasReached(day1Limit, at: h.now, in: h.defaults, clock: h.clock))
+
+            // Advance into Day 2 and simulate crash after applyQueued save(all) before finish():
+            // r2 is saved with Day-2 occurrence, r1 is in FlintPendingRuleCleanup, and Day-1's
+            // shield is still present in the shared store.
+            h.advance(3600) // 2026-10-28T00:00:00Z (Day 2)
+            var day2Limit = day1Limit
+            day2Limit.thresholdMinutes = 30
+            day2Limit.protection?.revision = day1Limit.revision + 1
+            day2Limit.protection?.activityRevision = day1Limit.revision + 1
+            day2Limit.protection?.queuedChange = nil
+            let day2Occurrence = day2Limit.templateOccurrence(at: h.now)
+            day2Limit.protection?.occurrence = day2Occurrence
+            FlintRuleOccurrenceClock.observe(&day2Limit, clock: h.clock)
+            XCTAssertTrue(FlintDesiredRules.save([day2Limit], key: .limits, to: h.defaults))
+            FlintPendingRuleCleanup.record([oldActivity], in: h.defaults)
+
+            h.center.held.removeAll()
+            if !prunedOldActivity {
+                h.center.held[.init(oldActivity)] = day1Limit.registration(clock: h.clock)
+            }
+            h.center.held[.init(day2Limit.activityName)] = day2Limit.registration(clock: h.clock)
+
+            // Confirm the exact pre-condition that previously locked Day 2 all day:
+            // r2 has occurrence == Day 2 while the old mark belongs to r1 != r2, so
+            // canInferCurrentDayShield is true if the Day-1 shield remains present on reload().
+            XCTAssertTrue(
+                FlintLimitThresholds.canInferCurrentDayShield(for: day2Limit, at: h.now, in: h.defaults, clock: h.clock),
+                "precondition: stale Day-1 shield would be inferred as Day-2 exhaustion if left un-cleared"
+            )
+
+            var nativeShielded = true
+            var clearedThresholds: [String] = []
+            var markedThresholds: [String] = []
+            var env = h.environment
+            env.clearStore = { store in
+                h.cleared.append(store)
+                if store == day2Limit.storeName { nativeShielded = false }
+            }
+            env.clearLimitThreshold = { id in
+                clearedThresholds.append(id)
+                FlintLimitThresholds.clear(id, in: h.defaults)
+            }
+            env.markLimitThreshold = { limit, date in
+                markedThresholds.append(limit.activityName)
+                FlintLimitThresholds.markReached(limit, at: date, in: h.defaults, clock: h.clock)
+            }
+            env.timeLimitIsShielded = { limit, now in
+                FlintLimitThresholds.hasReached(limit, at: now, in: h.defaults, clock: h.clock)
+                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: h.ledger, clock: h.clock)
+                    || (nativeShielded && FlintLimitThresholds.canInferCurrentDayShield(
+                        for: limit, at: now, in: h.defaults, clock: h.clock))
+            }
+
+            // Stale oldActivity callback arrives BEFORE host reload():
+            // must clear the orphaned Day-1 store & threshold via shared hasActiveOwner rather than
+            // erasing the pending-cleanup receipt while leaving nativeShielded == true.
+            let callback: FlintRuleMonitor.Callback = prunedOldActivity ? .threshold(day1Limit.eventName) : .end
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(callback, activity: oldActivity))
+            XCTAssertFalse(nativeShielded,
+                           "monitor-before-reload rollover callback must not drop receipt while leaving Day-1 shield orphaned")
+            XCTAssertEqual(h.cleared, [day2Limit.storeName])
+            XCTAssertEqual(clearedThresholds, [day2Limit.id])
+            XCTAssertNil(h.center.held[.init(oldActivity)])
+            XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.limit.", from: h.defaults).isEmpty)
+
+            // Subsequent host reload() must NOT re-apply shield or mark Day-2 threshold exhausted.
+            FlintLimitsController(environment: env).reload()
+            XCTAssertTrue(h.appliedLimits.isEmpty,
+                          "reload() must not lock the user's fresh Day-2 budget after rollover crash")
+            XCTAssertTrue(markedThresholds.isEmpty,
+                          "reload() must not mark Day-2 threshold reached from a stale Day-1 shield")
+            XCTAssertFalse(nativeShielded)
+        }
+
+        // Inverse safety check: if r2 HAS already reached its Day-2 threshold before stale r1 arrives,
+        // hasActiveOwner == true must protect r2's live Day-2 shield from being cleared.
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-10-28T10:00:00Z"))
+            var day2Limit = FlintLimitRule(id: "rollover-day2-reached", name: "Social", thresholdMinutes: 30,
+                breakLevel: .hardcore, protection: .init(revision: 2, timeZoneID: "UTC"))
+            day2Limit.protection?.activityRevision = 2
+            day2Limit = h.install(day2Limit)
+            var day1Protection = day2Limit.protection
+            day1Protection?.revision = 1
+            day1Protection?.activityRevision = 1
+            let oldActivity = FlintRuleActivity.name(prefix: FlintRuleStoreKey.limits.prefix,
+                id: day2Limit.id, protection: day1Protection)
+            FlintLimitThresholds.markReached(day2Limit, at: h.now, in: h.defaults, clock: h.clock)
+            FlintPendingRuleCleanup.record([oldActivity], in: h.defaults)
+
+            var nativeShielded = true
+            var env = h.environment
+            env.clearStore = { store in
+                h.cleared.append(store)
+                if store == day2Limit.storeName { nativeShielded = false }
+            }
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.end, activity: oldActivity))
+            XCTAssertTrue(nativeShielded,
+                          "stale r1 callback must never clear r2's store once r2 has reached its Day-2 threshold")
+            XCTAssertTrue(h.cleared.isEmpty)
+            XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.limit.", from: h.defaults).isEmpty)
+        }
+    }
+
+    func testMonitorBeforeReloadInactiveWindowEditCrashClearsStandaloneWebMediaSettings() throws {
+        // Test both direct monitor handle(.end) and deferred drainSchedules when only standalone
+        // webContent/media settings (not shield.*) are present so scheduleStoreMismatch returns false.
+        for viaDrain in [false, true] {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-10-28T11:00:00Z"))
+            var oldRule = h.schedule(tier: .easy)
+            oldRule.id = "moved-webmedia"
+            oldRule.schedule = .init(startHour: 9, endHour: 12)
+            oldRule = h.install(oldRule)
+            let oldActivity = oldRule.activityName
+
+            // Simulate crash after save(all) before finish() for an enabled-to-inactive-window edit (19:00-21:00).
+            var moved = oldRule
+            moved.schedule = .init(startHour: 19, endHour: 21)
+            moved.protection?.revision = oldRule.revision + 1
+            moved.protection?.activityRevision = oldRule.revision + 1
+            moved.protection?.occurrence = nil
+            XCTAssertTrue(FlintDesiredRules.save([moved], key: .schedules, to: h.defaults))
+            FlintPendingRuleCleanup.record([oldActivity], in: h.defaults)
+            h.center.held[.init(moved.activityName)] = moved.registration(clock: h.clock)
+
+            var hasStandaloneWebOrMedia = true
+            var env = h.environment
+            // Mirror .live scheduleStoreMismatch: checks shield.* only, returning false for standalone webContent/media.
+            env.scheduleStoreMismatch = { _, _ in false }
+            env.storeHasAppliedSettings = { $0 == moved.storeName && hasStandaloneWebOrMedia }
+            env.clearStore = { store in
+                h.cleared.append(store)
+                if store == moved.storeName { hasStandaloneWebOrMedia = false }
+            }
+
+            if viaDrain {
+                let directory = try XCTUnwrap(FlintSleepPair.directory(h.defaults))
+                XCTAssertTrue(FlintRuleMonitor(environment: env).drainSchedules(in: directory, fallback: oldActivity))
+            } else {
+                XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.end, activity: oldActivity))
+            }
+            XCTAssertFalse(hasStandaloneWebOrMedia,
+                           "stale oldActivity callback before reload() must clear orphaned standalone webContent/media settings")
+            XCTAssertEqual(h.cleared, [moved.storeName])
+            XCTAssertNil(h.center.held[.init(oldActivity)])
+            XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.rule.", from: h.defaults).isEmpty)
+
+            // Subsequent host reload() sees clean store and does not double-clear.
+            h.cleared.removeAll()
+            _ = FlintSchedulesController(environment: env).reload()
+            XCTAssertTrue(h.cleared.isEmpty)
+            XCTAssertFalse(hasStandaloneWebOrMedia)
+        }
+
+        // Inverse safety check: once time enters moved's new active window (19:05), stale oldActivity
+        // must NOT clear moved's active shared store even when oldActivity has a pending cleanup receipt.
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-10-28T19:05:00Z"))
+            var moved = h.schedule(tier: .easy)
+            moved.id = "moved-now-active"
+            moved.schedule = .init(startHour: 19, endHour: 21)
+            moved.protection?.revision = 2
+            moved.protection?.activityRevision = 2
+            moved = h.install(moved)
+            var r1Protection = moved.protection
+            r1Protection?.revision = 1
+            r1Protection?.activityRevision = 1
+            let oldActivity = FlintRuleActivity.name(prefix: FlintRuleStoreKey.schedules.prefix,
+                id: moved.id, protection: r1Protection)
+            FlintPendingRuleCleanup.record([oldActivity], in: h.defaults)
+
+            var hasStandaloneWebOrMedia = true
+            var env = h.environment
+            env.storeHasAppliedSettings = { $0 == moved.storeName && hasStandaloneWebOrMedia }
+            env.clearStore = { store in
+                h.cleared.append(store)
+                if store == moved.storeName { hasStandaloneWebOrMedia = false }
+            }
+
+            XCTAssertTrue(FlintRuleMonitor(environment: env).handle(.end, activity: oldActivity))
+            XCTAssertTrue(hasStandaloneWebOrMedia,
+                          "stale oldActivity callback must never clear store once moved schedule window is active")
+            XCTAssertTrue(h.cleared.isEmpty)
+            XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.rule.", from: h.defaults).isEmpty)
+        }
+    }
+
+    func testPendingRuleCleanupSaveFlushesDurablyWithFlintSynchronize() throws {
+        final class SyncSpyDefaults: UserDefaults {
+            var syncCalls = 0
+            override func synchronize() -> Bool {
+                syncCalls += 1
+                return super.synchronize()
+            }
+        }
+        let suite = "flint.tests.pendingCleanupSync.\(UUID().uuidString)"
+        let spy = try XCTUnwrap(SyncSpyDefaults(suiteName: suite))
+        defer { spy.removePersistentDomain(forName: suite) }
+        spy.removePersistentDomain(forName: suite)
+        spy.syncCalls = 0
+
+        FlintPendingRuleCleanup.record(["flint.limit.durability.r1"], in: spy)
+        XCTAssertEqual(spy.syncCalls, 1, "record must flush pending-cleanup receipt via flintSynchronize()")
+
+        // Duplicate record is a no-op and should not trigger redundant flushes.
+        FlintPendingRuleCleanup.record(["flint.limit.durability.r1"], in: spy)
+        XCTAssertEqual(spy.syncCalls, 1)
+
+        FlintPendingRuleCleanup.clear(["flint.limit.durability.r1"], in: spy)
+        XCTAssertEqual(spy.syncCalls, 2, "clear must flush pending-cleanup receipt removal via flintSynchronize()")
+        XCTAssertTrue(FlintPendingRuleCleanup.load(prefix: "flint.limit.", from: spy).isEmpty)
+    }
 }
 
 // MARK: - Isolated Session Harness for Batch 5B

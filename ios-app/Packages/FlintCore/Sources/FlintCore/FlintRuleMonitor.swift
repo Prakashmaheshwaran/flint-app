@@ -315,10 +315,23 @@ public final class FlintRuleMonitor {
                         env.clearStore(rule.storeName)
                     }
                 }
+                let pendingCleanups = FlintPendingRuleCleanup.load(
+                    prefix: FlintRuleStoreKey.schedules.prefix, from: env.defaults
+                )
                 for activity in activities where !frozen.contains(where: { $0.enabled && $0.activityName == activity }) {
-                    FlintRuleCleanup.clearRemoved(activity, rules: frozen, environment: env)
+                    var shouldClearPending = false
+                    if FlintRuleActivity.ruleID(activity, prefix: FlintRuleStoreKey.schedules.prefix) != nil {
+                        if pendingCleanups.contains(activity) {
+                            FlintRuleCleanup.clearPending(activity, rules: frozen, environment: env)
+                            shouldClearPending = true
+                        } else {
+                            FlintRuleCleanup.clearRemoved(activity, rules: frozen, environment: env)
+                        }
+                    }
                     env.center.stopMonitoring([.init(activity)])
-                    FlintPendingRuleCleanup.clear([activity], in: env.defaults)
+                    if shouldClearPending {
+                        FlintPendingRuleCleanup.clear([activity], in: env.defaults)
+                    }
                 }
                 guard applied else { return false }
                 reconciled = true
@@ -352,10 +365,13 @@ public final class FlintRuleMonitor {
             return
         }
         guard let index = all.firstIndex(where: { $0.activityName == activity && $0.enabled }) else {
-            // Close the crash window between `save(all)` (disabling/deleting/ending a rule) and
-            // `finish()` (P1-8): clear orphaned stores when no active replacement revision owns
-            // the shared store, then stop the stale activity. Ignore unrelated unheld foreign
-            // threshold/start probes that have no disabled rule, pending cleanup, or live store.
+            // Close the crash window between `save(all)` (disabling/deleting/ending a rule,
+            // moving a schedule to an inactive window, or rolling over a daily Time Limit)
+            // and `finish()` (P1-8): clear orphaned stores when no active replacement revision
+            // owns the shared store, then stop the stale activity. Ignore unrelated unheld
+            // foreign threshold/start probes that have no disabled rule, pending cleanup, or
+            // live store.
+            var shouldClearPending = false
             if let id = FlintRuleActivity.ruleID(activity, prefix: Rule.domain.prefix) {
                 let isRegistered = env.center.activities.contains(.init(activity))
                 let matchesDisabledOrEnded = isRegistered && all.contains { rule in
@@ -369,12 +385,17 @@ public final class FlintRuleMonitor {
                 let isRegisteredEnd: Bool
                 if case .end = callback { isRegisteredEnd = isRegistered }
                 else { isRegisteredEnd = false }
-                if matchesDisabledOrEnded || hasPendingCleanup || hasRetainedStore || isRegisteredEnd {
+                if hasPendingCleanup {
+                    FlintRuleCleanup.clearPending(activity, rules: all, environment: env)
+                    shouldClearPending = true
+                } else if matchesDisabledOrEnded || hasRetainedStore || isRegisteredEnd {
                     FlintRuleCleanup.clearRemoved(activity, rules: all, environment: env)
                 }
             }
             env.center.stopMonitoring([.init(activity)])
-            FlintPendingRuleCleanup.clear([activity], in: env.defaults)
+            if shouldClearPending {
+                FlintPendingRuleCleanup.clear([activity], in: env.defaults)
+            }
             return
         }
         let rule = all[index]

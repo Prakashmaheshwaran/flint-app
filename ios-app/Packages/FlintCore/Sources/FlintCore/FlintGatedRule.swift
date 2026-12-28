@@ -437,7 +437,10 @@ enum FlintPendingRuleCleanup {
             defaults.removeObject(forKey: key)
         } else if let data = try? JSONEncoder().encode(values.sorted()) {
             defaults.set(data, forKey: key)
+        } else {
+            return
         }
+        defaults.flintSynchronize()
     }
 }
 
@@ -468,6 +471,50 @@ enum FlintRuleCleanup {
         return store
     }
 
+    /// True when an enabled, non-ended rule currently owns `id`'s shared store (active schedule
+    /// window, zero-minute limit, reached daily Time Limit, or enabled Open Limit).
+    static func hasActiveOwner<Rule: FlintGatedRule>(
+        id: String,
+        rules: [Rule],
+        environment: FlintRuleReloadEnvironment
+    ) -> Bool {
+        let now = environment.clock.now()
+        return rules.contains { rule in
+            guard rule.id == id && rule.enabled else { return false }
+            if let window = rule.absoluteWindow,
+               FlintRuleOccurrenceClock.isOver(window, for: rule, clock: environment.clock) {
+                return false
+            }
+            if (rule.window != nil || rule.absoluteWindow != nil),
+               rule.occurrence(at: now, clock: environment.clock) == nil {
+                return false
+            }
+            if let limit = rule as? FlintLimitRule, limit.thresholdMinutes > 0 {
+                return FlintLimitThresholds.hasReached(limit, at: now, in: environment.defaults, clock: environment.clock)
+                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: environment.ledger(), clock: environment.clock)
+            }
+            return true
+        }
+    }
+
+    /// Handles a recorded pending-cleanup receipt (`FlintPendingRuleCleanup`) for `name`.
+    /// Uses `hasActiveOwner` so crash recovery clears orphaned stores from disabled/deleted/ended
+    /// rules, enabled-to-inactive-window schedule edits, and daily Time Limit budget rollovers
+    /// while never touching a shared store currently owned by an active replacement revision.
+    @discardableResult
+    static func clearPending<Rule: FlintGatedRule>(
+        _ name: String,
+        rules: [Rule],
+        environment: FlintRuleReloadEnvironment
+    ) -> String? {
+        guard let id = FlintRuleActivity.ruleID(name, prefix: Rule.domain.prefix),
+              !hasActiveOwner(id: id, rules: rules, environment: environment) else { return nil }
+        let store = storeName(forID: id, domain: Rule.domain)
+        environment.clearStore(store)
+        if Rule.domain == .limits { environment.clearLimitThreshold(id) }
+        return store
+    }
+
     /// Reconcile orphaned disabled/ended/deleted rule stores after `FlintActivityRegistration.reconcile`,
     /// closing the crash window between `save(all)` and `finish()` even when the OS activity was
     /// already pruned or stopped. Never touches a shared store owned by any enabled non-ended rule.
@@ -479,24 +526,6 @@ enum FlintRuleCleanup {
         let prefix = Rule.domain.prefix
         var cleared = clearedStores
         let now = environment.clock.now()
-        func hasActiveOwner(id: String) -> Bool {
-            rules.contains { rule in
-                guard rule.id == id && rule.enabled else { return false }
-                if let window = rule.absoluteWindow,
-                   FlintRuleOccurrenceClock.isOver(window, for: rule, clock: environment.clock) {
-                    return false
-                }
-                if (rule.window != nil || rule.absoluteWindow != nil),
-                   rule.occurrence(at: now, clock: environment.clock) == nil {
-                    return false
-                }
-                if let limit = rule as? FlintLimitRule, limit.thresholdMinutes > 0 {
-                    return FlintLimitThresholds.hasReached(limit, at: now, in: environment.defaults, clock: environment.clock)
-                        || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: environment.ledger(), clock: environment.clock)
-                }
-                return true
-            }
-        }
         let pending = FlintPendingRuleCleanup.load(prefix: prefix, from: environment.defaults)
         if !pending.isEmpty {
             var handled: [String] = []
@@ -505,7 +534,7 @@ enum FlintRuleCleanup {
                     handled.append(name)
                     continue
                 }
-                if !hasActiveOwner(id: id) {
+                if !hasActiveOwner(id: id, rules: rules, environment: environment) {
                     let store = storeName(forID: id, domain: Rule.domain)
                     if !cleared.contains(store) {
                         environment.clearStore(store)
