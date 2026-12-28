@@ -67,6 +67,7 @@ struct ShieldCopy: Equatable {
 
     init(name: String?, unit: Unit, contributors: FlintProtectionStatus.Contributors?,
          now: Date, openCredit: OpenCredit? = nil,
+         reminderNote: String? = nil,
          locale: Locale = .current, timeZone: TimeZone = .current) {
         if let name {
             title = String(localized: "\(name) is resting.", locale: locale)
@@ -78,12 +79,14 @@ struct ShieldCopy: Equatable {
         }
         primaryButtonLabel = String(localized: "Go back", locale: locale)
 
+        let reminder = reminderNote.flatMap(FlintShieldReminderNote.sanitize)
+            ?? String(localized: "Notice the reach, then let it pass.", locale: locale)
         let credit = openCredit.flatMap {
             Self.creditCopy($0, unit: unit, locale: locale, timeZone: timeZone)
         }
         subtitle = credit?.subtitle
-            ?? Self.causeSubtitle(contributors, now: now, locale: locale, timeZone: timeZone)
-            ?? String(localized: "Notice the reach, then let it pass.", locale: locale)
+            ?? Self.causeSubtitle(contributors, now: now, reminder: reminder, locale: locale, timeZone: timeZone)
+            ?? reminder
         secondaryButtonLabel = credit?.offer
     }
 
@@ -250,7 +253,7 @@ struct ShieldCopy: Equatable {
     }
 
     private static func causeSubtitle(_ contributors: FlintProtectionStatus.Contributors?,
-                                      now: Date, locale: Locale, timeZone: TimeZone) -> String? {
+                                      now: Date, reminder: String, locale: Locale, timeZone: TimeZone) -> String? {
         guard let contributors, !contributors.coverageUncertain,
               contributors.state != .unavailable, contributors.state != .suspended else { return nil }
         // contributors(for:) preserves the status builder's tier / latest-end / stable-ID
@@ -259,25 +262,22 @@ struct ShieldCopy: Equatable {
         guard let strongest = enforcing.first else { return nil }
 
         let short: String
-        let withReminder: String
         if enforcing.contains(where: { $0.end == nil }) {
             // An unknown end on a strict cause must not be described as stoppable.
             guard enforcing.allSatisfy({ $0.end != nil || $0.tier == .easy }) else { return nil }
             if strongest.tier == .easy {
                 short = String(localized: "\(strongest.displayName), until you stop.", locale: locale)
-                withReminder = String(localized: "\(strongest.displayName), until you stop. Notice the reach, then let it pass.", locale: locale)
             } else {
                 short = String(localized: "\(strongest.displayName) and another rule are active.", locale: locale)
-                withReminder = String(localized: "\(strongest.displayName) and another rule are active. Notice the reach, then let it pass.", locale: locale)
             }
         } else {
             guard let end = enforcing.compactMap(\.end).max() else { return nil }
             let time = shortTime(end, locale: locale, timeZone: timeZone)
             short = String(localized: "\(strongest.displayName), until \(time).", locale: locale)
-            withReminder = String(localized: "\(strongest.displayName), until \(time). Notice the reach, then let it pass.", locale: locale)
         }
+        let withReminder = "\(short) \(reminder)"
         // Apple owns layout and exposes no fit measurement. Keep the optional reminder only
-        // for compact localized copy; long names retain the complete cause and deadline.
-        return withReminder.count <= 90 ? withReminder : short
+        // within the 90-character safe budget; long names retain the complete cause and deadline.
+        return withReminder.count <= FlintShieldReminderNote.maxCombinedSubtitleCharacters ? withReminder : short
     }
 }

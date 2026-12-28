@@ -28,6 +28,7 @@ struct SettingsView: View {
     @State private var observation = FlintProtectionObservation.load()
     @State private var sessionHealth = FlintSessionHealth.load()
     @State private var activeSession = FlintSessionController().activeSession
+    @State private var shieldNoteReadState: FlintShieldReminderNoteReadState = .defaultNote
     @State private var refreshTask: Task<Void, Never>?
     @State private var recheckTask: Task<Void, Never>?
     @State private var announcementGate = SettingsRecheckAnnouncementGate()
@@ -243,6 +244,9 @@ struct SettingsView: View {
                         FlintRow(title: "Remove PIN")
                     }
                 }
+                ShieldReminderNoteSettingsRow(readState: shieldNoteReadState) {
+                    refreshSyncState()
+                }
                 NavigationLink { AppsListView() } label: {
                     FlintRow(title: String(localized: "Apps and sites"),
                              subtitle: String(localized: "What covers each one now"), chevron: true)
@@ -405,6 +409,15 @@ struct SettingsView: View {
         observation = FlintProtectionObservation.load()
         sessionHealth = FlintSessionHealth.load()
         activeSession = FlintSessionController().activeSession
+        #if DEBUG
+        if let fixture = ShieldReminderNotePreviewFixture.load() {
+            shieldNoteReadState = fixture.readState
+        } else {
+            shieldNoteReadState = FlintShieldReminderNoteStore.shared.readState()
+        }
+        #else
+        shieldNoteReadState = FlintShieldReminderNoteStore.shared.readState()
+        #endif
     }
 
     private func refresh() {

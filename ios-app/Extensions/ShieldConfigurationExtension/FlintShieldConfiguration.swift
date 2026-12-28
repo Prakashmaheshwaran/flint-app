@@ -19,9 +19,11 @@ final class FlintShieldConfiguration: ShieldConfigurationDataSource {
         openCredit: ShieldCopy.OpenCredit? = nil
     ) -> ShieldConfiguration {
         let now = Date()
+        let reminderNote = FlintShieldReminderNoteStore.shared.loadNote()
         let copy = ShieldCopy(name: name, unit: unit,
                               contributors: targetKey.flatMap { contributors(for: $0, now: now) },
-                              now: now, openCredit: openCredit)
+                              now: now, openCredit: openCredit,
+                              reminderNote: reminderNote)
         FlintShieldCounterStore.shared.recordBestEffort(now: now)
         return ShieldConfiguration(
             backgroundBlurStyle: nil,

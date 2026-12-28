@@ -59,6 +59,8 @@ final class FlintFixtureUITests: XCTestCase {
         try sessionExtensionSheetAndCommit(accessibility: true)
     }
     func testSessionExtensionErrorAndTerminationFlows() throws { try sessionExtensionErrorFlows() }
+    func testShieldReminderNoteSaveResetLightAndDarkDefaultSHNS01() throws { try shieldReminderNoteSaveAndResetSHNS01() }
+    func testShieldReminderNoteNearLimitAndUnavailableAX5SHNS02() throws { try shieldReminderNoteAX5StatesSHNS02() }
 
     private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true, extraArgs: [String] = []) {
         app = XCUIApplication()
@@ -806,6 +808,116 @@ final class FlintFixtureUITests: XCTestCase {
         try tap(app.buttons["session.extend.button"])
         try tap(app.buttons["extend.commit.button"])
         XCTAssertTrue(app.staticTexts["extend.title"].waitForNonExistence(timeout: 5))
+    }
+
+    // MARK: - Wave 5 #1: Blocked Screen Reminder Note (`SHN-S01..SHN-S02`)
+
+    private func shieldReminderNoteSaveAndResetSHNS01() throws {
+        for appearance in ["light", "dark"] {
+            launch(
+                accessibility: false,
+                extraArgs: [
+                    "-flint.appearance", appearance,
+                    "-FlintUIPreviewShieldNote", "default",
+                ]
+            )
+            try tap(app.buttons["You"])
+            let row = app.buttons["settings.shieldReminderNote.row"]
+            try revealAboveTabBar(row)
+            XCTAssertGreaterThanOrEqual(row.frame.height, 44, "Row target must be >= 44pt (\(appearance))")
+            XCTAssertTrue(row.label.contains("Default"), "Initial row value should be Default (\(appearance))")
+            try tap(row)
+
+            let field = app.textViews["settings.shieldReminderNote.field"].exists
+                ? app.textViews["settings.shieldReminderNote.field"]
+                : app.textFields["settings.shieldReminderNote.field"]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            XCTAssertGreaterThanOrEqual(field.frame.height, 44)
+            try tap(field)
+            field.typeText("Put the phone down and breathe.")
+
+            let preview = app.otherElements["settings.shieldReminderNote.preview"]
+            XCTAssertTrue(preview.waitForExistence(timeout: 5))
+            XCTAssertTrue(preview.label.contains("Put the phone down and breathe."))
+
+            let saveButton = app.buttons["settings.shieldReminderNote.save"]
+            try reveal(saveButton)
+            XCTAssertGreaterThanOrEqual(saveButton.frame.height, 48)
+            XCTAssertTrue(saveButton.isEnabled)
+            try tap(saveButton)
+            capture("shn-s01-saved-\(appearance)")
+
+            let backButton = app.navigationBars.buttons.element(boundBy: 0)
+            try tap(backButton)
+            try revealAboveTabBar(row)
+            XCTAssertTrue(row.label.contains("Custom"), "Saved row value must show Custom without leaking text (\(appearance))")
+            XCTAssertFalse(row.label.contains("Put the phone down"), "Top-level Settings row must not leak note text")
+
+            try tap(row)
+            let resetButton = app.buttons["settings.shieldReminderNote.reset"]
+            try reveal(resetButton)
+            XCTAssertGreaterThanOrEqual(resetButton.frame.height, 48)
+            try tap(resetButton)
+            capture("shn-s01-reset-\(appearance)")
+
+            try tap(app.navigationBars.buttons.element(boundBy: 0))
+            try revealAboveTabBar(row)
+            XCTAssertTrue(row.label.contains("Default"), "Reset row value must return to Default (\(appearance))")
+            app.terminate()
+        }
+    }
+
+    private func shieldReminderNoteAX5StatesSHNS02() throws {
+        for appearance in ["light", "dark"] {
+            // 1. Near-limit (68/70) at AX5.
+            launch(
+                accessibility: true,
+                extraArgs: [
+                    "-flint.appearance", appearance,
+                    "-FlintUIPreviewShieldNote", "nearLimit",
+                ]
+            )
+            try tap(app.buttons["You"])
+            let row = app.buttons["settings.shieldReminderNote.row"]
+            try revealAboveTabBar(row)
+            XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+            try tap(row)
+
+            let counter = app.staticTexts["settings.shieldReminderNote.counter"]
+            try reveal(counter)
+            XCTAssertEqual(counter.label, "68 of 70")
+            XCTAssertLessThanOrEqual(counter.frame.maxX, app.frame.maxX + 1)
+
+            let saveButton = app.buttons["settings.shieldReminderNote.save"]
+            try reveal(saveButton)
+            XCTAssertGreaterThanOrEqual(saveButton.frame.height, 48)
+            let resetButton = app.buttons["settings.shieldReminderNote.reset"]
+            try reveal(resetButton)
+            XCTAssertGreaterThanOrEqual(resetButton.frame.height, 48)
+            capture("shn-s02-nearlimit-ax5-\(appearance)")
+            app.terminate()
+
+            // 2. Unavailable storage state at AX5.
+            launch(
+                accessibility: true,
+                extraArgs: [
+                    "-flint.appearance", appearance,
+                    "-FlintUIPreviewShieldNote", "unavailable",
+                ]
+            )
+            try tap(app.buttons["You"])
+            try revealAboveTabBar(row)
+            XCTAssertTrue(row.label.contains("Unavailable"))
+            try tap(row)
+
+            let feedback = app.staticTexts["settings.shieldReminderNote.feedback"]
+            try reveal(feedback)
+            XCTAssertTrue(feedback.label.contains("default reminder is shown"))
+            XCTAssertLessThanOrEqual(feedback.frame.maxX, app.frame.maxX + 1)
+            XCTAssertFalse(app.buttons["settings.shieldReminderNote.save"].isEnabled)
+            capture("shn-s02-unavailable-ax5-\(appearance)")
+            app.terminate()
+        }
     }
 
     /// The floating tab bar overlays the bottom of the scroll view, so a row can report
