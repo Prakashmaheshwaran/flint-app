@@ -152,15 +152,50 @@ struct OpenLimitsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
     }
 
+    static func rowAccessibilityLabel(
+        name: String,
+        opensAllowed: Int,
+        breakLevel: BreakLevel,
+        timeZoneID: String,
+        requiresTierReview: Bool,
+        statusCaption: String?
+    ) -> String {
+        let unit = opensAllowed == 1 ? "open" : "opens"
+        var parts = [
+            name,
+            "\(opensAllowed) \(unit) per day",
+            breakLevel.rawValue.capitalized,
+            "Resets daily (\(timeZoneID))",
+        ]
+        if requiresTierReview {
+            parts.append("Review migrated tier")
+        }
+        if let statusCaption, !statusCaption.isEmpty {
+            parts.append(statusCaption)
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private func row(_ rule: FlintOpenLimitRule) -> some View {
         let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Open limit")
         let creditLabel = "\(rule.opensAllowed) \(rule.opensAllowed == 1 ? "open" : "opens")/day"
+        let timeZoneID = rule.protection?.timeZoneID ?? TimeZone.current.identifier
         let total = FlintTokens.tokenCount(in: rule.selection)
+        let statusCaption: String? = rule.enabled
+            ? RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
+                enabled: rule.enabled,
+                activityName: rule.activityName,
+                domain: "openLimits",
+                health: vm.health,
+                observation: vm.observation,
+                authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
+            ), during: vm.effectiveRecovery)
+            : nil
 
         let editButton = Button { editing = rule } label: {
             VStack(alignment: .leading, spacing: 6) {
                 DailyLimitHeading(name: displayName, budget: creditLabel, enabled: rule.enabled)
-                Text("\(rule.breakLevel.rawValue.capitalized) · Resets daily (\(rule.protection?.timeZoneID ?? TimeZone.current.identifier))")
+                Text("\(rule.breakLevel.rawValue.capitalized) · Resets daily (\(timeZoneID))")
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
@@ -170,24 +205,27 @@ struct OpenLimitsView: View {
                         .foregroundStyle(FlintBrand.emberText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if rule.enabled {
-                    Text(RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
-                        enabled: rule.enabled,
-                        activityName: rule.activityName,
-                        domain: "openLimits",
-                        health: vm.health,
-                        observation: vm.observation,
-                        authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
-                    ), during: vm.effectiveRecovery))
-                    .font(FlintFont.text(12, relativeTo: .caption))
-                    .foregroundStyle(FlintBrand.stone)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let statusCaption {
+                    Text(statusCaption)
+                        .font(FlintFont.text(12, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.stone)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.rowAccessibilityLabel(
+            name: displayName,
+            opensAllowed: rule.opensAllowed,
+            breakLevel: rule.breakLevel,
+            timeZoneID: timeZoneID,
+            requiresTierReview: rule.protection?.requiresTierReview == true,
+            statusCaption: statusCaption
+        ))
+        .accessibilityHint("Opens open limit editor")
 
         let toggleControl = Toggle(
             "\(displayName) open limit",
@@ -290,6 +328,7 @@ struct OpenLimitEditor: View {
                 FlintEditorHeader(
                     title: existingID == nil ? "New open limit" : "Open limit",
                     canSave: selectionIssue == nil,
+                    disabledHint: selectionIssueMessage,
                     onCancel: { dismiss() },
                     onSave: { save() }
                 )

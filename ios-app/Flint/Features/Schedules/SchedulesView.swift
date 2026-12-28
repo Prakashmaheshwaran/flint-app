@@ -430,11 +430,25 @@ struct RulesView: View {
     }
 
     private var restingTitle: some View {
-        HStack(spacing: 5) {
-            Text("Resting now").flintSection().accessibilityAddTraits(.isHeader)
-            Text("· \(restingCountText)")
-                .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
-                .foregroundStyle(FlintBrand.mist)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) {
+                Text("Resting now").flintSection().fixedSize().accessibilityAddTraits(.isHeader)
+                Text("· \(restingCountText)")
+                    .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Resting now")
+                    .flintSection()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Text(restingCountText)
+                    .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1261,8 +1275,14 @@ struct ScheduleEditor: View {
         ZStack {
             FlintBrand.ground.ignoresSafeArea()
             VStack(spacing: 0) {
-                FlintEditorHeader(title: "Schedule", canSave: canSave, onCancel: { dismiss() }, onSave: { save() })
-                    .padding(.top, 14)
+                FlintEditorHeader(
+                    title: "Schedule",
+                    canSave: canSave,
+                    disabledHint: saveDisabledHint,
+                    onCancel: { dismiss() },
+                    onSave: { save() }
+                )
+                .padding(.top, 14)
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
@@ -1302,19 +1322,32 @@ struct ScheduleEditor: View {
                         }
 
                         Button { showPicker = true } label: {
+                            let headerTitle = Text(allowList ? "Allow" : "Block")
+                                .font(FlintFont.text(14, weight: .semibold))
+                                .foregroundStyle(FlintBrand.bone)
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(spacing: 8) {
-                                    HStack(spacing: 5) {
-                                        Text(allowList ? "Allow" : "Block")
-                                            .font(FlintFont.text(14, weight: .semibold))
-                                            .foregroundStyle(FlintBrand.bone)
-                                        if selectionCount > 0 {
-                                            Text("· \(selectionSummary)")
-                                                .font(FlintFont.text(14, weight: .medium))
-                                                .foregroundStyle(FlintBrand.mist)
+                                    ViewThatFits(in: .horizontal) {
+                                        HStack(spacing: 5) {
+                                            headerTitle.fixedSize()
+                                            if selectionCount > 0 {
+                                                Text("· \(selectionSummary)")
+                                                    .font(FlintFont.text(14, weight: .medium))
+                                                    .foregroundStyle(FlintBrand.mist)
+                                                    .fixedSize()
+                                            }
                                         }
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            headerTitle.fixedSize(horizontal: false, vertical: true)
+                                            if selectionCount > 0 {
+                                                Text(selectionSummary)
+                                                    .font(FlintFont.text(14, weight: .medium))
+                                                    .foregroundStyle(FlintBrand.mist)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 8)
                                     FlintChevron()
                                 }
@@ -1626,6 +1659,37 @@ struct ScheduleEditor: View {
     private var canSave: Bool {
         guard selectionIssue == nil else { return false }
         return isOneTime ? oneShotIssue == nil : storedDays != nil && draftSchedule.isValid
+    }
+
+    private var saveDisabledHint: String? {
+        Self.saveDisabledHint(
+            selectionIssue: selectionIssue,
+            allowList: allowList,
+            isOneTime: isOneTime,
+            oneShotIssue: oneShotIssue,
+            hasStoredDays: storedDays != nil,
+            scheduleIssue: draftSchedule.issues.first
+        )
+    }
+
+    static func saveDisabledHint(
+        selectionIssue: FlintSelectionIssue?,
+        allowList: Bool,
+        isOneTime: Bool,
+        oneShotIssue: FlintOneShotIssue?,
+        hasStoredDays: Bool,
+        scheduleIssue: FlintScheduleIssue?
+    ) -> String? {
+        if let selectionIssue {
+            return selectionIssue.message(for: allowList ? .allowList : .blockList)
+        }
+        if isOneTime {
+            return oneShotIssue?.message
+        }
+        if !hasStoredDays {
+            return "Choose at least one day to save this schedule."
+        }
+        return scheduleIssue?.message
     }
 
     private var selectionIssue: FlintSelectionIssue? {

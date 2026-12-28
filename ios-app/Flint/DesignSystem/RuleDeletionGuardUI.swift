@@ -177,6 +177,24 @@ struct RuleDeletionGuardPresentation: Equatable, Sendable {
         guard let status else { return "Check availability in You → Emergency Pass." }
         return status.label
     }
+
+    static func recheckAnnouncement(for status: Status, recovery: RuleRecoveryStatus?) -> String {
+        switch status {
+        case .allowed:
+            return "Status updated. Deletion is now allowed."
+        case .blocked:
+            return "Status updated. Deletion is still blocked while protection is active."
+        case .unavailable:
+            switch recovery {
+            case .paused:
+                return "Status updated. Deletion is unavailable during Emergency Pass recovery."
+            case .applying:
+                return "Status updated. Emergency Pass recovery still needs to finish."
+            case nil, .enforcing, .unavailable:
+                return "Status updated. Protection status is still unavailable."
+            }
+        }
+    }
 }
 
 /// Shared tappable delete row placed in editors: shows destructive delete when allowed, or
@@ -355,6 +373,7 @@ struct RuleDeletionGuardSheet: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var refreshID = UUID()
     @State private var passRead: Result<FlintEmergencyPassStatus, FlintEmergencyPassError>?
+    @State private var pendingCheckAnnouncement = false
 
     var body: some View {
         let status = try? passRead?.get()
@@ -363,6 +382,7 @@ struct RuleDeletionGuardSheet: View {
                 presentation: presentation,
                 passSummary: passRead == nil ? "Checking…" : RuleDeletionGuardPresentation.passSummary(from: status),
                 onCheckAgain: {
+                    pendingCheckAnnouncement = true
                     refreshPass()
                     onCheckAgain()
                 },
@@ -385,6 +405,29 @@ struct RuleDeletionGuardSheet: View {
             let result = await FlintEmergencyPassController.displayStatus()
             guard !Task.isCancelled, request == refreshID else { return }
             passRead = result
+            if pendingCheckAnnouncement {
+                pendingCheckAnnouncement = false
+                let recovery = RuleRecoveryStatus(try? result.get())
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: RuleDeletionGuardPresentation.recheckAnnouncement(
+                        for: presentation.status,
+                        recovery: recovery
+                    )
+                )
+            }
+        }
+        .onChange(of: presentation.status) { nextStatus in
+            if pendingCheckAnnouncement && nextStatus == .allowed {
+                pendingCheckAnnouncement = false
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: RuleDeletionGuardPresentation.recheckAnnouncement(
+                        for: .allowed,
+                        recovery: nil
+                    )
+                )
+            }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {

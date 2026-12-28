@@ -778,6 +778,33 @@ struct UsageCooldownEditor: View {
 
     private var canSave: Bool { !editsLocked && selectionIssue == nil && cycle.valid }
 
+    private var saveDisabledHint: String? {
+        Self.saveDisabledHint(
+            editsLocked: editsLocked,
+            lockBannerMessage: editorState.banner?.message,
+            selectionIssue: selectionIssue,
+            cycleValid: cycle.valid
+        )
+    }
+
+    static func saveDisabledHint(
+        editsLocked: Bool,
+        lockBannerMessage: String?,
+        selectionIssue: FlintSelectionIssue?,
+        cycleValid: Bool
+    ) -> String? {
+        if editsLocked {
+            return lockBannerMessage ?? "Edits are locked while this cooldown is active."
+        }
+        if let selectionIssue {
+            return selectionIssue.message
+        }
+        if !cycleValid {
+            return "Choose a valid use and block duration before saving."
+        }
+        return nil
+    }
+
     var body: some View {
         ZStack {
             FlintBrand.ground.ignoresSafeArea()
@@ -785,6 +812,7 @@ struct UsageCooldownEditor: View {
                 FlintEditorHeader(
                     title: existing == nil ? "New cooldown" : "Usage cooldown",
                     canSave: canSave,
+                    disabledHint: saveDisabledHint,
                     onCancel: { dismiss() },
                     onSave: { save() }
                 )

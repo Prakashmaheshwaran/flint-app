@@ -10,6 +10,18 @@ struct AuthorizationControls: View {
     @Environment(\.openURL) private var openURL
     @State private var settingsUnavailable = false
 
+    static func primaryActionTitle(
+        isApproved: Bool,
+        isDenied: Bool,
+        isRequesting: Bool,
+        lastError: String?
+    ) -> String {
+        if isDenied { return "Open Settings" }
+        if isApproved { return "Continue" }
+        if isRequesting { return "Requesting access…" }
+        return lastError == nil ? "Allow Screen Time" : "Retry Screen Time"
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             if auth.status == .denied {
@@ -33,6 +45,12 @@ struct AuthorizationControls: View {
                 if settingsUnavailable {
                     feedback("Settings couldn’t be opened. Open the Settings app manually, then check Flint’s Screen Time access.")
                 }
+            } else if auth.isApproved {
+                Button(action: onApproved) {
+                    actionLabel("Continue")
+                }
+                .buttonStyle(EmberButtonStyle())
+                .accessibilityIdentifier("\(identifierPrefix).action")
             } else {
                 if let error = auth.lastError { feedback(LocalizedStringKey(error)) }
                 Button {
@@ -41,7 +59,12 @@ struct AuthorizationControls: View {
                         if auth.isApproved { onApproved() }
                     }
                 } label: {
-                    actionLabel(auth.isRequesting ? "Requesting access…" : auth.lastError == nil ? "Allow Screen Time" : "Retry Screen Time")
+                    actionLabel(LocalizedStringKey(Self.primaryActionTitle(
+                        isApproved: auth.isApproved,
+                        isDenied: false,
+                        isRequesting: auth.isRequesting,
+                        lastError: auth.lastError
+                    )))
                 }
                 .buttonStyle(EmberButtonStyle())
                 .disabled(auth.isRequesting)

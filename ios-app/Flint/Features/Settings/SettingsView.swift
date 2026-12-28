@@ -219,8 +219,16 @@ struct SettingsView: View {
                         break
                     }
                 } label: {
-                    FlintRow(title: "App lock", value: appLockRowValue, chevron: appLock.state.pinStatus != .unavailable)
+                    FlintRow(
+                        title: "App lock",
+                        subtitle: SettingsAppLockRowPresentation.unavailableDetail(pinStatus: appLock.state.pinStatus),
+                        value: appLockRowValue,
+                        chevron: !SettingsAppLockRowPresentation.isDisabled(pinStatus: appLock.state.pinStatus)
+                    )
                 }
+                .disabled(SettingsAppLockRowPresentation.isDisabled(pinStatus: appLock.state.pinStatus))
+                .accessibilityHint(SettingsAppLockRowPresentation.accessibilityHint(pinStatus: appLock.state.pinStatus))
+                .accessibilityIdentifier("settings.appLock")
                 if appLock.state.pinStatus == .set {
                     Button {
                         appLock.cancelPINChange()

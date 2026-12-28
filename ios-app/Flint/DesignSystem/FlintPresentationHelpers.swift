@@ -41,6 +41,86 @@ enum FlintDisplayText {
         if h == 0 { return "\(m)m" }
         return m == 0 ? "\(h)h" : String(format: "%dh %02dm", h, m)
     }
+
+    static func spokenDuration(until end: Date, from now: Date) -> String {
+        let seconds = end.timeIntervalSince(now)
+        guard seconds.isFinite, seconds > 0, seconds / 60 < Double(Int.max) else { return "0 minutes" }
+        let minutes = Int((seconds / 60).rounded(.up))
+        let h = minutes / 60, m = minutes % 60
+        if h == 0 { return "\(m) \(m == 1 ? "minute" : "minutes")" }
+        let hourPart = "\(h) \(h == 1 ? "hour" : "hours")"
+        return m == 0 ? hourPart : "\(hourPart) \(m) \(m == 1 ? "minute" : "minutes")"
+    }
+}
+
+/// Pure presentation state for the Settings "App lock" row so `.unavailable` disables activation
+/// and surfaces recovery guidance consistently.
+enum SettingsAppLockRowPresentation {
+    static let unavailableMessage = "PIN storage is unavailable right now. Recovery remains in Emergency Pass."
+
+    static func isDisabled(pinStatus: FlintAppLock.PINStatus) -> Bool {
+        pinStatus == .unavailable
+    }
+
+    static func unavailableDetail(pinStatus: FlintAppLock.PINStatus) -> String? {
+        pinStatus == .unavailable ? unavailableMessage : nil
+    }
+
+    static func accessibilityHint(pinStatus: FlintAppLock.PINStatus) -> String {
+        pinStatus == .unavailable ? unavailableMessage : ""
+    }
+}
+
+/// Pure disabled-button accessibility hints for App Lock & PIN forms.
+enum PINActionAccessibilityHints {
+    static func unlockHint(pinEmpty: Bool, isLockedOut: Bool, remaining: TimeInterval) -> String {
+        if isLockedOut {
+            return "Unavailable during wait. \(FlintPINLockoutFormatting.spokenCountdown(remaining: remaining))"
+        }
+        if pinEmpty {
+            return "Enter your PIN first."
+        }
+        return ""
+    }
+
+    static func continueHint(pinEmpty: Bool, isLockedOut: Bool, remaining: TimeInterval) -> String {
+        if isLockedOut {
+            return "Unavailable during wait. \(FlintPINLockoutFormatting.spokenCountdown(remaining: remaining))"
+        }
+        if pinEmpty {
+            return "Enter your current PIN first."
+        }
+        return ""
+    }
+
+    static func setupSaveHint(
+        canSave: Bool,
+        pinStatus: FlintAppLock.PINStatus,
+        isLocked: Bool,
+        pin: String,
+        confirmation: String
+    ) -> String {
+        guard !canSave else { return "" }
+        if pinStatus == .unavailable {
+            return "PIN storage is unavailable right now."
+        }
+        if isLocked {
+            return "Unlock Flint before saving a new PIN."
+        }
+        if pin.isEmpty {
+            return "Enter a 4 to 6 digit PIN first."
+        }
+        if !FlintPIN.isValidNewPIN(pin) {
+            return "Use 4 to 6 digits with no spaces."
+        }
+        if confirmation.isEmpty {
+            return "Confirm your new PIN to save."
+        }
+        if pin != confirmation {
+            return "PINs don’t match. Enter the same PIN twice."
+        }
+        return "Complete the PIN fields to save."
+    }
 }
 
 /// Pure grouping and state presentation for recurring cumulative-use cooldown rules.

@@ -692,13 +692,14 @@ struct TodayView: View {
             )
         }
         let remaining = timeLeft(current).map { "\($0) left" }
+        let spokenRemaining = spokenTimeLeft(current).map { "\($0) left" }
         return AnyView(FlintEmberCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
             liveCardHeader(
                 symbol: "lock.fill",
                 title: displayName,
                 subtitle: activeScheduleDetail(current, totalCount: totalCount),
                 pill: remaining,
-                spokenPill: remaining
+                spokenPill: spokenRemaining
             )
             progressBar(occurrenceProgress(current))
             if totalCount > 0 {
@@ -972,6 +973,7 @@ struct TodayView: View {
             Text(scheduleReadFailed ? "Saved schedules are unavailable." : "Schedules need attention.")
                 .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                 .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Details", isExpanded: $showScheduleDetails) {
                 Text(failure)
                     .flintSecondary(13)
@@ -1241,9 +1243,24 @@ struct TodayView: View {
     private var grantCard: some View {
         FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
             VStack(alignment: .leading, spacing: 12) {
-                Label("Screen Time access needed", systemImage: "exclamationmark.triangle")
-                    .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
-                    .foregroundStyle(FlintBrand.emberText)
+                Group {
+                    if typeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                                .accessibilityHidden(true)
+                            Text("Screen Time access needed")
+                                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .foregroundStyle(FlintBrand.emberText)
+                    } else {
+                        Label("Screen Time access needed", systemImage: "exclamationmark.triangle")
+                            .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                            .foregroundStyle(FlintBrand.emberText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Text("Flint needs Screen Time access to rest your apps. Nothing leaves this phone.")
                     .flintSecondary(14)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1398,16 +1415,31 @@ struct TodayView: View {
         return FlintSelectionUnion.uniqueSummary(from: selections)
     }
 
-    private var statsSpoken: String {
+    static func spokenStats(
+        focusedToday: TimeInterval?,
+        restingCount: Int,
+        isEnforcing: Bool,
+        isAllowListSession: Bool
+    ) -> String {
         var parts: [String] = []
-        if let focused = focusedToday { parts.append("\(FocusHistoryText.duration(focused)) focused today") }
-        let resting = uniqueRestingSummary
-        if liveGate.isEnforcing && vm.active?.isAllowList == true {
+        if let focused = focusedToday {
+            parts.append("\(FocusHistoryText.spokenDuration(focused)) focused today")
+        }
+        if isEnforcing && isAllowListSession {
             parts.append("Allow list session, everything else blocked")
-        } else if resting.totalCount > 0 {
-            parts.append("\(FlintDisplayText.itemCount(resting.totalCount)) resting now")
+        } else if restingCount > 0 {
+            parts.append("\(FlintDisplayText.itemCount(restingCount)) resting now")
         }
         return parts.isEmpty ? "No focus stats yet" : parts.joined(separator: ", ")
+    }
+
+    private var statsSpoken: String {
+        Self.spokenStats(
+            focusedToday: focusedToday,
+            restingCount: uniqueRestingSummary.totalCount,
+            isEnforcing: liveGate.isEnforcing,
+            isAllowListSession: vm.active?.isAllowList == true
+        )
     }
 
     private func sessionLine(_ active: FlintActiveSession) -> String {
@@ -1463,6 +1495,10 @@ struct TodayView: View {
 
     private func timeLeft(_ rule: FlintScheduleRule) -> String? {
         timeline[rule]?.current.map { FlintDisplayText.shortDuration(until: $0.end, from: now) }
+    }
+
+    private func spokenTimeLeft(_ rule: FlintScheduleRule) -> String? {
+        timeline[rule]?.current.map { FlintDisplayText.spokenDuration(until: $0.end, from: now) }
     }
 
     private func occurrenceProgress(_ rule: FlintScheduleRule) -> Double {

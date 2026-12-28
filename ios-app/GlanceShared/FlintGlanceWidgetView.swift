@@ -9,11 +9,58 @@ struct FlintGlanceEntry: TimelineEntry {
 }
 
 struct FlintGlanceWidgetView: View {
+    static let redactedAccessibilityLabel = "Flint. Open Flint to check."
+
     let entry: FlintGlanceEntry
     var familyOverride: WidgetFamily? = nil
     @Environment(\.widgetFamily) private var systemFamily
+    @Environment(\.redactionReasons) private var redactionReasons
     private var family: WidgetFamily { familyOverride ?? systemFamily }
     private var model: FlintGlancePresentation { entry.presentation }
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    static func isTitlePrivacySensitive(_ status: FlintGlancePresentation.Status) -> Bool {
+        status == .pass || status == .suspended
+    }
+
+    static func accessoryAccessibilityLabel(
+        for model: FlintGlancePresentation,
+        family: WidgetFamily,
+        privacyRedacted: Bool
+    ) -> String {
+        if privacyRedacted {
+            return redactedAccessibilityLabel
+        }
+        switch family {
+        case .accessoryCircular:
+            return "Flint. \(model.title). Open Flint to check."
+        case .accessoryInline:
+            var parts = ["Flint. \(model.title)."]
+            if let end = model.countdownEnd {
+                let time = end.formatted(date: .omitted, time: .shortened)
+                parts.append(model.plannedEnd == end ? "Ends at \(time)." : "Check in by \(time).")
+            }
+            parts.append("Open Flint to check.")
+            return parts.joined(separator: " ")
+        case .accessoryRectangular:
+            var parts = ["Flint. \(model.title)."]
+            if let end = model.countdownEnd {
+                let time = end.formatted(date: .omitted, time: .shortened)
+                parts.append(model.plannedEnd == end ? "Ends at \(time)." : "Check in by \(time).")
+            }
+            if let start = model.nextStart {
+                let formatted = start.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+                parts.append("Next \(formatted).")
+            } else {
+                parts.append("Next: open Flint to check.")
+            }
+            let spokenHistory = model.historyValue.replacingOccurrences(of: " · ", with: ", ")
+            parts.append("Focused today: \(spokenHistory).")
+            return parts.joined(separator: " ")
+        default:
+            return "Flint. \(model.title)."
+        }
+    }
 
     var body: some View {
         Group {
@@ -37,21 +84,45 @@ struct FlintGlanceWidgetView: View {
             HStack {
                 Image(systemName: "flame")
                 Text(model.title)
-                if let end = model.countdownEnd { countdown(end) }
+                    .privacySensitive(Self.isTitlePrivacySensitive(model.status))
+                if let end = model.countdownEnd { countdown(end).privacySensitive() }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.accessoryAccessibilityLabel(
+                for: model, family: .accessoryInline, privacyRedacted: isPrivacyRedacted
+            ))
         case .accessoryCircular:
             VStack(spacing: 2) {
                 Image(systemName: "flame")
-                if let end = model.countdownEnd { countdown(end).font(.caption2) }
+                if let end = model.countdownEnd { countdown(end).font(.caption2).privacySensitive() }
                 else { Text("Check").font(.caption2) }
             }
-            .accessibilityLabel("Flint. \(model.title). Open Flint to check.")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.accessoryAccessibilityLabel(
+                for: model, family: .accessoryCircular, privacyRedacted: isPrivacyRedacted
+            ))
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.title).font(.headline).lineLimit(1).minimumScaleFactor(0.8)
+                Text(model.title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .privacySensitive(Self.isTitlePrivacySensitive(model.status))
                 if let end = model.countdownEnd {
-                    HStack { countdown(end); Text("·"); nextOccurrence }.font(.caption)
-                } else { nextOccurrence.font(.caption) }
+                    HStack(spacing: 4) {
+                        countdown(end).privacySensitive()
+                        Text("·").accessibilityHidden(true)
+                        nextOccurrence
+                    }
+                    .font(.caption)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                } else {
+                    nextOccurrence
+                        .font(.caption)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
                 HStack(spacing: 3) {
                     Text("Focused today:").layoutPriority(1)
                     Text(model.historyValue).privacySensitive()
@@ -59,6 +130,10 @@ struct FlintGlanceWidgetView: View {
                 .font(.caption2)
                 .lineLimit(1)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.accessoryAccessibilityLabel(
+                for: model, family: .accessoryRectangular, privacyRedacted: isPrivacyRedacted
+            ))
         default:
             home
         }
@@ -110,14 +185,15 @@ struct FlintGlanceWidgetView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(model.title).font(family == .systemSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                 .lineLimit(2).minimumScaleFactor(0.8)
+                .privacySensitive(Self.isTitlePrivacySensitive(model.status))
             if let phase = model.phaseSummary {
-                Text(phase).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                Text(phase).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7).privacySensitive()
             }
             if let cause = model.causeSummary {
                 Text(cause).font(.caption2).lineLimit(1).minimumScaleFactor(0.7).privacySensitive()
             }
             if let end = model.countdownEnd {
-                HStack { countdown(end).font(.headline); Text("to check").font(.caption2) }
+                HStack { countdown(end).font(.headline).privacySensitive(); Text("to check").font(.caption2) }
             }
         }
     }

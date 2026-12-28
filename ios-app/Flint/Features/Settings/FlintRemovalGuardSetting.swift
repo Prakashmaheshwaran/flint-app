@@ -52,12 +52,18 @@ struct FlintRemovalGuardSetting: View {
                         Text(pendingOffCopy(until: dual.hardcore.pendingOffUntil, commitmentLabel: "current Hardcore & strict rules"))
                             .flintSecondary(13)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Keep Hardcore & strict rules on") { pendingDisclosure = .hardcoreOnly }
-                            .font(FlintFont.text(15, weight: .medium))
-                            .foregroundStyle(FlintBrand.emberText)
-                            .frame(minHeight: 44)
-                            .disabled(busy || dual.hardcore.unavailable || !dual.isAuthorized)
-                            .accessibilityIdentifier("settings.removalGuard.cancelPendingOff")
+                        Button { pendingDisclosure = .hardcoreOnly } label: {
+                            Text("Keep Hardcore & strict rules on")
+                                .font(FlintFont.text(15, weight: .medium))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy || dual.hardcore.unavailable || !dual.isAuthorized)
+                        .accessibilityIdentifier("settings.removalGuard.cancelPendingOff")
                     }
                 }
 
@@ -87,12 +93,18 @@ struct FlintRemovalGuardSetting: View {
                         Text(pendingOffCopy(until: dual.allFinite.pendingOffUntil, commitmentLabel: "current timed blocks"))
                             .flintSecondary(13)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Keep timed-block restriction on") { pendingDisclosure = .allFiniteActiveBlocks }
-                            .font(FlintFont.text(15, weight: .medium))
-                            .foregroundStyle(FlintBrand.emberText)
-                            .frame(minHeight: 44)
-                            .disabled(busy || dual.allFinite.unavailable || !dual.isAuthorized)
-                            .accessibilityIdentifier("settings.removalGuard.allFinite.cancelPendingOff")
+                        Button { pendingDisclosure = .allFiniteActiveBlocks } label: {
+                            Text("Keep timed-block restriction on")
+                                .font(FlintFont.text(15, weight: .medium))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy || dual.allFinite.unavailable || !dual.isAuthorized)
+                        .accessibilityIdentifier("settings.removalGuard.allFinite.cancelPendingOff")
                     }
                 }
 

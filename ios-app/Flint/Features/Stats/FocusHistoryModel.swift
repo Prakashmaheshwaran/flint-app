@@ -101,6 +101,19 @@ enum FocusHistoryText {
         return hours == 0 ? "\(minutes)m" : rest == 0 ? "\(hours)h" : "\(hours)h \(rest)m"
     }
 
+    static func spokenDuration(_ seconds: TimeInterval?) -> String {
+        guard let seconds, seconds.isFinite else { return "No data" }
+        if seconds > 0 && seconds < 60 { return "under 1 minute" }
+        let minutes = Int(max(0, seconds) / 60)
+        let hours = minutes / 60, rest = minutes % 60
+        if hours == 0 {
+            return "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        let hourPart = "\(hours) \(hours == 1 ? "hour" : "hours")"
+        if rest == 0 { return hourPart }
+        return "\(hourPart) \(rest) \(rest == 1 ? "minute" : "minutes")"
+    }
+
     static func today(_ summary: FlintHistorySummary?) -> String {
         guard let summary else { return "Loading focus history…" }
         if summary.availability == .unavailable { return "Focus history unavailable" }

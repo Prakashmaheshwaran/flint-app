@@ -122,6 +122,16 @@ struct SleepModeView: View {
         .navigationBarBackButtonHidden(true)
     }
 
+    static func saveDisabledHint(readFailed: Bool, needsReopen: Bool) -> String {
+        if readFailed {
+            return "Saved Sleep settings couldn’t be read. Retry loading before saving."
+        }
+        if needsReopen {
+            return "Reopen Sleep to review updated settings before saving."
+        }
+        return ""
+    }
+
     private var saveBar: some View {
         VStack(spacing: 8) {
             if let message = vm.saveMessage {
@@ -138,6 +148,7 @@ struct SleepModeView: View {
             }
             .buttonStyle(EmberButtonStyle())
             .disabled(vm.readFailed || vm.needsReopen)
+            .accessibilityHint(Self.saveDisabledHint(readFailed: vm.readFailed, needsReopen: vm.needsReopen))
             .accessibilityIdentifier("sleep.save")
         }
     }

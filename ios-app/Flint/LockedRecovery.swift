@@ -147,6 +147,7 @@ struct LockedRecoveryView: View {
                 )
             }
         }
+        .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { onClose() }
         .onAppear { refresh() }
     }

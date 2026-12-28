@@ -19,6 +19,22 @@ enum EmergencyPassSheetLayout {
         accessibilitySize ? 1.0 : 0.6
     }
 
+    static func doneButtonAccessibilityLabel(isRecovering: Bool, redacted: Bool) -> String {
+        (isRecovering || redacted) ? "Done" : "Keep focusing"
+    }
+
+    static func holdButtonTitle(holding: Bool, reduceMotion: Bool) -> String {
+        (holding && reduceMotion) ? "Keep holding for 2 seconds…" : "Hold for 2 seconds to use pass"
+    }
+
+    static func holdFillProgress(pressing: Bool, reduceMotion: Bool) -> CGFloat {
+        reduceMotion ? 0 : (pressing ? 1 : 0)
+    }
+
+    static func holdSteadyTintOpacity(holding: Bool, reduceMotion: Bool) -> Double {
+        (holding && reduceMotion) ? 0.14 : 0
+    }
+
     static func successAnnouncement(isRecovering: Bool, needsApplication: Bool = false) -> String {
         if isRecovering {
             return needsApplication
@@ -65,9 +81,15 @@ struct EmergencyPassSheet: View {
                         FlintSheetGrabber()
                         HStack {
                             Spacer()
+                            let doneLabel = EmergencyPassSheetLayout.doneButtonAccessibilityLabel(
+                                isRecovering: status?.pass.isRecovering == true,
+                                redacted: redacted
+                            )
                             Button("Done", action: onKeep).buttonStyle(GhostButtonStyle(height: 44))
-                                .accessibilityLabel("Keep focusing")
-                                .accessibilityInputLabels([Text("Done"), Text("Keep focusing")])
+                                .accessibilityLabel(doneLabel)
+                                .accessibilityInputLabels(
+                                    doneLabel == "Done" ? [Text("Done")] : [Text("Done"), Text("Keep focusing")]
+                                )
                         }
                         VStack(alignment: .leading, spacing: 0) {
                             ZStack {
@@ -97,6 +119,7 @@ struct EmergencyPassSheet: View {
                         if status?.timeUncertain == true {
                             Text("Times are estimates adjusted after a restart or clock change. The pass stays spent.")
                                 .flintSecondary(13)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         if status?.pass.isRecovering == true {
                             recovery
@@ -112,7 +135,9 @@ struct EmergencyPassSheet: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         if status?.needsApplication == true, status?.pass.isRecovering != true {
-                            Text("The pass was saved. Finish its remaining work before starting new protection.").flintSecondary(14)
+                            Text("The pass was saved. Finish its remaining work before starting new protection.")
+                                .flintSecondary(14)
+                                .fixedSize(horizontal: false, vertical: true)
                             Button("Finish saved recovery") { apply(controller.reconcile()) }.buttonStyle(QuietButtonStyle())
                         }
                         Button("Refresh status", action: refresh).buttonStyle(QuietButtonStyle())
@@ -164,8 +189,16 @@ struct EmergencyPassSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                 Text("End these sessions now").flintEyebrow()
-                if preview.scope.sessions.isEmpty { Text("No transient session").flintSecondary(14) }
-                ForEach(preview.scope.sessions) { Text(EmergencyPassDisclosure.session($0, redacted: redacted)).flintSecondary(15) }
+                if preview.scope.sessions.isEmpty {
+                    Text("No transient session")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(preview.scope.sessions) {
+                    Text(EmergencyPassDisclosure.session($0, redacted: redacted))
+                        .flintSecondary(15)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 FlintHairline().padding(.vertical, 6)
 
@@ -178,9 +211,13 @@ struct EmergencyPassSheet: View {
                     .flintSecondary(13)
                     .fixedSize(horizontal: false, vertical: true)
                 Text("Resume estimate: \(FlintEmergencyPassStatus.dateText(preview.resumeAt))")
-                    .font(FlintFont.text(13, weight: .semibold)).foregroundStyle(FlintBrand.bone).padding(.top, 4)
+                    .font(FlintFont.text(13, weight: .semibold))
+                    .foregroundStyle(FlintBrand.bone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
                 Text("Next pass estimate: \(FlintEmergencyPassStatus.dateText(preview.nextPassAt))")
                     .flintSecondary(13)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             holdButton(preview)
             Button("Use pass with confirmation…") {
@@ -198,20 +235,32 @@ struct EmergencyPassSheet: View {
             if status?.needsApplication == true {
                 Text("Recovery is saved. Flint still needs to finish applying it; some restrictions may remain until that succeeds.")
                     .flintSecondary(14)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let ended = status?.recovery?.scope.sessions, !ended.isEmpty {
-                Text("Ended: \(ended.map { EmergencyPassDisclosure.session($0, redacted: redacted) }.joined(separator: ", "))").flintSecondary(14)
+                Text("Ended: \(ended.map { EmergencyPassDisclosure.session($0, redacted: redacted) }.joined(separator: ", "))")
+                    .flintSecondary(14)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                 Text("Active commitments suspended now").flintEyebrow()
                 if let scope { commitmentList(scope.rules) }
-                else { Text("The current commitment list is unavailable. Refresh status.").flintSecondary(14) }
+                else {
+                    Text("The current commitment list is unavailable. Refresh status.")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 FlintHairline().padding(.vertical, 6)
                 Text("Expected at the recovery end").flintEyebrow()
                 if let resumingScope { commitmentList(resumingScope.rules) }
-                else { Text("Flint couldn't read the complete resume list. Refresh status.").flintSecondary(14) }
+                else {
+                    Text("Flint couldn't read the complete resume list. Refresh status.")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Rules keep their original ends. An occurrence ending during recovery will not replay. New sessions require you to resume first.")
                     .flintSecondary(13)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 4)
             }
             Button("Resume protection now") { apply(controller.resumeNow()) }
@@ -230,7 +279,11 @@ struct EmergencyPassSheet: View {
 
     private func commitmentList(_ rules: [FlintPassCommitment]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if rules.isEmpty { Text("No active rule occurrence").flintSecondary(14) }
+            if rules.isEmpty {
+                Text("No active rule occurrence")
+                    .flintSecondary(14)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(rules) { rule in
                 Text(EmergencyPassDisclosure.rule(rule, redacted: redacted))
                     .flintSecondary(14).fixedSize(horizontal: false, vertical: true)
@@ -243,7 +296,7 @@ struct EmergencyPassSheet: View {
             cornerRadius: EmergencyPassSheetLayout.holdButtonCornerRadius(accessibilitySize: typeSize.isAccessibilitySize),
             style: .continuous
         )
-        return Text("Hold for 2 seconds to use pass")
+        return Text(EmergencyPassSheetLayout.holdButtonTitle(holding: holding, reduceMotion: reduceMotion))
             .font(FlintFont.text(15, weight: .semibold))
             .foregroundStyle(FlintBrand.bone)
             .multilineTextAlignment(.center)
@@ -253,9 +306,16 @@ struct EmergencyPassSheet: View {
             .frame(maxWidth: .infinity, minHeight: 52)
             .background(alignment: .leading) {
                 GeometryReader { geometry in
-                    Rectangle()
-                        .fill(FlintBrand.ember.opacity(0.24))
-                        .frame(width: geometry.size.width * fill)
+                    if reduceMotion {
+                        Rectangle()
+                            .fill(FlintBrand.ember.opacity(
+                                EmergencyPassSheetLayout.holdSteadyTintOpacity(holding: holding, reduceMotion: true)
+                            ))
+                    } else {
+                        Rectangle()
+                            .fill(FlintBrand.ember.opacity(0.24))
+                            .frame(width: geometry.size.width * fill)
+                    }
                 }
             }
             .clipShape(shape)
@@ -265,10 +325,10 @@ struct EmergencyPassSheet: View {
                 holding = pressing
                 if pressing { heldPreview = preview }
                 if reduceMotion {
-                    fill = pressing ? 1 : 0
+                    fill = EmergencyPassSheetLayout.holdFillProgress(pressing: pressing, reduceMotion: true)
                 } else {
                     withAnimation(pressing ? .linear(duration: 2) : .easeOut(duration: 0.2)) {
-                        fill = pressing ? 1 : 0
+                        fill = EmergencyPassSheetLayout.holdFillProgress(pressing: pressing, reduceMotion: false)
                     }
                 }
             }, perform: {

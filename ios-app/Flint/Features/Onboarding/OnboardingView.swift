@@ -222,28 +222,10 @@ private struct PermissionsView: View {
     }
 
     private var stepHeader: some View {
-        let bars = HStack(spacing: 6) {
-            Capsule().fill(FlintBrand.ember).frame(width: 28, height: 4)
-            Capsule().fill(FlintBrand.border).frame(width: 28, height: 4)
-        }
-        .accessibilityHidden(true)
-        let label = Text("Step 1 of 2")
-            .font(FlintFont.text(12, weight: .semibold))
-            .foregroundStyle(FlintBrand.mist)
+        Text(OnboardingPresentation.permissionsEyebrow)
+            .flintEyebrow(FlintBrand.mist)
             .fixedSize(horizontal: false, vertical: true)
-
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                bars
-                Spacer(minLength: 8)
-                label.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                bars
-                label
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+            .accessibilityIdentifier("onboarding.permissions.eyebrow")
     }
 
     private func permissionCard(symbol: String, title: String, detail: String,
@@ -361,6 +343,10 @@ private struct PermissionsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
+}
+
+enum OnboardingPresentation {
+    static let permissionsEyebrow = "Permissions"
 }
 
 private extension View {

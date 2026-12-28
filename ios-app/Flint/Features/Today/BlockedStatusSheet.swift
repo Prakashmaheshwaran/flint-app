@@ -421,7 +421,7 @@ struct BlockedStatusSheet: View {
                     ScrollView {
                         BlockedStatusContent(
                             presentation: presentation,
-                            onCheckAgain: load,
+                            onCheckAgain: checkAgain,
                             onCheckApp: { showAppsList = true },
                             onOpenRules: {
                                 dismiss()
@@ -465,6 +465,19 @@ struct BlockedStatusSheet: View {
                     }
                 )
             }
+        }
+    }
+
+    static func recheckAnnouncement(for presentation: BlockedStatusPresentation) -> String {
+        let headline = presentation.headline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !headline.isEmpty else { return "Status updated." }
+        return headline.hasSuffix(".") ? "Status updated. \(headline)" : "Status updated. \(headline)."
+    }
+
+    private func checkAgain() {
+        load()
+        if let presentation {
+            UIAccessibility.post(notification: .announcement, argument: Self.recheckAnnouncement(for: presentation))
         }
     }
 

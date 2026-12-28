@@ -254,6 +254,11 @@ struct PINGateView: View {
                 LockedRecoveryView { showRecovery = false }
             }
         }
+        .onChange(of: showRecovery) { _ in
+            DispatchQueue.main.async {
+                UIAccessibility.post(notification: .screenChanged, argument: nil)
+            }
+        }
     }
 
     private func currentRemainingLockout(tick _: UInt) -> TimeInterval {
@@ -290,6 +295,11 @@ struct PINGateView: View {
                             Button("Unlock", action: submitPIN)
                                 .buttonStyle(EmberButtonStyle())
                                 .disabled(pin.isEmpty || isLockedOut)
+                                .accessibilityHint(PINActionAccessibilityHints.unlockHint(
+                                    pinEmpty: pin.isEmpty,
+                                    isLockedOut: isLockedOut,
+                                    remaining: remaining
+                                ))
                                 .accessibilityIdentifier("pin.gate.unlock")
                         }
 

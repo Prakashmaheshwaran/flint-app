@@ -206,6 +206,11 @@ struct PINAuthenticationView: View {
                         Button("Continue", action: submit)
                             .buttonStyle(EmberButtonStyle())
                             .disabled(pin.isEmpty || isLockedOut)
+                            .accessibilityHint(PINActionAccessibilityHints.continueHint(
+                                pinEmpty: pin.isEmpty,
+                                isLockedOut: isLockedOut,
+                                remaining: remaining
+                            ))
                     }
                 }
                 .padding(24)

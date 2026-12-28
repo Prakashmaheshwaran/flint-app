@@ -197,10 +197,43 @@ struct LimitsView: View {
         }
     }
 
+    static func rowAccessibilityLabel(
+        name: String,
+        thresholdMinutes: Int,
+        breakLevel: BreakLevel,
+        requiresTierReview: Bool,
+        statusCaption: String?
+    ) -> String {
+        let unit = thresholdMinutes == 1 ? "minute" : "minutes"
+        var parts = [
+            name,
+            "\(thresholdMinutes) \(unit) per day",
+            "Resets daily",
+            breakLevel.rawValue.capitalized,
+        ]
+        if requiresTierReview {
+            parts.append("Review migrated tier")
+        }
+        if let statusCaption, !statusCaption.isEmpty {
+            parts.append(statusCaption)
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private func row(_ limit: FlintLimitRule) -> some View {
         let active = limit.enabled
         let displayName = FlintDisplayText.trimmedName(limit.name, fallback: "Daily limit")
         let total = limit.selection.applicationTokens.count + limit.selection.categoryTokens.count + limit.selection.webDomainTokens.count
+        let statusCaption: String? = active
+            ? RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
+                enabled: limit.enabled,
+                activityName: limit.activityName,
+                domain: "limits",
+                health: vm.health,
+                observation: vm.observation,
+                authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
+            ), during: vm.effectiveRecovery)
+            : nil
 
         let editButton = Button { editing = limit } label: {
             VStack(alignment: .leading, spacing: 6) {
@@ -215,24 +248,26 @@ struct LimitsView: View {
                         .foregroundStyle(FlintBrand.emberText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if active {
-                    Text(RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
-                        enabled: limit.enabled,
-                        activityName: limit.activityName,
-                        domain: "limits",
-                        health: vm.health,
-                        observation: vm.observation,
-                        authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
-                    ), during: vm.effectiveRecovery))
-                    .font(FlintFont.text(12, relativeTo: .caption))
-                    .foregroundStyle(FlintBrand.stone)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let statusCaption {
+                    Text(statusCaption)
+                        .font(FlintFont.text(12, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.stone)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.rowAccessibilityLabel(
+            name: displayName,
+            thresholdMinutes: limit.thresholdMinutes,
+            breakLevel: limit.breakLevel,
+            requiresTierReview: limit.protection?.requiresTierReview == true,
+            statusCaption: statusCaption
+        ))
+        .accessibilityHint("Opens time limit editor")
 
         let toggleControl = Toggle(
             "\(displayName) daily limit",
@@ -330,9 +365,14 @@ struct LimitEditor: View {
         ZStack {
             FlintBrand.ground.ignoresSafeArea()
             VStack(spacing: 0) {
-                FlintEditorHeader(title: "App limit", canSave: selectionIssue == nil,
-                                  onCancel: { dismiss() }, onSave: { save() })
-                    .padding(.top, 14)
+                FlintEditorHeader(
+                    title: "App limit",
+                    canSave: selectionIssue == nil,
+                    disabledHint: selectionIssue?.message,
+                    onCancel: { dismiss() },
+                    onSave: { save() }
+                )
+                .padding(.top, 14)
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {

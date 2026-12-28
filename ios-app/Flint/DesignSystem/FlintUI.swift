@@ -172,9 +172,14 @@ struct BoneButtonStyle: ButtonStyle {
 struct FlintEditorHeader: View {
     let title: String
     let canSave: Bool
+    var disabledHint: String? = nil
     let onCancel: () -> Void
     let onSave: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    static func saveAccessibilityHint(canSave: Bool, disabledHint: String?) -> String {
+        canSave ? "" : (disabledHint ?? "")
+    }
 
     var body: some View {
         if typeSize.isAccessibilitySize {
@@ -211,6 +216,7 @@ struct FlintEditorHeader: View {
             .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
             .buttonStyle(BoneButtonStyle(height: 44))
             .disabled(!canSave)
+            .accessibilityHint(Self.saveAccessibilityHint(canSave: canSave, disabledHint: disabledHint))
     }
 }
 
@@ -341,31 +347,39 @@ struct EmberToggleStyle: ToggleStyle {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    static func effectiveOpacity(isEnabled: Bool) -> Double {
+        isEnabled ? 1 : 0.45
+    }
 
     func makeBody(configuration: Configuration) -> some View {
-        if showsLabel {
-            if typeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 10) {
-                    configuration.label
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    switchButton(configuration)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                HStack(spacing: 14) {
-                    configuration.label.fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    switchButton(configuration)
-                }
-            }
-        } else {
-            switchButton(configuration)
-                .accessibilityRepresentation {
-                    Toggle(isOn: configuration.$isOn) {
+        Group {
+            if showsLabel {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 10) {
                         configuration.label
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        switchButton(configuration)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 14) {
+                        configuration.label.fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        switchButton(configuration)
                     }
                 }
+            } else {
+                switchButton(configuration)
+            }
+        }
+        .opacity(Self.effectiveOpacity(isEnabled: isEnabled))
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
         }
     }
 

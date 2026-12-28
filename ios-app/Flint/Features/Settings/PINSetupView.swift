@@ -84,6 +84,13 @@ struct PINSetupView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save", action: save)
                         .disabled(!canSave)
+                        .accessibilityHint(PINActionAccessibilityHints.setupSaveHint(
+                            canSave: canSave,
+                            pinStatus: appLock.state.pinStatus,
+                            isLocked: appLock.isLocked,
+                            pin: pin,
+                            confirmation: confirmation
+                        ))
                         .accessibilityIdentifier("pin.setup.save")
                 }
                 ToolbarItemGroup(placement: .keyboard) {

@@ -134,6 +134,9 @@ struct EditDelaySettingsView: View {
         readState.duration
     }
 
+    static let explainerCopy =
+        "Add a waiting period before you can weaken, turn off, or delete a saved rule while it isn't running. Applies to schedules outside their active hours, usage cooldowns between lockouts, and paused limits. Active blocks, daily limits, and the Instagram preset keep their own protection rules."
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -144,7 +147,7 @@ struct EditDelaySettingsView: View {
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("editDelay.title")
 
-                    Text("Add a waiting period before you can weaken, turn off, or delete a saved rule while it isn't running. Applies to schedules outside their active hours, usage cooldowns between lockouts, and paused rules. Active blocks and daily limits keep their own protection level.")
+                    Text(Self.explainerCopy)
                         .flintSecondary(14)
                         .lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)

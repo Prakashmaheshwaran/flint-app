@@ -14,9 +14,33 @@ struct FocusFilterView: View {
 
     private var availableGroups: [FlintAppGroup] { savedGroups ?? [] }
 
-    private var selectedGroupMissing: Bool {
-        guard let id = config.appGroupID, let groups = savedGroups else { return false }
+    static func showsUnavailableSavedGroupTag(appGroupID: String?, savedGroups: [FlintAppGroup]?) -> Bool {
+        guard let id = appGroupID else { return false }
+        guard let groups = savedGroups else { return true }
         return !groups.contains(where: { $0.id == id })
+    }
+
+    static func isGroupPickerDisabled(savedGroups: [FlintAppGroup]?) -> Bool {
+        savedGroups == nil
+    }
+
+    static func groupPickerAccessibilityHint(savedGroups: [FlintAppGroup]?) -> String {
+        savedGroups == nil ? "Unavailable until saved app groups can be read." : ""
+    }
+
+    static func groupFooter(appGroupID: String?, savedGroups: [FlintAppGroup]?) -> String {
+        guard let savedGroups else {
+            return "Your saved default wasn’t changed. Reopen Flint to try loading saved app groups again."
+        }
+        if showsUnavailableSavedGroupTag(appGroupID: appGroupID, savedGroups: savedGroups) {
+            return "The previously chosen app group is no longer saved. Pick another group or Last selection so new filters can pre-fill."
+        }
+        if savedGroups.isEmpty {
+            return "Save an app group in Start focus to choose it here. Until then, Focus filters "
+                + "block your last selection."
+        }
+        return "New Focus filters start from this preset; you can override it per-Focus in "
+            + "Settings → Focus."
     }
 
     static func strictnessFooter(for breakLevel: BreakLevel) -> String {
@@ -74,7 +98,8 @@ struct FocusFilterView: View {
                 }
                 Picker(selection: $config.appGroupID) {
                     Text("Last selection").tag(String?.none)
-                    if selectedGroupMissing, let missingID = config.appGroupID {
+                    if Self.showsUnavailableSavedGroupTag(appGroupID: config.appGroupID, savedGroups: savedGroups),
+                       let missingID = config.appGroupID {
                         Text("Unavailable saved group").tag(String?.some(missingID))
                     }
                     ForEach(availableGroups) { group in
@@ -87,18 +112,14 @@ struct FocusFilterView: View {
                 }
                 .pickerStyle(.navigationLink)
                 .frame(minHeight: 44)
+                .disabled(Self.isGroupPickerDisabled(savedGroups: savedGroups))
                 .accessibilityLabel("App group")
+                .accessibilityHint(Self.groupPickerAccessibilityHint(savedGroups: savedGroups))
                 .accessibilityIdentifier("focusFilter.group")
             } header: {
                 Text("Default preset")
             } footer: {
-                Text(selectedGroupMissing
-                     ? "The previously chosen app group is no longer saved. Pick another group or Last selection so new filters can pre-fill."
-                     : (availableGroups.isEmpty
-                        ? "Save an app group in Start focus to choose it here. Until then, Focus filters "
-                          + "block your last selection."
-                        : "New Focus filters start from this preset; you can override it per-Focus in "
-                          + "Settings → Focus."))
+                Text(Self.groupFooter(appGroupID: config.appGroupID, savedGroups: savedGroups))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
             }
