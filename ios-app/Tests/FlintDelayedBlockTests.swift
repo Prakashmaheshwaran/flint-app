@@ -1496,11 +1496,16 @@ extension FlintDelayedBlockTests {
         advance(seconds: 1500)
         now = now.addingTimeInterval(-1200)
         XCTAssertEqual(pass.preview(), .failure(.nothingToRecover))
-        XCTAssertEqual(cooldownController().reconcile().recordUnreadable, true)
+        XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
         XCTAssertNil(shields[active.storeName])
         XCTAssertEqual(shields["unrelated"], Data([9]))
         XCTAssertFalse(allInventory().contains(active.meterActivity))
-        XCTAssertEqual(try ledger().peek().get().usageCooldowns, damaged)
+        let retired = try XCTUnwrap(cooldownController().rulesIfAvailable()?.first)
+        XCTAssertEqual(retired.id, damaged?.rules.first?.id)
+        XCTAssertEqual(retired.usageMinutes, damaged?.rules.first?.usageMinutes)
+        XCTAssertFalse(retired.enabled)
+        XCTAssertFalse(retired.cooling)
+        XCTAssertThrowsError(try cooldownController().setEnabled(id: retired.id, enabled: true).get())
         XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
     }
 
@@ -2178,5 +2183,65 @@ extension FlintDelayedBlockTests {
         XCTAssertEqual(dbReport.armed, 1)
         XCTAssertEqual(shields[FlintDelayedBlock.storeName], originalBlock.selectionData)
         XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testDamagedBlockGraceUsesUptimeAcrossFallbackBootTimeShift() throws {
+        bootID = "boottime:20000"
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        advance(seconds: 60)
+        bootID = "boottime:19400"
+        now = now.addingTimeInterval(-600)
+        try ledger().transaction { $0.delayedBlock?.graceSeconds = -1 }.get()
+        let commitment = try XCTUnwrap(emergencyPass().preview().get().scope.rules.first)
+        XCTAssertFalse(commitment.wasEnforcing)
+        XCTAssertEqual(commitment.trustedRuleTime?.wall, now.addingTimeInterval(600))
+    }
+
+    func testInvalidCarriedDoesNotInvalidateIndependentSavedBlockDeadline() throws {
+        _ = try controller().trigger(scopeName: "Study", selection: nineAppsSelection(), graceMinutes: 0).get()
+        try ledger().transaction { $0.delayedBlock?.carried = -1 }.get()
+        let preview = try emergencyPass().preview().get()
+        XCTAssertEqual(preview.scope.rules.first?.naturalEnd, now.addingTimeInterval(900))
+        advance(seconds: 901)
+        _ = controller().reconcile()
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.finished, true)
+    }
+
+    func testHealthySiblingExpiresDuringLongerDamagedLock() throws {
+        let rules = try startCooldowns(2)
+        try ledger().transaction { state in
+            state.usageCooldowns?.rules[0].cooldownMinutes = 0
+            state.usageCooldowns?.rules[0].cooldownEnd = self.now.addingTimeInterval(1800)
+        }.get()
+        advance(seconds: 1501)
+        let report = cooldownController().reconcile()
+        XCTAssertEqual(report.recordUnreadable, true)
+        XCTAssertNotNil(shields[rules[0].storeName])
+        XCTAssertNil(shields[rules[1].storeName])
+        XCTAssertEqual(try ledger().peek().get().usageCooldowns?.rules[1].cooling, false)
+        XCTAssertEqual(report.armed, 1)
+    }
+
+    func testPassResumeVerifiesHealthySiblingEvenWhenFirstCooldownIsDamaged() throws {
+        let rules = try startCooldowns(2)
+        try ledger().transaction { $0.usageCooldowns?.rules[0].cooldownMinutes = 0 }.get()
+        let pass = emergencyPass { state, _ in
+            try FlintEmergencyPassRuleEffects.resumeProtection(state: state,
+                current: { try? self.ledger().peek().get() }, rules: {},
+                cooldowns: { self.cooldownController().reconcile() },
+                delayedBlock: { self.controller().reconcile() }, finalize: { true })
+        }
+        _ = try pass.use(previewRevision: pass.preview().get().revision, operationID: "mixed-validity").get()
+        XCTAssertNil(shields[rules[1].storeName])
+        monitorShouldFail = true
+        _ = pass.resumeNow()
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, true)
+        monitorShouldFail = false
+        _ = try pass.reconcile().get()
+        XCTAssertNotNil(shields[rules[1].storeName])
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, false)
     }
 }

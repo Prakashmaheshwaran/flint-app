@@ -277,7 +277,7 @@ enum FlintEmergencyPassScope {
             // A same-boot wall edit cannot cancel grace. A reboot before the saved
             // start, without a live lock checkpoint, does not establish a commitment.
             guard enforcing || now.wall >= window.start
-                || block.anchor.elapsed(until: now) != nil else { return nil }
+                || !FlintUsageClockMath.elapsed(from: block.anchor, carried: 0, to: now).confirmedReboot else { return nil }
             return .init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
                 naturalStart: window.start, naturalEnd: block.blockEnd, storeName: FlintDelayedBlock.storeName,
                 activityName: block.activityName, wasEnforcing: enforcing, tier: .hardcore,

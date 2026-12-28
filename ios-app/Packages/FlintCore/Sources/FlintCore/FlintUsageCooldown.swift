@@ -443,6 +443,12 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
     }
 
     public mutating func disableByEmergencyPass(at now: FlintLedgerInstant) {
+        retireForCleanup(at: now)
+    }
+
+    /// Preserve the identity, selection and configured durations. Discard only the
+    /// completed cycle. A bad duration must be corrected before re-enabling.
+    mutating func retireForCleanup(at now: FlintLedgerInstant) {
         if enabled && !retired { displaced.insert(meterActivity) }
         enabled = false
         cooling = false
@@ -681,9 +687,7 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         guard !finished, ownsRetainedActivities, hasBoundedSavedWindow,
               (Date.distantPast...Date.distantFuture).contains(anchor.wall),
               anchor.monotonic.isFinite, anchor.monotonic >= 0, anchor.bootID?.isEmpty != true,
-              now.monotonic.isFinite, now.monotonic >= 0,
-              carried.isFinite, (0...TimeInterval(Self.maxGraceMinutes + Self.maxBlockMinutes) * 60).contains(carried)
-        else { return nil }
+              now.monotonic.isFinite, now.monotonic >= 0 else { return nil }
         let grace = blockStart.timeIntervalSince(anchor.wall)
         guard grace <= TimeInterval(Self.maxGraceMinutes) * 60 + 0.001,
               enteredBlocking || grace >= -0.001, anchor.wall < blockEnd else { return nil }

@@ -193,7 +193,20 @@ extension FlintEmergencyPassRuleEffects {
         // healthy rule forever. Busy storage in a well-formed domain always needs retry.
         let cooldownsReady = fresh.usageCooldowns.map { saved in
             let report = cooldowns()
-            return verified(report) || (!saved.hasValidStructure && saved.ownsRetainedResources && report.recordUnreadable == true)
+            if verified(report) { return true }
+            // A quarantined timer is never evidence for its healthy siblings. Require
+            // fresh observations for each of their meters, including after rotation.
+            guard saved.ownsRetainedResources, !saved.hasValidStructure,
+                  report.recordUnreadable == true, let observed = report.observedActivities,
+                  let committed = current.map({ $0() }) ?? fresh,
+                  committed.emergencyRecovery?.operationID == fresh.emergencyRecovery?.operationID,
+                  let timers = committed.usageCooldowns, timers.ownsRetainedResources,
+                  report.enabled == timers.enabledRules.count else { return false }
+            let healthy = timers.enabledRules.filter(\.hasValidTiming)
+            var checked = report
+            checked.enabled = healthy.count
+            checked.recordUnreadable = nil
+            return verified(checked) && Set(healthy.map(\.meterActivity)).isSubset(of: Set(observed))
         } ?? true
         let blockReady = fresh.delayedBlock.map { saved in
             let report = delayedBlock()

@@ -653,24 +653,6 @@ public final class FlintUsageCooldownController {
     /// Reconcile all recurring cumulative-use cooldown rules: advance state, verify/heal lost OS
     /// monitors, register replacements before retiring old ones, project per-rule shields with
     /// readback, and stop exact displaced registrations only after commit.
-    /// No pass spend, ledger rewrite, or guessed replacement duration. A failed clear
-    /// stays visible and the next read retries it against the same bounded owner.
-    private func clearExpiredDamagedCooldowns(_ saved: FlintUsageCooldownState, ledger: FlintProtectionLedger) {
-        guard saved.ownsRetainedResources else { return }
-        for rule in saved.rules where !rule.hasValidTiming {
-            func stillExpired() -> Bool {
-                let now = FlintLedgerInstant(clock: env.clock)
-                guard let state = try? ledger.peek().get(), state.usageCooldowns == saved,
-                      FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication,
-                      let window = rule.recoveryWindow(at: now), window.remaining <= 0 else { return false }
-                return true
-            }
-            guard stillExpired(), env.applyShield(rule.storeName, nil), stillExpired() else { continue }
-            let stop = env.registeredActivities().intersection(rule.ownedNames)
-            if !stop.isEmpty, stillExpired() { env.stopMonitors(stop) }
-        }
-    }
-
     @discardableResult
     public func reconcile(activity: String? = nil, event: String? = nil) -> FlintArmingHealth.DomainReport {
         defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
@@ -687,8 +669,7 @@ public final class FlintUsageCooldownController {
             return report
         }
 
-        guard peekedCooldowns.hasValidStructure else {
-            clearExpiredDamagedCooldowns(peekedCooldowns, ledger: ledger)
+        guard peekedCooldowns.ownsRetainedResources else {
             let report = FlintArmingHealth.DomainReport(enabled: peekedCooldowns.enabledRules.count,
                 attempted: 0, armed: 0, failures: [
                     .init(activityName: "usageCooldowns", reason: "Saved cooldowns need attention.")
@@ -701,7 +682,7 @@ public final class FlintUsageCooldownController {
         // whole seconds), wait out the brief remainder before locking so we neither release early
         // nor miss the one-shot wake boundary.
         if let activity, event == nil,
-           let rule = peekedCooldowns.rules.first(where: { $0.meterActivity == activity && $0.enabled && !$0.retired && $0.cooling }) {
+           let rule = peekedCooldowns.rules.first(where: { $0.meterActivity == activity && $0.enabled && !$0.retired && $0.cooling && $0.hasValidTiming }) {
             let advisoryNow = FlintLedgerInstant(clock: env.clock)
             let remaining = rule.remainingCooldown(at: advisoryNow)
             if remaining > 0, remaining <= FlintTimeIntegrity.endSlack {
@@ -725,11 +706,12 @@ public final class FlintUsageCooldownController {
             guard let latest = try? ledger.peek().get() else { return }
             let latestGate = FlintPassRecoveryGate.evaluate(latest, at: exitNow)
             guard latestGate != .unavailable else { return }
-            if let latestCooldowns = latest.usageCooldowns, !latestCooldowns.hasValidStructure { return }
+            if let latestCooldowns = latest.usageCooldowns, !latestCooldowns.ownsRetainedResources { return }
             let currentRules = latest.usageCooldowns?.rules ?? []
             let currentInventory = env.registeredActivities()
             for (storeName, ruleID) in appliedShields.sorted(by: { $0.key < $1.key }) {
                 let latestRule = currentRules.first { $0.id == ruleID }
+                if latestRule?.hasValidTiming == false { continue }
                 let keepShield = latestGate.permitsApplication
                     && latestRule.map {
                         $0.shouldShield(
@@ -748,8 +730,19 @@ public final class FlintUsageCooldownController {
             let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: env.rulesEnvironment?.defaults) { capture, _ in
                 return ledger.transaction { state -> FlintLedgerState in
                     let now = FlintLedgerInstant(clock: env.clock)
-                    guard var cooldowns = state.usageCooldowns, cooldowns.hasValidStructure else { return state }
+                    guard var cooldowns = state.usageCooldowns, cooldowns.ownsRetainedResources else { return state }
                     for index in cooldowns.rules.indices {
+                        let rule = cooldowns.rules[index]
+                        guard rule.hasValidTiming else {
+                            // A verified expired owner may enter normal cleanup. A failed
+                            // clear remains retryable. Unknown windows stay untouched.
+                            if let window = rule.recoveryWindow(at: now), window.remaining <= 0,
+                               FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication {
+                                cooldowns.rules[index].retireForCleanup(at: now)
+                                cooldowns.rules[index].needsRepair = true
+                            }
+                            continue
+                        }
                         // A single event can expire one cycle and start the next. A
                         // time-zone change on a running cycle must keep its own consent.
                         let wasActive = cooldowns.rules[index].isActiveCooldown(at: now)
@@ -767,7 +760,7 @@ public final class FlintUsageCooldownController {
                     return state
                 }
             }
-            guard let snapshot = try? advanced.get(), snapshot.usageCooldowns?.hasValidStructure != false else {
+            guard let snapshot = try? advanced.get(), snapshot.usageCooldowns?.ownsRetainedResources != false else {
                 let hadApplied = !appliedShields.isEmpty
                 rollbackStaleAppliedShields()
                 let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
@@ -778,7 +771,19 @@ public final class FlintUsageCooldownController {
                 return report
             }
 
-            let cooldowns = snapshot.usageCooldowns ?? FlintUsageCooldownState()
+            // Check ownership against the entire record before isolating malformed timers.
+            // Compare the full snapshot at every write, including untouched siblings.
+            let savedCooldowns = snapshot.usageCooldowns ?? FlintUsageCooldownState()
+            var cooldowns = savedCooldowns
+            cooldowns.rules.removeAll { !$0.hasValidTiming }
+            let isolated = cooldowns.rules.count != savedCooldowns.rules.count
+            if isolated && cooldowns.rules.isEmpty && cooldowns.retiredStores.isEmpty && cooldowns.retiredActivities.isEmpty {
+                let report = FlintArmingHealth.DomainReport(enabled: savedCooldowns.enabledRules.count,
+                    attempted: 0, armed: 0, failures: [], observedActivities: [], recordUnreadable: true)
+                env.recordHealth("usageCooldowns", report)
+                env.publishStatus()
+                return report
+            }
             let now = FlintLedgerInstant(clock: env.clock)
             let gate = FlintPassRecoveryGate.evaluate(snapshot, at: now)
             guard gate != .unavailable else {
@@ -820,7 +825,7 @@ public final class FlintUsageCooldownController {
                 guard !env.isAuthorizedForEnforcement() else { continue }
                 let marked = ledger.transaction { state -> Bool in
                     guard !env.isAuthorizedForEnforcement(),
-                          var current = state.usageCooldowns, current == cooldowns else { return false }
+                          var current = state.usageCooldowns, current == savedCooldowns else { return false }
                     for idx in current.rules.indices where current.rules[idx].enabled && !current.rules[idx].retired {
                         current.rules[idx].needsRepair = true
                         current.rules[idx].usageRegistered = false
@@ -854,7 +859,7 @@ public final class FlintUsageCooldownController {
                 }
                 if !lostGenerations.isEmpty {
                     _ = ledger.transaction { state in
-                        guard var cd = state.usageCooldowns, cd.hasValidStructure else { return }
+                        guard var cd = state.usageCooldowns, cd == savedCooldowns else { return }
                         let resetNow = FlintLedgerInstant(clock: env.clock)
                         for idx in cd.rules.indices {
                             let current = cd.rules[idx]
@@ -905,7 +910,7 @@ public final class FlintUsageCooldownController {
             // a plan that crossed a timer boundary, even when no callback arrived. Compare
             // the gate's decision, not a sampled wall deadline that can jitter.
             func matches(_ state: FlintLedgerState, at instant: FlintLedgerInstant) -> Bool {
-                guard state.usageCooldowns == cooldowns else { return false }
+                guard state.usageCooldowns == savedCooldowns else { return false }
                 let current = FlintPassRecoveryGate.evaluate(state, at: instant)
                 guard current != .unavailable, current.permitsApplication == gate.permitsApplication else {
                     return false
@@ -969,6 +974,7 @@ public final class FlintUsageCooldownController {
                       var current = state.usageCooldowns else { return nil }
                 for idx in current.rules.indices {
                     let rule = current.rules[idx]
+                    guard rule.hasValidTiming else { continue }
                     let isObserved = afterInventory.contains(rule.meterActivity) && observedBySpec.contains(rule.meterActivity)
                     current.rules[idx].usageRegistered = rule.enabled && !rule.retired && isObserved
                     current.rules[idx].wakeUnavailable = ruleWakeUnavailable[rule.id] == true
@@ -994,16 +1000,19 @@ public final class FlintUsageCooldownController {
 
             // 6. Stop ONLY exact committed displaced/retired registrations.
             if let committedState {
-                let toStop = FlintUsageCooldownRegistration.cooldownRetirements(
-                    state: committedState,
+                var verifiedTimers = committedState
+                verifiedTimers.rules.removeAll { !$0.hasValidTiming }
+                var toStop = FlintUsageCooldownRegistration.cooldownRetirements(
+                    state: verifiedTimers,
                     observed: afterInventory
                 )
+                if isolated { toStop.remove(FlintUsageCooldownRule.heartbeatActivity) }
                 if !toStop.isEmpty {
                     env.stopMonitors(toStop)
                     let finalInventory = env.registeredActivities()
                     _ = ledger.transaction { state in
-                        guard var current = state.usageCooldowns, current.hasValidStructure else { return }
-                        for idx in current.rules.indices {
+                        guard var current = state.usageCooldowns, current == committedState else { return }
+                        for idx in current.rules.indices where current.rules[idx].hasValidTiming {
                             current.rules[idx].cleanup.formIntersection(finalInventory)
                             current.rules[idx].displaced.formIntersection(finalInventory)
                         }
@@ -1012,13 +1021,14 @@ public final class FlintUsageCooldownController {
                     }
                 }
                 let enabledCount = committedState.enabledRules.count
-                let armedCount = committedState.enabledRules.filter { !$0.needsRepair && $0.usageRegistered }.count
+                let armedCount = verifiedTimers.enabledRules.filter { !$0.needsRepair && $0.usageRegistered }.count
                 var report = FlintArmingHealth.DomainReport(
                     enabled: enabledCount,
                     attempted: specs.count,
                     armed: armedCount,
                     failures: failures,
-                    observedActivities: Array(observedBySpec).sorted()
+                    observedActivities: Array(observedBySpec).sorted(),
+                    recordUnreadable: isolated ? true : nil
                 )
                 if case let .suspended(until) = gate { report.suspendedUntil = until }
                 if activity != nil || event != nil || !failures.isEmpty {
