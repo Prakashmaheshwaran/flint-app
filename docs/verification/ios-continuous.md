@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The recovery and midnight checks at `653d16d` passed 1,850 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `69cacbb` passed 1,871 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -13,6 +13,7 @@ The app and five extensions built in the unsigned iPhone 17 simulator environmen
 | Damaged timers | Healthy sibling expiry and resume, recovery with a shifted clock, verified expiry cleanup and invalid preset retry dates | FlintDelayedBlockTests, InstagramCycleTests |
 | Cooldown integrity | Unavailable storage versus an empty list, independent timers, selection identity, lost wake-up before or after a shield change and retry at the existing deadline | FlintUsageCooldownPolicyTests |
 | Saved rules | Failure while editing, separate retry and creation paths, readable labels and room for large text | FlintRuleReviewTests, FlintUIComponentRegressionTests, FlintRuleLayoutTests |
+| Schedules and daily limits | Matching saved selections, category uncertainty, changed rules, inaccessible records, allow-list exclusion and independent drafts | FlintRulePairingTests, FlintRulePairingCardTests |
 | Group reuse | Review before replacement, revalidation of identity and contents, unsupported selections, an intervening lock, changed destination, unreadable storage and an independent copy | FlintRuleGroupTests, FlintRuleLayoutTests |
 | Rule values | Both cooldown presets, custom pairs, local decimal digits, invalid pasted text and overflow, bounds, five-minute daily increments and saved-zone guidance when traveling | FlintRuleNumberTests, FlintRuleLayoutTests |
 | Schedule timing | Saved time zones, device-local days, one-time expiry, overnight changes and independent countdowns for simultaneous rules | FlintScheduleDisplayTests, FlintScheduleWindowTests |
@@ -31,7 +32,7 @@ Six delayed-block regression cases failed before their fixes. After the changes 
 
 ## Review still open
 
-A stale clear can race a resumed shield, and simultaneous Shortcut requests may disagree about whether a block started. Keep these cases in independent review. A passing simulated run alone cannot establish how iOS delivers callbacks or applies shields on a phone.
+Seven timer tests reproduced failures before the controller changes and passed afterward. They cover late clears during recovery, a newer block taking over, concurrent Shortcut requests, a damaged expired timer and startup that could not be verified. All 68 cases in FlintDelayedBlockTests passed. Independent review of these changes is still open. Check the paired editors through Save and Cancel with the native app picker, and review the largest text sizes on Today. A passing simulated run alone cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
