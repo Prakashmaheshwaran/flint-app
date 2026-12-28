@@ -4,13 +4,13 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `69cacbb` passed 1,871 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `d1d2eef` passed 1,906 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
-| Today and recovery | Overlapping rules, uncertain coverage, direct Emergency Pass access, larger text and suspended protection | FlintTodayBlockedStatusTests, FlintAccessibleControlTests |
-| Daily allowance | Missing or stale usage events, late callbacks, trusted midnight, uncertain clocks, legacy backups and peer limits through Emergency Pass | FlintActivityRegistrationTests, FlintRuleThresholdTests |
-| Damaged timers | Healthy sibling expiry and resume, recovery with a shifted clock, verified expiry cleanup and invalid preset retry dates | FlintDelayedBlockTests, InstagramCycleTests |
+| Today and recovery | Overlapping rules, unreadable rules, direct Emergency Pass access, wrapping at the largest text size and out-of-order refreshes | FlintTodayBlockedStatusTests, FlintAccessibleControlTests, SettingsEmergencyPassPresentationTests |
+| Daily allowance | Missing or stale usage events, late callbacks, trusted midnight, uncertain clocks, legacy backups, failed edits at rollover and peer limits through Emergency Pass | FlintActivityRegistrationTests, FlintRuleThresholdTests |
+| Damaged timers | Healthy sibling expiry and resume, recovery with a shifted clock, retained wake-ups after a failed release, late writes after deletion and invalid preset retry dates | FlintDelayedBlockTests, InstagramCycleTests |
 | Cooldown integrity | Unavailable storage versus an empty list, independent timers, selection identity, lost wake-up before or after a shield change and retry at the existing deadline | FlintUsageCooldownPolicyTests |
 | Saved rules | Failure while editing, separate retry and creation paths, readable labels and room for large text | FlintRuleReviewTests, FlintUIComponentRegressionTests, FlintRuleLayoutTests |
 | Schedules and daily limits | Matching saved selections, category uncertainty, changed rules, inaccessible records, allow-list exclusion and independent drafts | FlintRulePairingTests, FlintRulePairingCardTests |
@@ -32,7 +32,9 @@ Six delayed-block regression cases failed before their fixes. After the changes 
 
 ## Review still open
 
-Seven timer tests reproduced failures before the controller changes and passed afterward. They cover late clears during recovery, a newer block taking over, concurrent Shortcut requests, a damaged expired timer and startup that could not be verified. All 68 cases in FlintDelayedBlockTests passed. Independent review of these changes is still open. Check the paired editors through Save and Cancel with the native app picker, and review the largest text sizes on Today. A passing simulated run alone cannot establish how iOS delivers callbacks or applies shields on a phone.
+Eleven cooldown tests and three daily allowance tests reproduced failures before their respective repairs. All fourteen passed in the combined run. The tests cover failed releases, stale writes after deletion, lost authorization, Emergency Pass status and a failed queued edit after midnight. The Today headings fit in synthetic 375-point light and 402-point dark renders at the largest text size.
+
+Independent review of the cooldown repairs remains open. Recheck concurrent delayed block requests, failed restoration writes and recovery from damaged Instagram preset data. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
