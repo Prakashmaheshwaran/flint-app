@@ -1,0 +1,69 @@
+import SwiftUI
+import UIKit
+import XCTest
+import FlintCore
+@testable import Flint
+
+/// Offscreen production components, with synthetic values only. No permission or shared store.
+@MainActor
+final class FlintRuleLayoutTests: XCTestCase {
+    func testRuleControlsKeepAUsableLayoutAndSpokenUnits() {
+        let minute = RuleCountControl(title: "Use for", value: .constant(1), range: 1...720)
+        let day = RuleCountControl(title: "Block for", value: .constant(1_440), range: 1...1_440)
+        let open = RuleCountControl(title: "Opens per day", value: .constant(1), range: 1...20, unit: .opens)
+        XCTAssertEqual(minute.spoken, "1 minute")
+        XCTAssertEqual(day.spoken, "1440 minutes")
+        XCTAssertEqual(open.spoken, "1 open")
+        for width: CGFloat in [240, 303, 330] {
+            for control in [minute, day, open] {
+                let standard = measure(control, width: width, size: .large)
+                let large = measure(control, width: width, size: .accessibility5)
+                XCTAssertGreaterThanOrEqual(standard.height, 44)
+                XCTAssertGreaterThan(large.height, standard.height)
+                XCTAssertLessThanOrEqual(large.width, width + 0.5)
+                XCTAssertLessThanOrEqual(standard.width, width + 0.5)
+            }
+        }
+    }
+
+    func testRecoveryFitsBothPhoneWidthsAndGrowsAtLargeType() throws {
+        for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
+            let content = VStack(alignment: .leading, spacing: 20) {
+                RuleListHeader(title: "Usage cooldowns", addLabel: "New usage cooldown",
+                               isAvailable: false, add: {})
+                RuleReadFailureCard(list: .cooldowns, retry: {})
+            }
+            let standard = try capture(content, name: "Recovery", width: width, scheme: scheme)
+            let large = try capture(content, name: "Recovery", width: width, scheme: scheme, size: .accessibility5)
+            XCTAssertGreaterThan(large.height, standard.height)
+            XCTAssertGreaterThan(standard.height, 200)
+        }
+    }
+
+    private func measure<V: View>(_ view: V, width: CGFloat, size: DynamicTypeSize) -> CGSize {
+        let host = UIHostingController(rootView: view.dynamicTypeSize(size))
+        return host.sizeThatFits(in: CGSize(width: width, height: 2_000))
+    }
+
+    @discardableResult
+    func capture<V: View>(_ content: V, name: String, width: CGFloat, scheme: ColorScheme,
+                          size: DynamicTypeSize = .large) throws -> CGSize {
+        let view = content
+            .padding(width <= 380 ? 16 : 20)
+            .frame(width: width, alignment: .topLeading)
+            .background(FlintBrand.ground)
+            .environment(\.dynamicTypeSize, size)
+            .environment(\.colorScheme, scheme)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.uiImage)
+        XCTAssertEqual(image.size.width, width, accuracy: 0.5)
+        let bytes = try XCTUnwrap(image.cgImage?.dataProvider?.data) as Data
+        XCTAssertGreaterThan(Set(bytes.prefix(1_000_000)).count, 16)
+        let attachment = XCTAttachment(image: image, quality: .original)
+        attachment.name = "Flint-\(name)-\(Int(width))-\(scheme)-\(size)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        return image.size
+    }
+}

@@ -6,7 +6,9 @@ import FamilyControls
 /// Only injects a failed flush; successful operations still use the real suite.
 private final class FailingRuleDefaults: UserDefaults {
     var successfulFlushesBeforeFailure: Int?
+    var storageUnavailable = false
     override func synchronize() -> Bool {
+        if storageUnavailable { return false }
         if let remaining = successfulFlushesBeforeFailure {
             guard remaining > 0 else { successfulFlushesBeforeFailure = nil; return false }
             successfulFlushesBeforeFailure = remaining - 1
@@ -16,6 +18,125 @@ private final class FailingRuleDefaults: UserDefaults {
 }
 
 final class FlintRuleReviewTests: XCTestCase {
+    @MainActor
+    func testScheduleRecoveryPreservesExistingRulesAndRefusesTemplateAndEditActions() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let saved = h.install(h.schedule(tier: .easy))
+        let writer = try XCTUnwrap(FailingRuleDefaults(suiteName: h.suite))
+        var env = h.environment
+        env.defaults = writer
+        env.record = { _, _ in }
+        let vm = SchedulesViewModel(controller: .init(environment: env))
+        XCTAssertEqual(vm.rules.map(\.id), [saved.id])
+        let baseline = writer.scheduleBytes
+        writer.storageUnavailable = true
+        vm.refresh()
+        XCTAssertTrue(vm.readFailed)
+        XCTAssertNotNil(vm.listFailure)
+        XCTAssertEqual(vm.save(saved, creating: true), .unavailable)
+        XCTAssertEqual(vm.save(saved), .unavailable)
+        XCTAssertEqual(vm.delete(saved), .unavailable)
+        XCTAssertEqual(vm.toggle(saved), .unavailable)
+        XCTAssertEqual(vm.cancelQueued(saved, expected: try XCTUnwrap(saved.protection)), .unavailable)
+        XCTAssertTrue(h.center.stops.isEmpty && h.cleared.isEmpty)
+        writer.storageUnavailable = false
+        XCTAssertEqual(writer.scheduleBytes, baseline)
+        vm.refresh()
+        XCTAssertFalse(vm.readFailed)
+        XCTAssertEqual(vm.rules.map(\.id), [saved.id])
+    }
+
+    @MainActor
+    func testTimeLimitReadFailureHoldsDraftAndRefusesStaleActionsUntilReload() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let saved = h.install(FlintLimitRule(id: "reading", name: "Reading", thresholdMinutes: 30,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        let writer = try XCTUnwrap(FailingRuleDefaults(suiteName: h.suite))
+        var env = h.environment
+        env.defaults = writer
+        env.record = { _, _ in } // The health channel can fail with the same shared store.
+        let ctrl = FlintLimitsController(environment: env)
+        let vm = LimitsViewModel(controller: ctrl)
+        XCTAssertEqual(vm.limits.map(\.id), [saved.id])
+        let bytes = writer.data(forKey: FlintRuleStoreKey.limits.rawValue)
+        var draft = saved
+        draft.name = "Unfinished edit"
+        // Keep both the locked read and the read-only fallback unavailable.
+        writer.storageUnavailable = true
+        vm.refresh()
+        XCTAssertTrue(vm.readFailed)
+        XCTAssertEqual(vm.save(draft), .unavailable)
+        XCTAssertEqual(vm.toggle(saved), .unavailable)
+        XCTAssertEqual(vm.delete(saved), .unavailable)
+        XCTAssertEqual(vm.cancelQueued(saved, expected: try XCTUnwrap(saved.protection)), .unavailable)
+        XCTAssertEqual(writer.data(forKey: FlintRuleStoreKey.limits.rawValue), bytes)
+        XCTAssertTrue(h.center.stops.isEmpty)
+        XCTAssertTrue(h.cleared.isEmpty)
+        writer.storageUnavailable = false
+        vm.refresh()
+        XCTAssertFalse(vm.readFailed)
+        XCTAssertEqual(vm.limits.map(\.name), [saved.name])
+        XCTAssertEqual(draft.name, "Unfinished edit")
+    }
+
+    @MainActor
+    func testOpenLimitsUnavailableWithoutHealthCannotRunSingleOrBatchMutations() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let saved = h.install(FlintOpenLimitRule(id: "open", name: "Read", opensAllowed: 3,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        let writer = try XCTUnwrap(FailingRuleDefaults(suiteName: h.suite))
+        var env = h.environment
+        env.defaults = writer
+        env.record = { _, _ in }
+        let vm = OpenLimitsViewModel(controller: .init(environment: env))
+        XCTAssertEqual(vm.rules.map(\.id), [saved.id])
+        let bytes = writer.data(forKey: FlintRuleStoreKey.openLimits.rawValue)
+        // Keep both the locked read and the read-only fallback unavailable.
+        writer.storageUnavailable = true
+        vm.refresh()
+        XCTAssertTrue(vm.readFailed)
+        XCTAssertEqual(vm.save(saved, creating: true), .unavailable)
+        XCTAssertEqual(vm.toggle(saved), .unavailable)
+        XCTAssertEqual(vm.delete(saved), .unavailable)
+        XCTAssertEqual(vm.delete([saved], confirmation: nil), .unavailable)
+        XCTAssertEqual(vm.cancelQueued(saved, expected: try XCTUnwrap(saved.protection)), .unavailable)
+        XCTAssertEqual(writer.data(forKey: FlintRuleStoreKey.openLimits.rawValue), bytes)
+        XCTAssertTrue(h.center.stops.isEmpty)
+        XCTAssertTrue(h.cleared.isEmpty)
+        writer.storageUnavailable = false
+        vm.refresh()
+        XCTAssertFalse(vm.readFailed)
+        XCTAssertEqual(vm.rules.map(\.name), [saved.name])
+    }
+
+    func testDailyLimitsDistinguishAnEmptyListFromUnavailableOrCorruptStorage() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
+        let minutes = FlintLimitsController(environment: h.environment)
+        let opens = FlintOpenLimitsController(environment: h.environment)
+        XCTAssertEqual(minutes.limitsIfAvailable(), [])
+        XCTAssertEqual(opens.rulesIfAvailable(), [])
+        var missing = h.environment
+        missing.defaults = nil
+        XCTAssertNil(FlintLimitsController(environment: missing).limitsIfAvailable())
+        XCTAssertNil(FlintOpenLimitsController(environment: missing).rulesIfAvailable())
+        for domain in [FlintRuleStoreKey.limits, .openLimits] {
+            h.defaults.set(Data("bad".utf8), forKey: domain.rawValue)
+        }
+        XCTAssertNil(minutes.limitsIfAvailable())
+        XCTAssertNil(opens.rulesIfAvailable())
+        XCTAssertTrue(h.center.stops.isEmpty && h.cleared.isEmpty)
+    }
+
+    func testDailyLimitLinksWaitForAConfirmedReadAndNeverRecreateDeletedRules() {
+        let saved = FlintLimitRule(id: "a", name: "Reading", thresholdMinutes: 30)
+        XCTAssertNil(DailyLimitDestination.create.resolve(in: nil))
+        XCTAssertNil(DailyLimitDestination.edit("a").resolve(in: nil))
+        XCTAssertEqual(DailyLimitDestination.create.resolve(in: []), .create)
+        XCTAssertEqual(DailyLimitDestination.edit("a").resolve(in: [saved]), .edit("a"))
+        XCTAssertEqual(DailyLimitDestination.edit("gone").resolve(in: [saved]), .list)
+    }
+
     func testAdjacentDailyQueuesApplyBeforeTheFirstCallbackInEitherOrderPC11PC15PC16() throws {
         for startFirst in [false, true] {
             let time = try RuleHarness(); defer { time.clean() }

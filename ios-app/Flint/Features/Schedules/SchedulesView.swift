@@ -3,7 +3,8 @@ import FamilyControls
 import FlintCore
 
 @MainActor
-final class SchedulesViewModel: ObservableObject {
+final class SchedulesViewModel: RuleReadSource {
+    @Published private(set) var readFailed = false
     @Published private(set) var retry = RetryFeedback()
     @Published private(set) var rules: [FlintScheduleRule] = []
     @Published private(set) var listFailure: String?
@@ -11,9 +12,12 @@ final class SchedulesViewModel: ObservableObject {
     @Published private(set) var armFailures: [FlintScheduleArmFailure] = []
     @Published private(set) var health = FlintArmingHealth()
     @Published private(set) var observation: FlintProtectionObservation?
-    private var controller = FlintSchedulesController()
+    private let injectedController: FlintSchedulesController?
+    // Resolve live storage again on retry if the shared container was missing at launch.
+    private var controller: FlintSchedulesController { injectedController ?? FlintSchedulesController() }
 
-    init() {
+    init(controller: FlintSchedulesController? = nil) {
+        injectedController = controller
         refresh()
     }
 
@@ -27,7 +31,6 @@ final class SchedulesViewModel: ObservableObject {
     }
 
     private func reloadSchedules() {
-        controller = FlintSchedulesController()
         controller.reload()
         refresh(reportRetry: true)
     }
@@ -35,6 +38,7 @@ final class SchedulesViewModel: ObservableObject {
     func refresh(armFailures: [FlintScheduleArmFailure]? = nil, reportRetry: Bool = false) {
         retry.clear()
         let saved = controller.rulesIfAvailable()
+        readFailed = saved == nil
         rules = saved ?? []
         health = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         listFailure = health.scheduleListFailure(readFailed: saved == nil)
@@ -61,17 +65,21 @@ final class SchedulesViewModel: ObservableObject {
     }
 
     func save(_ rule: FlintScheduleRule, confirmation: FlintRuleConfirmation? = nil, creating: Bool = false) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.upsert(rule, confirmation: confirmation, creating: creating, origin: .interactive); refresh(); return result
     }
     func delete(_ rule: FlintScheduleRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.delete(rule.id, revision: rule.protection?.revision ?? 0, confirmation: confirmation, origin: .interactive); refresh(); return result
     }
     func toggle(_ rule: FlintScheduleRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.setEnabled(rule.id, !rule.enabled, revision: rule.protection?.revision ?? 0,
             confirmation: confirmation, origin: .interactive); refresh(); return result
     }
     func cancel(_ id: String, confirmation: FlintRuleConfirmation?) { controller.cancelPendingChange(id, confirmation: confirmation) }
     func cancelQueued(_ rule: FlintScheduleRule, expected: FlintRuleProtection) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
 }
@@ -99,7 +107,9 @@ struct RulesView: View {
     @State private var now = Date()
     @State private var sleep: FlintSleepConfig?
     @State private var limits: [FlintLimitRule] = []
-    @State private var openLimitCount = 0
+    @State private var openLimitCount: Int?
+    @State private var limitReadFailed = false
+    @State private var groupReadFailed = false
     @State private var cooldownReadFailed = false
     @State private var cooldownRules: [FlintUsageCooldownRule] = []
     @State private var cooldownStatuses: [String: FlintUsageCooldownRuleStatus] = [:]
@@ -147,7 +157,10 @@ struct RulesView: View {
                         limitsSection
                             .padding(.horizontal, gutter)
 
-                        if !groups.isEmpty {
+                        if groupReadFailed {
+                            RuleReadFailureCard(list: .groups, retry: refresh)
+                                .padding(.horizontal, gutter)
+                        } else if !groups.isEmpty {
                             groupsSection(usableWidth: usableWidth)
                                 .padding(.horizontal, gutter)
                         }
@@ -155,8 +168,10 @@ struct RulesView: View {
                         alsoSection
                             .padding(.horizontal, gutter)
 
-                        templatesSection
-                            .padding(.horizontal, gutter)
+                        if !vm.readFailed {
+                            templatesSection
+                                .padding(.horizontal, gutter)
+                        }
                     }
                     .padding(.top, 8)
                     .padding(.bottom, 28)
@@ -167,13 +182,16 @@ struct RulesView: View {
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showAdd) {
                 ScheduleEditor(rule: nil, onSave: { vm.save($0, confirmation: $1, creating: true) })
+                    .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
             }
             .sheet(item: $editing) { rule in
                 ScheduleEditor(rule: rule, onSave: { vm.save($0, confirmation: $1) },
                     onDelete: { vm.delete(rule, confirmation: $0) })
+                    .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
             }
             .sheet(item: $startingTemplate) { preset in
                 ScheduleEditor(rule: preset.draftRule(), asNew: true, onSave: { vm.save($0, confirmation: $1, creating: true) })
+                    .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
             }
             .onAppear(perform: refresh)
             .onChange(of: scenePhase) { phase in
@@ -204,15 +222,19 @@ struct RulesView: View {
         now = Date()
         recoveryGate = readRecoveryGate()
         sleep = FlintSleepRulesController().editorSnapshot()?.config
-        limits = FlintLimitsController().limits()
-        openLimitCount = FlintOpenLimitsController().rules().count
+        let savedLimits = FlintLimitsController().limitsIfAvailable()
+        limitReadFailed = savedLimits == nil
+        limits = savedLimits ?? []
+        openLimitCount = FlintOpenLimitsController().rulesIfAvailable()?.count
         let cooldownController = FlintUsageCooldownController()
         let saved = cooldownController.rulesIfAvailable()
         cooldownReadFailed = saved == nil
         cooldownRules = saved ?? []
         let statuses = cooldownController.statuses(for: cooldownRules, at: now)
         cooldownStatuses = Dictionary(uniqueKeysWithValues: statuses.map { ($0.id, $0) })
-        groups = FlintGroupStore()?.loadAppGroups() ?? []
+        let savedGroups = FlintGroupStore()?.loadAppGroupsIfAvailable()
+        groupReadFailed = savedGroups == nil
+        groups = savedGroups ?? []
         activeSession = FlintSessionController().activeSession
         restingSelection = activeSession?.isAllowList == true
             ? nil : activeSession.flatMap { FlintGroupStore()?.loadSessionSelection(sessionID: $0.id) }
@@ -279,12 +301,14 @@ struct RulesView: View {
                 .flintTitle(32)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
-            Button { showAdd = true } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .bold))
+            if !vm.readFailed {
+                Button { showAdd = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 18, weight: .bold))
+                }
+                .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
+                .accessibilityLabel("New schedule")
             }
-            .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
-            .accessibilityLabel("New schedule")
         }
         .padding(.top, 4)
     }
@@ -415,11 +439,13 @@ struct RulesView: View {
     }
 
     private func leftText(until date: Date) -> String {
-        let seconds = max(0, date.timeIntervalSince(now))
-        let minutes = Int((seconds / 60).rounded())
-        let h = minutes / 60, m = minutes % 60
-        if h == 0 { return "\(m)m" }
-        return m == 0 ? "\(h)h" : String(format: "%dh %02dm", h, m)
+        FlintDisplayText.shortDuration(until: date, from: now)
+    }
+
+    private var openLimitSubtitle: String {
+        guard let count = openLimitCount else { return "Saved open limits unavailable" }
+        if count == 0 { return "Cap opens per day instead of minutes" }
+        return count == 1 ? "1 rule" : "\(count) rules"
     }
 
     // MARK: Schedules (full-width adaptive cards, independent switches, no duplicate +N)
@@ -759,13 +785,13 @@ struct RulesView: View {
             .buttonStyle(.plain)
 
             if cooldownReadFailed {
-                CooldownReadFailureCard { refresh() }
+                RuleReadFailureCard(list: .cooldowns, retry: refresh)
             } else if grouped.isEmpty {
                 FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                     Text("No usage cooldowns yet")
                         .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                         .foregroundStyle(FlintBrand.bone)
-                    Text("Give distracting apps a short cumulative use budget followed by a strict cooldown lock.")
+                    Text("Time adds up across visits. When you reach the limit, the app is blocked until the cooldown ends.")
                         .flintSecondary(13)
                         .fixedSize(horizontal: false, vertical: true)
                     NavigationLink { UsageCooldownsView(auth: auth, openAddOnAppear: true, readRecoveryGate: readRecoveryGate) } label: {
@@ -873,7 +899,7 @@ struct RulesView: View {
                 HStack(spacing: 6) {
                     Text("Limits").flintSection().accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Text(limits.isEmpty ? "Set up" : "All (\(limits.count))")
+                    Text(limitReadFailed ? "Unavailable" : limits.isEmpty ? "Set up" : "All (\(limits.count))")
                         .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
                         .foregroundStyle(FlintBrand.emberText)
                     FlintChevron()
@@ -884,7 +910,9 @@ struct RulesView: View {
             }
             .buttonStyle(.plain)
 
-            if limits.isEmpty {
+            if limitReadFailed {
+                RuleReadFailureCard(list: .timeLimits, retry: refresh)
+            } else if limits.isEmpty {
                 FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                     Text("No daily time limits yet")
                         .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
@@ -892,7 +920,7 @@ struct RulesView: View {
                     Text("Cap total daily minutes for an app, category, or site, then rest it until tomorrow.")
                         .flintSecondary(13)
                         .fixedSize(horizontal: false, vertical: true)
-                    NavigationLink { LimitsView() } label: {
+                    NavigationLink { LimitsView(destination: .create) } label: {
                         Text("Add a limit")
                     }
                     .buttonStyle(GhostButtonStyle(height: 44))
@@ -901,7 +929,7 @@ struct RulesView: View {
             } else {
                 VStack(spacing: 10) {
                     ForEach(limits) { limit in
-                        NavigationLink { LimitsView() } label: { limitCard(limit) }
+                        NavigationLink { LimitsView(destination: .edit(limit.id)) } label: { limitCard(limit) }
                             .buttonStyle(.plain)
                     }
                 }
@@ -1030,7 +1058,7 @@ struct RulesView: View {
                 NavigationLink { OpenLimitsView() } label: {
                     FlintRow(
                         title: "Open limits",
-                        subtitle: openLimitCount == 0 ? "Cap opens per day instead of minutes" : "\(openLimitCount) \(openLimitCount == 1 ? "rule" : "rules")",
+                        subtitle: openLimitSubtitle,
                         chevron: true
                     )
                 }

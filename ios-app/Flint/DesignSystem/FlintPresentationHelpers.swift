@@ -34,7 +34,9 @@ enum FlintDisplayText {
     }
 
     static func shortDuration(until end: Date, from now: Date) -> String {
-        let minutes = max(1, Int((max(0, end.timeIntervalSince(now)) / 60).rounded()))
+        let seconds = end.timeIntervalSince(now)
+        guard seconds.isFinite, seconds > 0, seconds / 60 < Double(Int.max) else { return "0m" }
+        let minutes = Int((seconds / 60).rounded(.up))
         let h = minutes / 60, m = minutes % 60
         if h == 0 { return "\(m)m" }
         return m == 0 ? "\(h)h" : String(format: "%dh %02dm", h, m)

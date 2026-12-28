@@ -57,9 +57,14 @@ public final class FlintOpenLimitsController {
     }
 
     public func rules() -> [FlintOpenLimitRule] {
+        rulesIfAvailable() ?? []
+    }
+
+    /// Only a successfully read, empty list should offer first-time setup.
+    public func rulesIfAvailable() -> [FlintOpenLimitRule]? {
         guard let rules = environment.rulesForDisplay(FlintOpenLimitRule.self) else {
             environment.recordState("openLimits", FlintDesiredRules.unavailable("openLimits", previous: environment.loadHealth()))
-            return []
+            return nil
         }
         return rules
     }

@@ -3,60 +3,64 @@ import FamilyControls
 import FlintCore
 
 @MainActor
-final class LimitsViewModel: ObservableObject {
+final class LimitsViewModel: RuleReadSource {
+    @Published private(set) var readFailed = false
     @Published private(set) var limits: [FlintLimitRule] = []
     @Published private(set) var health = FlintArmingHealth()
     @Published private(set) var observation: FlintProtectionObservation?
-    private let controller = FlintLimitsController()
+    private let injectedController: FlintLimitsController?
+    // Resolve live storage again on retry if the shared container was missing at launch.
+    private var controller: FlintLimitsController { injectedController ?? FlintLimitsController() }
 
-    init() {
+    init(controller: FlintLimitsController? = nil) {
+        injectedController = controller
         refresh()
     }
 
     func refresh() {
-        limits = controller.limits()
+        let saved = controller.limitsIfAvailable()
+        readFailed = saved == nil
+        limits = saved ?? []
         health = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         observation = FlintProtectionObservation.load()
     }
     func save(_ limit: FlintLimitRule, confirmation: FlintRuleConfirmation? = nil, creating: Bool = false) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.upsert(limit, confirmation: confirmation, creating: creating, origin: .interactive); refresh(); return result
     }
     func delete(_ limit: FlintLimitRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.delete(limit.id, revision: limit.protection?.revision ?? 0, confirmation: confirmation, origin: .interactive); refresh(); return result
     }
     func toggle(_ limit: FlintLimitRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.setEnabled(limit.id, !limit.enabled, revision: limit.protection?.revision ?? 0,
             confirmation: confirmation, origin: .interactive); refresh(); return result
     }
     func cancel(_ id: String, confirmation: FlintRuleConfirmation?) { controller.cancelPendingChange(id, confirmation: confirmation) }
     func cancelQueued(_ rule: FlintLimitRule, expected: FlintRuleProtection) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
 }
 
 /// Daily time limits: per-selection daily minute budgets, distinct from recurring cooldowns and open caps.
 struct LimitsView: View {
+    var destination: DailyLimitDestination = .list
+    @State private var didOpenDestination = false
     @StateObject private var vm = LimitsViewModel()
     @StateObject private var flow = RuleMutationFlow()
     @State private var showAdd = false
     @State private var editing: FlintLimitRule?
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .center, spacing: 12) {
-                    Text("App limits")
-                        .flintTitle(30)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button { showAdd = true } label: {
-                        Image(systemName: "plus").font(.system(size: 18, weight: .bold))
-                    }
-                    .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
-                    .accessibilityLabel("New time limit")
+                RuleListHeader(title: "App limits", addLabel: "New time limit", isAvailable: !vm.readFailed) {
+                    showAdd = true
                 }
-                .padding(.top, 4)
 
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Daily minute budgets")
@@ -64,21 +68,14 @@ struct LimitsView: View {
                         .padding(.horizontal, 4)
                         .accessibilityAddTraits(.isHeader)
 
-                    if vm.health.domains["limits"]?.failures.contains(where: { $0.activityName == "limits" }) == true {
-                        FlintCard(radius: 20, padding: EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)) {
-                            Text("Saved Time Limits are unavailable. Existing protection was preserved.")
-                                .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
-                                .foregroundStyle(FlintBrand.danger)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-
-                    if vm.limits.isEmpty {
+                    if vm.readFailed {
+                        RuleReadFailureCard(list: .timeLimits, retry: refreshAndOpen)
+                    } else if vm.limits.isEmpty {
                         FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                             Text("No time limits yet")
                                 .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                                 .foregroundStyle(FlintBrand.bone)
-                            Text("Cap total daily minutes (e.g., 30 minutes of social), then rest until midnight.")
+                            Text("Choose how many minutes to spend in an app, category or website each day.")
                                 .flintSecondary(14)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button("Add a time limit") { showAdd = true }
@@ -102,7 +99,7 @@ struct LimitsView: View {
                         NavigationLink { UsageCooldownsView() } label: {
                             FlintRow(
                                 title: "Usage cooldowns",
-                                subtitle: "Recurring use budgets followed by strict cooldown locks",
+                                subtitle: "Use an app for a set time, then block it until the next cycle",
                                 chevron: true
                             )
                         }
@@ -121,7 +118,7 @@ struct LimitsView: View {
                     .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
 
-                    Text("Daily limits reset at local midnight. Open limits spend one access credit from the block screen.")
+                    Text("Daily limits reset at midnight in the rule’s saved time zone. Other blocks can still apply.")
                         .font(FlintFont.text(12, relativeTo: .caption))
                         .foregroundStyle(FlintBrand.stone)
                         .fixedSize(horizontal: false, vertical: true)
@@ -135,13 +132,30 @@ struct LimitsView: View {
         .background(FlintGroundBackground(fadeHeight: 200, glow: 0.10))
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showAdd) { LimitEditor(limit: nil) { vm.save($0, confirmation: $1, creating: true) } }
+        .sheet(isPresented: $showAdd) {
+            LimitEditor(limit: nil) { vm.save($0, confirmation: $1, creating: true) }
+                .modifier(RuleEditorReadGuard(vm: vm, list: .timeLimits, retry: vm.refresh))
+        }
         .sheet(item: $editing) { limit in
             LimitEditor(limit: limit, onDelete: { vm.delete(limit, confirmation: $0) }) { vm.save($0, confirmation: $1) }
+                .modifier(RuleEditorReadGuard(vm: vm, list: .timeLimits, retry: vm.refresh))
         }
         .ruleMutationFlow(flow)
-        .onAppear { vm.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
+        .onAppear { refreshAndOpen() }
+        .onChange(of: scenePhase) { if $0 == .active { refreshAndOpen() } }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refreshAndOpen() }
+    }
+
+    private func refreshAndOpen() {
+        vm.refresh()
+        guard !didOpenDestination,
+              let route = destination.resolve(in: vm.readFailed ? nil : vm.limits) else { return }
+        didOpenDestination = true
+        switch route {
+        case .list: break
+        case .create: showAdd = true
+        case let .edit(id): editing = vm.limits.first { $0.id == id }
+        }
     }
 
     private func row(_ limit: FlintLimitRule) -> some View {
@@ -151,13 +165,7 @@ struct LimitsView: View {
 
         let editButton = Button { editing = limit } label: {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(displayName)
-                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
-                        .foregroundStyle(active ? FlintBrand.bone : FlintBrand.faint)
-                        .fixedSize(horizontal: false, vertical: true)
-                    FlintStatusPill(text: "\(limit.thresholdMinutes) min/day", style: active ? .ember : .quiet)
-                }
+                DailyLimitHeading(name: displayName, budget: "\(limit.thresholdMinutes) min/day", enabled: active)
                 Text("Resets daily · \(limit.breakLevel.rawValue.capitalized)")
                     .font(FlintFont.text(13, relativeTo: .subheadline))
                     .foregroundStyle(FlintBrand.mist)

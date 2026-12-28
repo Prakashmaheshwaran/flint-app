@@ -3,7 +3,7 @@ import FamilyControls
 import FlintCore
 
 @MainActor
-final class UsageCooldownsViewModel: ObservableObject {
+final class UsageCooldownsViewModel: RuleReadSource {
     @Published private(set) var readFailed = false
     @Published private(set) var rules: [FlintUsageCooldownRule] = []
     @Published private(set) var statuses: [String: FlintUsageCooldownRuleStatus] = [:]
@@ -119,53 +119,6 @@ final class UsageCooldownsViewModel: ObservableObject {
     }
 }
 
-struct CooldownReadFailureCard: View {
-    let retry: () -> Void
-
-    var body: some View {
-        FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
-            Label("Cooldowns unavailable", systemImage: "exclamationmark.triangle")
-                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
-                .foregroundStyle(FlintBrand.emberText)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-            Text("Flint can’t read your saved cooldowns right now. Blocks may still be active. Try again before making changes.")
-                .flintSecondary(14)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("Try again", action: retry)
-                .buttonStyle(GhostButtonStyle(height: 44))
-                .accessibilityLabel("Reload saved cooldowns")
-                .padding(.top, 8)
-        }
-    }
-}
-
-/// Keep the editor and its draft mounted while saved data is temporarily unavailable.
-private struct CooldownEditorReadGuard: ViewModifier {
-    @ObservedObject var vm: UsageCooldownsViewModel
-    let retry: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    func body(content: Content) -> some View {
-        content
-            .disabled(vm.readFailed)
-            .accessibilityHidden(vm.readFailed)
-            .overlay {
-                if vm.readFailed {
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            CooldownReadFailureCard(retry: retry)
-                            Button("Close without saving", role: .destructive) { dismiss() }
-                                .frame(minHeight: 44)
-                        }
-                        .padding(20)
-                    }
-                    .background(FlintBrand.ground.ignoresSafeArea())
-                }
-            }
-    }
-}
-
 /// Generic recurring cumulative-use cooldown rules (e.g. 5m use -> 25m lock, 10m use -> 15m lock).
 /// Grouped by exact use/lock timing while keeping every individual rule independent.
 struct UsageCooldownsView: View {
@@ -203,36 +156,8 @@ struct UsageCooldownsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                if typeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Usage cooldowns")
-                            .flintTitle(30)
-                            .minimumScaleFactor(0.8)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                        Button { showAdd = true } label: {
-                            Label("Add", systemImage: "plus")
-                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .subheadline))
-                        }
-                        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
-                        .accessibilityLabel("New usage cooldown")
-                        .disabled(vm.readFailed)
-                    }
-                    .padding(.top, 4)
-                } else {
-                    HStack(alignment: .center, spacing: 12) {
-                        Text("Usage cooldowns")
-                            .flintTitle(30)
-                            .accessibilityAddTraits(.isHeader)
-                        Spacer()
-                        Button { showAdd = true } label: {
-                            Image(systemName: "plus").font(.system(size: 18, weight: .bold))
-                        }
-                        .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
-                        .accessibilityLabel("New usage cooldown")
-                        .disabled(vm.readFailed)
-                    }
-                    .padding(.top, 4)
+                RuleListHeader(title: "Usage cooldowns", addLabel: "New usage cooldown", isAvailable: !vm.readFailed) {
+                    showAdd = true
                 }
 
                 if let statusSentence = liveGate.statusSentence {
@@ -258,13 +183,13 @@ struct UsageCooldownsView: View {
                 }
 
                 if vm.readFailed {
-                    CooldownReadFailureCard { refreshState() }
+                    RuleReadFailureCard(list: .cooldowns) { refreshState() }
                 } else if vm.rules.isEmpty {
                     FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                         Text("No usage cooldowns yet")
                             .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                             .foregroundStyle(FlintBrand.bone)
-                        Text("Set a recurring cumulative use budget followed by a strict cooldown lock. Each rule tracks usage independently and repeats after its cooldown ends.")
+                        Text("Choose how long you can use an app and how long it stays blocked. The timer starts fresh after each cooldown.")
                             .flintSecondary(14)
                             .fixedSize(horizontal: false, vertical: true)
                         Button("Add a usage cooldown") { showAdd = true }
@@ -293,17 +218,20 @@ struct UsageCooldownsView: View {
                 }
 
                 FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                    if let cap = vm.capacity {
-                        Text("iOS monitor slots in use: \(cap.unrelatedCount + cap.steadyOwnedCount)/\(cap.limit) steady (\(cap.unrelatedCount + cap.singleTransitionPeak)/\(cap.limit) peak).")
-                            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
-                            .foregroundStyle(FlintBrand.mist)
+                    if let cap = vm.capacity, !cap.fitsSingleTransition || !cap.fitsCurrentUnion {
+                        Label("iOS may not be able to run every timer. Check again before adding another rule.",
+                              systemImage: "exclamationmark.triangle")
+                            .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.emberText)
                             .fixedSize(horizontal: false, vertical: true)
+                            .padding(.bottom, 6)
                     }
-                    Text("Cooldowns end automatically. You can’t pause or stop one early. If available, use Emergency Pass in You. Other blocks keep their own end times.")
-                        .font(FlintFont.text(12, relativeTo: .caption))
-                        .foregroundStyle(FlintBrand.stone)
+                    Text("A cooldown ends automatically. You can’t pause or end it early. Other blocks keep their own end times.")
+                        .flintSecondary(14)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
+                    Text("For emergencies, look for Emergency Pass in You.")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
                     if !vm.readFailed {
                         Button(vm.busy ? "Checking…" : "Check again") { vm.checkAgain() }
                             .buttonStyle(GhostButtonStyle(height: 44))
@@ -324,7 +252,7 @@ struct UsageCooldownsView: View {
                 vm.save(existingID: nil, name: name, selection: selection,
                         usageMinutes: useMins, cooldownMinutes: cooldownMins)
             }
-            .modifier(CooldownEditorReadGuard(vm: vm, retry: refreshState))
+            .modifier(RuleEditorReadGuard(vm: vm, list: .cooldowns, retry: refreshState))
         }
         .sheet(item: $editing) { rule in
             UsageCooldownEditor(
@@ -337,20 +265,9 @@ struct UsageCooldownsView: View {
                 vm.save(existingID: rule.id, name: name, selection: selection,
                         usageMinutes: useMins, cooldownMinutes: cooldownMins)
             }
-            .modifier(CooldownEditorReadGuard(vm: vm, retry: refreshState))
+            .modifier(RuleEditorReadGuard(vm: vm, list: .cooldowns, retry: refreshState))
         }
-        .onAppear {
-            refreshState()
-            guard !didConsumeInitialRoute else { return }
-            didConsumeInitialRoute = true
-            guard !vm.readFailed else { return }
-            if let targetID = initialEditingRuleID,
-               let match = vm.rules.first(where: { $0.id == targetID }) {
-                editing = match
-            } else if openAddOnAppear {
-                showAdd = true
-            }
-        }
+        .onAppear(perform: refreshState)
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 refreshState()
@@ -382,6 +299,13 @@ struct UsageCooldownsView: View {
         auth.refresh()
         recoveryGate = readRecoveryGate()
         vm.refresh(at: now)
+        guard !didConsumeInitialRoute, !vm.readFailed else { return }
+        didConsumeInitialRoute = true
+        if let targetID = initialEditingRuleID {
+            editing = vm.rules.first { $0.id == targetID }
+        } else if openAddOnAppear {
+            showAdd = true
+        }
     }
 
     private func row(_ rule: FlintUsageCooldownRule) -> some View {
@@ -623,42 +547,19 @@ struct UsageCooldownEditor: View {
                         .padding(.horizontal, 4)
 
                         FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                            Stepper(value: $usageMinutes,
-                                    in: FlintUsageCooldownRule.minUsageMinutes...FlintUsageCooldownRule.maxUsageMinutes) {
-                                HStack {
-                                    Text("Use budget")
-                                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Spacer()
-                                    Text("\(usageMinutes) min")
-                                        .font(FlintFont.display(18, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.emberText)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .disabled(editsLocked)
-
+                            RuleCountControl(title: "Use for", value: $usageMinutes,
+                                range: FlintUsageCooldownRule.minUsageMinutes...FlintUsageCooldownRule.maxUsageMinutes)
                             FlintHairline().padding(.vertical, 6)
-
-                            Stepper(value: $cooldownMinutes,
-                                    in: FlintUsageCooldownRule.minCooldownMinutes...FlintUsageCooldownRule.maxCooldownMinutes) {
-                                HStack {
-                                    Text("Cooldown lock")
-                                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Spacer()
-                                    Text("\(cooldownMinutes) min")
-                                        .font(FlintFont.display(18, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.emberText)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .disabled(editsLocked)
+                            RuleCountControl(title: "Block for", value: $cooldownMinutes,
+                                range: FlintUsageCooldownRule.minCooldownMinutes...FlintUsageCooldownRule.maxCooldownMinutes)
                         }
+                        .disabled(editsLocked)
 
-                        Text("Cumulative foreground use across opens triggers the cooldown. Once locked, no ordinary early exit or break is available; a fresh cycle begins after the cooldown ends.")
-                            .font(FlintFont.text(13, relativeTo: .subheadline))
-                            .foregroundStyle(FlintBrand.stone)
+                        Text("Time adds up across visits. All apps and sites in this rule share one timer. For separate timers, create a rule for each app.")
+                            .flintSecondary(14)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Once a cooldown starts, there are no breaks or early stops. The timer resets when the block ends.")
+                            .flintSecondary(14)
                             .fixedSize(horizontal: false, vertical: true)
 
                         if let errorMessage {

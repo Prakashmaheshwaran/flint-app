@@ -191,7 +191,7 @@ struct FlintEditorHeader: View {
     private var save: some View {
         Button("Save", action: onSave)
             .lineLimit(1)
-            .buttonStyle(BoneButtonStyle(height: 38))
+            .buttonStyle(BoneButtonStyle(height: 44))
             .disabled(!canSave)
     }
 }

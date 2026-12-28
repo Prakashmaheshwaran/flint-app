@@ -57,6 +57,10 @@ struct TodayView: View {
                             scheduleFailureCard(failure)
                         }
 
+                        if cooldownReadFailed {
+                            RuleReadFailureCard(list: .cooldowns) { readLiveProtection() }
+                        }
+
                         nowSection
                         retry.label
 
@@ -140,7 +144,7 @@ struct TodayView: View {
             health: health,
             observation: observation,
             at: now,
-            readFailed: scheduleReadFailed,
+            readFailed: scheduleReadFailed || cooldownReadFailed,
             recoveryGate: recoveryGate
         )
         return ViewThatFits(in: .horizontal) {
@@ -222,13 +226,6 @@ struct TodayView: View {
         FlintTodaySchedule.current(in: rules, at: now)
     }
 
-    private var validatedCoolingStatuses: [FlintUsageCooldownRuleStatus] {
-        FlintUsageCooldownSummary.validatedCoolingStatuses(
-            rules: cooldownRules,
-            statuses: cooldownStatuses
-        )
-    }
-
     private var enforcingCoolingStatuses: [FlintUsageCooldownRuleStatus] {
         FlintUsageCooldownSummary.enforcingStatuses(
             rules: cooldownRules,
@@ -242,10 +239,6 @@ struct TodayView: View {
             rules: cooldownRules,
             statuses: cooldownStatuses
         )
-    }
-
-    private var hasLiveProtectionCandidate: Bool {
-        vm.active != nil || currentSchedule != nil || !validatedCoolingStatuses.isEmpty || delayedBlock?.phase.isActive == true
     }
 
     private var expiryRefreshDate: Date? {
@@ -265,7 +258,7 @@ struct TodayView: View {
     @ViewBuilder private var nowSection: some View {
         if case let .suspendedRecovery(until) = liveGate {
             recoveryNowCard(until: until)
-        } else if case .unavailable = liveGate, hasLiveProtectionCandidate {
+        } else if case .unavailable = liveGate {
             unavailableNowCard
         } else if let active = vm.active {
             activeSessionCard(active)
@@ -279,7 +272,7 @@ struct TodayView: View {
             activeCooldownCard(repairCooling)
         } else if let delayed = delayedBlock, delayed.phase.isActive {
             activeDelayedBlockCard(delayed)
-        } else {
+        } else if !scheduleReadFailed && !cooldownReadFailed {
             emptyNowCard
         }
     }
@@ -852,7 +845,8 @@ struct TodayView: View {
     }
 
     private var rulesSummarySubtitle: String {
-        FlintDisplayText.schedulesSummary(
+        if scheduleReadFailed { return "Saved schedules unavailable" }
+        return FlintDisplayText.schedulesSummary(
             enabledCount: rules.filter(\.enabled).count,
             totalCount: rules.count
         )
@@ -1343,11 +1337,10 @@ struct TodayView: View {
     // MARK: Idle Copy (real rules only — preserved for FlintFixtureUITests)
 
     private var headline: String {
-        cooldownReadFailed ? "Cooldowns unavailable" : "A quiet day so far."
+        "A quiet day so far."
     }
 
     private var subline: String {
-        if cooldownReadFailed { return "Blocks may still be active. Open Usage cooldowns to retry." }
         var parts: [String] = []
         if let next = FlintTodaySchedule.next(in: rules, at: now) {
             let name = FlintDisplayText.trimmedName(next.name, fallback: "Schedule")

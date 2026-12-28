@@ -3,36 +3,47 @@ import FamilyControls
 import FlintCore
 
 @MainActor
-final class OpenLimitsViewModel: ObservableObject {
+final class OpenLimitsViewModel: RuleReadSource {
+    @Published private(set) var readFailed = false
     @Published private(set) var rules: [FlintOpenLimitRule] = []
     @Published private(set) var health = FlintArmingHealth()
     @Published private(set) var observation: FlintProtectionObservation?
-    private let controller = FlintOpenLimitsController()
+    private let injectedController: FlintOpenLimitsController?
+    // Resolve live storage again on retry if the shared container was missing at launch.
+    private var controller: FlintOpenLimitsController { injectedController ?? FlintOpenLimitsController() }
 
-    init() {
+    init(controller: FlintOpenLimitsController? = nil) {
+        injectedController = controller
         refresh()
     }
 
     func refresh() {
-        rules = controller.rules()
+        let saved = controller.rulesIfAvailable()
+        readFailed = saved == nil
+        rules = saved ?? []
         health = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         observation = FlintProtectionObservation.load()
     }
     func save(_ rule: FlintOpenLimitRule, confirmation: FlintRuleConfirmation? = nil, creating: Bool = false) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.upsert(rule, confirmation: confirmation, creating: creating, origin: .interactive); refresh(); return result
     }
     func delete(_ rule: FlintOpenLimitRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.delete(rule.id, revision: rule.protection?.revision ?? 0, confirmation: confirmation, origin: .interactive); refresh(); return result
     }
     func toggle(_ rule: FlintOpenLimitRule, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.setEnabled(rule.id, !rule.enabled, revision: rule.protection?.revision ?? 0,
             confirmation: confirmation, origin: .interactive); refresh(); return result
     }
     func cancel(_ id: String, confirmation: FlintRuleConfirmation?) { controller.cancelPendingChange(id, confirmation: confirmation) }
     func cancelQueued(_ rule: FlintOpenLimitRule, expected: FlintRuleProtection) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
     func delete(_ rules: [FlintOpenLimitRule], confirmation: FlintRuleConfirmation?) -> FlintRuleMutationResult {
+        guard !readFailed else { return .unavailable }
         let result = controller.deleteBatch(rules, confirmation: confirmation, origin: .interactive); refresh(); return result
     }
 }
@@ -43,37 +54,24 @@ struct OpenLimitsView: View {
     @StateObject private var flow = RuleMutationFlow()
     @State private var showAdd = false
     @State private var editing: FlintOpenLimitRule?
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .center, spacing: 12) {
-                    Text("Open limits")
-                        .flintTitle(30)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button { showAdd = true } label: {
-                        Image(systemName: "plus").font(.system(size: 18, weight: .bold))
-                    }
-                    .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
-                    .accessibilityLabel("New open limit")
+                RuleListHeader(title: "Open limits", addLabel: "New open limit", isAvailable: !vm.readFailed) {
+                    showAdd = true
                 }
-                .padding(.top, 4)
 
-                if vm.health.domains["openLimits"]?.failures.contains(where: { $0.activityName == "openLimits" }) == true {
-                    FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                        Text("Saved Open Limits are unavailable. Existing protection was preserved.")
-                            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
-                            .foregroundStyle(FlintBrand.danger)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if vm.readFailed {
+                    RuleReadFailureCard(list: .openLimits, retry: vm.refresh)
                 } else if vm.rules.isEmpty {
                     FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                         Text("No open limits yet")
                             .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                             .foregroundStyle(FlintBrand.bone)
-                        Text("Choose how many access credits you can use each day for an app or website. Each accepted credit gives up to 5 minutes, ending sooner at the daily reset. Apps and sites stay blocked between credits.")
+                        Text("Choose how many times a day you can open an app or site. It stays blocked between opens.")
                             .flintSecondary(14)
                             .fixedSize(horizontal: false, vertical: true)
                         Button("Add an open limit") { showAdd = true }
@@ -88,7 +86,7 @@ struct OpenLimitsView: View {
                     }
                 }
 
-                Text("Each open credit lasts up to 5 minutes and resets daily in the rule’s saved time zone. Another active rule may prevent credit use.")
+                Text("Each open lasts up to 5 minutes or until midnight in the rule’s time zone. Your opens reset then. Other blocks still apply.")
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.stone)
                     .fixedSize(horizontal: false, vertical: true)
@@ -101,12 +99,17 @@ struct OpenLimitsView: View {
         .background(FlintGroundBackground(fadeHeight: 200, glow: 0.10))
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showAdd) { OpenLimitEditor(rule: nil) { vm.save($0, confirmation: $1, creating: true) } }
+        .sheet(isPresented: $showAdd) {
+            OpenLimitEditor(rule: nil) { vm.save($0, confirmation: $1, creating: true) }
+                .modifier(RuleEditorReadGuard(vm: vm, list: .openLimits, retry: vm.refresh))
+        }
         .sheet(item: $editing) { rule in
             OpenLimitEditor(rule: rule, onDelete: { vm.delete(rule, confirmation: $0) }) { vm.save($0, confirmation: $1) }
+                .modifier(RuleEditorReadGuard(vm: vm, list: .openLimits, retry: vm.refresh))
         }
         .ruleMutationFlow(flow)
         .onAppear { vm.refresh() }
+        .onChange(of: scenePhase) { if $0 == .active { vm.refresh() } }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
     }
 
@@ -117,13 +120,7 @@ struct OpenLimitsView: View {
 
         let editButton = Button { editing = rule } label: {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(displayName)
-                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
-                        .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
-                        .fixedSize(horizontal: false, vertical: true)
-                    FlintStatusPill(text: creditLabel, style: rule.enabled ? .ember : .quiet)
-                }
+                DailyLimitHeading(name: displayName, budget: creditLabel, enabled: rule.enabled)
                 Text("\(rule.breakLevel.rawValue.capitalized) · Resets daily (\(rule.protection?.timeZoneID ?? TimeZone.current.identifier))")
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.mist)
@@ -302,18 +299,7 @@ struct OpenLimitEditor: View {
                         .padding(.horizontal, 4)
 
                         FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                            Stepper(value: $opensAllowed, in: 1...20, step: 1) {
-                                HStack {
-                                    Text("Opens per day")
-                                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Spacer()
-                                    Text("\(opensAllowed) \(opensAllowed == 1 ? "open" : "opens")")
-                                        .font(FlintFont.display(18, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.emberText)
-                                        .monospacedDigit()
-                                }
-                            }
+                            RuleCountControl(title: "Opens per day", value: $opensAllowed, range: 1...20, unit: .opens)
                         }
 
                         VStack(alignment: .leading, spacing: 10) {

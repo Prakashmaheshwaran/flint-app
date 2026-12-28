@@ -36,6 +36,34 @@ final class FlintUIComponentRegressionTests: XCTestCase {
         return host.sizeThatFits(in: CGSize(width: width, height: 2_000))
     }
 
+    func testRuleRecoveryAndDailyLimitsFitNarrowAndLargeTextLayouts() {
+        for width: CGFloat in [280, 303, 330, 362] {
+            for list in SavedRuleList.allCases {
+                let card = RuleReadFailureCard(list: list, retry: {})
+                let compact = measure(card, width: width, type: .large)
+                let expanded = measure(card, width: width, type: .accessibility5)
+                XCTAssertGreaterThan(compact.height, 100)
+                XCTAssertGreaterThan(expanded.height, compact.height, list.rawValue)
+                XCTAssertLessThanOrEqual(expanded.width, width + 0.5, list.rawValue)
+                XCTAssertLessThanOrEqual(compact.width, width + 0.5, list.rawValue)
+                XCTAssertTrue(list.retryLabel.contains(list.rawValue.lowercased()))
+            }
+            let heading = DailyLimitHeading(name: "Reading, messages and evening social feeds", budget: "999 min/day", enabled: true)
+            let narrow = measure(heading, width: width - 62, type: .large)
+            let expanded = measure(heading, width: width, type: .accessibility5)
+            XCTAssertLessThanOrEqual(narrow.width, width - 62 + 0.5)
+            XCTAssertLessThanOrEqual(expanded.width, width + 0.5)
+            XCTAssertGreaterThan(expanded.height, narrow.height)
+        }
+    }
+
+    func testRemainingTimeOnlyShowsZeroAfterTheDeadline() {
+        let now = Date(timeIntervalSinceReferenceDate: 10_000)
+        for (seconds, expected) in [(0.0, "0m"), (0.1, "1m"), (12, "1m"), (60, "1m"), (61, "2m"), (3_601, "1h 01m")] {
+            XCTAssertEqual(FlintDisplayText.shortDuration(until: now.addingTimeInterval(seconds), from: now), expected)
+        }
+    }
+
     func testCategoryOnlyBadgeHasIntrinsicRoomAtSmallAndLargeTileSizes() {
         for side: CGFloat in [20, 44] {
             let badge = FlintAppIconStack(targets: [], size: side, totalCount: 123)

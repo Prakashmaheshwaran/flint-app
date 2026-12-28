@@ -38,9 +38,14 @@ public final class FlintLimitsController {
     }
 
     public func limits() -> [FlintLimitRule] {
+        limitsIfAvailable() ?? []
+    }
+
+    /// A failed read must remain visible even when the health report cannot be saved.
+    public func limitsIfAvailable() -> [FlintLimitRule]? {
         guard let rules = environment.rulesForDisplay(FlintLimitRule.self) else {
             environment.recordState("limits", FlintDesiredRules.unavailable("limits", previous: environment.loadHealth()))
-            return []
+            return nil
         }
         return rules
     }
