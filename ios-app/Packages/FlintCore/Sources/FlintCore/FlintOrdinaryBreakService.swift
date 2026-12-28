@@ -260,7 +260,8 @@ public final class FlintOrdinaryBreakService {
                 }
                 guard grants.hasCapacity else { return .refused(.capacity) }
                 switch FlintBreakAuthorization.decide(contributors: context.contributors,
-                    existingGrants: grants.records.filter { $0.endReason == nil }.map(\.grant), request: request, clock: now.clock) {
+                    existingGrants: grants.records.filter { $0.endReason == nil }.map(\.grant),
+                    request: request, clock: now.clock, easyBudgets: grants.easyBudgets ?? [:]) {
                 case let .deny(reason): return self.denied(reason, grants: grants, now: now)
                 case .confirmEasy:
                     grants.pending = request; state.ordinaryGrants = grants
@@ -320,12 +321,15 @@ public final class FlintOrdinaryBreakService {
                 }
                 let result = FlintBreakAuthorization.commitPlan(contributors: context.contributors,
                     existingGrants: grants.records.filter { $0.endReason == nil }.map(\.grant), request: request,
-                    clock: now.clock, grantID: UUID().uuidString, confirmed: true)
+                    clock: now.clock, grantID: UUID().uuidString, confirmed: true,
+                    easyBudgets: grants.easyBudgets ?? [:])
                 guard case let .commit(plan) = result else {
                     switch result {
                     case .waitNotMatured: refusal = .waitNotMatured
                     case .pendingMismatch: refusal = .pendingMismatch
                     case .denied(.hardcore): refusal = .hardcore
+                    case .denied(.easyBudgetExhausted): refusal = .easyBudgetExhausted
+                    case let .denied(.easyCooldown(left)): refusal = .easyCooldown(left)
                     default: refusal = .unavailable
                     }
                     throw refusal!
@@ -383,7 +387,8 @@ public final class FlintOrdinaryBreakService {
                 guard let i = state.ordinaryGrants?.records.firstIndex(where: { $0.grant.id == grantID }) else {
                     throw FlintOrdinaryBreakError.unavailable
                 }
-                state.ordinaryGrants?.records[i].end(.resumeNow, at: .init(clock: self.clock))
+                state.ordinaryGrants?.endRecord(at: i, reason: .resumeNow, at: .init(clock: self.clock),
+                                                sessionAuthority: state.sessionAuthority)
             }) else { return }
             let reconciled = self.reconcileLocked()
             if !reconciled.shouldPublish { self.publish() }
@@ -417,14 +422,19 @@ public final class FlintOrdinaryBreakService {
             let initialRecords = grants.records
             let now = FlintLedgerInstant(clock: self.clock)
             guard FlintOrdinaryGrantState.validObservation(now) else { throw FlintOrdinaryBreakError.unavailable }
+            // Prune proven-dead Easy budgets and checkpoint live ones (`A4`, `EBB-B1`).
+            // Intentionally excluded from `mutated` / `shouldPublish` so idle cooldown checkpoints
+            // or dead-budget cleanup never republish Live Activity (`N1`).
+            grants.pruneDeadEasyBudgets(sessionAuthority: state.sessionAuthority)
+            grants.checkpointEasyBudgets(at: now)
             let context = self.context(state, now)
             for i in grants.records.indices where grants.records[i].endReason == nil {
                 let record = grants.records[i]
                 if !FlintLedgerInstant.isSameBootWithinTolerance(record.grant.acceptedAt.bootID, now.bootID)
                     || now.monotonic < record.grant.acceptedAt.monotonic {
-                    grants.records[i].end(.reboot, at: now)
+                    grants.endRecord(at: i, reason: .reboot, at: now, sessionAuthority: state.sessionAuthority)
                 } else if record.remaining(at: now) == 0 {
-                    grants.records[i].end(.deadline, at: now)
+                    grants.endRecord(at: i, reason: .deadline, at: now, sessionAuthority: state.sessionAuthority)
                     let late = max(0, now.monotonic - record.grant.deadline.monotonic)
                     if late > 1 {
                         state.remember(.init(id: record.grant.id + ".break.expiry", kind: "break.expiry",
@@ -446,7 +456,8 @@ public final class FlintOrdinaryBreakService {
                                     $0.cause.causeID == owner.contributor.cause?.causeID
                                 }
                             }
-                            grants.records[i].end(newCause && oldStillPresent ? .newCommitment : .supersession, at: now)
+                            grants.endRecord(at: i, reason: newCause && oldStillPresent ? .newCommitment : .supersession,
+                                             at: now, sessionAuthority: state.sessionAuthority)
                         }
                     }
                 }
@@ -461,7 +472,7 @@ public final class FlintOrdinaryBreakService {
                         guard self.registered(record.activityName) else { throw FlintOrdinaryBreakError.unavailable }
                         grants.records[i].carrierCheckpoint = now
                     } catch {
-                        grants.records[i].end(.carrierFailed, at: now)
+                        grants.endRecord(at: i, reason: .carrierFailed, at: now, sessionAuthority: state.sessionAuthority)
                         state.remember(.init(id: record.grant.id + ".break.carrier_failed", kind: "break.carrier_failed",
                             result: "protection_restoration_pending", at: now.wall))
                     }
@@ -504,8 +515,11 @@ public final class FlintOrdinaryBreakService {
         }
         let applied = (try? ledger.transaction { state in
             guard var grants = state.ordinaryGrants else { return }
+            let clearedAt = FlintLedgerInstant(clock: self.clock)
             for i in grants.records.indices { grants.records[i].applicationPending = false }
-            try grants.archiveFinished(); state.ordinaryGrants = grants
+            try grants.archiveFinished(at: clearedAt, sessionAuthority: state.sessionAuthority)
+            grants.pruneDeadEasyBudgets(sessionAuthority: state.sessionAuthority)
+            state.ordinaryGrants = grants
         }.get()) != nil
         if applied && !records.contains(where: { $0.endReason == .carrierFailed }) {
             reportRecovery(records.filter { $0.remaining(at: now) > 0 }.map(\.activityName))
@@ -539,6 +553,8 @@ public final class FlintOrdinaryBreakService {
         switch reason {
         case .hardcore: return .refused(.hardcore)
         case .unavailable: return .refused(.unavailable)
+        case .easyBudgetExhausted: return .refused(.easyBudgetExhausted)
+        case let .easyCooldown(left): return .refused(.easyCooldown(left))
         case let .activeGrant(left):
             if let record = grants.records.first(where: { $0.remaining(at: now) > 0 }) { return .active(record, remaining: left) }
             return .refused(.activeGrant(left))

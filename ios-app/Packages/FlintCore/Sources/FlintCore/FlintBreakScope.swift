@@ -58,11 +58,14 @@ public struct FlintBreakContributor: Equatable, Sendable {
     public let timeKnown: Bool
     /// The exact persisted ledger entry; nil for a Harder cause means unavailable, not n = 0.
     public let harder: FlintLedgerState.Harder?
+    /// Persisted Easy block-list session break budget; nil for non-Easy / non-session causes.
+    public let easyBudget: FlintOrdinaryGrantState.EasyBreakBudget?
 
     public init(cause: FlintCauseState?, selection: Selection?, logicalEnd: FlintLedgerInstant?,
-                timeKnown: Bool, harder: FlintLedgerState.Harder? = nil) {
+                timeKnown: Bool, harder: FlintLedgerState.Harder? = nil,
+                easyBudget: FlintOrdinaryGrantState.EasyBreakBudget? = nil) {
         self.cause = cause; self.selection = selection; self.logicalEnd = logicalEnd
-        self.timeKnown = timeKnown; self.harder = harder
+        self.timeKnown = timeKnown; self.harder = harder; self.easyBudget = easyBudget
     }
 }
 

@@ -33,6 +33,8 @@ struct SessionView: View {
     @State private var passStatus: FlintEmergencyPassStatus?
     @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
     @State private var passRefreshID = UUID()
+    @State private var lastObservedBreakID: String?
+    @State private var breakHydrated = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var colorScheme
@@ -101,6 +103,7 @@ struct SessionView: View {
                 EmergencyPassSheet(
                     onKeep: { withAnimation(.easeOut(duration: 0.3)) { showPass = false } },
                     onApplied: {
+                        recoveryGate = readRecoveryGate()
                         vm.emergencyPassDidApply()
                         showPass = false
                     }
@@ -135,10 +138,15 @@ struct SessionView: View {
             }
         }
         .onAppear {
+            #if DEBUG
+            vm.applyEasyBreakBudgetFixtureIfPresent()
+            #endif
             auth.refresh()
             recoveryGate = readRecoveryGate()
             refreshPassStatus()
             vm.refreshBreakStatus()
+            lastObservedBreakID = vm.ordinaryBreak?.grant.id
+            breakHydrated = true
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -146,6 +154,32 @@ struct SessionView: View {
                 recoveryGate = readRecoveryGate()
                 refreshPassStatus()
                 vm.refreshBreakStatus()
+            }
+        }
+        .onChange(of: vm.ordinaryBreak?.grant.id) { newID in
+            let previousID = lastObservedBreakID
+            lastObservedBreakID = newID
+            let currentGate = readRecoveryGate()
+            if let message = Self.breakTransitionAnnouncement(
+                previousID: previousID,
+                newID: newID,
+                hydrated: breakHydrated,
+                resumingBreak: vm.resumingBreak,
+                recoveryGate: currentGate,
+                hasActiveSession: vm.active != nil
+            ) {
+                UIAccessibility.post(notification: .announcement, argument: message)
+            }
+        }
+        .onChange(of: vm.resumingBreak) { restoring in
+            let currentGate = readRecoveryGate()
+            if let message = Self.resumeCompletionAnnouncement(
+                restoring: restoring,
+                ordinaryBreakID: vm.ordinaryBreak?.grant.id,
+                recoveryGate: currentGate,
+                hasActiveSession: vm.active != nil
+            ) {
+                UIAccessibility.post(notification: .announcement, argument: message)
             }
         }
         .onChange(of: vm.errorText) { message in
@@ -496,13 +530,68 @@ struct SessionView: View {
         }
     }
 
+    private var showsActiveBreakStatus: Bool {
+        #if DEBUG
+        if vm.debugActiveBreakPreview { return true }
+        #endif
+        return vm.ordinaryBreak != nil
+    }
+
+    var cooldownAccessibilityLabel: String {
+        if vm.isBreakCooldownSuppressedBySessionEnd {
+            return "No more breaks before this session ends"
+        }
+        let rem = max(1, vm.breakCooldownRemainingCount ?? 1)
+        let breaksText = rem == 1 ? "1 break" : "\(rem) breaks"
+        return "Next break available in \(Self.spoken(vm.breakCooldownRemaining)). \(breaksText) left this session."
+    }
+
+    var breakButtonAccessibilityHint: String {
+        if vm.breakPreview.kind == .confirm, let rem = vm.breakPreview.remainingBreaks {
+            let breaksText = rem == 1 ? "1 break" : "\(rem) breaks"
+            let categorySuffix = vm.breakPreview.message.contains("whole categories")
+                ? " Selected categories are released as whole categories." : ""
+            return "Up to 5 minutes of access. \(breaksText) left this session.\(categorySuffix)"
+        }
+        return vm.breakPreview.message
+    }
+
+    static func breakTransitionAnnouncement(
+        previousID: String?,
+        newID: String?,
+        hydrated: Bool,
+        resumingBreak: Bool,
+        recoveryGate: FlintPassRecoveryGate,
+        hasActiveSession: Bool
+    ) -> String? {
+        guard hydrated, newID != previousID else { return nil }
+        if newID != nil {
+            return "5-minute break started"
+        }
+        guard !resumingBreak, hasActiveSession, recoveryGate == .enforcing else { return nil }
+        return "Break ended. Protection is back."
+    }
+
+    static func resumeCompletionAnnouncement(
+        restoring: Bool,
+        ordinaryBreakID: String?,
+        recoveryGate: FlintPassRecoveryGate,
+        hasActiveSession: Bool
+    ) -> String? {
+        guard !restoring, ordinaryBreakID == nil, hasActiveSession, recoveryGate == .enforcing else { return nil }
+        return "Break ended. Protection is back."
+    }
+
     @ViewBuilder private func breakStatusPreview(_ active: FlintActiveSession) -> some View {
         if vm.resumingBreak {
             Text("Applying protection").flintSecondary(12)
-        } else if vm.ordinaryBreak != nil {
+                .accessibilityIdentifier("session.break.status")
+        } else if showsActiveBreakStatus {
             let statusText = Text(vm.ordinaryBreak?.applicationPending == true ? "Applying break" : "Break · \(Self.clock(vm.breakRemaining)) left")
                 .flintSecondary(12)
+                .monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("session.break.status")
             let resumeButton = Button("Resume now", action: vm.resumeBreakNow)
                 .buttonStyle(GhostButtonStyle(height: 44))
             ViewThatFits(in: .horizontal) {
@@ -517,25 +606,44 @@ struct SessionView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else if vm.breakPreview.isActionable {
+        } else if vm.isInPomodoroRest {
             EmptyView()
-        } else {
-            Text(vm.breakPreview.message).flintSecondary(12)
+        } else if let cooldownLine = vm.breakCooldownStatusLine {
+            Text(cooldownLine)
+                .flintSecondary(12)
+                .monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("session.break.status")
+                .accessibilityLabel(cooldownAccessibilityLabel)
+        } else if vm.breakPreview.isActionable {
+            if let statusLine = vm.breakPreview.statusLine {
+                Text(statusLine)
+                    .flintSecondary(12)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("session.break.status")
+            } else {
+                EmptyView()
+            }
+        } else {
+            Text(vm.breakPreview.statusLine ?? vm.breakPreview.message)
+                .flintSecondary(12)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("session.break.status")
         }
     }
 
     @ViewBuilder private func breakRow(_ active: FlintActiveSession) -> some View {
+        let showBreakButton = vm.breakPreview.isActionable && !vm.isInPomodoroRest && !showsActiveBreakStatus
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                if vm.breakPreview.isActionable {
+                if showBreakButton {
                     breakActionButton
                 }
                 Spacer(minLength: 8)
                 endEarlyControl(active)
             }
             VStack(alignment: .leading, spacing: 8) {
-                if vm.breakPreview.isActionable {
+                if showBreakButton {
                     breakActionButton
                 }
                 endEarlyControl(active)
@@ -550,7 +658,7 @@ struct SessionView: View {
         }
         .buttonStyle(GhostButtonStyle(height: 44))
         .accessibilityLabel("Take a 5-minute break")
-        .accessibilityHint(vm.breakPreview.message)
+        .accessibilityHint(breakButtonAccessibilityHint)
     }
 
     @ViewBuilder private func endEarlyControl(_ active: FlintActiveSession) -> some View {
@@ -598,9 +706,15 @@ struct SessionView: View {
     }
 
     static func spoken(_ t: TimeInterval) -> String {
-        let total = Int(t.rounded())
+        let total = max(0, Int(t.rounded()))
+        if total < 60 { return "less than 1 minute" }
         let h = total / 3600, m = (total % 3600) / 60
-        return h > 0 ? "\(h) hours \(m) minutes" : "\(m) minutes"
+        let hourText = h == 1 ? "1 hour" : "\(h) hours"
+        let minuteText = m == 1 ? "1 minute" : "\(m) minutes"
+        if h > 0 {
+            return m > 0 ? "\(hourText) \(minuteText)" : hourText
+        }
+        return minuteText
     }
 }
 

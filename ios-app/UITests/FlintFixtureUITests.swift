@@ -43,6 +43,8 @@ final class FlintFixtureUITests: XCTestCase {
     func testAddOnlyTighteningCommitUpdatesSessionAndAccessibility() throws { try tightenCommitAndAccessibility() }
     func testAddOnlyTighteningPomodoroRestOrdinaryBreakAndNilSelection() throws { try tightenPomodoroBreakAndNilSelection() }
     func testAddOnlyTighteningExcludesSleepAllowGroup() throws { try tightenSleepAllowGroupExcluded() }
+    func testEasyBreakBudgetStatesAtDefaultSize() throws { try easyBreakBudgetFixtures(accessibility: false) }
+    func testEasyBreakBudgetStatesAtAccessibilitySize() throws { try easyBreakBudgetFixtures(accessibility: true) }
 
     private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true, extraArgs: [String] = []) {
         app = XCUIApplication()
@@ -443,6 +445,75 @@ final class FlintFixtureUITests: XCTestCase {
         XCTAssertTrue(app.buttons["tighten.group.preview-group-social"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["tighten.group.preview-sleep-essentials"].exists, "Sleep allowGroupID must be excluded")
         capture("tighten-sleep-group-excluded")
+    }
+
+    /// Simulator fixture verification for Easy Session Break Budget (`EBB-S01..EBB-S04`) at Default & AX5.
+    /// Verifies compact ready status line, cooldown, short-session suppression, exhausted state,
+    /// active break row, and hidden break controls during Easy Pomodoro planned rest.
+    private func easyBreakBudgetFixtures(accessibility: Bool) throws {
+        // EBB-S01: Ready (3 left), Ready (1 left), Active break, Cooldown & Exhausted.
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "ready3"])
+        let readyStatus = app.staticTexts["session.break.status"]
+        XCTAssertTrue(readyStatus.waitForExistence(timeout: 5))
+        XCTAssertEqual(readyStatus.label, "3 breaks left · 5 min each")
+        XCTAssertTrue(app.buttons["Take a 5-minute break"].exists)
+        capture(accessibility ? "ebb-s01-ready3-ax5" : "ebb-s01-ready3-default")
+
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "ready1"])
+        let ready1Status = app.staticTexts["session.break.status"]
+        XCTAssertTrue(ready1Status.waitForExistence(timeout: 5))
+        XCTAssertEqual(ready1Status.label, "1 break left · 5 min")
+        XCTAssertTrue(app.buttons["Take a 5-minute break"].exists)
+        XCTAssertTrue(app.buttons["End early"].exists)
+        capture(accessibility ? "ebb-s01-ready1-ax5" : "ebb-s01-ready1-default")
+
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "activeBreak"])
+        let activeStatus = app.staticTexts["session.break.status"]
+        XCTAssertTrue(activeStatus.waitForExistence(timeout: 5))
+        XCTAssertEqual(activeStatus.label, "Break · 04:32 left")
+        XCTAssertTrue(app.buttons["Resume now"].exists)
+        XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
+        capture(accessibility ? "ebb-s01-active-break-ax5" : "ebb-s01-active-break-default")
+
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "cooldown"])
+        XCTAssertTrue(app.staticTexts["session.break.status"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
+        XCTAssertTrue(app.buttons["End early"].exists)
+        capture(accessibility ? "ebb-s01-cooldown-ax5" : "ebb-s01-cooldown-default")
+
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "exhausted"])
+        let exhausted = app.staticTexts["session.break.status"]
+        XCTAssertTrue(exhausted.waitForExistence(timeout: 5))
+        XCTAssertEqual(exhausted.label, "No breaks left this session")
+        XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
+        capture(accessibility ? "ebb-s01-exhausted-ax5" : "ebb-s01-exhausted-default")
+
+        // EBB-S02: Cooldown >= remaining session time shows short-session suppression copy.
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "cooldownShortSession"])
+        let shortStatus = app.staticTexts["session.break.status"]
+        XCTAssertTrue(shortStatus.waitForExistence(timeout: 5))
+        XCTAssertEqual(shortStatus.label, "No more breaks before this session ends")
+        capture(accessibility ? "ebb-s02-short-session-ax5" : "ebb-s02-short-session-default")
+
+        // EBB-S04: Easy Pomodoro planned rest & long rest cleanly hide break row and error-like status copy.
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "pomodoroRest"])
+        XCTAssertTrue(app.staticTexts["session.pomodoro.phase"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["session.break.status"].exists)
+        XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
+        capture(accessibility ? "ebb-s04-pomodoro-rest-ax5" : "ebb-s04-pomodoro-rest-default")
+
+        app.terminate()
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "pomodoroLongRest"])
+        XCTAssertTrue(app.staticTexts["session.pomodoro.phase"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["session.break.status"].exists)
+        XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
+        capture(accessibility ? "ebb-s04-pomodoro-long-rest-ax5" : "ebb-s04-pomodoro-long-rest-default")
     }
 
     /// The floating tab bar overlays the bottom of the scroll view, so a row can report

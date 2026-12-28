@@ -5,9 +5,29 @@ import ManagedSettings
 import DeviceActivity
 
 public struct FlintOrdinaryBreakPreview: Equatable {
-    public enum Kind { case confirm, wait, deniedHardcore, unavailable, activeGrant }
+    public enum Kind: Equatable {
+        case confirm
+        case wait
+        case deniedHardcore
+        case unavailable
+        case activeGrant
+        case easyBudgetExhausted
+        case easyCooldown(remaining: TimeInterval, remainingBreaks: Int)
+    }
     public let kind: Kind
     public let message: String
+    /// Compact inline status line rendered on `SessionView` (`A6`); separate from confirmation alert `message`.
+    public let statusLine: String?
+    /// Remaining breaks for an Easy block-list session, or `nil` when not applicable.
+    public let remainingBreaks: Int?
+
+    public init(kind: Kind, message: String, statusLine: String? = nil, remainingBreaks: Int? = nil) {
+        self.kind = kind
+        self.message = message
+        self.statusLine = statusLine
+        self.remainingBreaks = remainingBreaks
+    }
+
     public var isActionable: Bool { kind == .confirm || kind == .wait }
     public static let unavailable = Self(kind: .unavailable, message: "Access unavailable")
     /// The designed scope limit, not a fault: an Allow List session has no frozen blocked-target
@@ -121,11 +141,44 @@ public enum FlintOrdinaryBreaks {
         let request = grants?.pending.flatMap { $0.scope == scope ? $0 : nil }
             ?? FlintBreakAuthorization.Request(operationID: "preview", scope: scope)
         let suffix = scope.wholeCategories.isEmpty ? "" : " Selected categories are released as whole categories."
+        let easyBudgets = grants?.easyBudgets ?? [:]
+        // Resolve whether an Easy block-list session is among the blocking contributors for this scope.
+        let resolution = FlintBreakScopeResolution.resolve(request: scope, contributors: context.contributors)
+        let easySessionBudgets: [FlintOrdinaryGrantState.EasyBreakBudget] = context.contributors.compactMap { contributor in
+            guard let cause = contributor.cause,
+                  cause.tier == .easy,
+                  cause.kind == .session || cause.kind == .pomodoro,
+                  case .blockList = contributor.selection,
+                  resolution.blocking.contains(where: { $0.cause == .init(cause) }) else { return nil }
+            return contributor.easyBudget
+                ?? easyBudgets[cause.causeID]
+                ?? FlintOrdinaryGrantState.EasyBreakBudget(sessionID: cause.causeID)
+        }
+        let easyRemaining: Int? = easySessionBudgets.map(\.remainingBreaks).min()
+
         switch FlintBreakAuthorization.decide(contributors: context.contributors,
             existingGrants: grants?.records.filter { $0.endReason == nil }.map(\.grant) ?? [],
-            request: request, clock: clock) {
+            request: request, clock: clock, easyBudgets: easyBudgets) {
         case .confirmEasy:
             guard grants?.canRequest ?? true else { return .init(kind: .unavailable, message: FlintOrdinaryBreakError.capacity.localizedDescription) }
+            if let rem = easyRemaining {
+                let statusLine = rem == 1 ? "1 break left · 5 min" : "\(rem) breaks left · 5 min each"
+                let after = max(0, rem - 1)
+                let remainingSentence: String
+                if after == 0 {
+                    remainingSentence = " This is your last break for this session."
+                } else if after == 1 {
+                    remainingSentence = " 1 break will remain after this one."
+                } else {
+                    remainingSentence = " \(after) breaks will remain after this one."
+                }
+                return .init(
+                    kind: .confirm,
+                    message: "Confirm up to 5 minutes of access to this session’s targets." + remainingSentence + suffix,
+                    statusLine: statusLine,
+                    remainingBreaks: rem
+                )
+            }
             return .init(kind: .confirm, message: "Confirm up to 5 minutes of access to this session’s targets." + suffix)
         case let .wait(seconds, causes):
             guard grants?.canRequest ?? true else { return .init(kind: .unavailable, message: FlintOrdinaryBreakError.capacity.localizedDescription) }
@@ -139,10 +192,24 @@ public enum FlintOrdinaryBreaks {
                       let elapsed = pending.requestedAt.elapsed(until: now) else { return total }
                 return max(0, pending.wait - elapsed)
             }.max() ?? seconds
-            if remaining == 0 { return .init(kind: .confirm, message: "Your wait is complete. Confirm up to 5 minutes of access." + suffix) }
-            return .init(kind: .wait, message: "Wait \(waitDescription(remaining)), then confirm up to 5 minutes of access." + suffix)
+            if remaining == 0 {
+                return .init(kind: .confirm, message: "Your wait is complete. Confirm up to 5 minutes of access." + suffix,
+                             remainingBreaks: easyRemaining)
+            }
+            return .init(kind: .wait, message: "Wait \(waitDescription(remaining)), then confirm up to 5 minutes of access." + suffix,
+                         remainingBreaks: easyRemaining)
         case .deny(.hardcore): return .init(kind: .deniedHardcore, message: FlintOrdinaryBreakError.hardcore.localizedDescription)
         case let .deny(.activeGrant(left)): return .init(kind: .activeGrant, message: "A break is already active (\(Int(left)) seconds left)")
+        case .deny(.easyBudgetExhausted):
+            return .init(kind: .easyBudgetExhausted, message: "No breaks left this session",
+                         statusLine: "No breaks left this session", remainingBreaks: 0)
+        case let .deny(.easyCooldown(left)):
+            let rem = max(1, easyRemaining ?? 1)
+            let clockText = FlintOrdinaryGrantState.EasyBreakBudget.clockText(left)
+            let breaksLabel = rem == 1 ? "1 break left" : "\(rem) breaks left"
+            let line = "Next break in \(clockText) · \(breaksLabel)"
+            return .init(kind: .easyCooldown(remaining: left, remainingBreaks: rem),
+                         message: line, statusLine: line, remainingBreaks: rem)
         case .deny(.unavailable), .replay, .replayExpired: return .unavailable
         }
     }
@@ -161,7 +228,8 @@ public enum FlintOrdinaryBreaks {
     static func policyDidChange() {
         if case let .success(state)? = FlintProtectionLedger.appGroup()?.peek(),
            state.ordinaryGrants?.records.isEmpty ?? true,
-           state.ordinaryGrants?.pending == nil { return }
+           state.ordinaryGrants?.pending == nil,
+           !(state.ordinaryGrants?.hasPendingRebootReanchor(at: .init(clock: .system)) ?? false) { return }
         _ = reconcile()
     }
 
@@ -301,11 +369,15 @@ public enum FlintOrdinaryBreaks {
             // A planned Pomodoro rest is not an enforcing contributor (design §6): the parent
             // still owns the whole chain, but during a rest it neither grants nor blocks an
             // ordinary break for the other rules (FlintBreakScope).
+            let easyBudget: FlintOrdinaryGrantState.EasyBreakBudget? = (session.breakLevel == .easy && !session.isAllowList)
+                ? (state.ordinaryGrants?.easyBudgets?[session.id] ?? .init(sessionID: session.id))
+                : nil
             owners.append(.init(.init(cause: .init(causeID: session.id, kind: .session, tier: session.breakLevel,
                 isActive: !session.isInPomodoroRest(clock: clock), end: session.stableLogicalEnd(clock: clock)),
                 selection: sessionSelection(session, frozen: frozen),
                 logicalEnd: end, timeKnown: remaining != nil || session.endsAt == nil,
-                harder: state.harder[session.id] ?? .init()), storeName: "flint"))
+                harder: state.harder[session.id] ?? .init(),
+                easyBudget: easyBudget), storeName: "flint"))
         }
         func append<Rule: FlintGatedRule>(_ rule: Rule, enforcing: Bool = true) -> Bool {
             guard let frozen = try? scope(rule.selection) else { return false }

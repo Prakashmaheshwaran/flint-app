@@ -14,11 +14,16 @@ public enum FlintBreakAuthorization {
         case unavailable
         /// UI must render the remaining time and a separate "Resume now" control.
         case activeGrant(remaining: TimeInterval)
+        case easyBudgetExhausted
+        case easyCooldown(remaining: TimeInterval)
         public var message: String {
             switch self {
             case .hardcore: return "Hardcore allows no breaks — Emergency Pass is separate"
             case .unavailable: return "Protection state unavailable"
             case .activeGrant: return "A break is already active"
+            case .easyBudgetExhausted: return "No breaks left this session"
+            case let .easyCooldown(remaining):
+                return "Next break in \(FlintOrdinaryGrantState.EasyBreakBudget.clockText(remaining))"
             }
         }
     }
@@ -57,13 +62,15 @@ public enum FlintBreakAuthorization {
     }
 
     public static func decide(contributors: [FlintBreakContributor]?, existingGrants: [FlintBreakGrant]?,
-                              request: Request, clock: FlintClock) -> Decision {
+                              request: Request, clock: FlintClock,
+                              easyBudgets: [String: FlintOrdinaryGrantState.EasyBreakBudget] = [:]) -> Decision {
         evaluate(contributors: contributors, existingGrants: existingGrants, request: request,
-                 now: FlintLedgerInstant(clock: clock))
+                 now: FlintLedgerInstant(clock: clock), easyBudgets: easyBudgets)
     }
 
     private static func evaluate(contributors: [FlintBreakContributor]?, existingGrants: [FlintBreakGrant]?,
-                                 request: Request, now: FlintLedgerInstant) -> Decision {
+                                 request: Request, now: FlintLedgerInstant,
+                                 easyBudgets: [String: FlintOrdinaryGrantState.EasyBreakBudget]) -> Decision {
         guard !request.operationID.isEmpty, request.scope.isValid, let grants = existingGrants,
               grants.allSatisfy(\.isValid),
               Set(grants.map(\.operationID)).count == grants.count,
@@ -104,6 +111,24 @@ public enum FlintBreakAuthorization {
               }) else { return .deny(.unavailable) }
         let remaining = grants.filter { $0.scope.mayOverlap(request.scope) }.map { $0.remaining(at: now) }.max() ?? 0
         if remaining > 0 { return .deny(.activeGrant(remaining: remaining)) }
+        // Step 6 (`A1`, `A2`): Evaluate Easy block-list session break budget & cooldown BEFORE
+        // Harder `.wait`, so an overlapping Harder rule can never bypass an exhausted Easy cap
+        // or active 10-minute focus cooldown.
+        var maxEasyCooldown: TimeInterval = 0
+        for contributor in affected {
+            guard let cause = contributor.cause,
+                  cause.tier == .easy,
+                  cause.kind == .session || cause.kind == .pomodoro,
+                  case .blockList = contributor.selection else { continue }
+            let budget = contributor.easyBudget
+                ?? easyBudgets[cause.causeID]
+                ?? FlintOrdinaryGrantState.EasyBreakBudget(sessionID: cause.causeID)
+            guard budget.isValid, budget.sessionID == cause.causeID else { return .deny(.unavailable) }
+            if budget.isExhausted { return .deny(.easyBudgetExhausted) }
+            let cooldown = budget.projectedCooldown(at: now)
+            if cooldown > maxEasyCooldown { maxEasyCooldown = cooldown }
+        }
+        if maxEasyCooldown > 0 { return .deny(.easyCooldown(remaining: maxEasyCooldown)) }
         let harder = affected.filter { $0.cause?.tier == .harder }
         if !harder.isEmpty {
             return .wait(seconds: harder.map { FlintProtectionPolicy.harderWait(forCount: $0.harder!.committedCount) }.max()!,
@@ -161,9 +186,11 @@ public enum FlintBreakAuthorization {
     /// releasing. This function is NOT an enforcement adapter or proof of a durable commit.
     public static func commitPlan(contributors: [FlintBreakContributor]?, existingGrants: [FlintBreakGrant]?,
                                   request: Request, clock: FlintClock, grantID: String,
-                                  confirmed: Bool) -> CommitResult {
+                                  confirmed: Bool,
+                                  easyBudgets: [String: FlintOrdinaryGrantState.EasyBreakBudget] = [:]) -> CommitResult {
         let now = FlintLedgerInstant(clock: clock)
-        switch evaluate(contributors: contributors, existingGrants: existingGrants, request: request, now: now) {
+        switch evaluate(contributors: contributors, existingGrants: existingGrants, request: request,
+                        now: now, easyBudgets: easyBudgets) {
         case let .deny(reason): return .denied(reason)
         case let .replay(grant, remaining): return .replay(grant, remaining: remaining)
         case let .replayExpired(grant): return .replay(grant, remaining: 0)

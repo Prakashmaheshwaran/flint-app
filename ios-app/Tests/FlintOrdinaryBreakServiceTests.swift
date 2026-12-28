@@ -208,6 +208,7 @@ final class FlintOrdinaryBreakServiceTests: XCTestCase {
         XCTAssertTrue(service.reconcile())
         XCTAssertTrue(applied.isEmpty)
         XCTAssertEqual(try lastReceipt().reason, .supersession)
+        advance(FlintProtectionConstants.easyBreakCooldown)
         _ = try accept(request())
         causes.append(.init(id: "new-easy", tier: .easy, targets: [a]))
         XCTAssertTrue(service.reconcile())

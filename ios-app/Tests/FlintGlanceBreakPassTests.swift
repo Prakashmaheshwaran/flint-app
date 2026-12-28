@@ -962,8 +962,9 @@ final class FlintGlanceBreakPassTests: XCTestCase {
         XCTAssertFalse(afterResume.isRestoring)
 
         // 3. Natural deadline expiry via reconcile -> publishes status immediately and clears ordinaryBreak.
-        wall = wall.addingTimeInterval(10)
-        monotonic += 10
+        // Advance past the 10-minute Easy Session Break Budget cooldown before requesting break #2.
+        wall = wall.addingTimeInterval(FlintProtectionConstants.easyBreakCooldown)
+        monotonic += FlintProtectionConstants.easyBreakCooldown
         let req2: FlintBreakAuthorization.Request
         switch service.request(scope: scope) {
         case let .confirmation(request): req2 = request
@@ -986,8 +987,9 @@ final class FlintGlanceBreakPassTests: XCTestCase {
         XCTAssertFalse(afterExpiry.isRestoring)
 
         // 4. Failed apply on resumeNow still publishes degraded/restoring state immediately.
-        wall = wall.addingTimeInterval(10)
-        monotonic += 10
+        // Advance past the 10-minute Easy Session Break Budget cooldown before requesting break #3.
+        wall = wall.addingTimeInterval(FlintProtectionConstants.easyBreakCooldown)
+        monotonic += FlintProtectionConstants.easyBreakCooldown
         let req3: FlintBreakAuthorization.Request
         switch service.request(scope: scope) {
         case let .confirmation(request): req3 = request

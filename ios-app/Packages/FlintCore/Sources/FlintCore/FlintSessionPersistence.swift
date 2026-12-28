@@ -112,6 +112,9 @@ final class FlintSessionPersistence {
             guard var current = state.sessionAuthority else { throw FlintSessionAuthorityError.generationMismatch }
             try current.checkpoint(session)
             state.sessionAuthority = current
+            // Durable monotonic checkpointing & post-reboot re-anchoring for Easy break cooldowns (`A4`, `EBB-B1`).
+            state.ordinaryGrants?.pruneDeadEasyBudgets(sessionAuthority: state.sessionAuthority)
+            state.ordinaryGrants?.checkpointEasyBudgets(at: FlintLedgerInstant(clock: env.clock))
         }) else { return unavailable() }
         if raw != session { store.saveActiveSession(session) }
         guard store.loadActiveSession() == session else { return unavailable() }
@@ -183,6 +186,7 @@ final class FlintSessionPersistence {
                             state.sessionAuthority = authority
                             if session.id != restored.id {
                                 state.resetHarder(cause: session.id)
+                                state.ordinaryGrants?.pruneEasyBudget(sessionID: session.id)
                             }
                           }) else { return false }
                     if session.monitorName != restored.monitorName {
@@ -200,6 +204,7 @@ final class FlintSessionPersistence {
                         state.sessionAuthority = authority
                         if session.id != observed.id {
                             state.resetHarder(cause: session.id)
+                            state.ordinaryGrants?.pruneEasyBudget(sessionID: session.id)
                         }
                       }), case let .success(state) = ledger.peek(),
                       let restored = state.sessionAuthority?.latest else { return false }
@@ -296,6 +301,7 @@ final class FlintSessionPersistence {
             state.sessionAuthority = authority
             if let previousID, previousID != session.id {
                 state.resetHarder(cause: previousID)
+                state.ordinaryGrants?.pruneEasyBudget(sessionID: previousID)
             }
         }) else { return false }
         return true
@@ -309,6 +315,7 @@ final class FlintSessionPersistence {
             let changed = try authority.terminate(session, outcome: outcome, route: route, at: date)
             state.sessionAuthority = authority
             state.resetHarder(cause: session.id)
+            state.ordinaryGrants?.pruneEasyBudget(sessionID: session.id)
             return changed
         }) else { _ = unavailable(); return nil }
         return changed

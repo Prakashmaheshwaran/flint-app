@@ -415,7 +415,7 @@ extension FlintLedgerState {
         if let now = emergencyRecovery?.acceptedAt, var grants = ordinaryGrants {
             for i in grants.records.indices where grants.records[i].endReason == nil {
                 carriers.append(grants.records[i].activityName)
-                grants.records[i].end(.pass, at: now)
+                grants.endRecord(at: i, reason: .pass, at: now, sessionAuthority: sessionAuthority)
             }
             grants.pending = nil; ordinaryGrants = grants
         }

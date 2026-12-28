@@ -165,6 +165,7 @@ final class SessionViewModel: ObservableObject {
         if !observeLifecycle {
             active = initialSession
             activeSelection = initialSession.flatMap { selectionLoader($0.id) }
+            remaining = initialSession?.logicalRemaining(clock: sessionClock) ?? 0
             return
         }
         if let saved = FlintGroupStore()?.loadSelection() { selection = saved }
@@ -751,12 +752,86 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    // MARK: Easy Session Break Budget local zero-I/O cooldown tracking (`A6`, `N2`)
+    @Published private(set) var breakCooldownRemaining: TimeInterval = 0
+    @Published private(set) var breakCooldownRemainingCount: Int?
+    private var breakCooldownAnchor: (monotonic: TimeInterval, remaining: TimeInterval)?
+    var monotonicNow: () -> TimeInterval = { FlintClock.system.monotonic() }
+    var sessionClock: FlintClock = .system
+
+    var isInPomodoroRest: Bool {
+        pomodoroPhase?.isRest == true
+    }
+
+    var isBreakCooldownSuppressedBySessionEnd: Bool {
+        guard let active, active.endsAt != nil, breakCooldownRemaining > 0 else { return false }
+        return breakCooldownRemaining >= remaining
+    }
+
+    var breakCooldownStatusLine: String? {
+        guard breakCooldownRemaining > 0 else { return nil }
+        if isBreakCooldownSuppressedBySessionEnd {
+            return "No more breaks before this session ends"
+        }
+        let clock = FlintOrdinaryGrantState.EasyBreakBudget.clockText(breakCooldownRemaining)
+        let count = max(1, breakCooldownRemainingCount ?? 1)
+        let label = count == 1 ? "1 break left" : "\(count) breaks left"
+        return "Next break in \(clock) · \(label)"
+    }
+
+    #if DEBUG
+    @Published private(set) var debugActiveBreakPreview = false
+
+    func applyEasyBreakBudgetFixtureIfPresent(
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) {
+        guard let fixture = EasyBreakBudgetPreviewFixture.load(arguments: arguments) else { return }
+        applyEasyBreakBudgetFixture(fixture)
+    }
+
+    func applyEasyBreakBudgetFixture(_ fixture: EasyBreakBudgetPreviewFixture.Snapshot) {
+        active = fixture.session
+        remaining = fixture.remaining
+        pomodoroPhase = fixture.pomodoroPhase
+        phaseRemaining = fixture.phaseRemaining
+        breakPreview = fixture.preview
+        breakRemaining = fixture.breakRemaining
+        debugActiveBreakPreview = fixture.isActiveBreak
+        projectCooldownFromPreview(fixture.preview)
+    }
+    #endif
+
+    private func clearLocalBreakCooldown() {
+        breakCooldownRemaining = 0
+        breakCooldownRemainingCount = nil
+        breakCooldownAnchor = nil
+    }
+
+    private func projectCooldownFromPreview(_ preview: FlintOrdinaryBreakPreview) {
+        if case let .easyCooldown(cooldown, remainingBreaks) = preview.kind, cooldown > 0 {
+            breakCooldownRemaining = cooldown
+            breakCooldownRemainingCount = remainingBreaks
+            breakCooldownAnchor = (monotonicNow(), cooldown)
+        } else {
+            breakCooldownRemaining = 0
+            breakCooldownRemainingCount = preview.remainingBreaks
+            breakCooldownAnchor = nil
+        }
+    }
+
     func refreshBreakStatus() {
         guard active?.monitorName != "preview" else { return }
         let status = readBreakStatus()
         ordinaryBreak = status.record
+        #if DEBUG
+        if !debugActiveBreakPreview {
+            breakRemaining = ordinaryBreak?.remaining(at: .init(clock: .system)) ?? 0
+        }
+        #else
         breakRemaining = ordinaryBreak?.remaining(at: .init(clock: .system)) ?? 0
+        #endif
         breakPreview = readBreakPreview()
+        projectCooldownFromPreview(breakPreview)
         resumingBreak = status.isRestoring
         if let notice = status.notice, let id = status.noticeID, id != readNoticeAcknowledgement() {
             breakNotice = notice.message; breakNoticeID = id
@@ -812,6 +887,7 @@ final class SessionViewModel: ObservableObject {
             active = nil
             remaining = 0
             harderStop = nil
+            clearLocalBreakCooldown()
             timer?.invalidate()
         case let .waiting(left):
             let total: TimeInterval
@@ -839,6 +915,7 @@ final class SessionViewModel: ObservableObject {
         NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
         active = controller.activeSession
         remaining = 0
+        clearLocalBreakCooldown()
         timer?.invalidate()
     }
 
@@ -872,34 +949,56 @@ final class SessionViewModel: ObservableObject {
         NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
     }
 
-    private func tick() {
+    func tick() {
         guard let active else { remaining = 0; pomodoroPhase = nil; phaseRemaining = 0; return }
+        let wasInPomodoroRest = isInPomodoroRest
         // Logical time, as enforcement uses it: a wall-clock change can't end the UI's block
         // while shields stay armed (ADR-012 §9).
-        remaining = active.logicalRemaining(clock: .system) ?? 0
+        remaining = active.logicalRemaining(clock: sessionClock) ?? 0
         // The chain's phase ticks from the same trusted elapsed time as enforcement (F01).
         if active.pomodoro != nil {
-            let phase = active.pomodoroPhase(clock: .system)?.phase
+            let phase = active.pomodoroPhase(clock: sessionClock)?.phase
             pomodoroPhase = phase
-            let elapsed = active.pomodoroElapsed(clock: .system) ?? 0
+            let elapsed = active.pomodoroElapsed(clock: sessionClock) ?? 0
             phaseRemaining = phase.map { max(0, $0.end - elapsed) } ?? 0
         } else {
             pomodoroPhase = nil
             phaseRemaining = 0
         }
-        breakRemaining = ordinaryBreak?.remaining(at: .init(clock: .system)) ?? 0
+        #if DEBUG
+        if !debugActiveBreakPreview {
+            breakRemaining = ordinaryBreak?.remaining(at: .init(clock: sessionClock)) ?? 0
+        }
+        #else
+        breakRemaining = ordinaryBreak?.remaining(at: .init(clock: sessionClock)) ?? 0
+        #endif
+        var needsBreakRefresh = wasInPomodoroRest != isInPomodoroRest
+        if let anchor = breakCooldownAnchor {
+            let elapsed = max(0, monotonicNow() - anchor.monotonic)
+            let next = max(0, anchor.remaining - elapsed)
+            breakCooldownRemaining = next
+            if next <= 0 {
+                breakCooldownAnchor = nil
+                needsBreakRefresh = true
+            }
+        }
         if resumingBreak || (ordinaryBreak != nil && breakRemaining <= 0) {
             Task { [weak self] in await self?.reconcileBreakIfNeeded() }
         }
-        if active.isLogicallyExpired(clock: .system) {
+        if active.isLogicallyExpired(clock: sessionClock) {
             // On a real device the monitor clears the shield; mirror that here for the UI and as
             // a fallback (the Simulator doesn't run the monitor extension).
             controller.finishIfExpired()
             NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
             self.active = nil
             remaining = 0
+            clearLocalBreakCooldown()
             timer?.invalidate()
             refreshCompletion()
+            return
+        }
+        if needsBreakRefresh {
+            refreshBreakStatus()
         }
     }
 

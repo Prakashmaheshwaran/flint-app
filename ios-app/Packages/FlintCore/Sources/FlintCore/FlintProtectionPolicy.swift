@@ -16,6 +16,9 @@ public enum FlintProtectionConstants {
     /// Ordinary scoped break and one Open credit (§4, §5).
     public static let breakDuration: TimeInterval = 300
     public static let openCreditDuration: TimeInterval = 300
+    /// Bounded multi-break Easy block-list sessions (Option A, v2 spec).
+    public static let maxEasyBreaksPerSession = 3
+    public static let easyBreakCooldown: TimeInterval = 600
     /// Harder friction, by count of committed weakening operations on the cause (§4).
     public static let harderWaits: [TimeInterval] = [60, 300, 900]
     /// New finite sessions and Pomodoro parents (§1).
