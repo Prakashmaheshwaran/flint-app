@@ -691,38 +691,60 @@ public final class FlintUsageCooldownController {
         }
 
         let calendar = env.clock.calendar()
-        var appliedShields: [String: String] = [:]
-        func rollbackStaleAppliedShields() {
-            guard !appliedShields.isEmpty else { return }
-            if !env.isAuthorizedForEnforcement() {
-                for storeName in appliedShields.keys.sorted() {
-                    if env.applyShield(storeName, nil) {
-                        appliedShields.removeValue(forKey: storeName)
-                    }
-                }
-                return
-            }
+        var lastShieldWrites: [String: (ruleID: String, applied: Bool)] = [:]
+        enum DesiredCooldownShield {
+            case preserve, clear, apply(Data)
+        }
+        func desiredShield(for ruleID: String) -> DesiredCooldownShield {
+            guard env.isAuthorizedForEnforcement() else { return .clear }
             let exitNow = FlintLedgerInstant(clock: env.clock)
-            guard let latest = try? ledger.peek().get() else { return }
+            guard let latest = try? ledger.peek().get() else { return .preserve }
             let latestGate = FlintPassRecoveryGate.evaluate(latest, at: exitNow)
-            guard latestGate != .unavailable else { return }
-            if let latestCooldowns = latest.usageCooldowns, !latestCooldowns.ownsRetainedResources { return }
-            let currentRules = latest.usageCooldowns?.rules ?? []
+            guard latestGate != .unavailable else { return .preserve }
+            if let latestCooldowns = latest.usageCooldowns, !latestCooldowns.ownsRetainedResources {
+                return .preserve
+            }
+            guard latestGate.permitsApplication,
+                  let latestRule = latest.usageCooldowns?.rules.first(where: { $0.id == ruleID }) else {
+                return .clear
+            }
+            guard latestRule.hasValidTiming else { return .preserve }
             let currentInventory = env.registeredActivities()
-            for (storeName, ruleID) in appliedShields.sorted(by: { $0.key < $1.key }) {
-                let latestRule = currentRules.first { $0.id == ruleID }
-                if latestRule?.hasValidTiming == false { continue }
-                let keepShield = latestGate.permitsApplication
-                    && latestRule.map {
-                        $0.shouldShield(
-                            at: exitNow,
-                            enforcing: true,
-                            wakeReady: currentInventory.contains($0.meterActivity)
-                        )
-                    } == true
-                if !keepShield, env.applyShield(storeName, nil) {
-                    appliedShields.removeValue(forKey: storeName)
+            guard latestRule.shouldShield(
+                at: exitNow,
+                enforcing: true,
+                wakeReady: currentInventory.contains(latestRule.meterActivity)
+            ) else {
+                return .clear
+            }
+            return .apply(latestRule.selectionData)
+        }
+        func reconcileTouchedShieldsOnExit() {
+            guard !lastShieldWrites.isEmpty else { return }
+            for storeName in lastShieldWrites.keys.sorted() {
+                guard var entry = lastShieldWrites[storeName] else { continue }
+                for _ in 0..<2 {
+                    switch desiredShield(for: entry.ruleID) {
+                    case .preserve:
+                        break
+                    case .clear:
+                        guard entry.applied else { break }
+                        _ = env.applyShield(storeName, nil)
+                        entry.applied = false
+                        if case .apply = desiredShield(for: entry.ruleID) {
+                            continue
+                        }
+                    case let .apply(data):
+                        guard !entry.applied else { break }
+                        _ = env.applyShield(storeName, data)
+                        entry.applied = true
+                        if case .clear = desiredShield(for: entry.ruleID) {
+                            continue
+                        }
+                    }
+                    break
                 }
+                lastShieldWrites[storeName] = entry
             }
         }
         for attempt in 0..<3 {
@@ -761,13 +783,13 @@ public final class FlintUsageCooldownController {
                 }
             }
             guard let snapshot = try? advanced.get(), snapshot.usageCooldowns?.ownsRetainedResources != false else {
-                let hadApplied = !appliedShields.isEmpty
-                rollbackStaleAppliedShields()
+                let hadTouched = !lastShieldWrites.isEmpty
+                reconcileTouchedShieldsOnExit()
                 let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                     .init(activityName: "usageCooldowns", reason: "Couldn’t verify cooldown state.")
                 ], recordUnreadable: true)
                 env.recordHealth("usageCooldowns", report)
-                if hadApplied { env.publishStatus() }
+                if hadTouched { env.publishStatus() }
                 return report
             }
 
@@ -787,13 +809,13 @@ public final class FlintUsageCooldownController {
             let now = FlintLedgerInstant(clock: env.clock)
             let gate = FlintPassRecoveryGate.evaluate(snapshot, at: now)
             guard gate != .unavailable else {
-                let hadApplied = !appliedShields.isEmpty
-                rollbackStaleAppliedShields()
+                let hadTouched = !lastShieldWrites.isEmpty
+                reconcileTouchedShieldsOnExit()
                 let report = FlintArmingHealth.DomainReport(enabled: cooldowns.enabledRules.count, attempted: 0, armed: 0, failures: [
                     .init(activityName: "usageCooldowns", reason: "Emergency Pass gate unavailable; existing shields preserved.")
                 ])
                 env.recordHealth("usageCooldowns", report)
-                if hadApplied { env.publishStatus() }
+                if hadTouched { env.publishStatus() }
                 return report
             }
 
@@ -803,7 +825,9 @@ public final class FlintUsageCooldownController {
             for storeName in cooldowns.retiredStores {
                 if env.applyShield(storeName, nil) {
                     clearedStores.insert(storeName)
-                    appliedShields.removeValue(forKey: storeName)
+                    if let entry = lastShieldWrites[storeName] {
+                        lastShieldWrites[storeName] = (ruleID: entry.ruleID, applied: false)
+                    }
                 } else {
                     failures.append(.init(activityName: "usageCooldowns", reason: "Couldn’t clear a removed cooldown."))
                 }
@@ -813,14 +837,12 @@ public final class FlintUsageCooldownController {
             let authorizedForEnforcement = env.isAuthorizedForEnforcement()
             if !authorizedForEnforcement {
                 for rule in cooldowns.rules {
-                    if env.applyShield(rule.storeName, nil) {
-                        appliedShields.removeValue(forKey: rule.storeName)
-                    }
+                    _ = env.applyShield(rule.storeName, nil)
+                    lastShieldWrites[rule.storeName] = (ruleID: rule.id, applied: false)
                 }
-                for storeName in appliedShields.keys.sorted() {
-                    if env.applyShield(storeName, nil) {
-                        appliedShields.removeValue(forKey: storeName)
-                    }
+                for (storeName, entry) in lastShieldWrites.sorted(by: { $0.key < $1.key }) where entry.applied {
+                    _ = env.applyShield(storeName, nil)
+                    lastShieldWrites[storeName] = (ruleID: entry.ruleID, applied: false)
                 }
                 guard !env.isAuthorizedForEnforcement() else { continue }
                 let marked = ledger.transaction { state -> Bool in
@@ -934,11 +956,7 @@ public final class FlintUsageCooldownController {
                     wakeReady: monitorReady
                 )
                 let shieldOK = env.applyShield(rule.storeName, shouldBlock ? rule.selectionData : nil)
-                if shouldBlock {
-                    appliedShields[rule.storeName] = rule.id
-                } else if shieldOK {
-                    appliedShields.removeValue(forKey: rule.storeName)
-                }
+                lastShieldWrites[rule.storeName] = (ruleID: rule.id, applied: shouldBlock)
                 ruleReady[rule.id] = (!rule.enabled || rule.retired) ? shieldOK : (monitorReady && shieldOK)
                 if !shieldOK {
                     failures.append(.init(activityName: rule.meterActivity,
@@ -957,7 +975,7 @@ public final class FlintUsageCooldownController {
                     ruleWakeUnavailable[rule.id] = true
                     ruleReady[rule.id] = false
                     if env.applyShield(rule.storeName, nil) {
-                        appliedShields.removeValue(forKey: rule.storeName)
+                        lastShieldWrites[rule.storeName] = (ruleID: rule.id, applied: false)
                     } else {
                         failures.append(.init(activityName: rule.meterActivity,
                                               reason: "Couldn’t clear a cooldown after its wake was lost."))
@@ -1044,7 +1062,7 @@ public final class FlintUsageCooldownController {
             }
         }
 
-        rollbackStaleAppliedShields()
+        reconcileTouchedShieldsOnExit()
         let fallback = FlintArmingHealth.DomainReport(enabled: rules().filter(\.enabled).count, attempted: 0, armed: 0, failures: [
             .init(activityName: "usageCooldowns", reason: "Concurrent updates prevented cooldown reconciliation; retry.")
         ])
@@ -1178,11 +1196,14 @@ public final class FlintDelayedBlockController {
         guard env.isAuthorizedForSetup() else { return .failure(.notAuthorized) }
         guard let encoded = try? JSONEncoder().encode(selection) else { return .failure(.emptySelection) }
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
-        guard case .success(let initial) = ledger.read(),
-              initial.delayedBlock?.hasValidStructure != false else { return .failure(.stateUnavailable) }
-        if let prior = initial.delayedBlock,
-           prior.finished ? prior.needsRepair : !prior.phase(at: FlintLedgerInstant(clock: env.clock)).isActive {
-            guard reconcile().failures.isEmpty else { return .failure(.stateUnavailable) }
+        guard case .success(let initial) = ledger.read() else { return .failure(.stateUnavailable) }
+        if let prior = initial.delayedBlock {
+            let checkNow = FlintLedgerInstant(clock: env.clock)
+            let expiredDamaged = Self.canRetireExpiredDamaged(prior, at: checkNow)
+            guard prior.hasValidStructure || expiredDamaged else { return .failure(.stateUnavailable) }
+            if expiredDamaged || (prior.finished ? prior.needsRepair : !prior.phase(at: checkNow).isActive) {
+                guard reconcile().failures.isEmpty else { return .failure(.stateUnavailable) }
+            }
         }
 
         let calendar = env.clock.calendar()
@@ -1247,60 +1268,90 @@ public final class FlintDelayedBlockController {
             // Strict no-op: never extend grace, alter lock, mutate stored state, or write/clear shields on a retry.
             return .success(.alreadyActive(makeStatus(for: existing, phase: phase)))
         case let .success(.created(created)):
-            func retireCreated() {
+            enum RetireOutcome {
+                case retiredByUs, alreadySettled, needsCleanup
+            }
+            func retireCreated() -> Bool {
                 // A newer block shares this store. Only retire the exact start we still own,
-                // and use normal verified cleanup instead of clearing a successor's shield.
-                let retired = try? ledger.transaction { state -> Bool in
-                    guard var pending = state.delayedBlock, pending.id == created.id,
-                          pending.hasValidStructure, !pending.finished else { return false }
-                    pending.displaced.insert(pending.activityName)
-                    pending.finished = true
-                    pending.needsRepair = true
-                    state.delayedBlock = pending
+                // and treat failed retirement or cleanup as unconfirmed.
+                var outcome: RetireOutcome?
+                for _ in 0..<3 {
+                    let tx = ledger.transaction { state -> RetireOutcome in
+                        guard var pending = state.delayedBlock, pending.id == created.id else {
+                            return .alreadySettled
+                        }
+                        guard pending.hasValidStructure else { return .alreadySettled }
+                        if pending.finished {
+                            return pending.needsRepair ? .needsCleanup : .alreadySettled
+                        }
+                        pending.displaced.insert(pending.activityName)
+                        pending.finished = true
+                        pending.needsRepair = true
+                        state.delayedBlock = pending
+                        return .retiredByUs
+                    }
+                    if case let .success(value) = tx {
+                        outcome = value
+                        break
+                    }
+                }
+                guard let outcome else { return false }
+                if outcome == .alreadySettled { return true }
+                if (try? ledger.peek().get().delayedBlock?.id) != created.id {
                     return true
-                }.get()
-                if retired == true,
-                   (try? ledger.peek().get().delayedBlock?.id) == created.id {
-                    _ = reconcile()
+                }
+                let cleanupReport = reconcile()
+                if cleanupReport.failures.isEmpty { return true }
+                if let after = try? ledger.peek().get().delayedBlock {
+                    return after.id != created.id || (after.finished && !after.needsRepair)
+                }
+                return false
+            }
+            var report = reconcile()
+            func verifiedAcceptedStatus() -> FlintDelayedBlockStatus? {
+                guard report.suspendedUntil == nil,
+                      let accepted = try? ledger.peek().get(),
+                      let current = accepted.delayedBlock,
+                      current.id == created.id, current.hasValidStructure,
+                      !current.finished, !current.needsRepair else { return nil }
+                let now = FlintLedgerInstant(clock: env.clock)
+                guard FlintPassRecoveryGate.evaluate(accepted, at: now).permitsApplication else { return nil }
+                let phase = current.phase(at: now)
+                guard phase.isActive else { return nil }
+                let status = makeStatus(for: current, phase: phase)
+                guard !status.needsRepair else { return nil }
+                return status
+            }
+            if let status = verifiedAcceptedStatus() {
+                return .success(.started(status))
+            }
+            if report.armed == 1, report.suspendedUntil == nil {
+                report = reconcile()
+                if let status = verifiedAcceptedStatus() {
+                    return .success(.started(status))
                 }
             }
-            let report = reconcile()
-            guard report.armed == 1,
-                  let accepted = try? ledger.peek().get(), let current = accepted.delayedBlock,
-                  current.id == created.id, current.hasValidStructure,
-                  !current.finished, !current.needsRepair else {
-                let isSuspended = report.suspendedUntil != nil || {
-                    guard let state = try? ledger.peek().get() else { return false }
-                    return FlintPassRecoveryGate.evaluate(state, at: FlintLedgerInstant(clock: env.clock)).isRecovering
-                }()
-                retireCreated()
-                return .failure(isSuspended ? .recoverySuspended : .registrationFailed)
+            let isSuspended = report.suspendedUntil != nil || {
+                guard let state = try? ledger.peek().get() else { return false }
+                return FlintPassRecoveryGate.evaluate(state, at: FlintLedgerInstant(clock: env.clock)).isRecovering
+            }()
+            guard retireCreated() else {
+                return .failure(.stateUnavailable)
             }
-            let now = FlintLedgerInstant(clock: env.clock)
-            guard FlintPassRecoveryGate.evaluate(accepted, at: now).permitsApplication else {
-                retireCreated()
-                return .failure(.recoverySuspended)
-            }
-            let phase = current.phase(at: now)
-            guard phase.isActive else {
-                retireCreated()
-                return .failure(.registrationFailed)
-            }
-            let status = makeStatus(for: current, phase: phase)
-            if status.needsRepair { _ = reconcile() }
-            return .success(.started(status))
+            return .failure(isSuspended ? .recoverySuspended : .registrationFailed)
         }
+    }
+
+    private static func canRetireExpiredDamaged(_ block: FlintDelayedBlock, at now: FlintLedgerInstant) -> Bool {
+        guard !block.hasValidStructure, let window = block.recoveryWindow(at: now) else { return false }
+        return window.position >= block.blockEnd
     }
 
     @discardableResult
     public func reconcile(activity: String? = nil, edge: CallbackEdge? = nil) -> FlintArmingHealth.DomainReport {
         defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
-        func canRetire(_ block: FlintDelayedBlock, at now: FlintLedgerInstant) -> Bool {
-            guard let window = block.recoveryWindow(at: now) else { return false }
-            return window.position >= block.blockEnd
-        }
         guard let ledger = env.ledger(), case .success(let initial) = ledger.peek(),
-              initial.delayedBlock.map({ $0.hasValidStructure || canRetire($0, at: .init(clock: env.clock)) }) != false else {
+              initial.delayedBlock.map({ $0.hasValidStructure || Self.canRetireExpiredDamaged($0, at: .init(clock: env.clock)) }) != false else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                 .init(activityName: "delayedBlock", reason: "Protection ledger is unavailable.")
             ], recordUnreadable: true)
@@ -1334,30 +1385,59 @@ public final class FlintDelayedBlockController {
         }
 
         let calendar = env.clock.calendar()
-        var appliedShieldBlockID: UUID?
-        func rollbackStaleAppliedShield() {
-            guard appliedShieldBlockID != nil else { return }
-            if !env.isAuthorizedForEnforcement() {
-                if env.applyShield(FlintDelayedBlock.storeName, nil) {
-                    appliedShieldBlockID = nil
-                }
-                return
-            }
+        enum LastDelayedShieldWrite: Equatable {
+            case cleared
+            case applied(Data)
+        }
+        var lastShieldWrite: LastDelayedShieldWrite?
+        enum DesiredDelayedShield {
+            case preserve, clear, apply(Data)
+        }
+        func desiredDelayedShield() -> DesiredDelayedShield {
+            guard env.isAuthorizedForEnforcement() else { return .clear }
             let exitNow = FlintLedgerInstant(clock: env.clock)
-            guard let latest = try? ledger.peek().get() else { return }
+            guard let latest = try? ledger.peek().get() else { return .preserve }
             let latestGate = FlintPassRecoveryGate.evaluate(latest, at: exitNow)
-            guard latestGate != .unavailable else { return }
-            let latestBlock = latest.delayedBlock
-            if let latestBlock, !latestBlock.hasValidStructure { return }
+            guard latestGate != .unavailable else { return .preserve }
+            guard let latestBlock = latest.delayedBlock else { return .clear }
+            guard latestBlock.hasValidStructure else { return .preserve }
+            guard latestGate.permitsApplication else { return .clear }
             let currentInventory = env.registeredActivities()
-            let keepShield = latestGate.permitsApplication
-                && latestBlock.map {
-                    $0.shouldShield(at: exitNow, enforcing: true)
-                        && currentInventory.contains($0.activityName)
-                } == true
-            if !keepShield, env.applyShield(FlintDelayedBlock.storeName, nil) {
-                appliedShieldBlockID = nil
+            guard latestBlock.shouldShield(at: exitNow, enforcing: true),
+                  currentInventory.contains(latestBlock.activityName) else {
+                return .clear
             }
+            return .apply(latestBlock.selectionData)
+        }
+        func reconcileTouchedShieldOnExit() {
+            guard var written = lastShieldWrite else { return }
+            for _ in 0..<2 {
+                switch desiredDelayedShield() {
+                case .preserve:
+                    break
+                case .clear:
+                    guard written != .cleared else { break }
+                    _ = env.applyShield(FlintDelayedBlock.storeName, nil)
+                    written = .cleared
+                    if case .apply = desiredDelayedShield() {
+                        continue
+                    }
+                case let .apply(data):
+                    guard written != .applied(data) else { break }
+                    _ = env.applyShield(FlintDelayedBlock.storeName, data)
+                    written = .applied(data)
+                    switch desiredDelayedShield() {
+                    case .clear:
+                        continue
+                    case let .apply(latestData) where latestData != data:
+                        continue
+                    default:
+                        break
+                    }
+                }
+                break
+            }
+            lastShieldWrite = written
         }
         for _ in 0..<3 {
             guard let snapshot = try? ledger.transaction({ state -> FlintLedgerState in
@@ -1365,7 +1445,7 @@ public final class FlintDelayedBlockController {
                 let now = FlintLedgerInstant(clock: env.clock)
                 if block.hasValidStructure {
                     block.advance(at: now, calendar: calendar)
-                } else if canRetire(block, at: now) {
+                } else if Self.canRetireExpiredDamaged(block, at: now) {
                     // Retain the damaged fields and durable cleanup intent until verified.
                     block.retireForCleanup()
                 } else {
@@ -1374,35 +1454,35 @@ public final class FlintDelayedBlockController {
                 state.delayedBlock = block
                 return state
             }).get(), snapshot.delayedBlock?.hasValidStructure != false else {
-                let hadApplied = appliedShieldBlockID != nil
-                rollbackStaleAppliedShield()
+                let hadTouched = lastShieldWrite != nil
+                reconcileTouchedShieldOnExit()
                 let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                     .init(activityName: "delayedBlock", reason: "Couldn't save delayed block state.")
                 ], recordUnreadable: true)
                 env.recordHealth("delayedBlock", report)
-                if hadApplied { env.publishStatus() }
+                if hadTouched { env.publishStatus() }
                 return report
             }
 
             guard let block = snapshot.delayedBlock else {
-                let hadApplied = appliedShieldBlockID != nil
-                rollbackStaleAppliedShield()
+                let hadTouched = lastShieldWrite != nil
+                reconcileTouchedShieldOnExit()
                 let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [])
                 env.recordHealth("delayedBlock", report)
-                if hadApplied { env.publishStatus() }
+                if hadTouched { env.publishStatus() }
                 return report
             }
 
             let now = FlintLedgerInstant(clock: env.clock)
             let gate = FlintPassRecoveryGate.evaluate(snapshot, at: now)
             guard gate != .unavailable else {
-                let hadApplied = appliedShieldBlockID != nil
-                rollbackStaleAppliedShield()
+                let hadTouched = lastShieldWrite != nil
+                reconcileTouchedShieldOnExit()
                 let report = FlintArmingHealth.DomainReport(enabled: block.finished ? 0 : 1, attempted: 0, armed: 0, failures: [
                     .init(activityName: "delayedBlock", reason: "Emergency Pass gate unavailable.")
                 ])
                 env.recordHealth("delayedBlock", report)
-                if hadApplied { env.publishStatus() }
+                if hadTouched { env.publishStatus() }
                 return report
             }
 
@@ -1443,11 +1523,7 @@ public final class FlintDelayedBlockController {
             if registered && !monitorOK { failure("The delayed block timer disappeared before verification.") }
             let shouldShield = monitorOK && block.shouldShield(at: before, enforcing: gate.permitsApplication)
             let verified = env.applyShield(FlintDelayedBlock.storeName, shouldShield ? block.selectionData : nil)
-            if shouldShield {
-                appliedShieldBlockID = block.id
-            } else if verified {
-                appliedShieldBlockID = nil
-            }
+            lastShieldWrite = shouldShield ? .applied(block.selectionData) : .cleared
             if !verified {
                 failure(shouldShield ? "Couldn't verify the delayed block." : "Couldn't verify the delayed block was cleared.")
             }
@@ -1474,7 +1550,7 @@ public final class FlintDelayedBlockController {
                 if shouldShield {
                     guard let owner = try? ledger.peek().get(), owner.delayedBlock == block else { continue }
                     if env.applyShield(FlintDelayedBlock.storeName, nil) {
-                        appliedShieldBlockID = nil
+                        lastShieldWrite = .cleared
                     } else {
                         failure("Couldn't clear an unverified delayed block.")
                     }
@@ -1507,7 +1583,7 @@ public final class FlintDelayedBlockController {
             return report
         }
 
-        rollbackStaleAppliedShield()
+        reconcileTouchedShieldOnExit()
         let fallbackEnabled = (try? ledger.peek().get())?.delayedBlock.map { $0.finished ? 0 : 1 }
             ?? (peekedBlock.finished ? 0 : 1)
         let fallback = FlintArmingHealth.DomainReport(enabled: fallbackEnabled, attempted: 0, armed: 0, failures: [
