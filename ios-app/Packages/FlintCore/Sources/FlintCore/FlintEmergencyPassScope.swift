@@ -141,39 +141,20 @@ enum FlintEmergencyPassScope {
                         ? rawStart
                         : persistedEnd.addingTimeInterval(-span)
                     let boundedEnd = max(persistedEnd, start.addingTimeInterval(1))
+                    let trustedWall = boundedTrustedWall(start: start, end: boundedEnd,
+                        remaining: rule.remainingCooldown(at: now))
                     commitments.append(.init(id: rule.commitmentID, name: rule.name, kind: .usageCooldown,
                         naturalStart: start, naturalEnd: boundedEnd, storeName: rule.storeName,
-                        activityName: rule.meterActivity, wasEnforcing: true, tier: .hardcore))
+                        activityName: rule.meterActivity, wasEnforcing: true, tier: .hardcore,
+                        trustedRuleTime: .init(wall: trustedWall, monotonic: now.monotonic, bootID: now.bootID)))
                 }
             }
             knownStores += cooldowns.retiredStores
         }
-        if let block = state.delayedBlock, !block.finished {
-            if !block.hasValidStructure {
-                // A corrupt duration must not take away Emergency Pass. Scope only the
-                // known timer, using its saved dates, never its untrusted elapsed time.
-                let span = block.blockEnd.timeIntervalSince(block.blockStart)
-                guard (Date.distantPast...Date.distantFuture).contains(block.blockStart),
-                      (Date.distantPast...Date.distantFuture).contains(block.blockEnd),
-                      span > 0, span <= 26 * 3600 else { throw FlintEmergencyPassError.scopeUnavailable }
-                commitments.append(.init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
-                    naturalStart: block.blockStart, naturalEnd: block.blockEnd, storeName: FlintDelayedBlock.storeName,
-                    activityName: block.activityName, wasEnforcing: block.enteredBlocking || now.wall >= block.blockStart,
-                    tier: .hardcore))
-                knownStores.append(FlintDelayedBlock.storeName)
-            } else if case let phase = block.phase(at: now), phase.isActive {
-                let persistedEnd = block.blockEnd
-                let totalSpan = max(1, block.totalSeconds)
-                let rawStart = min(block.anchor.wall, persistedEnd.addingTimeInterval(-totalSpan))
-                let start = persistedEnd.timeIntervalSince(rawStart) <= 26 * 3600
-                    ? rawStart
-                    : persistedEnd.addingTimeInterval(-totalSpan)
-                let boundedEnd = max(persistedEnd, start.addingTimeInterval(1))
-                commitments.append(.init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
-                    naturalStart: start, naturalEnd: boundedEnd, storeName: FlintDelayedBlock.storeName,
-                    activityName: block.activityName, wasEnforcing: phase.isBlocking, tier: .hardcore))
-                knownStores.append(FlintDelayedBlock.storeName)
-            }
+        let delayed = try state.delayedBlock.flatMap { try delayedCommitment($0, at: now) }
+        if let delayed {
+            commitments.append(delayed)
+            knownStores.append(delayed.storeName)
         }
         commitments.sort { $0.id < $1.id }
         // A crash after retiring a template can leave a positively identified last-good store.
@@ -203,7 +184,7 @@ enum FlintEmergencyPassScope {
                 parts.append("cd:\(rule.id):\(rule.generation):\(rule.cooling):\(rule.usageMinutes):\(rule.cooldownMinutes)")
             }
         }
-        if let block = state.delayedBlock, !block.finished, !block.hasValidStructure || block.phase(at: now).isActive {
+        if let block = state.delayedBlock, delayed != nil {
             parts.append("db:\(block.id):\(block.generation):\(block.blockStart.timeIntervalSince1970):\(block.blockEnd.timeIntervalSince1970)")
             if !block.hasValidStructure { parts.append("db-invalid:\(block.graceSeconds):\(block.blockSeconds)") }
         }
@@ -268,6 +249,50 @@ enum FlintEmergencyPassScope {
             }
         }
         return try JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys])
+    }
+
+    private static func delayedCommitment(_ block: FlintDelayedBlock, at now: FlintLedgerInstant) throws -> FlintPassCommitment? {
+        guard block.ownsRetainedActivities else { throw FlintEmergencyPassError.scopeUnavailable }
+        guard !block.finished else { return nil }
+        guard block.hasBoundedSavedWindow else { throw FlintEmergencyPassError.scopeUnavailable }
+        if !block.hasValidStructure {
+            // Keep recovery available inside a known, owned window even when a duration
+            // is corrupt. Do not let the dormant or expired record veto another rule.
+            let grace = block.blockStart.timeIntervalSince(block.anchor.wall)
+            let maxGrace = TimeInterval(FlintDelayedBlock.maxGraceMinutes) * 60
+            let anchored = (Date.distantPast...Date.distantFuture).contains(block.anchor.wall)
+                && (0...maxGrace).contains(grace)
+            let start = anchored ? block.anchor.wall : block.blockStart
+            guard start <= now.wall, now.wall < block.blockEnd else { return nil }
+            return .init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
+                naturalStart: start, naturalEnd: block.blockEnd, storeName: FlintDelayedBlock.storeName,
+                activityName: block.activityName, wasEnforcing: block.enteredBlocking || now.wall >= block.blockStart,
+                tier: .hardcore)
+        }
+        let phase = block.phase(at: now)
+        guard phase.isActive else { return nil }
+        let end = block.blockEnd
+        let original = end.addingTimeInterval(-block.totalSeconds)
+        let raw = min(block.anchor.wall, original)
+        let start = end.timeIntervalSince(raw) <= 26 * 3600 ? raw : original
+        let remaining = block.totalSeconds - block.effectiveElapsed(at: now).elapsed
+        let trustedWall = boundedTrustedWall(start: start, end: end, remaining: remaining)
+        return .init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
+            naturalStart: start, naturalEnd: end, storeName: FlintDelayedBlock.storeName,
+            activityName: block.activityName, wasEnforcing: phase.isBlocking, tier: .hardcore,
+            trustedRuleTime: .init(wall: trustedWall, monotonic: now.monotonic, bootID: now.bootID))
+    }
+
+    /// Anchor acceptance in the stable saved interval. A changed wall clock neither
+    /// extends the timer nor prevents a freshly reviewed pass in the same boot.
+    private static func boundedTrustedWall(start: Date, end: Date, remaining: TimeInterval) -> Date {
+        guard remaining.isFinite, remaining > 0 else { return end }
+        let candidate = end.addingTimeInterval(-remaining)
+        if candidate < start { return start }
+        if candidate >= end {
+            return max(start, Date(timeIntervalSinceReferenceDate: end.timeIntervalSinceReferenceDate.nextDown))
+        }
+        return candidate
     }
 
     private static func unique(_ ids: [String]) -> Bool {

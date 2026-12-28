@@ -1001,4 +1001,275 @@ final class FlintDelayedBlockTests: XCTestCase {
         _ = dbCtrl.reconcile()
         XCTAssertNotNil(shields[FlintDelayedBlock.storeName], "Backward wall shift with missing bootID during grace must fail closed into lock")
     }
+
+    // MARK: - 7. Emergency Pass Timer-Scope Bounds & Same-Boot Wall-Shift Previews
+
+    func testDamagedDelayedBlockDurationPreservesHealthyPreviewBeforeStartAtExpiryAndNextDay() throws {
+        let timer = controller()
+        let start = now
+        _ = try timer.trigger(scopeName: "Reading", selection: try nineAppsSelection(), graceMinutes: 3, blockMinutes: 15).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+
+        let healthy = FlintScheduleRule(
+            id: "healthy-day",
+            name: "Workday",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 8, endHour: 18),
+            protection: .init(timeZoneID: "UTC")
+        )
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        shields[healthy.storeName] = Data([0x44])
+        shields["unrelated"] = Data([0x55])
+
+        let pass = emergencyPass()
+
+        // Damage only a duration field (keeping anchor, blockStart and blockEnd intact).
+        let damages: [(WritableKeyPath<FlintDelayedBlock, TimeInterval>, TimeInterval)] = [
+            (\.graceSeconds, -60),
+            (\.blockSeconds, 86400)
+        ]
+        for (property, invalid) in damages {
+            var damaged = original
+            damaged[keyPath: property] = invalid
+            try ledger().transaction { $0.delayedBlock = damaged }.get()
+            XCTAssertFalse(damaged.hasValidStructure)
+
+            // Before saved blockStart (during the 3m grace window): fresh preview succeeds for both.
+            now = start.addingTimeInterval(60)
+            monotonic = 20_060
+            XCTAssertEqual(try pass.status().get().pass.eligibility, .available)
+            let gracePreview = try pass.preview().get()
+            XCTAssertEqual(Set(gracePreview.scope.rules.map(\.id)), [FlintDelayedBlock.commitmentID, "schedule:\(healthy.id)"])
+            let damagedCommitment = try XCTUnwrap(gracePreview.scope.rules.first { $0.id == FlintDelayedBlock.commitmentID })
+            XCTAssertEqual(damagedCommitment.naturalStart, original.anchor.wall)
+            XCTAssertEqual(damagedCommitment.naturalEnd, original.blockEnd)
+            XCTAssertFalse(damagedCommitment.wasEnforcing)
+
+            // Strictly before anchor.wall: damaged timer is excluded, healthy preview still succeeds.
+            now = start.addingTimeInterval(-60)
+            let beforeStartPreview = try pass.preview().get()
+            XCTAssertEqual(beforeStartPreview.scope.rules.map(\.id), ["schedule:\(healthy.id)"])
+            XCTAssertFalse(beforeStartPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+        }
+
+        let damaged = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(damaged.blockSeconds, 86400)
+
+        // Crossing damaged blockEnd must still invalidate an earlier active preview.
+        now = original.blockEnd.addingTimeInterval(-10)
+        monotonic = 21_070
+        let activePreview = try pass.preview().get()
+        XCTAssertTrue(activePreview.scope.rules.contains { $0.id == FlintDelayedBlock.commitmentID })
+        advance(seconds: 10)
+        XCTAssertEqual(now, original.blockEnd)
+        XCTAssertEqual(
+            pass.use(previewRevision: activePreview.revision, operationID: "stale-at-expiry"),
+            .failure(.stalePreview)
+        )
+        XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+
+        // At exact expiry: healthy commitment still previews cleanly without the expired damaged timer.
+        XCTAssertEqual(try pass.status().get().pass.eligibility, .available)
+        let expiryPreview = try pass.preview().get()
+        XCTAssertEqual(expiryPreview.scope.rules.map(\.id), ["schedule:\(healthy.id)"])
+        XCTAssertFalse(expiryPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+
+        // Expired damaged record alone must never grant a pass or release other protection.
+        XCTAssertTrue(FlintDesiredRules.save([FlintScheduleRule](), key: .schedules, to: defaults))
+        XCTAssertEqual(pass.preview(), .failure(.nothingToRecover))
+        XCTAssertEqual(
+            pass.use(previewRevision: expiryPreview.revision, operationID: "expired-alone"),
+            .failure(.nothingToRecover)
+        )
+        XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+        XCTAssertEqual(shields[healthy.storeName], Data([0x44]))
+        XCTAssertEqual(shields["unrelated"], Data([0x55]))
+
+        // A day later: still refuses when alone, and still permits recovery for a healthy commitment
+        // while preserving the raw damaged delayedBlock record untouched.
+        advance(seconds: 86_400)
+        XCTAssertEqual(pass.preview(), .failure(.nothingToRecover))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock, damaged)
+
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        let nextDayPreview = try pass.preview().get()
+        XCTAssertEqual(nextDayPreview.scope.rules.map(\.id), ["schedule:\(healthy.id)"])
+        XCTAssertFalse(nextDayPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+        _ = try pass.use(previewRevision: nextDayPreview.revision, operationID: "healthy-next-day").get()
+        XCTAssertNil(shields[healthy.storeName])
+        XCTAssertEqual(shields["unrelated"], Data([0x55]))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock, damaged)
+    }
+
+    func testMaximumSupportedSavedWindowStillAllowsRecoveryAfterAClockCorrection() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection(),
+                                     graceMinutes: FlintDelayedBlock.maxGraceMinutes,
+                                     blockMinutes: FlintDelayedBlock.maxBlockMinutes).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertTrue(original.hasBoundedSavedWindow)
+        XCTAssertTrue(original.hasValidStructure)
+        let pass = emergencyPass()
+        XCTAssertEqual(try pass.preview().get().scope.rules.map(\.id), [FlintDelayedBlock.commitmentID])
+        advance(seconds: 120)
+        now = now.addingTimeInterval(-8 * 3600)
+        let fresh = try pass.preview().get()
+        XCTAssertEqual(fresh.scope.rules.map(\.id), [FlintDelayedBlock.commitmentID])
+        _ = try pass.use(previewRevision: fresh.revision, operationID: "longest-supported").get()
+        XCTAssertEqual(try ledger().peek().get().delayedBlock, original)
+    }
+
+    func testDamagedDelayedBlockUnownedOrUnboundedRecordStillFailsClosed() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: try nineAppsSelection(), graceMinutes: 3, blockMinutes: 15).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        let healthy = FlintScheduleRule(
+            id: "healthy-day",
+            name: "Workday",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 8, endHour: 18),
+            protection: .init(timeZoneID: "UTC")
+        )
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        let pass = emergencyPass()
+
+        let invalidMutations: [(inout FlintDelayedBlock) -> Void] = [
+            { $0.displaced.insert("flint.session.unrelated") },
+            { $0.cleanup.insert("flint.rule.unrelated") },
+            { $0.finished = true; $0.displaced.insert("flint.session.unrelated") },
+            { $0.blockEnd = $0.blockStart },
+            { $0.blockEnd = $0.blockStart.addingTimeInterval(TimeInterval(FlintDelayedBlock.maxBlockMinutes) * 60 + 1) },
+            { $0.blockEnd = $0.blockStart.addingTimeInterval(27 * 3600) }
+        ]
+        for (index, mutate) in invalidMutations.enumerated() {
+            var bad = original
+            mutate(&bad)
+            try ledger().transaction { $0.delayedBlock = bad }.get()
+            XCTAssertFalse(bad.hasValidStructure, "mutation \(index)")
+            guard case .failure(.scopeUnavailable) = pass.preview() else {
+                XCTFail("Scope unexpectedly available for mutation \(index)")
+                continue
+            }
+            XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+        }
+    }
+
+    func testUsageCooldownAt120sAllowsFreshPreviewAfterSameBootWallShifts() throws {
+        let cases: [(shift: TimeInterval, useBoottimeFallback: Bool)] = [
+            (-10 * 60, false),
+            (3600, false),
+            (-10 * 60, true),
+            (3600, true)
+        ]
+        for (index, testCase) in cases.enumerated() {
+            try? FileManager.default.removeItem(at: directory)
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.cd.\(UUID())")
+            marker = nil
+            shields = [:]
+            registered = [:]
+            ensureMonitorSpecs = []
+            now = Date(timeIntervalSince1970: 1_798_369_200)
+            monotonic = 20_000
+            bootID = testCase.useBoottimeFallback
+                ? "boottime:\(Int(now.timeIntervalSince1970 - monotonic))"
+                : "boot-A"
+
+            let original = try startCooldowns(1)
+            let rule = try XCTUnwrap(original.first)
+            advance(seconds: 120)
+
+            let pass = emergencyPass()
+            let stale = try pass.preview().get()
+
+            // Same-boot wall shift without running cooldown reconciliation first.
+            now = now.addingTimeInterval(testCase.shift)
+            if testCase.useBoottimeFallback {
+                bootID = "boottime:\(Int(now.timeIntervalSince1970 - monotonic))"
+            }
+
+            XCTAssertEqual(
+                pass.use(previewRevision: stale.revision, operationID: "cd-stale-\(index)"),
+                .failure(.stalePreview)
+            )
+            XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+            XCTAssertNotNil(shields[rule.storeName])
+
+            XCTAssertEqual(try pass.status().get().pass.eligibility, .available)
+            let fresh = try pass.preview().get()
+            XCTAssertEqual(fresh.scope.rules.map(\.id), [rule.commitmentID])
+
+            // Sampling jitter between fresh preview and confirmation keeps the revision stable.
+            now = now.addingTimeInterval(5.001)
+            monotonic += 5.000
+            let opID = "cd-shift-\(index)"
+            _ = try pass.use(previewRevision: fresh.revision, operationID: opID).get()
+            _ = try pass.use(previewRevision: fresh.revision, operationID: opID).get()
+
+            XCTAssertNil(shields[rule.storeName])
+            let saved = try ledger().peek().get()
+            XCTAssertEqual(saved.usageCooldowns?.rules, original)
+            XCTAssertEqual(saved.operations.filter { $0.kind == "pass" }.count, 1)
+        }
+    }
+
+    func testDelayedBlock3_15At240sAllowsFreshPreviewAfterSameBootWallShifts() throws {
+        let cases: [(shift: TimeInterval, useBoottimeFallback: Bool, reconciledAtStart: Bool)] = [
+            (-10 * 60, false, true),
+            (3600, false, true),
+            (-10 * 60, true, true),
+            (3600, true, true),
+            (-10 * 60, false, false),
+            (3600, false, false)
+        ]
+        for (index, testCase) in cases.enumerated() {
+            try? FileManager.default.removeItem(at: directory)
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.db.\(UUID())")
+            marker = nil
+            shields = [:]
+            registered = [:]
+            ensureMonitorSpecs = []
+            now = Date(timeIntervalSince1970: 1_798_369_200)
+            monotonic = 20_000
+            bootID = testCase.useBoottimeFallback
+                ? "boottime:\(Int(now.timeIntervalSince1970 - monotonic))"
+                : "boot-A"
+
+            let dbCtrl = controller()
+            _ = try dbCtrl.trigger(scopeName: "Quiet hours ", selection: try nineAppsSelection(), graceMinutes: 3, blockMinutes: 15).get()
+            if testCase.reconciledAtStart {
+                advance(seconds: 180)
+                _ = dbCtrl.reconcile(edge: .start)
+                XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+                advance(seconds: 60)
+            } else {
+                advance(seconds: 240)
+            }
+
+            let pass = emergencyPass()
+            let stale = try pass.preview().get()
+
+            // Same-boot wall shift without reconciling the delayed block first.
+            now = now.addingTimeInterval(testCase.shift)
+            if testCase.useBoottimeFallback {
+                bootID = "boottime:\(Int(now.timeIntervalSince1970 - monotonic))"
+            }
+
+            XCTAssertEqual(
+                pass.use(previewRevision: stale.revision, operationID: "db-stale-\(index)"),
+                .failure(.stalePreview)
+            )
+            XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+
+            XCTAssertEqual(try pass.status().get().pass.eligibility, .available)
+            let fresh = try pass.preview().get()
+            XCTAssertEqual(fresh.scope.rules.map(\.id), [FlintDelayedBlock.commitmentID])
+
+            // Sampling jitter between fresh preview and confirmation keeps the revision stable.
+            now = now.addingTimeInterval(5.001)
+            monotonic += 5.000
+            let opID = "db-shift-\(index)"
+            _ = try pass.use(previewRevision: fresh.revision, operationID: opID).get()
+            _ = try pass.use(previewRevision: fresh.revision, operationID: opID).get()
+
+            XCTAssertNil(shields[FlintDelayedBlock.storeName])
+            let saved = try ledger().peek().get()
+            XCTAssertEqual(saved.operations.filter { $0.kind == "pass" }.count, 1)
+        }
+    }
 }

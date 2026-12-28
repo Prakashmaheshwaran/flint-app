@@ -598,14 +598,27 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
     public var blockMinutes: Int { Int(exactly: blockSeconds / 60) ?? 0 }
     public var activityName: String { Self.activityPrefix + generation.uuidString }
 
-    /// Reject bad timer fields at this domain's boundary, not while decoding the whole ledger.
-    /// Other restrictions and Emergency Pass still need their original records.
-    public var hasValidStructure: Bool {
+    var ownsRetainedActivities: Bool {
         func owns(_ name: String) -> Bool {
             name.hasPrefix(Self.activityPrefix)
                 && UUID(uuidString: String(name.dropFirst(Self.activityPrefix.count))) != nil
         }
-        guard displaced.allSatisfy(owns), cleanup.allSatisfy(owns) else { return false }
+        return displaced.allSatisfy(owns) && cleanup.allSatisfy(owns)
+    }
+
+    /// For recovery, validate the saved dates independently of the duration fields.
+    /// A rescheduled monitor can have less than its original block time remaining.
+    var hasBoundedSavedWindow: Bool {
+        let span = blockEnd.timeIntervalSince(blockStart)
+        return (Date.distantPast...Date.distantFuture).contains(blockStart)
+            && (Date.distantPast...Date.distantFuture).contains(blockEnd)
+            && span > 0 && span <= TimeInterval(Self.maxBlockMinutes) * 60 + 0.001
+    }
+
+    /// Reject bad timer fields at this domain's boundary, not while decoding the whole ledger.
+    /// Other restrictions and Emergency Pass still need their original records.
+    public var hasValidStructure: Bool {
+        guard ownsRetainedActivities else { return false }
         // A timer deliberately ended through Emergency Pass needs only its exact ownership
         // for cleanup. Never calculate a duration from a retired record.
         if finished { return true }
@@ -615,8 +628,8 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
               (Self.minBlockMinutes...Self.maxBlockMinutes).contains(duration),
               carried.isFinite, (0...totalSeconds).contains(carried),
               anchor.monotonic.isFinite, anchor.monotonic >= 0,
-              [anchor.wall, blockStart, blockEnd].allSatisfy({ (Date.distantPast...Date.distantFuture).contains($0) }),
-              blockEnd > blockStart else { return false }
+              (Date.distantPast...Date.distantFuture).contains(anchor.wall),
+              hasBoundedSavedWindow else { return false }
         return true
     }
 
