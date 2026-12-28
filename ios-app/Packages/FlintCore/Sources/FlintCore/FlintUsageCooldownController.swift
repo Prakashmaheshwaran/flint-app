@@ -1553,7 +1553,6 @@ public final class FlintDelayedBlockController {
                                 if shieldUnverified,
                                    var replacement = state.delayedBlock,
                                    replacement.hasValidStructure,
-                                   !replacement.finished,
                                    !replacement.needsRepair {
                                     replacement.needsRepair = true
                                     state.delayedBlock = replacement
@@ -1562,9 +1561,14 @@ public final class FlintDelayedBlockController {
                             }
                             guard pending.hasValidStructure else { return .damaged }
                             if pending.finished {
-                                return pending.needsRepair
-                                    ? .needsCleanup(suspended: suspendedNow)
-                                    : .alreadySettled(suspended: suspendedNow)
+                                if pending.needsRepair {
+                                    return .needsCleanup(suspended: suspendedNow)
+                                }
+                                if shieldUnverified {
+                                    pending.needsRepair = true
+                                    state.delayedBlock = pending
+                                }
+                                return .alreadySettled(suspended: suspendedNow)
                             }
                             if gate == .unavailable {
                                 return .unavailable
@@ -1872,6 +1876,8 @@ public final class FlintDelayedBlockController {
             var confirmedUnhealthyClear = false
             var unhealthyBlockID: UUID?
             var taintedHealthyBlockID: UUID?
+            var sawApplyFailure = false
+            var sawPreserveOrUnhealthyClear = false
             exitLoop: for _ in 0..<3 {
                 confirmedUnhealthyClear = false
                 unhealthyBlockID = nil
@@ -1879,6 +1885,7 @@ public final class FlintDelayedBlockController {
                 case .preserve:
                     // Unreadable ledger, unavailable pass gate, or damaged block:
                     // never overwrite the shield, and never count preservation as verification.
+                    sawPreserveOrUnhealthyClear = true
                     continue exitLoop
                 case .clear:
                     // Never rely on an earlier attempt's cached write across intervening clears.
@@ -1888,19 +1895,27 @@ public final class FlintDelayedBlockController {
                         settled = true
                         break exitLoop
                     case let .unhealthyClear(latestID, latestHealthy):
+                        sawPreserveOrUnhealthyClear = true
                         confirmedUnhealthyClear = true
                         unhealthyBlockID = latestID
                         if latestHealthy, let latestID {
                             taintedHealthyBlockID = latestID
                         }
                         continue exitLoop
-                    case .preserve, .apply:
+                    case .preserve:
+                        sawPreserveOrUnhealthyClear = true
+                        continue exitLoop
+                    case .apply:
                         continue exitLoop
                     }
                 case let .unhealthyClear(blockID, wasHealthy):
                     // Clear an unverified or unauthorized shield safely, but never count
                     // clearing an active enforcing blocking rule as verified.
+                    sawPreserveOrUnhealthyClear = true
                     guard env.applyShield(FlintDelayedBlock.storeName, nil) else { continue exitLoop }
+                    if wasHealthy, let blockID {
+                        taintedHealthyBlockID = blockID
+                    }
                     switch desiredDelayedShield() {
                     case .clear:
                         settled = true
@@ -1908,8 +1923,9 @@ public final class FlintDelayedBlockController {
                     case let .unhealthyClear(latestID, latestHealthy):
                         confirmedUnhealthyClear = true
                         unhealthyBlockID = latestID
-                        if let latestID, latestHealthy || (latestID == blockID && wasHealthy) {
-                            taintedHealthyBlockID = latestID
+                        if let effectiveID = latestID ?? blockID,
+                           latestHealthy || (effectiveID == blockID && wasHealthy) {
+                            taintedHealthyBlockID = effectiveID
                         }
                         break exitLoop
                     case .preserve, .apply:
@@ -1917,12 +1933,18 @@ public final class FlintDelayedBlockController {
                     }
                 case let .apply(data):
                     // Never rely on an earlier attempt's cached write across intervening clears.
-                    guard env.applyShield(FlintDelayedBlock.storeName, data) else { continue exitLoop }
+                    guard env.applyShield(FlintDelayedBlock.storeName, data) else {
+                        sawApplyFailure = true
+                        continue exitLoop
+                    }
                     switch desiredDelayedShield() {
                     case let .apply(latestData) where latestData == data:
                         settled = true
                         break exitLoop
-                    case .preserve, .clear, .unhealthyClear, .apply:
+                    case .preserve, .unhealthyClear:
+                        sawPreserveOrUnhealthyClear = true
+                        continue exitLoop
+                    case .clear, .apply:
                         continue exitLoop
                     }
                 }
@@ -1937,7 +1959,8 @@ public final class FlintDelayedBlockController {
                             guard !current.finished else { return }
                         }
                     }
-                    if confirmedUnhealthyClear && !current.finished && !current.needsRepair {
+                    if (confirmedUnhealthyClear || (sawPreserveOrUnhealthyClear && !sawApplyFailure))
+                        && !current.finished && !current.needsRepair {
                         taintedHealthyBlockID = current.id
                     }
                     current.needsRepair = true

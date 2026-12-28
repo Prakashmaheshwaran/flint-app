@@ -3161,6 +3161,407 @@ extension FlintDelayedBlockTests {
         XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
     }
 
+    func testTriggerPreservesConcurrentArmAcrossNonApplyFailureExitPaths() throws {
+        // Subcase 1a: transient `.preserve` x3 during exitLoop (clock.monotonic() == .nan ->
+        // FlintPassRecoveryGate == .unavailable). Caller A must record taintedHealthyBlockID when
+        // marking created.needsRepair = true so retry + retireCreated() preserve Worker B's live
+        // armed block and monitor (returning .stateUnavailable) instead of destroying it.
+        var env1a = makeEnv()
+        let apply1a = env1a.applyShield
+        var staleClears1a = 0
+        var preserveReadsRemaining1a = 0
+        var returnNanNext1a = false
+        var nanReads1a = 0
+        var armedID1a: UUID?
+        env1a.ensureMonitor = { _, _ in false }
+        env1a.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data == nil, staleClears1a < 3 {
+                staleClears1a += 1
+                if staleClears1a == 1 {
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                    armedID1a = try? self.ledger().peek().get().delayedBlock?.id
+                }
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "PreserveX3 \(staleClears1a)" }
+                let ok = apply1a(name, nil)
+                if staleClears1a == 3 { preserveReadsRemaining1a = 3 }
+                return ok
+            }
+            return apply1a(name, data)
+        }
+        env1a.isAuthorizedForEnforcement = {
+            if preserveReadsRemaining1a > 0 {
+                preserveReadsRemaining1a -= 1
+                returnNanNext1a = true
+            }
+            return self.authorizedEnforcement
+        }
+        env1a.clock.monotonic = {
+            if returnNanNext1a {
+                returnNanNext1a = false
+                nanReads1a += 1
+                return .nan
+            }
+            return self.monotonic
+        }
+
+        let result1a = FlintDelayedBlockController(environment: env1a)
+            .trigger(scopeName: "Taint1aPreserveX3", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(staleClears1a, 3)
+        XCTAssertEqual(nanReads1a, 3)
+        XCTAssertEqual(result1a, .failure(.stateUnavailable))
+        let saved1a = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(saved1a.id, armedID1a)
+        XCTAssertFalse(saved1a.finished, "Transient .preserve x3 must not retire Worker B's live armed block")
+        XCTAssertTrue(saved1a.needsRepair)
+        XCTAssertNotNil(registered[saved1a.activityName], "Worker B's monitor must stay registered")
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], saved1a.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+
+        // Subcase 1b: 1-read `.unhealthyClear(created.id, wasHealthy: true)` -> applyShield(nil)
+        // succeeds -> 2nd read returns `.preserve` -> iter 1..2 return `.preserve` (both with
+        // unlocked exit transaction and under busy exit lock). Must keep taintedHealthyBlockID
+        // and preserve Worker B's live armed block.
+        for busyExitLock in [false, true] {
+            try? FileManager.default.removeItem(at: directory)
+            directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("FlintDelayedBlockTests.taint1b.\(busyExitLock).\(UUID())")
+            marker = nil
+            shields = [:]
+            registered = [:]
+            var heldFD: Int32?
+            defer { if let fd = heldFD { releaseLedgerLock(fd) } }
+
+            var env1b = makeEnv()
+            env1b.ledger = { self.shortLockLedger() }
+            let apply1b = env1b.applyShield
+            var staleClears1b = 0
+            var exitActive1b = false
+            var exitAuthChecks1b = 0
+            var flickerMonitorOnce1b = false
+            var returnNanNext1b = false
+            var nanReads1b = 0
+            var exitClears1b = 0
+            var armedID1b: UUID?
+            env1b.ensureMonitor = { _, _ in false }
+            env1b.applyShield = { name, data in
+                if name == FlintDelayedBlock.storeName, data == nil {
+                    if staleClears1b < 3 {
+                        staleClears1b += 1
+                        if staleClears1b == 1 {
+                            XCTAssertEqual(self.controller().reconcile().armed, 1)
+                            armedID1b = try? self.ledger().peek().get().delayedBlock?.id
+                        }
+                        _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "UnhealthyThenPreserve \(staleClears1b)" }
+                        let ok = apply1b(name, nil)
+                        if staleClears1b == 3 { exitActive1b = true }
+                        return ok
+                    } else if exitActive1b {
+                        exitClears1b += 1
+                        if busyExitLock, heldFD == nil {
+                            do { heldFD = try self.holdLedgerLock() }
+                            catch { XCTFail("Expected ledger lock for 1b busy exit: \(error)") }
+                        }
+                        return apply1b(name, nil)
+                    }
+                }
+                return apply1b(name, data)
+            }
+            env1b.isAuthorizedForEnforcement = {
+                if exitActive1b {
+                    exitAuthChecks1b += 1
+                    if exitAuthChecks1b == 1 {
+                        flickerMonitorOnce1b = true
+                    } else if exitAuthChecks1b <= 4 {
+                        returnNanNext1b = true
+                    }
+                    if exitAuthChecks1b == 4 { exitActive1b = false }
+                }
+                return self.authorizedEnforcement
+            }
+            env1b.registeredActivities = {
+                if flickerMonitorOnce1b {
+                    flickerMonitorOnce1b = false
+                    return self.unrelatedActivities
+                }
+                return self.allInventory()
+            }
+            env1b.clock.monotonic = {
+                if returnNanNext1b {
+                    returnNanNext1b = false
+                    nanReads1b += 1
+                    return .nan
+                }
+                return self.monotonic
+            }
+            env1b.recordHealth = { _, _ in
+                if let fd = heldFD {
+                    self.releaseLedgerLock(fd)
+                    heldFD = nil
+                }
+            }
+
+            let result1b = FlintDelayedBlockController(environment: env1b)
+                .trigger(scopeName: "Taint1b", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+            if let fd = heldFD { releaseLedgerLock(fd); heldFD = nil }
+
+            XCTAssertEqual(staleClears1b, 3)
+            XCTAssertEqual(exitClears1b, 1)
+            XCTAssertEqual(nanReads1b, 3)
+            XCTAssertEqual(result1b, .failure(.stateUnavailable))
+            let saved1b = try XCTUnwrap(ledger().peek().get().delayedBlock)
+            XCTAssertEqual(saved1b.id, armedID1b)
+            XCTAssertFalse(saved1b.finished, "1b(busy=\(busyExitLock)) must preserve Worker B's live armed block")
+            XCTAssertTrue(saved1b.needsRepair)
+            XCTAssertNotNil(registered[saved1b.activityName])
+            XCTAssertEqual(controller().reconcile().armed, 1)
+            XCTAssertEqual(shields[FlintDelayedBlock.storeName], saved1b.selectionData)
+            XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+        }
+
+        // Subcase 1c: `.unhealthyClear(created.id, wasHealthy: true)` -> applyShield(nil) succeeds ->
+        // 2nd read returns `.unhealthyClear(nil, false)` (`!authorized` + unavailable gate) while
+        // ledger.lock is busy across exit's needsRepair transaction. Must preserve blockID taint.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlintDelayedBlockTests.taint1c.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var heldFD1c: Int32?
+        defer { if let fd = heldFD1c { releaseLedgerLock(fd) } }
+
+        var env1c = makeEnv()
+        env1c.ledger = { self.shortLockLedger() }
+        let apply1c = env1c.applyShield
+        var staleClears1c = 0
+        var exitActive1c = false
+        var exitAuthChecks1c = 0
+        var exitClears1c = 0
+        var returnNanNext1c = false
+        var nanReads1c = 0
+        var releasedLock1c = false
+        var armedID1c: UUID?
+        env1c.ensureMonitor = { _, _ in false }
+        env1c.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data == nil {
+                if staleClears1c < 3 {
+                    staleClears1c += 1
+                    if staleClears1c == 1 {
+                        XCTAssertEqual(self.controller().reconcile().armed, 1)
+                        armedID1c = try? self.ledger().peek().get().delayedBlock?.id
+                    }
+                    _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "NilUnhealthy \(staleClears1c)" }
+                    let ok = apply1c(name, nil)
+                    if staleClears1c == 3 { exitActive1c = true }
+                    return ok
+                } else if exitActive1c {
+                    exitClears1c += 1
+                    if heldFD1c == nil {
+                        do { heldFD1c = try self.holdLedgerLock() }
+                        catch { XCTFail("Expected ledger lock for 1c busy exit: \(error)") }
+                    }
+                    return apply1c(name, nil)
+                }
+            }
+            return apply1c(name, data)
+        }
+        env1c.isAuthorizedForEnforcement = {
+            if exitActive1c {
+                exitAuthChecks1c += 1
+                if exitAuthChecks1c == 1 {
+                    return false
+                } else if exitAuthChecks1c == 2 {
+                    returnNanNext1c = true
+                    exitActive1c = false
+                    return false
+                }
+            }
+            return self.authorizedEnforcement
+        }
+        env1c.clock.monotonic = {
+            if returnNanNext1c {
+                returnNanNext1c = false
+                nanReads1c += 1
+                return .nan
+            }
+            return self.monotonic
+        }
+        env1c.recordHealth = { _, _ in
+            if let fd = heldFD1c {
+                self.releaseLedgerLock(fd)
+                heldFD1c = nil
+                releasedLock1c = true
+            }
+        }
+
+        let result1c = FlintDelayedBlockController(environment: env1c)
+            .trigger(scopeName: "Taint1cNilFollowup", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        if let fd = heldFD1c { releaseLedgerLock(fd); heldFD1c = nil }
+
+        XCTAssertEqual(staleClears1c, 3)
+        XCTAssertEqual(exitClears1c, 1)
+        XCTAssertEqual(exitAuthChecks1c, 2)
+        XCTAssertEqual(nanReads1c, 1)
+        XCTAssertTrue(releasedLock1c)
+        XCTAssertEqual(result1c, .failure(.stateUnavailable))
+        let saved1c = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(saved1c.id, armedID1c)
+        XCTAssertFalse(saved1c.finished, "1c must preserve Worker B's live armed block across nil follow-up + busy lock")
+        XCTAssertTrue(saved1c.needsRepair)
+        XCTAssertNotNil(registered[saved1c.activityName])
+        XCTAssertEqual(controller().reconcile().armed, 1)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], saved1c.selectionData)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+    }
+
+    func testTriggerMarksFinishedOwnersNeedsRepairWhenStaleShieldExitClearFailsUnderBusyLock() throws {
+        // Subcase 2a: Caller A's stale non-nil applyShield(data) overwrites flint.db after a
+        // replacement Block B has already finished cleanly (finished == true, needsRepair == false),
+        // then exit clear fails while ledger.lock is busy across exit's needsRepair write.
+        // retireCreated() must persist needsRepair = true on finished replacement Block B.
+        var replacementSelection = FamilyActivitySelection()
+        replacementSelection.applicationTokens = [try fictionalRuleToken("finished-replacement-2a")]
+        var createdSelectionData2a: Data?
+        var blockBID2a: UUID?
+        var staged2a = false
+        var failedExitClears2a = 0
+        var releasedBeforeRetire2a = false
+        var heldFD2a: Int32?
+        defer { if let fd = heldFD2a { releaseLedgerLock(fd) } }
+
+        var env2a = makeEnv()
+        env2a.ledger = { self.shortLockLedger() }
+        let apply2a = env2a.applyShield
+        env2a.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName {
+                if !staged2a, let data {
+                    staged2a = true
+                    createdSelectionData2a = data
+                    _ = self.ledger().transaction { state in
+                        state.delayedBlock?.finished = true
+                        state.delayedBlock?.needsRepair = false
+                    }
+                    do {
+                        let startedB = try self.controller()
+                            .trigger(scopeName: "FinishedReplacementB", selection: replacementSelection, graceMinutes: 0, blockMinutes: 15)
+                            .get()
+                        if case let .started(statusB) = startedB { blockBID2a = statusB.id }
+                    } catch {
+                        XCTFail("Expected replacement Block B to start: \(error)")
+                    }
+                    self.advance(seconds: 15 * 60 + 5)
+                    XCTAssertTrue(self.controller().reconcile().failures.isEmpty)
+                    let ok = apply2a(name, data)
+                    do { heldFD2a = try self.holdLedgerLock() }
+                    catch { XCTFail("Expected ledger lock for 2a busy exit: \(error)") }
+                    return ok
+                }
+                if staged2a, data == nil {
+                    failedExitClears2a += 1
+                    return false
+                }
+            }
+            return apply2a(name, data)
+        }
+        env2a.recordHealth = { _, _ in
+            if failedExitClears2a == 3, let fd = heldFD2a {
+                self.releaseLedgerLock(fd)
+                heldFD2a = nil
+                releasedBeforeRetire2a = true
+            }
+        }
+
+        let result2a = FlintDelayedBlockController(environment: env2a)
+            .trigger(scopeName: "CallerAFinishedReplacement", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        if let fd = heldFD2a { releaseLedgerLock(fd); heldFD2a = nil }
+
+        XCTAssertTrue(staged2a)
+        XCTAssertEqual(failedExitClears2a, 3)
+        XCTAssertTrue(releasedBeforeRetire2a)
+        XCTAssertEqual(result2a, .failure(.stateUnavailable))
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], createdSelectionData2a)
+        let savedB2a = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(savedB2a.id, blockBID2a)
+        XCTAssertTrue(savedB2a.finished)
+        XCTAssertTrue(savedB2a.needsRepair, "Finished replacement owner must be marked needsRepair == true when stale shield remains unverified")
+        XCTAssertEqual(controller().statusResult(), .failure(.stateUnavailable))
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+        XCTAssertEqual(controller().statusResult(), .success(nil))
+
+        // Subcase 2b: Same stale non-nil applyShield(data) + failed exit clear under busy exit lock,
+        // except `created` itself finished cleanly (finished == true, needsRepair == false).
+        // retireCreated() must persist needsRepair = true on `created` and return .stateUnavailable.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlintDelayedBlockTests.finishedSelf2b.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var createdSelectionData2b: Data?
+        var createdID2b: UUID?
+        var staged2b = false
+        var failedExitClears2b = 0
+        var healthRecords2b = 0
+        var releasedBeforeRetire2b = false
+        var heldFD2b: Int32?
+        defer { if let fd = heldFD2b { releaseLedgerLock(fd) } }
+
+        var env2b = makeEnv()
+        env2b.ledger = { self.shortLockLedger() }
+        let apply2b = env2b.applyShield
+        env2b.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName {
+                if !staged2b, let data {
+                    staged2b = true
+                    createdSelectionData2b = data
+                    createdID2b = try? self.ledger().peek().get().delayedBlock?.id
+                    self.advance(seconds: 15 * 60 + 5)
+                    XCTAssertTrue(self.controller().reconcile().failures.isEmpty)
+                    let ok = apply2b(name, data)
+                    do { heldFD2b = try self.holdLedgerLock() }
+                    catch { XCTFail("Expected ledger lock for 2b busy exit: \(error)") }
+                    return ok
+                }
+                if staged2b, data == nil {
+                    failedExitClears2b += 1
+                    return false
+                }
+            }
+            return apply2b(name, data)
+        }
+        env2b.recordHealth = { _, _ in
+            healthRecords2b += 1
+            if healthRecords2b == 2, let fd = heldFD2b {
+                self.releaseLedgerLock(fd)
+                heldFD2b = nil
+                releasedBeforeRetire2b = true
+            }
+        }
+
+        let result2b = FlintDelayedBlockController(environment: env2b)
+            .trigger(scopeName: "CallerAFinishedSelf", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        if let fd = heldFD2b { releaseLedgerLock(fd); heldFD2b = nil }
+
+        XCTAssertTrue(staged2b)
+        XCTAssertEqual(failedExitClears2b, 3)
+        XCTAssertEqual(healthRecords2b, 2)
+        XCTAssertTrue(releasedBeforeRetire2b)
+        XCTAssertEqual(result2b, .failure(.stateUnavailable))
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], createdSelectionData2b)
+        let saved2b = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(saved2b.id, createdID2b)
+        XCTAssertTrue(saved2b.finished)
+        XCTAssertTrue(saved2b.needsRepair, "Cleanly-finished self must be marked needsRepair == true when stale shield remains unverified")
+        XCTAssertEqual(controller().statusResult(), .failure(.stateUnavailable))
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+        XCTAssertEqual(controller().statusResult(), .success(nil))
+    }
+
     func testTriggerPreservesConcurrentArmAcrossTransientRecheckFailureAndRetiresOnPersistentMonitorLoss() throws {
         // Subcase A (RB-2a transient monitor flicker when report.armed == 0):
         // Caller A exhausts retries while Worker B arms `created` and Caller B observes `.alreadyActive`.
