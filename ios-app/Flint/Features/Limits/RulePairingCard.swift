@@ -48,6 +48,23 @@ struct RulePairingCard: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var retryTrigger = 0
+
+    init(
+        destination: Destination,
+        matches: [String]?,
+        hasCategories: Bool,
+        canCreate: Bool,
+        create: @escaping () -> Void,
+        retry: @escaping () -> Void
+    ) {
+        self.destination = destination
+        self.matches = matches
+        self.hasCategories = hasCategories
+        self.canCreate = canCreate
+        self.create = create
+        self.retry = retry
+    }
 
     var resolvedMatches: [String] {
         guard let matches else { return [] }
@@ -135,6 +152,15 @@ struct RulePairingCard: View {
         "Reload saved \(destination.pluralLabel)"
     }
 
+    var retryCompletionAnnouncement: String {
+        switch state {
+        case .unavailable:
+            return "\(headingTitle). Still unavailable."
+        case .matched, .availableToCreate, .informationalOnly:
+            return "Saved \(destination.pluralLabel) updated."
+        }
+    }
+
     var body: some View {
         FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
             header
@@ -158,7 +184,10 @@ struct RulePairingCard: View {
             }
 
             if showsRetryButton {
-                Button("Try again", action: retry)
+                Button("Try again") {
+                    retry()
+                    retryTrigger += 1
+                }
                     .buttonStyle(GhostButtonStyle(height: 44))
                     .accessibilityLabel(retryAccessibilityLabel)
                     .padding(.top, 8)
@@ -169,16 +198,36 @@ struct RulePairingCard: View {
                     .padding(.top, 8)
             }
         }
+        .task(id: retryTrigger) {
+            guard retryTrigger > 0 else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            UIAccessibility.post(notification: .announcement, argument: retryCompletionAnnouncement)
+        }
     }
 
     @ViewBuilder
     private var header: some View {
         if state == .unavailable {
-            Label(headingTitle, systemImage: "exclamationmark.triangle")
-                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .accessibilityHidden(true)
+                    Text(headingTitle)
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 .foregroundStyle(isEnabled ? FlintBrand.emberText : FlintBrand.mist)
-                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
+            } else {
+                Label(headingTitle, systemImage: "exclamationmark.triangle")
+                    .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                    .foregroundStyle(isEnabled ? FlintBrand.emberText : FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+            }
         } else {
             Text(headingTitle)
                 .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))

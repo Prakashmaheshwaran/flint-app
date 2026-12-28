@@ -19,16 +19,12 @@ struct FocusFilterView: View {
         return !groups.contains(where: { $0.id == id })
     }
 
-    private var localizedDuration: String {
-        Self.formattedDuration(minutes: config.durationMinutes)
-    }
-
-    static func formattedDuration(minutes: Int) -> String {
-        let clamped = max(15, minutes)
-        let formatter = DateComponentsFormatter()
-        formatter.unitsStyle = .full
-        formatter.allowedUnits = clamped >= 60 ? [.hour, .minute] : [.minute]
-        return formatter.string(from: TimeInterval(clamped * 60)) ?? "\(clamped) minutes"
+    static func strictnessFooter(for breakLevel: BreakLevel) -> String {
+        breakLevel == .easy
+            ? "Easy blocks follow the Focus: they end when you turn the Focus off."
+            : "Harder and Hardcore blocks run for a set time. Turning the Focus off asks to "
+              + "end early under the same rules as the app: Harder waits first, Hardcore keeps "
+              + "running until its end unless you use an available Emergency Pass."
     }
 
     var body: some View {
@@ -50,6 +46,7 @@ struct FocusFilterView: View {
                     Button("Dismiss") {
                         FlintSessionHealth.clearRefusal()
                         self.refusal = nil
+                        UIAccessibility.post(notification: .announcement, argument: "Focus message dismissed")
                     }
                     .frame(minHeight: 44, alignment: .leading)
                     .accessibilityLabel("Dismiss Focus message")
@@ -121,35 +118,18 @@ struct FocusFilterView: View {
                 .accessibilityIdentifier("focusFilter.strictness")
 
                 if config.breakLevel != .easy {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Block duration")
-                            .font(FlintFont.text(15, weight: .medium, relativeTo: .body))
-                            .foregroundStyle(FlintBrand.bone)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(localizedDuration)
-                            .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
-                            .foregroundStyle(FlintBrand.mist)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Stepper(
-                            "Block duration",
-                            value: $config.durationMinutes,
-                            in: 15...1440,
-                            step: 15
-                        )
-                        .labelsHidden()
-                        .frame(minHeight: 44, alignment: .leading)
-                        .accessibilityLabel("Block duration")
-                        .accessibilityValue(localizedDuration)
-                        .accessibilityIdentifier("focusFilter.duration")
-                    }
+                    RuleCountControl(
+                        title: "Block duration",
+                        value: $config.durationMinutes,
+                        range: 15...1440,
+                        unit: .minutes,
+                        step: 15
+                    )
                     .padding(.vertical, 4)
+                    .accessibilityIdentifier("focusFilter.duration")
                 }
             } footer: {
-                Text(config.breakLevel == .easy
-                     ? "Easy blocks follow the Focus: they end when you turn the Focus off."
-                     : "Harder and Hardcore blocks run for a set time. Turning the Focus off asks to "
-                       + "end early under the same rules as the app: Harder waits first, Hardcore keeps "
-                       + "running until its end unless you use Emergency Pass.")
+                Text(Self.strictnessFooter(for: config.breakLevel))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -173,6 +153,7 @@ struct FocusFilterView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        // .flintForm() already applies .flintTabBarInset() for floating tab bar clearance.
         .flintForm()
         .navigationTitle("Focus Filter")
         .navigationBarTitleDisplayMode(.inline)

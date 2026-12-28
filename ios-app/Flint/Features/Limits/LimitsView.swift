@@ -203,10 +203,12 @@ struct LimitsView: View {
                 Text("Resets daily · \(limit.breakLevel.rawValue.capitalized)")
                     .font(FlintFont.text(13, relativeTo: .subheadline))
                     .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
                 if limit.protection?.requiresTierReview == true {
                     Text("Review migrated tier")
                         .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
                         .foregroundStyle(FlintBrand.emberText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if active {
                     Text(RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
@@ -219,6 +221,7 @@ struct LimitsView: View {
                     ), during: vm.effectiveRecovery))
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -323,28 +326,45 @@ struct LimitEditor: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 0) {
                         Button { showPicker = true } label: {
-                            HStack(spacing: 12) {
-                                if selectionCount > 0 {
-                                    FlintAppIconStack(
-                                        targets: selection.flintPickedTargets,
-                                        size: 40,
-                                        border: FlintBrand.card,
-                                        limit: 3,
-                                        totalCount: selectionCount
-                                    )
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(selectionCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(selectionCount))
-                                        .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.bone)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text(selectionCount == 0 ? "Apple’s picker" : "Tap to change")
-                                        .font(FlintFont.text(12))
-                                        .foregroundStyle(FlintBrand.mist)
-                                }
-                                Spacer(minLength: 8)
-                                if !typeSize.isAccessibilitySize {
-                                    FlintChevron()
+                            let textBlock = VStack(alignment: .leading, spacing: 2) {
+                                Text(selectionCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(selectionCount))
+                                    .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
+                                    .foregroundStyle(FlintBrand.bone)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(selectionCount == 0 ? "Apple’s picker" : "Tap to change")
+                                    .font(FlintFont.text(12))
+                                    .foregroundStyle(FlintBrand.mist)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Group {
+                                if typeSize.isAccessibilitySize {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        if selectionCount > 0 {
+                                            FlintAppIconStack(
+                                                targets: selection.flintPickedTargets,
+                                                size: 40,
+                                                border: FlintBrand.card,
+                                                limit: 3,
+                                                totalCount: selectionCount
+                                            )
+                                        }
+                                        textBlock
+                                    }
+                                } else {
+                                    HStack(spacing: 12) {
+                                        if selectionCount > 0 {
+                                            FlintAppIconStack(
+                                                targets: selection.flintPickedTargets,
+                                                size: 40,
+                                                border: FlintBrand.card,
+                                                limit: 3,
+                                                totalCount: selectionCount
+                                            )
+                                        }
+                                        textBlock
+                                        Spacer(minLength: 8)
+                                        FlintChevron()
+                                    }
                                 }
                             }
                             .padding(16)
@@ -354,6 +374,8 @@ struct LimitEditor: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint("Opens Apple’s picker")
                         .padding(.top, 16)
 
                         SavedRuleGroup(selection: $selection)
@@ -392,8 +414,10 @@ struct LimitEditor: View {
                         Text("When time runs out")
                             .font(FlintFont.text(14, weight: .semibold))
                             .foregroundStyle(FlintBrand.bone)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 4)
                             .padding(.top, 20)
+                            .accessibilityAddTraits(.isHeader)
                         FlintSegmented(options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
                                        selection: $breakLevel)
                             .padding(.top, 10)
@@ -448,6 +472,11 @@ struct LimitEditor: View {
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in deletionGuard.refresh() }
         .onChange(of: deletionGuard.status) { status in
             if showDeletionGuardSheet && status == .allowed { showDeletionGuardSheet = false }
+        }
+        .onChange(of: selectionIssue) { issue in
+            if let issue {
+                UIAccessibility.post(notification: .announcement, argument: issue.message)
+            }
         }
     }
 

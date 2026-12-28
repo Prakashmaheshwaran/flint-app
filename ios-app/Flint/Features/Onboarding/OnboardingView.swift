@@ -128,15 +128,8 @@ private struct PermissionsView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        HStack(spacing: 6) {
-                            Capsule().fill(FlintBrand.ember).frame(width: 28, height: 4)
-                            Capsule().fill(FlintBrand.border).frame(width: 28, height: 4)
-                            Spacer()
-                            Text("Step 1 of 2")
-                                .font(FlintFont.text(12, weight: .semibold))
-                                .foregroundStyle(FlintBrand.mist)
-                        }
-                        .padding(.top, 10)
+                        stepHeader
+                            .padding(.top, 10)
 
                         ZStack {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -228,6 +221,31 @@ private struct PermissionsView: View {
         }
     }
 
+    private var stepHeader: some View {
+        let bars = HStack(spacing: 6) {
+            Capsule().fill(FlintBrand.ember).frame(width: 28, height: 4)
+            Capsule().fill(FlintBrand.border).frame(width: 28, height: 4)
+        }
+        .accessibilityHidden(true)
+        let label = Text("Step 1 of 2")
+            .font(FlintFont.text(12, weight: .semibold))
+            .foregroundStyle(FlintBrand.mist)
+            .fixedSize(horizontal: false, vertical: true)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                bars
+                Spacer(minLength: 8)
+                label.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                bars
+                label
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private func permissionCard(symbol: String, title: String, detail: String,
                                 badge: LocalizedStringKey, highlighted: Bool) -> some View {
         let icon = ZStack {
@@ -248,17 +266,31 @@ private struct PermissionsView: View {
                 .foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        let pillShape = RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 12 : 999, style: .continuous)
         let pill = Text(badge)
             .font(FlintFont.text(11, weight: .semibold, relativeTo: .caption2))
             .foregroundStyle(highlighted ? FlintBrand.emberText : FlintBrand.mist)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .frame(minHeight: 24)
-            .background(Capsule().fill(highlighted ? FlintBrand.ember.opacity(0.16) : FlintBrand.bone(0.07)))
-            .fixedSize()
+            .background(pillShape.fill(highlighted ? FlintBrand.ember.opacity(0.16) : FlintBrand.bone(0.07)))
         return Group {
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 12) { icon; Spacer(minLength: 8); pill }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            icon
+                            Spacer(minLength: 8)
+                            pill.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            icon
+                            pill
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     copy
                 }
             } else {
@@ -266,7 +298,7 @@ private struct PermissionsView: View {
                     icon
                     copy
                     Spacer(minLength: 8)
-                    pill
+                    pill.fixedSize()
                 }
             }
         }
@@ -287,29 +319,41 @@ private struct PermissionsView: View {
                     .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
                     .disabled(notifications.isRequesting)
                     .accessibilityIdentifier("onboarding.notifications.request")
-                Button("Not now") { skippedNotifications = true }
-                    .font(FlintFont.text(13, weight: .semibold))
-                    .foregroundStyle(FlintBrand.mist)
-                    .frame(minHeight: 44)
-                    .accessibilityLabel("Skip optional notifications")
-                    .accessibilityInputLabels([Text("Not now"), Text("Skip optional notifications")])
-                    .accessibilityIdentifier("onboarding.notifications.skip")
+                Button { skippedNotifications = true } label: {
+                    Text("Not now")
+                        .font(FlintFont.text(13, weight: .semibold))
+                        .foregroundStyle(FlintBrand.mist)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Skip optional notifications")
+                .accessibilityInputLabels([Text("Not now"), Text("Skip optional notifications")])
+                .accessibilityIdentifier("onboarding.notifications.skip")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if notifications.showsSettingsLink {
-            Link("Open notification settings", destination: URL(string: UIApplication.openSettingsURLString)!)
-                .font(FlintFont.text(14, weight: .semibold))
-                .foregroundStyle(FlintBrand.emberText)
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("onboarding.notifications.settings")
+            Link(destination: URL(string: UIApplication.openSettingsURLString)!) {
+                Text("Open notification settings")
+                    .font(FlintFont.text(14, weight: .semibold))
+                    .foregroundStyle(FlintBrand.emberText)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("onboarding.notifications.settings")
         }
     }
 
     private func checkLine(_ text: LocalizedStringKey) -> some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "checkmark")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(FlintBrand.emberText)
+                .padding(.top, 3)
                 .accessibilityHidden(true)
             Text(text)
                 .font(FlintFont.text(13))

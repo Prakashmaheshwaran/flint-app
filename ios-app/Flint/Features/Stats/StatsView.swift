@@ -104,7 +104,7 @@ struct StatsView: View {
 
     private var rangePicker: some View {
         FlintSegmented(options: [(InsightsRange.today, "Today"), (.week, "7 days")],
-                       selection: $range, height: 36, compact: true)
+                       selection: $range, height: 44, compact: true)
             .accessibilityIdentifier("insights.range")
     }
 
@@ -132,14 +132,18 @@ struct StatsView: View {
                 Button("Check access again") {
                     refresh()
                     if availability == .unavailable {
-                        accessFeedback = "Screen Time access could not be confirmed. Try again after checking Settings."
+                        let message = "Screen Time access could not be confirmed. Try again after checking Settings."
+                        accessFeedback = message
+                        UIAccessibility.post(notification: .announcement, argument: message)
                     }
                 }
                 .buttonStyle(GhostButtonStyle(height: 44))
                 .disabled(auth.isRequesting)
                 .accessibilityIdentifier("insights.checkAccess")
                 if let accessFeedback {
-                    Text(accessFeedback).flintSecondary(14)
+                    Text(accessFeedback)
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("insights.accessFeedback")
                 }
             }

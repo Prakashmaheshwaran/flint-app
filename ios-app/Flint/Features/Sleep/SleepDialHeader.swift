@@ -7,9 +7,7 @@ struct SleepDialHeader: View {
     @ObservedObject var vm: SleepModeViewModel
     @State private var editing: Field?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    // E11-Sleep.dc.html's night arc and moon glyph; retained per design review.
-    private static let nightArcColor = Color(hex: 0x3A3F5C)
+    @Environment(\.colorScheme) private var colorScheme
 
     private enum Field: Identifiable { case bedtime, wake; var id: Self { self } }
 
@@ -68,14 +66,24 @@ struct SleepDialHeader: View {
         return ZStack {
             Circle().stroke(FlintBrand.bone(0.08), lineWidth: 18)
             NightArc(start: startFrac, end: endFrac)
-                .stroke(Self.nightArcColor, style: StrokeStyle(lineWidth: 18, lineCap: .round))
-            knob(at: startFrac, fill: FlintBrand.bone) {
+                .stroke(SleepDialKnobStyle.nightArcColor, style: StrokeStyle(lineWidth: 18, lineCap: .round))
+            knob(
+                at: startFrac,
+                fill: SleepDialKnobStyle.bedtimeFill(for: colorScheme),
+                stroke: SleepDialKnobStyle.bedtimeStroke(for: colorScheme),
+                strokeWidth: SleepDialKnobStyle.strokeWidth(for: colorScheme)
+            ) {
                 Image(systemName: "moon.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(Self.nightArcColor)
+                    .foregroundStyle(SleepDialKnobStyle.nightArcColor)
                     .accessibilityHidden(true)
             }
-            knob(at: endFrac, fill: FlintBrand.ember) { EmptyView() }
+            knob(
+                at: endFrac,
+                fill: SleepDialKnobStyle.wakeFill(for: colorScheme),
+                stroke: SleepDialKnobStyle.wakeStroke(for: colorScheme),
+                strokeWidth: SleepDialKnobStyle.strokeWidth(for: colorScheme)
+            ) { EmptyView() }
             if !dynamicTypeSize.isAccessibilitySize {
                 ForEach([0, 6, 12, 18], id: \.self) { hour in
                     Text(hour, format: .number.precision(.integerLength(2)))
@@ -91,9 +99,18 @@ struct SleepDialHeader: View {
         .accessibilityHidden(true)
     }
 
-    private func knob<Icon: View>(at frac: Double, fill: Color, @ViewBuilder icon: () -> Icon) -> some View {
+    private func knob<Icon: View>(
+        at frac: Double,
+        fill: Color,
+        stroke: Color,
+        strokeWidth: CGFloat,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
         ZStack {
-            Circle().fill(fill).frame(width: 26, height: 26)
+            Circle()
+                .fill(fill)
+                .frame(width: 26, height: 26)
+                .overlay(Circle().strokeBorder(stroke, lineWidth: strokeWidth))
             icon()
         }
         .offset(point(frac, radius: 104))
@@ -125,6 +142,32 @@ struct SleepDialHeader: View {
         .accessibilityLabel(Text(label))
         .accessibilityValue(Text(time))
         .accessibilityHint("Change the time")
+    }
+}
+
+/// Adaptive Sleep dial knob styling so bedtime moon and wake marker keep contrast in Light and Dark modes.
+enum SleepDialKnobStyle {
+    // E11-Sleep.dc.html's night arc and moon glyph; retained per design review.
+    static let nightArcColor = Color(hex: 0x3A3F5C)
+
+    static func bedtimeFill(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? FlintBrand.bone : Color.white
+    }
+
+    static func bedtimeStroke(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .clear : nightArcColor
+    }
+
+    static func wakeFill(for colorScheme: ColorScheme) -> Color {
+        FlintBrand.ember
+    }
+
+    static func wakeStroke(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .clear : FlintBrand.emberText.opacity(0.55)
+    }
+
+    static func strokeWidth(for colorScheme: ColorScheme) -> CGFloat {
+        colorScheme == .dark ? 0 : 1
     }
 }
 

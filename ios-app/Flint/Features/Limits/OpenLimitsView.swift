@@ -163,6 +163,7 @@ struct OpenLimitsView: View {
                     Text("Review migrated tier")
                         .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
                         .foregroundStyle(FlintBrand.emberText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if rule.enabled {
                     Text(RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
@@ -175,6 +176,7 @@ struct OpenLimitsView: View {
                     ), during: vm.effectiveRecovery))
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,17 +233,12 @@ struct OpenLimitsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
-        .contextMenu {
-            Button(role: .destructive) {
-                flow.run(scope: rule.name, operation: { vm.delete(rule, confirmation: $0) },
-                         cancel: { vm.cancel(rule.id, confirmation: $0) })
-            } label: { Label("Delete", systemImage: "trash") }
-        }
     }
 }
 
 struct OpenLimitEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private let existingID: String?
     private let existingEnabled: Bool
@@ -290,26 +287,46 @@ struct OpenLimitEditor: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
                         Button { showPicker = true } label: {
-                            HStack(spacing: 12) {
-                                if tokenCount > 0 {
-                                    FlintAppIconStack(
-                                        targets: selection.flintPickedTargets,
-                                        size: 40,
-                                        border: FlintBrand.card,
-                                        limit: 3,
-                                        totalCount: tokenCount
-                                    )
+                            let textBlock = VStack(alignment: .leading, spacing: 2) {
+                                Text(tokenCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(tokenCount))
+                                    .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
+                                    .foregroundStyle(FlintBrand.bone)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(tokenCount == 0 ? "Apple’s picker" : "Tap to change")
+                                    .font(FlintFont.text(13, relativeTo: .subheadline))
+                                    .foregroundStyle(FlintBrand.mist)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Group {
+                                if typeSize.isAccessibilitySize {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        if tokenCount > 0 {
+                                            FlintAppIconStack(
+                                                targets: selection.flintPickedTargets,
+                                                size: 40,
+                                                border: FlintBrand.card,
+                                                limit: 3,
+                                                totalCount: tokenCount
+                                            )
+                                        }
+                                        textBlock
+                                    }
+                                } else {
+                                    HStack(spacing: 12) {
+                                        if tokenCount > 0 {
+                                            FlintAppIconStack(
+                                                targets: selection.flintPickedTargets,
+                                                size: 40,
+                                                border: FlintBrand.card,
+                                                limit: 3,
+                                                totalCount: tokenCount
+                                            )
+                                        }
+                                        textBlock
+                                        Spacer(minLength: 8)
+                                        FlintChevron()
+                                    }
                                 }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tokenCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(tokenCount))
-                                        .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Text(tokenCount == 0 ? "Apple’s picker" : "Tap to change")
-                                        .font(FlintFont.text(13, relativeTo: .subheadline))
-                                        .foregroundStyle(FlintBrand.mist)
-                                }
-                                Spacer(minLength: 8)
-                                FlintChevron()
                             }
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -318,6 +335,8 @@ struct OpenLimitEditor: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint("Opens Apple’s picker")
 
                         SavedRuleGroup(selection: $selection, context: .openLimit)
 
@@ -346,7 +365,9 @@ struct OpenLimitEditor: View {
                             Text("Break level")
                                 .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
                                 .foregroundStyle(FlintBrand.bone)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 4)
+                                .accessibilityAddTraits(.isHeader)
                             FlintSegmented(
                                 options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
                                 selection: $breakLevel
@@ -404,16 +425,54 @@ struct OpenLimitEditor: View {
         .onChange(of: deletionGuard.status) { status in
             if showDeletionGuardSheet && status == .allowed { showDeletionGuardSheet = false }
         }
+        .onChange(of: selectionIssueMessage) { message in
+            if let message {
+                UIAccessibility.post(notification: .announcement, argument: message)
+            }
+        }
     }
 
     private var tokenCount: Int {
         FlintTokens.tokenCount(in: selection)
     }
 
+    static func selectionIssueMessage(
+        issue: FlintSelectionIssue?,
+        hasCategories: Bool
+    ) -> String? {
+        guard let issue else { return nil }
+        let suffix = issue == .emptySelection && hasCategories
+            ? " Open Limits require specific apps or websites; categories cannot be open-limited."
+            : ""
+        return issue.message(for: .openLimit) + suffix
+    }
+
+    static func selectionIssueMessage(
+        applications: Int,
+        webDomains: Int,
+        categories: Int
+    ) -> String? {
+        selectionIssueMessage(
+            issue: FlintSelectionValidation.issue(
+                applications: applications,
+                webDomains: webDomains,
+                categories: categories,
+                context: .openLimit
+            ),
+            hasCategories: categories > 0
+        )
+    }
+
+    private var selectionIssueMessage: String? {
+        Self.selectionIssueMessage(
+            issue: selectionIssue,
+            hasCategories: !selection.categoryTokens.isEmpty
+        )
+    }
+
     @ViewBuilder private var footerNote: some View {
-        if let issue = selectionIssue {
-            Text(issue.message(for: .openLimit) + (issue == .emptySelection && !selection.categoryTokens.isEmpty
-                ? " Open Limits require specific apps or websites; categories cannot be open-limited." : ""))
+        if let message = selectionIssueMessage {
+            Text(message)
                 .font(FlintFont.text(13, relativeTo: .subheadline))
                 .foregroundStyle(FlintBrand.danger)
                 .fixedSize(horizontal: false, vertical: true)

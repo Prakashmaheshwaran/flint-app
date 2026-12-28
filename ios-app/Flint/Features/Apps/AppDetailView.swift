@@ -16,12 +16,14 @@ struct AppDetailView: View {
                     if dynamicTypeSize.isAccessibilitySize {
                         VStack(alignment: .leading, spacing: 10) {
                             FlintAppTile(target: target, size: 44)
+                                .accessibilityHidden(true)
                             targetTitle
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     } else {
                         HStack(spacing: 12) {
                             FlintAppTile(target: target, size: 44)
+                                .accessibilityHidden(true)
                             targetTitle
                         }
                     }
@@ -32,7 +34,7 @@ struct AppDetailView: View {
                     headline(presentation.headline)
                         .padding(.top, 14)
                     if presentation.headline == .unavailable || presentation.showsDegradedNote {
-                        Button("Check again", action: load)
+                        Button("Check again", action: checkAgain)
                             .buttonStyle(GhostButtonStyle(height: 44))
                             .padding(.top, 12)
                     }
@@ -86,6 +88,7 @@ struct AppDetailView: View {
                             }
                         }
                         .flintSecondary(15)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 8)
                     }
                     Text("Screen Time doesn’t confirm whether this app or site is blocked right now. Another rule may still apply when one ends.")
@@ -104,7 +107,7 @@ struct AppDetailView: View {
         .background(FlintGroundBackground())
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(AppProtectionRefresh(deadline: refreshAt, reload: load))
+        .modifier(AppProtectionRefresh(deadline: refreshAt, reload: { _ = load() }))
     }
 
     private var targetTitle: some View {
@@ -116,10 +119,27 @@ struct AppDetailView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func load() {
+    @discardableResult
+    private func load() -> AppDetailPresentation {
         let reading = AppDetailLoader.read(target.key)
         presentation = reading.presentation
         refreshAt = reading.refreshAt
+        return reading.presentation
+    }
+
+    private func checkAgain() {
+        let latest = load()
+        UIAccessibility.post(notification: .announcement, argument: Self.checkAgainAnnouncement(for: latest))
+    }
+
+    static func checkAgainAnnouncement(for presentation: AppDetailPresentation?) -> String {
+        guard let presentation, presentation.headline != .unavailable else {
+            return "Protection state is still unavailable."
+        }
+        if presentation.showsDegradedNote {
+            return "Protection state updated. Some rules still need a check."
+        }
+        return "Protection state updated."
     }
 
     @ViewBuilder private func headline(_ headline: AppDetailPresentation.Headline) -> some View {

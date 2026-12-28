@@ -6,7 +6,12 @@ import FlintCore
 /// (docs/architecture/protection-contract.md); when session, pass, Focus or removal behavior
 /// changes, update the matching section here in the same PR.
 struct HelpView: View {
-    @State private var pass = HelpPassStatus.unknown
+    static let initialPassStatus: HelpPassStatus = .loading
+    static let appLockRecoveryCopy = "On the PIN screen, tap Emergency Pass & recovery. It shows whether a block is running and when it ends, lets you use an available Emergency Pass, and explains how to turn off Flint’s access in Settings — none of it needs your PIN."
+
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var pass = HelpView.initialPassStatus
+    @State private var refreshToken = UUID()
 
     var body: some View {
         ScrollView {
@@ -49,7 +54,7 @@ struct HelpView: View {
 
                 HelpSection(title: "App lock") {
                     HelpItem(title: "Can’t unlock?",
-                             text: "On the PIN screen, tap Emergency Pass & recovery. It shows whether a block is running and when it ends, lets you use an available Emergency Pass on a Hardcore block, and explains how to turn off Flint’s access in Settings — none of it needs your PIN.")
+                             text: LocalizedStringKey(Self.appLockRecoveryCopy))
                 }
 
                 HelpSection(title: "Screen Time passcode") {
@@ -66,17 +71,51 @@ struct HelpView: View {
         .background(FlintGroundBackground())
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
-        .task { pass = await HelpPassStatus.current() }
+        .task(id: refreshToken) {
+            let request = refreshToken
+            await HelpPassStatus.refresh(
+                request: request,
+                currentRequest: { refreshToken },
+                apply: { pass = $0 }
+            )
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { refreshToken = UUID() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in
+            refreshToken = UUID()
+        }
     }
 }
 
 /// Projection of the shared ledger authority; this screen never interprets legacy timestamps.
 enum HelpPassStatus: Equatable, Sendable {
+    case loading
     case available
     case next(Date)
     case adjustedNext(Date)
     case recovery(Date)
     case unknown
+
+    static let loadingMessage = "Checking Emergency Pass status…"
+
+    static func shouldApply(request: UUID, current: UUID, isCancelled: Bool) -> Bool {
+        !isCancelled && request == current
+    }
+
+    @MainActor
+    static func refresh(
+        request: UUID,
+        currentRequest: @MainActor () -> UUID,
+        fetch: @MainActor () async -> HelpPassStatus = { await current() },
+        apply: @MainActor (HelpPassStatus) -> Void
+    ) async {
+        let status = await fetch()
+        guard shouldApply(request: request, current: currentRequest(), isCancelled: Task.isCancelled) else {
+            return
+        }
+        apply(status)
+    }
 
     static func current() async -> HelpPassStatus {
         guard let status = try? await FlintEmergencyPassController.displayStatus().get() else { return .unknown }
@@ -97,13 +136,17 @@ enum HelpPassStatus: Equatable, Sendable {
     }
 }
 
-private struct HelpStatusLine: View {
+struct HelpStatusLine: View {
     let pass: HelpPassStatus
+
+    static func dotColor(for pass: HelpPassStatus) -> Color {
+        pass == .available ? FlintBrand.emberText : FlintBrand.stone
+    }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Circle()
-                .fill(pass == .available ? FlintBrand.ember : FlintBrand.stone)
+                .fill(Self.dotColor(for: pass))
                 .frame(width: 8, height: 8)
                 .accessibilityHidden(true)
             label
@@ -121,6 +164,8 @@ private struct HelpStatusLine: View {
 
     @ViewBuilder private var label: some View {
         switch pass {
+        case .loading:
+            Text(HelpPassStatus.loadingMessage)
         case .available:
             Text("Emergency Pass available now")
         case .next(let date):

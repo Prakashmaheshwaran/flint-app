@@ -64,6 +64,7 @@ struct AppsListView: View {
                                     if dynamicTypeSize.isAccessibilitySize {
                                         VStack(alignment: .leading, spacing: 8) {
                                             FlintAppTile(target: target, size: 40)
+                                                .accessibilityHidden(true)
                                             target.label
                                                 .labelStyle(.titleOnly)
                                                 .font(FlintFont.text(15, weight: .semibold))
@@ -75,6 +76,7 @@ struct AppsListView: View {
                                         .padding(.vertical, 10)
                                     } else {
                                         FlintAppTile(target: target, size: 40)
+                                            .accessibilityHidden(true)
                                         target.label
                                             .labelStyle(.titleOnly)
                                             .font(FlintFont.text(15, weight: .semibold))
@@ -88,6 +90,7 @@ struct AppsListView: View {
                                 .frame(minHeight: 58)
                                 .overlay(alignment: .bottom) { FlintHairline(opacity: 0.07) }
                                 .contentShape(Rectangle())
+                                .accessibilityElement(children: .combine)
                             }
                             .buttonStyle(.plain)
                         }

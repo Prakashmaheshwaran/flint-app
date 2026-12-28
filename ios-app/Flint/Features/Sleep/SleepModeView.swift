@@ -14,6 +14,7 @@ import FlintCore
 struct SleepModeView: View {
     @StateObject private var vm = SleepModeViewModel()
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @ScaledMetric(relativeTo: .body) private var daySize = 44.0
 
@@ -70,7 +71,7 @@ struct SleepModeView: View {
                 FlintSegmented(options: [(FlintSleepAssistLevel.off, "Off"),
                                          (.windDown, "Wind Down"),
                                          (.fullAssist, "Full Assist")],
-                               selection: $vm.config.sleepAssist, height: 40)
+                               selection: $vm.config.sleepAssist, height: 44)
                     .padding(.top, 10)
                 footnote(sleepAssistFooter)
 
@@ -86,33 +87,11 @@ struct SleepModeView: View {
                 FlintSegmented(options: [(FlintMorningAssistLevel.off, "Off"),
                                          (.slowUplift, "Slow Uplift"),
                                          (.fullAssist, "Full Assist")],
-                               selection: $vm.config.morningAssist, height: 40)
+                               selection: $vm.config.morningAssist, height: 44)
                     .padding(.top, 10)
                 if vm.config.morningAssist == .fullAssist {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("After wake-up").font(FlintFont.text(14, weight: .semibold))
-                                .foregroundStyle(FlintBrand.bone)
-                            Text("\(vm.config.morningAssistMinutes) minutes").flintSecondary(12)
-                        }
-                        Spacer()
-                        HStack(spacing: 8) {
-                            Button { vm.config.morningAssistMinutes = max(FlintSchedule.minimumWindowMinutes, vm.config.morningAssistMinutes - 15) } label: {
-                                Image(systemName: "minus").font(.system(size: 15, weight: .medium))
-                            }
-                            .buttonStyle(CircleIconButtonStyle(size: 44))
-                            .accessibilityLabel("Fifteen minutes less")
-                            Button { vm.config.morningAssistMinutes = min(180, vm.config.morningAssistMinutes + 15) } label: {
-                                Image(systemName: "plus").font(.system(size: 15, weight: .medium))
-                            }
-                            .buttonStyle(CircleIconButtonStyle(size: 44))
-                            .accessibilityLabel("Fifteen minutes more")
-                        }
-                    }
-                    .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 10))
-                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
-                    .padding(.top, 10)
+                    morningAssistStepper
+                        .padding(.top, 10)
                 }
                 footnote(morningAssistFooter)
 
@@ -122,36 +101,104 @@ struct SleepModeView: View {
 
                 goodToKnow.padding(.top, 24)
                 if !vm.readFailed { savedProtection.padding(.top, 24) }
+                if dynamicTypeSize.isAccessibilitySize {
+                    saveBar.padding(.top, 24)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 40)
         }
         .background(SleepBackdrop())
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 8) {
-                if let message = vm.saveMessage {
-                    Text(message)
-                        .font(.callout)
-                        .foregroundStyle(FlintBrand.bone)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("sleep.save.result")
-                }
-                Button(action: vm.applyNow) {
-                    Text("Save Sleep changes")
-                        .frame(maxWidth: .infinity, minHeight: 56)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(EmberButtonStyle())
-                .disabled(vm.readFailed || vm.needsReopen)
-                .accessibilityIdentifier("sleep.save")
+            if !dynamicTypeSize.isAccessibilitySize {
+                saveBar
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(FlintBrand.ground)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 10)
-            .background(FlintBrand.ground)
         }
         .flintTabBarInset()
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
+    }
+
+    private var saveBar: some View {
+        VStack(spacing: 8) {
+            if let message = vm.saveMessage {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(FlintBrand.bone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("sleep.save.result")
+            }
+            Button(action: vm.applyNow) {
+                Text("Save Sleep changes")
+                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(EmberButtonStyle())
+            .disabled(vm.readFailed || vm.needsReopen)
+            .accessibilityIdentifier("sleep.save")
+        }
+    }
+
+    private var morningAssistStepper: some View {
+        let minutes = vm.config.morningAssistMinutes
+        let canDecrease = SleepMorningAssistStepper.canDecrease(from: minutes)
+        let canIncrease = SleepMorningAssistStepper.canIncrease(from: minutes)
+        let spokenValue = SleepMorningAssistStepper.accessibilityValue(minutes: minutes)
+
+        let labels = VStack(alignment: .leading, spacing: 2) {
+            Text("After wake-up")
+                .font(FlintFont.text(14, weight: .semibold))
+                .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(spokenValue)
+                .flintSecondary(12)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        let controls = HStack(spacing: 8) {
+            Button {
+                vm.config.morningAssistMinutes = SleepMorningAssistStepper.decreased(from: minutes)
+            } label: {
+                Image(systemName: "minus").font(.system(size: 15, weight: .medium))
+            }
+            .buttonStyle(CircleIconButtonStyle(size: 44))
+            .disabled(!canDecrease)
+            .opacity(canDecrease ? 1 : 0.4)
+            .accessibilityLabel("Fifteen minutes less")
+            .accessibilityValue(spokenValue)
+
+            Button {
+                vm.config.morningAssistMinutes = SleepMorningAssistStepper.increased(from: minutes)
+            } label: {
+                Image(systemName: "plus").font(.system(size: 15, weight: .medium))
+            }
+            .buttonStyle(CircleIconButtonStyle(size: 44))
+            .disabled(!canIncrease)
+            .opacity(canIncrease ? 1 : 0.4)
+            .accessibilityLabel("Fifteen minutes more")
+            .accessibilityValue(spokenValue)
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            if !dynamicTypeSize.isAccessibilitySize {
+                HStack(spacing: 12) {
+                    labels.fixedSize()
+                    Spacer(minLength: 8)
+                    controls
+                }
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                labels
+                controls
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 10))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 
     private var summaryLine: String {
@@ -170,7 +217,9 @@ struct SleepModeView: View {
         Text(text)
             .font(FlintFont.text(14, weight: .semibold))
             .foregroundStyle(FlintBrand.bone)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 4)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func footnote(_ text: LocalizedStringKey) -> some View {
@@ -183,7 +232,9 @@ struct SleepModeView: View {
     }
 
     private var nights: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: max(44, daySize)), spacing: 4)], spacing: 8) {
+        let daysDisabled = vm.config.sleepAssist == .off && vm.config.morningAssist == .off
+        let selectedStroke = colorScheme == .dark ? FlintBrand.ember : FlintBrand.emberText.opacity(0.45)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: max(44, daySize)), spacing: 4)], spacing: 8) {
             ForEach(1...7, id: \.self) { weekday in
                 let on = vm.config.schedule.daysOfWeek.contains(weekday)
                 Button { vm.toggleDay(weekday) } label: {
@@ -195,15 +246,16 @@ struct SleepModeView: View {
                         .foregroundStyle(on ? FlintBrand.onEmber : FlintBrand.bone)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(on ? FlintBrand.ember : FlintBrand.controlBorder))
+                            .strokeBorder(on ? selectedStroke : FlintBrand.controlBorder))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(SleepPresentation.weekdayName(weekday)))
                 .accessibilityAddTraits(on ? .isSelected : [])
+                .accessibilityHint(daysDisabled ? "Turn on Sleep Assist or Morning Assist to choose nights." : "")
             }
         }
         .id(dynamicTypeSize)
-        .disabled(vm.config.sleepAssist == .off && vm.config.morningAssist == .off)
+        .disabled(daysDisabled)
     }
 
     @ViewBuilder private var status: some View {
@@ -228,15 +280,19 @@ struct SleepModeView: View {
         } else if vm.nightWindowActiveNow {
             Label("Bedtime window is scheduled now", systemImage: "moon.zzz.fill")
                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.emberText)
+                .fixedSize(horizontal: false, vertical: true)
         } else if vm.morningWindowActiveNow {
             Label("Morning wind-up is scheduled now", systemImage: "sunrise.fill")
                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.emberText)
+                .fixedSize(horizontal: false, vertical: true)
         } else if vm.nightArmed || vm.morningArmed {
             Label("Sleep windows registered with iOS", systemImage: "moon.stars")
                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             Text("No Sleep or morning shield is scheduled.")
                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
         }
         vm.retry.label
         #if DEBUG
@@ -257,22 +313,42 @@ struct SleepModeView: View {
                 }
             }
         } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Still allowed").font(FlintFont.text(14, weight: .semibold))
-                        .foregroundStyle(FlintBrand.bone)
-                    Text(allowedGroupName)
-                        .font(FlintFont.text(12))
-                        .foregroundStyle(FlintBrand.mist)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                let group = vm.savedGroups.first { $0.id == vm.config.allowGroupID }
-                if let group, !group.selection.applicationTokens.isEmpty {
-                    FlintAppIconStack(targets: group.selection.scheduleSelection(allowList: true).flintPickedTargets, size: 26,
-                                      border: FlintBrand.card, limit: 3)
+            let group = vm.savedGroups.first { $0.id == vm.config.allowGroupID }
+            let hasApps = group.map { !$0.selection.applicationTokens.isEmpty } ?? false
+            let textBlock = VStack(alignment: .leading, spacing: 2) {
+                Text("Still allowed")
+                    .font(FlintFont.text(14, weight: .semibold))
+                    .foregroundStyle(FlintBrand.bone)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(allowedGroupName)
+                    .font(FlintFont.text(12))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            textBlock
+                            Spacer(minLength: 8)
+                            if !hasApps { FlintChevron() }
+                        }
+                        if let group, hasApps {
+                            FlintAppIconStack(targets: group.selection.scheduleSelection(allowList: true).flintPickedTargets, size: 26,
+                                              border: FlintBrand.card, limit: 3)
+                        }
+                    }
                 } else {
-                    FlintChevron()
+                    HStack(spacing: 12) {
+                        textBlock
+                        Spacer(minLength: 8)
+                        if let group, hasApps {
+                            FlintAppIconStack(targets: group.selection.scheduleSelection(allowList: true).flintPickedTargets, size: 26,
+                                              border: FlintBrand.card, limit: 3)
+                        } else {
+                            FlintChevron()
+                        }
+                    }
                 }
             }
             .padding(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
@@ -325,6 +401,7 @@ struct SleepModeView: View {
                         Text("\(rule.name) · \(rule.breakLevel.rawValue.capitalized)")
                             .font(FlintFont.text(14, weight: .semibold))
                             .foregroundStyle(FlintBrand.bone)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text("\(SleepPresentation.timeSummary(rule.schedule)) · \(rule.protection?.timeZoneID ?? TimeZone.current.identifier)")
                             .font(FlintFont.text(12))
                             .foregroundStyle(FlintBrand.mist)
@@ -333,6 +410,7 @@ struct SleepModeView: View {
                             Text("Current occurrence until \(window.end.formatted(date: .abbreviated, time: .shortened))")
                                 .font(FlintFont.text(12))
                                 .foregroundStyle(FlintBrand.stone)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         if let protection = rule.protection, protection.queuedChange != nil {
                             QueuedRuleChangeView(protection: protection) {
@@ -665,6 +743,33 @@ final class SleepModeViewModel: ObservableObject {
 
     private static func date(hour: Int, minute: Int) -> Date {
         Calendar.current.date(bySettingHour: hour, minute: minute, second: 0, of: Date()) ?? Date()
+    }
+}
+
+/// Bounds and accessibility formatting for the Morning Assist "After wake-up" stepper.
+enum SleepMorningAssistStepper {
+    static let minimumMinutes = FlintSchedule.minimumWindowMinutes
+    static let maximumMinutes = 180
+    static let stepMinutes = 15
+
+    static func canDecrease(from minutes: Int) -> Bool {
+        minutes > minimumMinutes
+    }
+
+    static func canIncrease(from minutes: Int) -> Bool {
+        minutes < maximumMinutes
+    }
+
+    static func decreased(from minutes: Int) -> Int {
+        max(minimumMinutes, minutes - stepMinutes)
+    }
+
+    static func increased(from minutes: Int) -> Int {
+        min(maximumMinutes, minutes + stepMinutes)
+    }
+
+    static func accessibilityValue(minutes: Int) -> String {
+        "\(minutes) minutes"
     }
 }
 

@@ -54,6 +54,20 @@ enum RuleNumberEntryCopy {
         }
         return "Use a whole number from \(limits)."
     }
+
+    static func invalidAnnouncement(
+        for draft: RuleNumberDraft,
+        unit: RuleCountControl.Unit,
+        text: String,
+        current: Int,
+        enabled: Bool
+    ) -> String? {
+        let canEdit = enabled && current == draft.original
+        guard canEdit, !text.isEmpty, draft.applying(text, current: current, enabled: enabled) == nil else {
+            return nil
+        }
+        return invalidMessage(for: draft, unit: unit)
+    }
 }
 
 struct RuleNumberEntry: View {
@@ -68,6 +82,15 @@ struct RuleNumberEntry: View {
 
     private var canEdit: Bool { editable && value == draft.original }
     private var result: Int? { draft.applying(text, current: value, enabled: editable) }
+    private var invalidAnnouncement: String? {
+        RuleNumberEntryCopy.invalidAnnouncement(
+            for: draft,
+            unit: unit,
+            text: text,
+            current: value,
+            enabled: editable
+        )
+    }
     private var instructions: String {
         RuleNumberEntryCopy.instructions(for: draft, unit: unit, canEdit: canEdit)
     }
@@ -94,11 +117,10 @@ struct RuleNumberEntry: View {
                         .accessibilityHint(instructions)
                     Text(instructions)
                         .font(FlintFont.text(16, relativeTo: .body))
-                        .foregroundStyle(!canEdit || (!text.isEmpty && result == nil) ? FlintBrand.danger : FlintBrand.mist)
+                        .foregroundStyle(!canEdit || invalidAnnouncement != nil ? FlintBrand.danger : FlintBrand.mist)
                         .fixedSize(horizontal: false, vertical: true)
-                    if canEdit, !text.isEmpty, result == nil {
-                        Label(RuleNumberEntryCopy.invalidMessage(for: draft, unit: unit),
-                              systemImage: "exclamationmark.circle")
+                    if let invalidAnnouncement {
+                        Label(invalidAnnouncement, systemImage: "exclamationmark.circle")
                             .flintSection(FlintBrand.danger)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -114,6 +136,11 @@ struct RuleNumberEntry: View {
         }
         .tint(FlintBrand.emberText)
         .onAppear { focused = canEdit }
+        .onChange(of: invalidAnnouncement) { message in
+            if let message {
+                UIAccessibility.post(notification: .announcement, argument: message)
+            }
+        }
     }
 
     private func apply() {
@@ -136,7 +163,9 @@ struct RuleValueButton: View {
                     .font(FlintFont.display(18, relativeTo: .headline))
                     .monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
-                Image(systemName: "pencil").font(.system(size: 14, weight: .semibold))
+                Image(systemName: "pencil")
+                    .font(.system(size: 14, weight: .semibold))
+                    .accessibilityHidden(true)
             }
             .foregroundStyle(FlintBrand.emberText)
             .padding(.horizontal, 10)
