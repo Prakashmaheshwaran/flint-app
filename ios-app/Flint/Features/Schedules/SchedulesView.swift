@@ -111,6 +111,9 @@ struct RulesView: View {
     @State private var showAdd = false
     @State private var showWeek = false
     @State private var editing: FlintScheduleRule?
+    @State private var duplicating: DuplicatedScheduleDraft?
+    @State private var pendingDuplicateFromEditor: FlintScheduleRule?
+    @State private var duplicateFailure: ScheduleDuplication.Problem?
     @State private var startingTemplate: FlintRoutinePreset?
     @State private var now = Date()
     @State private var sleep: FlintSleepConfig?
@@ -195,14 +198,39 @@ struct RulesView: View {
                 ScheduleEditor(rule: nil, onSave: { vm.save($0, confirmation: $1, creating: true) })
                     .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
             }
-            .sheet(item: $editing) { rule in
-                ScheduleEditor(rule: rule, onSave: { vm.save($0, confirmation: $1) },
-                    onDelete: { vm.delete(rule, confirmation: $0) })
-                    .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
+            .sheet(item: $editing, onDismiss: {
+                guard let source = pendingDuplicateFromEditor else { return }
+                pendingDuplicateFromEditor = nil
+                duplicate(source)
+            }) { rule in
+                ScheduleEditor(
+                    rule: rule,
+                    onSave: { vm.save($0, confirmation: $1) },
+                    onDelete: { vm.delete(rule, confirmation: $0) },
+                    onDuplicate: { source in pendingDuplicateFromEditor = source }
+                )
+                .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
+            }
+            .sheet(item: $duplicating) { draft in
+                ScheduleEditor(
+                    rule: draft.rule,
+                    asNew: true,
+                    copiedFromSchedule: true,
+                    onSave: { vm.save($0, confirmation: $1, creating: true) }
+                )
+                .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
             }
             .sheet(item: $startingTemplate) { preset in
                 ScheduleEditor(rule: preset.draftRule(), asNew: true, onSave: { vm.save($0, confirmation: $1, creating: true) })
                     .modifier(RuleEditorReadGuard(vm: vm, list: .schedules, retry: refresh))
+            }
+            .alert(
+                duplicateFailure?.title ?? "Couldn’t duplicate schedule",
+                isPresented: Binding(get: { duplicateFailure != nil }, set: { if !$0 { duplicateFailure = nil } })
+            ) {
+                Button("OK") { duplicateFailure = nil }
+            } message: {
+                Text(duplicateFailure?.message ?? "")
             }
             .onAppear(perform: refresh)
             .onChange(of: scenePhase) { phase in
@@ -252,6 +280,20 @@ struct RulesView: View {
         activeSession = FlintSessionController().activeSession
         restingSelection = activeSession?.isAllowList == true
             ? nil : activeSession.flatMap { FlintGroupStore()?.loadSessionSelection(sessionID: $0.id) }
+    }
+
+    private func duplicate(_ rule: FlintScheduleRule) {
+        switch ScheduleDuplication.makeDraft(
+            from: rule,
+            reloading: { FlintSchedulesController().rulesIfAvailable() },
+            now: Date()
+        ) {
+        case let .success(draft):
+            duplicating = DuplicatedScheduleDraft(rule: draft)
+        case let .failure(problem):
+            refresh()
+            duplicateFailure = problem
+        }
     }
 
     private var expiryRefreshDate: Date? {
@@ -656,6 +698,9 @@ struct RulesView: View {
             allowList: rule.allowListMode
         ))
         .accessibilityHint("Opens the schedule editor")
+        .scheduleDuplicateAccessibilityAction(enabled: !vm.readFailed) {
+            duplicate(rule)
+        }
 
         let toggleControl = Toggle(
             FlintVoiceOverCopy.scheduleSwitch(rawName: rule.name),
@@ -730,6 +775,13 @@ struct RulesView: View {
                 .strokeBorder(active ? FlintBrand.emberText.opacity(0.65) : FlintBrand.border, lineWidth: active ? 1.5 : 1)
         )
         .contextMenu {
+            if !vm.readFailed {
+                Button {
+                    duplicate(rule)
+                } label: {
+                    Label("Duplicate", systemImage: "plus.square.on.square")
+                }
+            }
             Button(role: .destructive) {
                 flow.run(scope: rule.name, operation: { vm.delete(rule, confirmation: $0) },
                          cancel: { vm.cancel(rule.id, confirmation: $0) })
@@ -1201,11 +1253,13 @@ struct ScheduleEditor: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private let copiedBlockList: Bool
+    private let copiedFromSchedule: Bool
     private let existingID: String?
     private let existingEnabled: Bool
     private let original: FlintScheduleRule?
     private let onSave: (FlintScheduleRule, FlintRuleConfirmation?) -> FlintRuleMutationResult
     private let onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)?
+    private let onDuplicate: ((FlintScheduleRule) -> Void)?
     @StateObject private var flow = RuleMutationFlow()
 
     @State private var mode: ScheduleMode
@@ -1229,15 +1283,19 @@ struct ScheduleEditor: View {
 
     private let zone: TimeZone
 
-    init(rule: FlintScheduleRule?, asNew: Bool = false, initialSelection: FamilyActivitySelection? = nil,
+    init(rule: FlintScheduleRule?, asNew: Bool = false, copiedFromSchedule: Bool = false,
+         initialSelection: FamilyActivitySelection? = nil,
          onSave: @escaping (FlintScheduleRule, FlintRuleConfirmation?) -> FlintRuleMutationResult,
-         onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil) {
+         onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
+         onDuplicate: ((FlintScheduleRule) -> Void)? = nil) {
         self.copiedBlockList = rule == nil && initialSelection != nil
+        self.copiedFromSchedule = asNew && copiedFromSchedule
         self.existingID = asNew ? nil : rule?.id
         self.existingEnabled = rule?.enabled ?? true
         self.original = asNew ? nil : rule
         self.onSave = onSave
         self.onDelete = asNew ? nil : onDelete
+        self.onDuplicate = asNew ? nil : onDuplicate
         let zone = rule?.protection.flatMap { TimeZone(identifier: $0.timeZoneID) } ?? .current
         self.zone = zone
         var savedCalendar = Calendar(identifier: .gregorian)
@@ -1298,6 +1356,12 @@ struct ScheduleEditor: View {
                         }
                         .padding(.horizontal, 4)
                         .padding(.top, 16)
+
+                        if copiedFromSchedule {
+                            ScheduleDuplicateDraftNote()
+                                .padding(.horizontal, 4)
+                                .padding(.top, 10)
+                        }
 
                         if showsModeControl {
                             FlintSegmented(options: [(ScheduleMode.repeats, "Repeats"), (.oneTime, "One time")],
@@ -1433,6 +1497,14 @@ struct ScheduleEditor: View {
 
                         if let original, !original.allowListMode, !allowList, original.selection == selection {
                             RuleCompanion(source: .schedule(original)).padding(.top, 16)
+                        }
+
+                        if let original, let onDuplicate {
+                            ScheduleDuplicateButton {
+                                onDuplicate(original)
+                                dismiss()
+                            }
+                            .padding(.top, 16)
                         }
 
                         if let onDelete, let existingID {
@@ -1795,5 +1867,43 @@ enum FlintOneShotCopy {
         if format.contains("MMM") { formatter.setLocalizedDateFormatFromTemplate(format) }
         else { formatter.dateFormat = format }
         return formatter
+    }
+}
+
+struct ScheduleDuplicateDraftNote: View {
+    static let copy = "Starts as an independent copy. Saving leaves the original schedule unchanged."
+
+    var body: some View {
+        Text(Self.copy)
+            .flintSecondary(13)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct ScheduleDuplicateButton: View {
+    static let title = "Duplicate schedule"
+    static let symbolName = "plus.square.on.square"
+    static let accessibilityHintCopy = "Opens a new unsaved copy of this saved schedule."
+
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(Self.title, systemImage: Self.symbolName)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+        .accessibilityHint(Self.accessibilityHintCopy)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func scheduleDuplicateAccessibilityAction(enabled: Bool, action: @escaping () -> Void) -> some View {
+        if enabled {
+            self.accessibilityAction(named: Text("Duplicate"), action)
+        } else {
+            self
+        }
     }
 }
