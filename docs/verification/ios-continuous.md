@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `8faee68` passed 1,979 simulator tests with zero failures (1,980 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `5e3e735` (including extension fixes in `5680d45`) passed 1,997 simulator tests with zero failures (1,998 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -22,6 +22,8 @@ The app and five extensions built in the unsigned iPhone 17 simulator environmen
 | Seven-day preview | Merged and adjacent intervals, overnight carryover, unknown zones, distinct repeated hours, invalid rules and pending edits. The plan stays separate from protection status. | FlintScheduleWeekTests, FlintRuleLayoutTests |
 | Delayed block | A lost timer, failed clear, damaged durations, a newer owner, emergency recovery during a write and a retry that cannot extend the cycle | FlintDelayedBlockTests, FlintDelayedBlockShortcutTests, FlintRuleDeletionGuardTests |
 | Privacy cover | A separate UIKit container keeps the opaque cover above the PIN content during resizing. Covered fields are excluded from input and accessibility. Duplicate lifecycle reports avoid extra redraws. | FlintAppLockTests, FlintPINTests |
+| Widgets, Live Activity and shields | Lock Screen and Dynamic Island redaction hooks, Pomodoro planned-rest state and stale bounds, Emergency Pass end-time preservation, light-mode widget text contrast and strict-plus-Easy shield overlap wording | FlintGlanceTests, ShieldCopyTests |
+| Instagram retry lifecycle | Scarce-capacity multi-pass retirement after failed commit or projection, foreign same-prefix monitor isolation, callback admission and window-rollover preservation of displaced retries | InstagramRetryLifecycleTests, InstagramCycleTests |
 
 Six delayed-block regression cases failed before their fixes. After the changes the focused suite and the full run passed. The earlier launch warnings about attaching a subview directly to a SwiftUI host and publishing lock changes during a view update were absent on the next focused and full runs.
 
