@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `cb943dc` passed 1,960 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `6617947` passed 1,966 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -44,7 +44,9 @@ The Emergency Pass card now starts 460 points down in both large-text samples wi
 
 Five new cooldown tests failed on the previous branch tip. A separate test caught a regression in the first proposed fix when all 20 simulated monitor slots were occupied. The combined repair passed all 92 tests in FlintDelayedBlockTests. The checks cover a deleted rule retaining its last retry after a failed clear, clean removal after retry, accurate status for damaged records and another rule staying blocked as a slot becomes available.
 
-Independent review remains open for cooldown cleanup when the last automatic retry could be lost, interrupted preset recovery and delayed blocks. Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
+Five more delayed-block tests reproduced failures on `d0aa071` before the trigger-confirmation repair, and a sixth test reproduced a second-pass race on the initial draft where a concurrent re-arm could still be retired. The combined fix at `6617947` passed all 98 tests in FlintDelayedBlockTests and 1,966 tests overall with one signed-host skip and zero failures. The checks cover unverified exit preservation, intervening Emergency Pass latching, concurrent live-lock preservation across both retirement passes, sticky shield uncertainty and fresh exit writes.
+
+Independent review remains open for cooldown cleanup when the last automatic retry could be lost, interrupted preset recovery and the revised delayed-block confirmation at `6617947`. Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
