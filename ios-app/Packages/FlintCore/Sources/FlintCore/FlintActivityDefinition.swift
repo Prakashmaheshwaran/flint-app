@@ -53,8 +53,8 @@ struct FlintActivityDefinition: Codable, Equatable {
                   actualTime == timeOfDaySeconds else {
                 return false
             }
-            if let timeZoneID {
-                return actual.timeZone?.identifier == timeZoneID
+            if let timeZoneID, let actualTimeZoneID = actual.timeZone?.identifier {
+                return actualTimeZoneID == timeZoneID
             }
             return true
         }

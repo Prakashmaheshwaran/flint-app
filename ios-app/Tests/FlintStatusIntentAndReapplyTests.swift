@@ -137,7 +137,7 @@ final class FlintStatusIntentAndReapplyTests: XCTestCase {
     /// never via vacuous `String(reflecting: AppShortcut)`).
     func testGetFocusStatusIntentMetadataAndSpotlightExclusionSTATU01() {
         let shortcuts = FlintShortcuts.appShortcuts
-        XCTAssertEqual(shortcuts.count, 4)
+        XCTAssertEqual(shortcuts.count, 3)
 
         var intentTypeIDs: [ObjectIdentifier] = []
         var shortTitleKeys: [String] = []
@@ -152,16 +152,16 @@ final class FlintStatusIntentAndReapplyTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(intentTypeIDs.count, 4, "Mirror must extract all 4 concrete AppShortcut intent types")
+        XCTAssertEqual(intentTypeIDs.count, 3, "Mirror must extract all 3 concrete AppShortcut intent types")
         XCTAssertTrue(intentTypeIDs.contains(ObjectIdentifier(StartSessionIntent.self)))
         XCTAssertTrue(intentTypeIDs.contains(ObjectIdentifier(StartPomodoroIntent.self)))
         XCTAssertTrue(intentTypeIDs.contains(ObjectIdentifier(StartDelayedBlockIntent.self)))
-        XCTAssertTrue(intentTypeIDs.contains(ObjectIdentifier(StopSessionIntent.self)))
+        XCTAssertFalse(intentTypeIDs.contains(ObjectIdentifier(StopSessionIntent.self)))
         XCTAssertFalse(intentTypeIDs.contains(ObjectIdentifier(GetFocusStatusIntent.self)))
 
         XCTAssertEqual(
             Set(shortTitleKeys),
-            Set(["Start Session", "Start Pomodoro", "Start Delayed Block", "Stop Session"])
+            Set(["Start Session", "Start Pomodoro", "Start Delayed Block"])
         )
         XCTAssertFalse(shortTitleKeys.contains("Check Focus Status"))
         XCTAssertFalse(GetFocusStatusIntent.openAppWhenRun)

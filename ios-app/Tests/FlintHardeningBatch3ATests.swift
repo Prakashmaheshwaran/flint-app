@@ -361,9 +361,11 @@ final class FlintHardeningBatch3ATests: XCTestCase {
         nyEnv.clock = nyClock
 
         let consentID = UUID()
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [try fictionalRuleToken("sched-tz") as ApplicationToken]
         var sched = FlintScheduleRule(
             id: "sched-tz", name: "Work", schedule: .init(startHour: 9, endHour: 17),
-            breakLevel: .hardcore, enabled: true, protection: .init(timeZoneID: ny.identifier)
+            breakLevel: .hardcore, selection: selection, enabled: true, protection: .init(timeZoneID: ny.identifier)
         )
         sched.protection?.allFiniteGuard = consentID
         sched = h.install(sched)
@@ -397,7 +399,8 @@ final class FlintHardeningBatch3ATests: XCTestCase {
         let owners = try XCTUnwrap(
             FlintRemovalGuardInventory.load(environment: nyEnv, store: store, clock: nyClock)
         )
-        let owner = try XCTUnwrap(owners.first { $0.cause?.causeID == "schedules:\(sched.id)" })
+        let expectedCauseID = "\(FlintRuleStoreKey.schedules.rawValue):\(sched.id)"
+        let owner = try XCTUnwrap(owners.first { $0.cause?.causeID == expectedCauseID })
         XCTAssertTrue(owner.finiteWakeVerified, "OS-stripped nil timeZone must not drop All-Finite Removal Guard")
         XCTAssertEqual(owner.registration, .observed)
 
@@ -409,7 +412,7 @@ final class FlintHardeningBatch3ATests: XCTestCase {
         let contendedOwners = FlintRemovalGuardInventory.load(environment: nyEnv, store: store, clock: nyClock)
         flock(lockFD, LOCK_UN)
         close(lockFD)
-        XCTAssertEqual(contendedOwners?.first { $0.cause?.causeID == "schedules:\(sched.id)" }?.finiteWakeVerified, true)
+        XCTAssertEqual(contendedOwners?.first { $0.cause?.causeID == expectedCauseID }?.finiteWakeVerified, true)
 
         // A genuinely different explicit timezone must still fail wake verification.
         var wrongStart = expected.schedule.intervalStart
@@ -426,7 +429,7 @@ final class FlintHardeningBatch3ATests: XCTestCase {
         let badOwners = try XCTUnwrap(
             FlintRemovalGuardInventory.load(environment: nyEnv, store: store, clock: nyClock)
         )
-        let badOwner = try XCTUnwrap(badOwners.first { $0.cause?.causeID == "schedules:\(sched.id)" })
+        let badOwner = try XCTUnwrap(badOwners.first { $0.cause?.causeID == expectedCauseID })
         XCTAssertFalse(badOwner.finiteWakeVerified, "explicit mismatched timezone must fail wake verification")
     }
 
