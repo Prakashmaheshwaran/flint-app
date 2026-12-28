@@ -2009,6 +2009,7 @@ extension FlintDelayedBlockTests {
         var env = makeEnv()
         let apply = env.applyShield
         var racedWrites = 0
+        let callerBSelection = try nineAppsSelection()
         var callerBObserved: FlintDelayedBlockStatus?
         env.applyShield = { name, data in
             if name == FlintDelayedBlock.storeName, data != nil, racedWrites < 3 {
@@ -2018,7 +2019,7 @@ extension FlintDelayedBlockTests {
                     // and Caller B observes `.alreadyActive` for the live Hardcore block.
                     XCTAssertEqual(self.controller().reconcile().armed, 1)
                     if case let .success(.alreadyActive(active)) = self.controller()
-                        .trigger(scopeName: "CallerB", selection: try! self.nineAppsSelection(), graceMinutes: 3, blockMinutes: 15) {
+                        .trigger(scopeName: "CallerB", selection: callerBSelection, graceMinutes: 3, blockMinutes: 15) {
                         callerBObserved = active
                     } else {
                         XCTFail("Expected Caller B to observe .alreadyActive for armed block")
