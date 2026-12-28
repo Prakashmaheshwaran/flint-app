@@ -124,6 +124,7 @@ public final class FlintLimitsController {
                 }
             })
         FlintRuleCleanup.reconcileOrphaned(all, clearedStores: clearedStores, environment: environment)
+        FlintLimitThresholds.prune(keeping: all, in: environment.defaults)
         for limit in plan.arm where (limit.thresholdMinutes == 0 || environment.timeLimitIsShielded(limit, environment.clock.now()))
             && report.observedActivities?.contains(limit.activityName) == true
             && !freeze.applied.contains(limit.id) {

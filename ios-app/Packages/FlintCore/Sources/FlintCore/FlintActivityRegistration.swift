@@ -69,7 +69,7 @@ struct FlintActivityRegistration {
             let liveEvents = liveSchedule != nil ? center.events(for: name) : [:]
             let eventsMatch = liveSchedule != nil && expected.matchesLiveEvents(liveEvents)
             let matchesNative = liveSchedule.map {
-                FlintActivityDefinition(schedule: $0, events: liveEvents) == expected
+                expected.matchesNative(schedule: $0, events: liveEvents)
             } ?? false
             if before.contains(name), liveSchedule != nil, !request.configurationChanged, eventsMatch,
                matchesNative || definitions[request.name] == expected {
@@ -213,7 +213,15 @@ enum FlintScheduleRegistrationState {
     private static let key = "flint.protection.scheduleDefinitions.v1"
 
     static func load(from defaults: UserDefaults? = .flintGroup) -> [String: FlintScheduleRule] {
-        guard let data = defaults?.data(forKey: key),
+        guard let defaults else { return [:] }
+        let raw: Any?
+        if defaults.usesRuleIndex {
+            raw = defaults.ruleObject(key)
+        } else {
+            _ = defaults.flintSynchronize()
+            raw = defaults.object(forKey: key)
+        }
+        guard let data = raw as? Data,
               let rules = try? JSONDecoder().decode([String: FlintScheduleRule].self, from: data) else { return [:] }
         return rules
     }
@@ -228,10 +236,27 @@ enum FlintScheduleRegistrationState {
 
     static func save(_ rules: [FlintScheduleRule], observed: [String],
                      to defaults: UserDefaults? = .flintGroup) {
+        guard let defaults else { return }
         let names = Set(rules.map(\.monitorName))
+        if defaults.usesRuleIndex {
+            _ = defaults.updateRuleValues { entries in
+                let raw = entries[key] ?? defaults.object(forKey: key)
+                var byName = (raw as? Data).flatMap {
+                    try? JSONDecoder().decode([String: FlintScheduleRule].self, from: $0)
+                } ?? [:]
+                byName = byName.filter { names.contains($0.key) }
+                for rule in rules where observed.contains(rule.monitorName) { byName[rule.monitorName] = rule }
+                guard let data = try? JSONEncoder().encode(byName) else { return .failed }
+                entries[key] = data
+                return .commit
+            }
+            return
+        }
         var byName = load(from: defaults).filter { names.contains($0.key) }
         for rule in rules where observed.contains(rule.monitorName) { byName[rule.monitorName] = rule }
-        defaults?.set(try? JSONEncoder().encode(byName), forKey: key)
+        guard let data = try? JSONEncoder().encode(byName) else { return }
+        defaults.set(data, forKey: key)
+        defaults.flintSynchronize()
     }
 }
 #endif

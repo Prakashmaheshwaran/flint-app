@@ -57,7 +57,9 @@ extension FlintProtectionStatus {
         public var hasActiveSessionRecord: () -> Bool
         public var loadArmingHealth: () -> FlintArmingHealth
         public var loadLedgerState: () -> FlintLedgerState?
+        var timeLimitNativeShielded: ((FlintLimitRule) -> Bool)?
         fileprivate var observeCoverage: ((CoverageInputs) -> Void)?
+        fileprivate var deriveCoverageEnforcement = false
 
         public init(authorized: @escaping () -> Bool?, registeredActivities: @escaping () -> Set<String>,
                     clock: FlintClock,
@@ -97,10 +99,16 @@ extension FlintProtectionStatus {
 
         public static var system: Self {
             let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
-            return Self(authorized: {
+            var env = Self(authorized: {
                 resolveAuthorization(AuthorizationCenter.shared.authorizationStatus, isExtension: isExtension)
             },
                  registeredActivities: { Set(DeviceActivityCenter().activities.map(\.rawValue)) }, clock: .system)
+            env.timeLimitNativeShielded = { limit in
+                let store = ManagedSettingsStore(named: .init(limit.storeName))
+                return store.shield.applications != nil || store.shield.applicationCategories != nil
+                    || store.shield.webDomains != nil || store.shield.webDomainCategories != nil
+            }
+            return env
         }
     }
 
@@ -155,6 +163,7 @@ extension FlintProtectionStatus {
         var observed: CoverageInputs?
         var source = environment
         source.observeCoverage = { observed = $0 }
+        source.deriveCoverageEnforcement = true
         let inputs = currentInputs(now: now, defaults: defaults, environment: source)
         guard var result = observed else {
             var missing = CoverageInputs(protection: inputs)
@@ -238,6 +247,63 @@ extension FlintProtectionStatus {
                 armed: status.armed, observed: status.observed,
                 now: now, calendar: quotaCalendar, clock: environment.clock)
         }
+        var effectiveThresholdReached = thresholdReached
+        var effectiveOpenEnforcing = openEnforcing
+        if environment.deriveCoverageEnforcement {
+            let reached = FlintLimitThresholds.reachedToday(
+                limits: limits, now: now, in: defaults, clock: clock
+            )
+            for (id, value) in reached where effectiveThresholdReached[id] == nil {
+                effectiveThresholdReached[id] = value
+            }
+            for rule in limits where rule.enabled && effectiveThresholdReached[rule.id] == nil {
+                if rule.thresholdMinutes == 0 {
+                    effectiveThresholdReached[rule.id] = true
+                    continue
+                }
+                if let window = rule.occurrence(at: now, clock: clock),
+                   let record = state?.passLimitThresholds?[rule.id],
+                   let candidate = try? FlintEmergencyPassScope.thresholdRecord(
+                       rule, window: .init(start: window.start, end: window.end)
+                   ),
+                   record.provesExhaustion(of: candidate, at: FlintRuleOccurrenceClock.date(for: rule, clock: clock)) {
+                    effectiveThresholdReached[rule.id] = true
+                    continue
+                }
+                if let nativeCheck = environment.timeLimitNativeShielded,
+                   FlintLimitThresholds.observationStatus(for: rule, at: now, in: defaults, clock: clock) == .notReached {
+                    if nativeCheck(rule) && FlintLimitThresholds.canInferCurrentDayShield(
+                        for: rule, at: now, in: defaults, clock: clock
+                    ) {
+                        effectiveThresholdReached[rule.id] = true
+                    } else if !nativeCheck(rule) {
+                        effectiveThresholdReached[rule.id] = false
+                    }
+                }
+            }
+            let openCreditsValid = state?.openCredits.isValid == true
+            let liveGrants = openCreditsValid ? (state?.openCredits.grants ?? [:]) : [:]
+            for rule in opens where rule.enabled && effectiveOpenEnforcing[rule.id] == nil {
+                guard rule.occurrence(at: now, clock: clock) != nil else { continue }
+                let targetKeys = Set(rule.selection.applicationTokens.map { FlintOpenLimit.key(for: $0) })
+                    .union(rule.selection.webDomainTokens.map { FlintOpenLimit.key(for: $0) })
+                guard !targetKeys.isEmpty else {
+                    effectiveOpenEnforcing[rule.id] = false
+                    continue
+                }
+                if openCreditsValid {
+                    let allReleased = targetKeys.allSatisfy { key in
+                        guard let grant = liveGrants[key] else { return false }
+                        return grant.coveredCauses.contains(rule.id)
+                            && grant.remaining(at: instant) > 0
+                            && activities.contains(grant.activityName)
+                    }
+                    effectiveOpenEnforcing[rule.id] = !allReleased
+                } else {
+                    effectiveOpenEnforcing[rule.id] = true
+                }
+            }
+        }
         rules += limits.map { rule in
             let status = observation(id: rule.id, activity: rule.activityName, domain: "limits")
             let current = rule.occurrence(at: now, clock: environment.clock).map {
@@ -246,7 +312,7 @@ extension FlintProtectionStatus {
             return .init(id: rule.id, kind: .timeLimit, displayName: rule.name, tier: rule.breakLevel,
                 enabled: rule.enabled, armed: status.armed, observed: status.observed,
                 currentWindow: current.map { .init(start: $0.start, end: $0.end) },
-                active: current != nil, thresholdReached: thresholdReached[rule.id])
+                active: current != nil, thresholdReached: effectiveThresholdReached[rule.id])
         }
         rules += opens.map { rule in
             let status = observation(id: rule.id, activity: rule.activityName, domain: "openLimits")
@@ -256,7 +322,7 @@ extension FlintProtectionStatus {
             return .init(id: rule.id, kind: .openLimit, displayName: rule.name, tier: rule.breakLevel,
                 enabled: rule.enabled, armed: status.armed, observed: status.observed,
                 currentWindow: current.map { .init(start: $0.start, end: $0.end) },
-                active: current != nil, enforcing: openEnforcing[rule.id] == true,
+                active: current != nil, enforcing: effectiveOpenEnforcing[rule.id] == true,
                 opensAllowed: rule.opensAllowed)
         }
         let preset = (state?.instagram?.token).flatMap { try? JSONDecoder().decode(ApplicationToken.self, from: $0) }

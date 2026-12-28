@@ -44,15 +44,14 @@ extension FlintProtectionStatus {
         if let active, active.endsAt == nil {
             armed = sessionTargets(active.id)
         }
-        // Forget threshold marks of limits that were disabled, deleted or re-armed with another
-        // threshold since they fired: their shield was cleared or replaced (ADR-012 §8).
-        if let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults, at: now, migrating: false) {
-            FlintLimitThresholds.prune(keeping: limits, in: defaults)
-        }
+        // Keep publishAfterCommit strictly read-only: stale threshold marks are filtered in
+        // memory by `reachedToday` and pruned only by locked callers inside `FlintRuleStoreLock`.
         var observation = environment
         observation.loadLedgerState = { loaded }
         let inputs = currentInputs(now: now, defaults: defaults, ledgerPass: state?.pass,
-                                   thresholdReached: FlintLimitThresholds.reachedToday(now: now, in: defaults),
+                                   thresholdReached: FlintLimitThresholds.reachedToday(
+                                       now: now, in: defaults, clock: environment.clock
+                                   ),
                                    sessionArmed: armed,
                                    sessionKind: active?.pomodoro != nil || active?.name == pomodoroSessionName
                                        ? .pomodoro : .session,
@@ -166,6 +165,13 @@ public enum FlintLimitThresholds {
     static let key = "flint.limits.thresholdReached"
     static let thresholdKey = "flint.limits.thresholdReached.minutes"
     static let observationKey = key + ".adr012"
+    private static let fallbackLock = NSLock()
+
+    enum ObservationStatus: Equatable {
+        case reached
+        case notReached
+        case unavailable
+    }
 
     private struct Mark: Codable {
         let schema: Int
@@ -183,27 +189,37 @@ public enum FlintLimitThresholds {
                                    clock: FlintClock? = nil) {
         var resolved = clock ?? .system; resolved.now = { date }
         guard let defaults, limit.validationIssue == nil, let window = limit.occurrence(at: date, clock: resolved),
-              let fingerprint = fingerprint(limit), var all = load(from: defaults) else { return }
-        all[limit.id] = .init(schema: 1, activity: limit.activityName, fingerprint: fingerprint,
+              let fingerprint = fingerprint(limit) else { return }
+        let mark = Mark(schema: 1, activity: limit.activityName, fingerprint: fingerprint,
             window: window, reachedAt: FlintRuleOccurrenceClock.date(for: limit, clock: resolved))
-        save(all, to: defaults)
+        updateMarks(in: defaults) { all in
+            all[limit.id] = mark
+            return true
+        }
     }
 
     /// A rename or future-only queue keeps its observation. A changed native incarnation /
     /// revision, effective selection, quota or saved zone never inherits the old mark.
+    /// Must only be called by serialized writers inside `FlintRuleStoreLock` (never from
+    /// read-only status publication).
     static func prune(keeping limits: [FlintLimitRule], in defaults: UserDefaults?) {
-        guard let defaults, Set(limits.map(\.id)).count == limits.count,
-              let all = load(from: defaults) else { return }
-        let kept = all.filter { entry in
-            limits.contains { $0.id == entry.key && matches(entry.value, rule: $0) }
+        guard let defaults, Set(limits.map(\.id)).count == limits.count else { return }
+        updateMarks(in: defaults) { all in
+            let kept = all.filter { entry in
+                limits.contains { $0.id == entry.key && matches(entry.value, rule: $0) }
+            }
+            guard kept.count != all.count else { return false }
+            all = kept
+            return true
         }
-        if kept.count != all.count { save(kept, to: defaults) }
     }
 
     public static func clear(_ limitID: String, in defaults: UserDefaults? = .flintGroup) {
-        guard let defaults, var all = load(from: defaults) else { return }
-        all[limitID] = nil
-        save(all, to: defaults)
+        guard let defaults else { return }
+        updateMarks(in: defaults) { all in
+            all[limitID] = nil
+            return true
+        }
         // Old unbound marks are never accepted as observations, but clear this rule's legacy
         // cache too so an older reader cannot project it after a daily reset.
         if var legacy = defaults.dictionary(forKey: key) { legacy[limitID] = nil; defaults.set(legacy, forKey: key) }
@@ -215,17 +231,36 @@ public enum FlintLimitThresholds {
     public static func reachedToday(now: Date, calendar _: Calendar = .current,
                                     in defaults: UserDefaults? = .flintGroup, clock: FlintClock? = nil) -> [String: Bool] {
         guard let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults, at: now, migrating: false) else { return [:] }
+        return reachedToday(limits: limits, now: now, in: defaults, clock: clock)
+    }
+
+    static func reachedToday(limits: [FlintLimitRule], now: Date,
+                             in defaults: UserDefaults?, clock: FlintClock? = nil) -> [String: Bool] {
+        guard let defaults, let marks = load(from: defaults) else { return [:] }
+        var resolved = clock ?? .system; resolved.now = { now }
         return limits.reduce(into: [:]) { result, limit in
-            if hasReached(limit, at: now, in: defaults, clock: clock) { result[limit.id] = true }
+            if let mark = marks[limit.id], matches(mark, rule: limit),
+               mark.reachedAt <= FlintRuleOccurrenceClock.date(for: limit, clock: resolved),
+               let current = limit.occurrence(at: now, clock: resolved), current == mark.window {
+                result[limit.id] = true
+            }
         }
     }
 
-    static func hasReached(_ limit: FlintLimitRule, at now: Date, in defaults: UserDefaults?, clock: FlintClock? = nil) -> Bool {
+    static func observationStatus(for limit: FlintLimitRule, at now: Date,
+                                  in defaults: UserDefaults?, clock: FlintClock? = nil) -> ObservationStatus {
+        guard let defaults, let marks = load(from: defaults) else { return .unavailable }
         var resolved = clock ?? .system; resolved.now = { now }
-        guard let defaults, let mark = load(from: defaults)?[limit.id], matches(mark, rule: limit),
+        guard let mark = marks[limit.id], matches(mark, rule: limit),
               mark.reachedAt <= FlintRuleOccurrenceClock.date(for: limit, clock: resolved),
-              let current = limit.occurrence(at: now, clock: resolved), current == mark.window else { return false }
-        return true
+              let current = limit.occurrence(at: now, clock: resolved), current == mark.window else {
+            return .notReached
+        }
+        return .reached
+    }
+
+    static func hasReached(_ limit: FlintLimitRule, at now: Date, in defaults: UserDefaults?, clock: FlintClock? = nil) -> Bool {
+        observationStatus(for: limit, at: now, in: defaults, clock: clock) == .reached
     }
 
     /// Whether an existing native shield on `limit.storeName` may be treated as unproven
@@ -261,17 +296,42 @@ public enum FlintLimitThresholds {
         return try? effective.fingerprint(action: "time.threshold")
     }
 
-    private static func load(from defaults: UserDefaults) -> [String: Mark]? {
-        guard let raw = defaults.ruleObject(observationKey) else { return [:] }
+    private static func decodeMarks(from raw: Any?) -> [String: Mark]? {
+        guard let raw else { return [:] }
         guard let data = raw as? Data, let decoded = try? JSONDecoder().decode([String: Mark].self, from: data),
               decoded.allSatisfy({ !$0.key.isEmpty && $0.value.isValid }) else { return nil }
         return decoded
     }
 
-    private static func save(_ marks: [String: Mark], to defaults: UserDefaults) {
-        guard let data = try? JSONEncoder().encode(marks) else { return }
+    private static func load(from defaults: UserDefaults) -> [String: Mark]? {
+        decodeMarks(from: defaults.ruleObject(observationKey))
+    }
+
+    private static func updateMarks(in defaults: UserDefaults, _ mutate: (inout [String: Mark]) -> Bool) {
         if defaults.usesRuleIndex {
-            if !defaults.commitRuleValues([observationKey: data]) { FlintStorageDiagnostics.note("Limit observation unavailable") }
-        } else { defaults.set(data, forKey: observationKey) }
+            let outcome = defaults.updateRuleValues { entries in
+                let raw = entries[observationKey] ?? defaults.object(forKey: observationKey)
+                guard var marks = decodeMarks(from: raw) else { return .failed }
+                guard mutate(&marks) else { return .unchanged }
+                guard let data = try? JSONEncoder().encode(marks) else { return .failed }
+                entries[observationKey] = data
+                return .commit
+            }
+            if !outcome.succeeded { FlintStorageDiagnostics.note("Limit observation unavailable") }
+            return
+        }
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
+        guard var marks = decodeMarks(from: defaults.object(forKey: observationKey)) else {
+            FlintStorageDiagnostics.note("Limit observation unavailable")
+            return
+        }
+        guard mutate(&marks) else { return }
+        guard let data = try? JSONEncoder().encode(marks) else {
+            FlintStorageDiagnostics.note("Limit observation unavailable")
+            return
+        }
+        defaults.set(data, forKey: observationKey)
+        defaults.flintSynchronize()
     }
 }

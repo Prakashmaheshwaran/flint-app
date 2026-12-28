@@ -93,13 +93,13 @@ extension FlintEmergencyPassEnvironment {
                     throw FlintEmergencyPassError.applying
                 }
                 if case let .suspended(until) = FlintPassRecoveryGate.read(), let group = FlintGroupStore() {
-                    var health = group.loadArmingHealth()
-                    for domain in ["session", "schedules", "limits", "openLimits", "webRestrictions", "usageCooldowns", "delayedBlock"] {
-                        var report = health.domains[domain] ?? .init(enabled: 0, attempted: 0, armed: 0, failures: [])
-                        report.armed = 0; report.suspendedUntil = until; report.updatedAt = Date()
-                        health.domains[domain] = report
+                    group.updateArmingHealth { health in
+                        for domain in ["session", "schedules", "limits", "openLimits", "webRestrictions", "usageCooldowns", "delayedBlock"] {
+                            var report = health.domains[domain] ?? .init(enabled: 0, attempted: 0, armed: 0, failures: [])
+                            report.armed = 0; report.suspendedUntil = until; report.updatedAt = Date()
+                            health.domains[domain] = report
+                        }
                     }
-                    group.saveArmingHealth(health)
                 }
             }, resume: { state, now in
                 try FlintEmergencyPassRuleEffects.resumeProtection(

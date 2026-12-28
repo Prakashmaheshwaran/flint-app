@@ -53,24 +53,49 @@ public final class FlintProtectionReconciler {
         let previous = tail
         let next = Task { @MainActor in
             _ = await previous?.value
-            @MainActor func unavailable() -> FlintProtectionObservation {
+            var ranNonGuardLayer = false
+            var ranRemovalGuard = false
+            var domains: [String: FlintArmingHealth.DomainReport] = [:]
+            @MainActor func runDeferredRemovalGuardIfNeeded() async {
+                guard ranNonGuardLayer, !ranRemovalGuard,
+                      let guardLayer = layers.first(where: { $0.domain == "removalGuard" }) else { return }
+                ranRemovalGuard = true
+                do {
+                    domains[guardLayer.domain] = try await guardLayer.reconcile(trigger: trigger)
+                } catch {
+                    domains[guardLayer.domain] = .init(enabled: 0, attempted: 0, armed: 0,
+                        failures: [.init(activityName: guardLayer.domain, reason: String(describing: error))])
+                }
+            }
+            @MainActor func unavailable() async -> FlintProtectionObservation {
+                await runDeferredRemovalGuardIfNeeded()
                 let report = FlintArmingHealth.DomainReport(attempted: 0, failures: [
                     .init(activityName: "schedules", reason: "Saved schedules need recovery. Try again.")])
-                return .init(observedAt: now(), trigger: trigger, domains: ["schedules": report])
+                var resultDomains = domains
+                resultDomains["schedules"] = report
+                return .init(observedAt: now(), trigger: trigger, domains: resultDomains)
             }
-            guard storageReady() else { return unavailable() }
+            guard storageReady() else { return await unavailable() }
             await prepare()
-            var domains: [String: FlintArmingHealth.DomainReport] = [:]
+            ranNonGuardLayer = true
             for layer in layers {
-                guard storageReady() else { return unavailable() }
+                if layer.domain == "removalGuard" && ranRemovalGuard { continue }
+                if layer.domain != "removalGuard" {
+                    guard storageReady() else { return await unavailable() }
+                }
                 do {
                     domains[layer.domain] = try await layer.reconcile(trigger: trigger)
                 } catch {
                     domains[layer.domain] = .init(enabled: 0, attempted: 0, armed: 0,
                         failures: [.init(activityName: layer.domain, reason: String(describing: error))])
                 }
+                if layer.domain == "removalGuard" {
+                    ranRemovalGuard = true
+                } else {
+                    ranNonGuardLayer = true
+                }
             }
-            guard storageReady() else { return unavailable() }
+            guard storageReady() else { return await unavailable() }
             let observation = FlintProtectionObservation(observedAt: now(), trigger: trigger, domains: domains)
             persist(observation)
             publish()

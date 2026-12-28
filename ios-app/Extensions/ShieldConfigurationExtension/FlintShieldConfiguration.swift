@@ -36,24 +36,24 @@ final class FlintShieldConfiguration: ShieldConfigurationDataSource {
         )
     }
 
-    /// Covering rules come from the saved Open Limits; the preview never initializes or
-    /// mutates the ledger. With the acceptance gate off, no preview runs and no button is drawn.
+    /// Covering rules come from the validated saved Open Limits; the preview never initializes or
+    /// mutates the ledger. Corrupt or unreadable Open-Limit storage fails closed to `.unavailable`
+    /// credit copy. With the acceptance gate off, no preview runs and no button is drawn.
     private func openCredit(targetKey: String, preview: () -> FlintOpenCreditPreview) -> ShieldCopy.OpenCredit? {
-        let covering = FlintOpenLimitRule.loadAll().filter { rule in
-            rule.enabled && (rule.selection.applicationTokens.contains { FlintOpenLimit.key(for: $0) == targetKey } ||
-                rule.selection.webDomainTokens.contains { FlintOpenLimit.key(for: $0) == targetKey })
-        }
-        guard !covering.isEmpty else { return nil }
-        guard FlintOpenCredit.shieldAcceptanceEnabled else { return .acceptanceDisabled }
-        return .target(preview(), passOnly: FlintOpenCredit.exitCauses(covering: covering)
-            .map(FlintOpenCreditExit.requiresPass) ?? false)
+        ShieldCopy.OpenCredit.forTarget(
+            FlintOpenLimitRule.coveringTarget(targetKey),
+            acceptanceEnabled: FlintOpenCredit.shieldAcceptanceEnabled,
+            preview: preview,
+            passOnly: { FlintOpenCredit.exitCauses(covering: $0).map(FlintOpenCreditExit.requiresPass) ?? false }
+        )
     }
 
     private func categoryOpenCredit(_ token: ActivityCategoryToken?) -> ShieldCopy.OpenCredit? {
-        guard let token,
-              FlintOpenLimitRule.loadAll().contains(where: { $0.enabled && $0.selection.categoryTokens.contains(token) })
-        else { return nil }
-        return FlintOpenCredit.shieldAcceptanceEnabled ? .categoryTarget : .acceptanceDisabled
+        guard let token else { return nil }
+        return ShieldCopy.OpenCredit.forCategory(
+            FlintOpenLimitRule.coveringCategory(token),
+            acceptanceEnabled: FlintOpenCredit.shieldAcceptanceEnabled
+        )
     }
 
     private func contributors(for targetKey: String, now: Date) -> FlintProtectionStatus.Contributors? {

@@ -50,6 +50,16 @@ extension FlintProtectionReconciler {
         return env
     }
 
+    /// Pass-scoped gate capturing raw pre-observation anchor validity across all three rule
+    /// domains (`.schedules`, `.limits`, `.openLimits`) before Layer 2 (`schedules`) can
+    /// re-anchor any domain after a reboot (F5 cross-domain protection).
+    @MainActor
+    private final class HostDeletePassGate {
+        var allowed = false
+    }
+
+    private static let hostDeletePassGate = HostDeletePassGate()
+
     /// Shared across scenes as well as tabs. No view model owns protection startup.
     public static let shared = FlintProtectionReconciler(layers: [
         FlintLiveProtectionLayer(domain: "session") { _ in
@@ -65,17 +75,21 @@ extension FlintProtectionReconciler {
                 health: FlintSessionHealth.load(), observedActivities: observed,
                 hasActiveSessionRecord: group.hasActiveSessionRecord(),
                 scheduleIsCurrent: active.map { FlintSessionAutoClearPlan.isCurrent(for: $0, in: .autoupdatingCurrent) } ?? true)
-            group.saveArmingHealth(group.loadArmingHealth().replacing("session", with: report))
+            group.updateArmingHealthDomain("session", with: report)
             return report
         },
         FlintLiveProtectionLayer(domain: "schedules") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            FlintSchedulesController(environment: liveRulesDeferringGuard).reload(allowHostDeletes: true)
+            FlintSchedulesController(environment: liveRulesDeferringGuard).reload(
+                allowHostDeletes: hostDeletePassGate.allowed
+            )
             return group.loadArmingHealth().domains["schedules"] ?? missingReport("schedules")
         },
         FlintLiveProtectionLayer(domain: "limits") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            FlintLimitsController(environment: liveRulesDeferringGuard).reload(allowHostDeletes: true)
+            FlintLimitsController(environment: liveRulesDeferringGuard).reload(
+                allowHostDeletes: hostDeletePassGate.allowed
+            )
             return group.loadArmingHealth().domains["limits"] ?? missingReport("limits")
         },
         FlintOpenLimitProtectionLayer { reapplyShields in
@@ -84,7 +98,7 @@ extension FlintProtectionReconciler {
             // revoke a released grant by blindly applying the full selection (B5 owns grants).
             FlintOpenLimitsController(environment: liveRulesDeferringGuard).reload(
                 reapplyShields: reapplyShields,
-                allowHostDeletes: true
+                allowHostDeletes: hostDeletePassGate.allowed
             )
             return group.loadArmingHealth().domains["openLimits"] ?? missingReport("openLimits")
         },
@@ -92,7 +106,9 @@ extension FlintProtectionReconciler {
         FlintLiveProtectionLayer(domain: "usageCooldowns") { _ in
             _ = FlintEditDelayStore().reconcileSetting()
             let controller = FlintUsageCooldownController(environment: liveUsageDeferringGuard)
-            _ = controller.commitMaturedHostDeletes(reconcileAfterDelete: false)
+            if hostDeletePassGate.allowed {
+                _ = controller.commitMaturedHostDeletes(reconcileAfterDelete: false)
+            }
             return controller.reconcile(reconcileRemovalGuard: false)
         },
         FlintLiveProtectionLayer(domain: "delayedBlock") { _ in
@@ -101,7 +117,8 @@ extension FlintProtectionReconciler {
         FlintLiveProtectionLayer(domain: "removalGuard") { _ in
             removalGuardReport(FlintRemovalGuardReconciler.reconcile())
         }
-    ], storageReady: { FlintSleepPair.ready(.flintGroup, recover: true) }, prepare: {
+    ], storageReady: { FlintSleepPair.readyForReconciler(.flintGroup) }, prepare: {
+        hostDeletePassGate.allowed = false
         // Establish positive rule initialization before session/pass startup creates its own
         // protection evidence. Existing installations and unavailable domains are untouched.
         if !FlintRuleStoreLock.prepareInitialization(environment: .live, timeout: 0) {
@@ -111,6 +128,11 @@ extension FlintProtectionReconciler {
                 _ = FlintRuleStoreLock.prepareInitialization(environment: .live)
             }.value
         }
+        // Snapshot pre-observation raw anchors across .schedules, .limits, and .openLimits
+        // BEFORE any layer can re-anchor a domain on this boot (F5).
+        hostDeletePassGate.allowed = await Task.detached(priority: .userInitiated) {
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: .live)
+        }.value
         if #available(iOS 17.4, *) {
             await Task.detached(priority: .utility) {
                 FlintInstagram.reconcile(reconcileRemovalGuard: false)

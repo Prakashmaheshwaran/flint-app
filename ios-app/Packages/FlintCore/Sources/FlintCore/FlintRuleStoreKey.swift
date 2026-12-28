@@ -55,6 +55,36 @@ enum FlintStorageLock {
         }
         return fd
     }
+
+    /// Durable parent-directory sync after atomic rename so a subsequent lock-inode
+    /// ownership marker (`ftruncate(lockFD, 1) + fsync(lockFD)`) cannot outlive a
+    /// lost directory entry on sudden power loss. Returns 0 on success, or POSIX errno.
+    static func syncParentDirectory(of file: URL, stage: StaticString) -> Int32 {
+        let dir = file.deletingLastPathComponent()
+        var fd: Int32
+        repeat {
+            fd = open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        } while fd < 0 && errno == EINTR
+        guard fd >= 0 else {
+            let code = errno
+            FlintStorageDiagnostics.note(stage, code)
+            return code == 0 ? EIO : code
+        }
+        var synced: Int32
+        repeat { synced = fsync(fd) } while synced != 0 && errno == EINTR
+        let syncErr = synced == 0 ? 0 : errno
+        let closed = close(fd) == 0
+        let closeErr = closed ? 0 : errno
+        if syncErr != 0 {
+            FlintStorageDiagnostics.note(stage, syncErr)
+            return syncErr
+        }
+        if closeErr != 0 {
+            FlintStorageDiagnostics.note(stage, closeErr)
+            return closeErr
+        }
+        return 0
+    }
 }
 
 /// Stable persisted keys shared by strict reconciliation and legacy convenience readers.
@@ -120,6 +150,8 @@ enum FlintRuleIndex {
         guard let check = try FlintSleepPair.read(stage), check == bytes,
               try NSDictionary(dictionary: decode(check)).isEqual(to: entries) else { throw CocoaError(.fileWriteUnknown) }
         guard rename(stage.path, file.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let dirSyncErr = FlintStorageLock.syncParentDirectory(of: file, stage: "Rule index directory sync")
+        guard dirSyncErr == 0 else { throw POSIXError(.init(rawValue: dirSyncErr) ?? .EIO) }
     }
 
     enum File: String { case rules = "flint-rule-index.v1", health = "flint-health.v1" }
@@ -170,6 +202,67 @@ enum FlintRuleIndex {
             return entries
         } catch { FlintStorageDiagnostics.note("Rule index read or commit", error: error); return nil }
     }
+
+    enum UpdateDecision {
+        case commit
+        case unchanged
+        case failed
+    }
+
+    enum UpdateOutcome {
+        case updated([String: Any])
+        case unchanged([String: Any])
+        case failed
+
+        var succeeded: Bool {
+            switch self {
+            case .updated, .unchanged: return true
+            case .failed: return false
+            }
+        }
+    }
+
+    /// Atomic read-modify-write under a single exclusive `LOCK_EX` hold so concurrent
+    /// cross-process updates to sibling keys or sub-domains cannot clobber each other.
+    /// Explicitly distinguishes `.commit`, `.unchanged` (skips publication and fsync), and
+    /// `.failed` (propagates decode/encode/validation failure to the caller).
+    static func update(in directory: URL, file name: File = .rules,
+                       _ transform: (inout [String: Any]) -> UpdateDecision) -> UpdateOutcome {
+        let file = directory.appendingPathComponent(name.rawValue)
+        let fd = FlintStorageLock.openFile(file.appendingPathExtension("lock"), stage: "Rule index lock open")
+        guard fd >= 0 else { return .failed }
+        defer { close(fd) }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            guard (code == EINTR || code == EWOULDBLOCK), ProcessInfo.processInfo.systemUptime < deadline else {
+                FlintStorageDiagnostics.note("Rule index lock acquire", code); return .failed
+            }
+            usleep(2_000)
+        }
+        do {
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            let bytes = try FlintSleepPair.read(file)
+            guard bytes != nil || info.st_size == 0 else { throw CocoaError(.fileReadNoSuchFile) }
+            var entries = try bytes.map(decode) ?? [:]
+            let original = entries
+            switch transform(&entries) {
+            case .unchanged:
+                return .unchanged(entries)
+            case .failed:
+                return .failed
+            case .commit:
+                break
+            }
+            if bytes == nil { try publish(original, to: file) }
+            if info.st_size == 0 {
+                guard ftruncate(fd, 1) == 0, fsync(fd) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            }
+            try publish(entries, to: file)
+            return .updated(entries)
+        } catch { FlintStorageDiagnostics.note("Rule index read or commit", error: error); return .failed }
+    }
 }
 
 extension UserDefaults {
@@ -209,6 +302,11 @@ extension UserDefaults {
     func commitRuleValues(_ values: [String: Any]) -> Bool {
         guard usesRuleIndex, let directory = FlintSleepPair.directory(self) else { return false }
         return FlintRuleIndex.access(in: directory, replacing: values) != nil
+    }
+
+    func updateRuleValues(_ transform: (inout [String: Any]) -> FlintRuleIndex.UpdateDecision) -> FlintRuleIndex.UpdateOutcome {
+        guard usesRuleIndex, let directory = FlintSleepPair.directory(self) else { return .failed }
+        return FlintRuleIndex.update(in: directory, file: .rules, transform)
     }
 }
 
@@ -358,9 +456,16 @@ enum FlintSleepPair {
         return true
     }
 
+    enum Readiness: Equatable {
+        case ready
+        case contended
+        case unavailable
+    }
+
     static var insideAccess: Bool { snapshot != nil }
 
     static func access<T>(_ defaults: UserDefaults, recover: Bool = false, readOnlyScope: Bool = false,
+                          timeout: TimeInterval = 0,
                           onContention: () -> Void = {},
                           _ body: () throws -> T) rethrows -> T? {
         let thread = Thread.current.threadDictionary
@@ -378,10 +483,17 @@ enum FlintSleepPair {
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         guard protect(lock) else { return nil }
+        let deadline = timeout > 0 ? ProcessInfo.processInfo.systemUptime + timeout : 0
         var result: Int32
-        repeat { result = flock(fd, LOCK_EX | LOCK_NB) } while result != 0 && errno == EINTR
+        var code: Int32 = 0
+        while true {
+            repeat { result = flock(fd, LOCK_EX | LOCK_NB) } while result != 0 && errno == EINTR
+            if result == 0 { break }
+            code = errno
+            guard code == EWOULDBLOCK, timeout > 0, ProcessInfo.processInfo.systemUptime < deadline else { break }
+            usleep(2_000)
+        }
         let locked = result == 0
-        let code = errno
         // A pass status check runs even for unrelated monitor callbacks. Pin one
         // immutable generation for that read; never recover or write on contention.
         guard locked || (readOnlyScope && !recover && code == EWOULDBLOCK) else {
@@ -471,9 +583,34 @@ enum FlintSleepPair {
         return defaults.object(forKey: pending) == nil || ready(defaults, recover: true)
     }
 
-    static func ready(_ defaults: UserDefaults?, recover: Bool = false) -> Bool {
+    static func ready(_ defaults: UserDefaults?, recover: Bool = false, timeout: TimeInterval = 0) -> Bool {
         guard let defaults else { return false }
-        return access(defaults, recover: recover) { true } == true
+        return access(defaults, recover: recover, timeout: timeout) { true } == true
+    }
+
+    static func readiness(_ defaults: UserDefaults?, recover: Bool = false,
+                          readOnlyScope: Bool = false, timeout: TimeInterval = 0) -> Readiness {
+        guard let defaults else { return .unavailable }
+        var contended = false
+        if access(defaults, recover: recover, readOnlyScope: readOnlyScope, timeout: timeout,
+                  onContention: { contended = true }, { true }) == true {
+            return .ready
+        }
+        return contended ? .contended : .unavailable
+    }
+
+    /// Reconciler storage gate: waits briefly for transient monitor lock contention, and if
+    /// still contended verifies read-only storage integrity (distinguishing ordinary cross-process
+    /// lock contention from corrupt storage or an unrecovered legacy pending journal).
+    static func readyForReconciler(_ defaults: UserDefaults?, timeout: TimeInterval = 0.1) -> Bool {
+        switch readiness(defaults, recover: true, timeout: timeout) {
+        case .ready:
+            return true
+        case .unavailable:
+            return false
+        case .contended:
+            return readiness(defaults, recover: false, readOnlyScope: true, timeout: 0) == .ready
+        }
     }
 
     private static func restore(_ state: Snapshot) -> Bool {
@@ -557,6 +694,9 @@ enum FlintSleepPair {
                   permits(.replace) else { FlintStorageDiagnostics.note("Pair commit unverified"); return false }
             guard rename(stage.path, state.url.path) == 0 else {
                 FlintStorageDiagnostics.note("Pair replacement", errno); return false
+            }
+            guard FlintStorageLock.syncParentDirectory(of: state.url, stage: "Pair directory sync") == 0 else {
+                return false
             }
         } catch { FlintStorageDiagnostics.note("Pair commit readback", error: error); return false }
         state.bytes = bytes

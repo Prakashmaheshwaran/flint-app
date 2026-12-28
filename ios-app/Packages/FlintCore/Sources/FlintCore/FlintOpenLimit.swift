@@ -222,6 +222,41 @@ extension FlintOpenLimitRule {
         defaults.set(data, forKey: FlintOpenLimitStoreKey.rules)
         return true
     }
+
+    #if canImport(ManagedSettings) && canImport(DeviceActivity)
+    /// Validated read-only Open-Limit lookup for extensions (such as ShieldConfiguration).
+    /// Distinguishes an empty valid rule set from corrupt/unreadable storage so shields
+    /// fail closed to `.unavailable` instead of silently omitting credit status.
+    public enum ValidatedCoverage: Equatable {
+        case available([FlintOpenLimitRule])
+        case unavailable
+    }
+
+    public static func loadValidated(from defaults: UserDefaults? = .flintGroup) -> [FlintOpenLimitRule]? {
+        FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: defaults, migrating: false)
+    }
+
+    public static func coveringTarget(
+        _ targetKey: String,
+        from defaults: UserDefaults? = .flintGroup
+    ) -> ValidatedCoverage {
+        guard let rules = loadValidated(from: defaults) else { return .unavailable }
+        let covering = rules.filter { rule in
+            rule.enabled && (rule.selection.applicationTokens.contains { FlintOpenLimit.key(for: $0) == targetKey } ||
+                rule.selection.webDomainTokens.contains { FlintOpenLimit.key(for: $0) == targetKey })
+        }
+        return .available(covering)
+    }
+
+    public static func coveringCategory(
+        _ token: ActivityCategoryToken,
+        from defaults: UserDefaults? = .flintGroup
+    ) -> ValidatedCoverage {
+        guard let rules = loadValidated(from: defaults) else { return .unavailable }
+        let covering = rules.filter { $0.enabled && $0.selection.categoryTokens.contains(token) }
+        return .available(covering)
+    }
+    #endif
 }
 #endif
 

@@ -257,10 +257,66 @@ public final class FlintGroupStore {
         return defaults.flintSynchronize()
     }
 
+    private static let healthFallbackLock = NSLock()
+
     public func saveArmingHealth(_ health: FlintArmingHealth) {
         guard let bytes = try? JSONEncoder().encode(health),
               saveHealthValues([Key.armingHealth: bytes]) else {
             FlintStorageDiagnostics.note("Arming report not saved"); return
+        }
+    }
+
+    /// Atomically updates the persisted `FlintArmingHealth` blob under a single exclusive
+    /// `LOCK_EX` hold on `flint-health.v1.lock` (or an in-process lock for test suites),
+    /// preventing concurrent host and extension domain writes from clobbering sibling domains.
+    @discardableResult
+    public func updateArmingHealth(_ mutate: (inout FlintArmingHealth) -> Void) -> Bool {
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults) else {
+                FlintStorageDiagnostics.note("Arming report not saved"); return false
+            }
+            let outcome = FlintRuleIndex.update(in: directory, file: .health) { entries in
+                let raw = entries[Key.armingHealth] ?? defaults.object(forKey: Key.armingHealth)
+                var health = (raw as? Data).flatMap { try? JSONDecoder().decode(FlintArmingHealth.self, from: $0) }
+                    ?? FlintArmingHealth()
+                let before = health
+                mutate(&health)
+                guard health != before else { return .unchanged }
+                guard let bytes = try? JSONEncoder().encode(health) else { return .failed }
+                entries[Key.armingHealth] = bytes
+                return .commit
+            }
+            if !outcome.succeeded { FlintStorageDiagnostics.note("Arming report not saved") }
+            return outcome.succeeded
+        }
+        Self.healthFallbackLock.lock()
+        defer { Self.healthFallbackLock.unlock() }
+        _ = defaults.flintSynchronize()
+        let raw = defaults.object(forKey: Key.armingHealth)
+        var health = (raw as? Data).flatMap { try? JSONDecoder().decode(FlintArmingHealth.self, from: $0) }
+            ?? FlintArmingHealth()
+        let before = health
+        mutate(&health)
+        guard health != before else { return true }
+        guard let bytes = try? JSONEncoder().encode(health) else {
+            FlintStorageDiagnostics.note("Arming report not saved"); return false
+        }
+        defaults.set(bytes, forKey: Key.armingHealth)
+        let synced = defaults.flintSynchronize()
+        if !synced { FlintStorageDiagnostics.note("Arming report not saved") }
+        return synced
+    }
+
+    /// Atomically replaces or removes one domain's arming health report without clobbering
+    /// concurrent updates to sibling domains.
+    @discardableResult
+    public func updateArmingHealthDomain(_ domain: String, with report: FlintArmingHealth.DomainReport?) -> Bool {
+        updateArmingHealth { health in
+            if let report {
+                health.domains[domain] = report
+            } else {
+                health.domains.removeValue(forKey: domain)
+            }
         }
     }
 

@@ -473,10 +473,13 @@ enum FlintRuleCleanup {
 
     /// True when an enabled, non-ended rule currently owns `id`'s shared store (active schedule
     /// window, zero-minute limit, reached daily Time Limit, or enabled Open Limit).
+    /// Fails closed when threshold-observation storage is transiently contended/unreadable so
+    /// contention can never clear an exhausted Hardcore Time Limit's shield.
     static func hasActiveOwner<Rule: FlintGatedRule>(
         id: String,
         rules: [Rule],
-        environment: FlintRuleReloadEnvironment
+        environment: FlintRuleReloadEnvironment,
+        retiringActivity: String? = nil
     ) -> Bool {
         let now = environment.clock.now()
         return rules.contains { rule in
@@ -490,8 +493,27 @@ enum FlintRuleCleanup {
                 return false
             }
             if let limit = rule as? FlintLimitRule, limit.thresholdMinutes > 0 {
-                return FlintLimitThresholds.hasReached(limit, at: now, in: environment.defaults, clock: environment.clock)
-                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: environment.ledger(), clock: environment.clock)
+                switch FlintLimitThresholds.observationStatus(
+                    for: limit, at: now, in: environment.defaults, clock: environment.clock
+                ) {
+                case .reached, .unavailable:
+                    return true
+                case .notReached:
+                    if FlintEmergencyPassRuleEffects.timeLimitReached(
+                        limit, at: now, ledger: environment.ledger(), clock: environment.clock
+                    ) {
+                        return true
+                    }
+                    // For the current active revision (not a superseded rollover revision), keep
+                    // an active current-day native shield if transient contention dropped a write.
+                    if retiringActivity == nil || retiringActivity == limit.activityName {
+                        return environment.timeLimitIsShielded(limit, now)
+                            && FlintLimitThresholds.canInferCurrentDayShield(
+                                for: limit, at: now, in: environment.defaults, clock: environment.clock
+                            )
+                    }
+                    return false
+                }
             }
             return true
         }
@@ -508,7 +530,7 @@ enum FlintRuleCleanup {
         environment: FlintRuleReloadEnvironment
     ) -> String? {
         guard let id = FlintRuleActivity.ruleID(name, prefix: Rule.domain.prefix),
-              !hasActiveOwner(id: id, rules: rules, environment: environment) else { return nil }
+              !hasActiveOwner(id: id, rules: rules, environment: environment, retiringActivity: name) else { return nil }
         let store = storeName(forID: id, domain: Rule.domain)
         environment.clearStore(store)
         if Rule.domain == .limits { environment.clearLimitThreshold(id) }
@@ -534,7 +556,7 @@ enum FlintRuleCleanup {
                     handled.append(name)
                     continue
                 }
-                if !hasActiveOwner(id: id, rules: rules, environment: environment) {
+                if !hasActiveOwner(id: id, rules: rules, environment: environment, retiringActivity: name) {
                     let store = storeName(forID: id, domain: Rule.domain)
                     if !cleared.contains(store) {
                         environment.clearStore(store)

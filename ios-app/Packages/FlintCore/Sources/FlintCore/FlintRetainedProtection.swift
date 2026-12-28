@@ -41,9 +41,8 @@ enum FlintRetainedProtection {
         return read(from: defaults)
     }
 
-    private static func read(from defaults: UserDefaults?) -> Read {
-        guard let defaults else { return .unavailable }
-        guard let object = defaults.object(forKey: key) else { return .available([:]) }
+    private static func decodeReceipts(from object: Any?) -> Read {
+        guard let object else { return .available([:]) }
         guard let data = object as? Data,
               let receipts = try? JSONDecoder().decode([String: Receipt].self, from: data) else {
             return .unavailable
@@ -51,15 +50,38 @@ enum FlintRetainedProtection {
         return .available(receipts)
     }
 
+    private static func read(from defaults: UserDefaults?) -> Read {
+        guard let defaults else { return .unavailable }
+        if defaults.usesRuleIndex {
+            return decodeReceipts(from: defaults.ruleObject(key))
+        }
+        guard defaults.flintSynchronize() else { return .unavailable }
+        return decodeReceipts(from: defaults.object(forKey: key))
+    }
+
     @discardableResult
     static func save(_ receipts: [String: Receipt], prefix: String, to defaults: UserDefaults?) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let defaults, case .available(let current) = read(from: defaults) else { return false }
+        guard let defaults else { return false }
+        if defaults.usesRuleIndex {
+            let outcome = defaults.updateRuleValues { entries in
+                let raw = entries[key] ?? defaults.object(forKey: key)
+                guard case .available(let current) = decodeReceipts(from: raw) else { return .failed }
+                var merged = current.filter { !$0.key.hasPrefix(prefix) }
+                for (name, receipt) in receipts where name.hasPrefix(prefix) { merged[name] = receipt }
+                guard let data = try? JSONEncoder().encode(merged) else { return .failed }
+                entries[key] = data
+                return .commit
+            }
+            if case .updated = outcome { return true }
+            return false
+        }
+        guard case .available(let current) = read(from: defaults) else { return false }
         var merged = current.filter { !$0.key.hasPrefix(prefix) }
         for (name, receipt) in receipts where name.hasPrefix(prefix) { merged[name] = receipt }
         guard let data = try? JSONEncoder().encode(merged) else { return false }
         defaults.set(data, forKey: key)
-        return true
+        return defaults.flintSynchronize()
     }
 }

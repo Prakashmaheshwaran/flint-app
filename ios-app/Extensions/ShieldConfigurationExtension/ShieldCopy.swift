@@ -23,6 +23,40 @@ struct ShieldCopy: Equatable {
         case categoryTarget
         /// An Open Limit covers this shield, but this build's shield acceptance gate is off.
         case acceptanceDisabled
+
+        #if canImport(ManagedSettings) && canImport(DeviceActivity)
+        static func forTarget(
+            _ coverage: FlintOpenLimitRule.ValidatedCoverage,
+            acceptanceEnabled: Bool,
+            preview: () -> FlintOpenCreditPreview,
+            passOnly: ([FlintOpenLimitRule]) -> Bool
+        ) -> Self? {
+            switch coverage {
+            case .unavailable:
+                guard acceptanceEnabled else { return nil }
+                return .target(.init(remaining: nil, cap: nil, blockedBy: .unavailable), passOnly: false)
+            case let .available(covering):
+                guard !covering.isEmpty else { return nil }
+                guard acceptanceEnabled else { return .acceptanceDisabled }
+                return .target(preview(), passOnly: passOnly(covering))
+            }
+        }
+
+        /// Category shields are never Open-credit targets. Corrupt Open-Limit storage returns `nil`
+        /// so unrelated category shields keep their normal/neutral copy with zero spend affordance.
+        static func forCategory(
+            _ coverage: FlintOpenLimitRule.ValidatedCoverage,
+            acceptanceEnabled: Bool
+        ) -> Self? {
+            switch coverage {
+            case .unavailable:
+                return nil
+            case let .available(covering):
+                guard !covering.isEmpty else { return nil }
+                return acceptanceEnabled ? .categoryTarget : .acceptanceDisabled
+            }
+        }
+        #endif
     }
 
     let title: String

@@ -6,6 +6,10 @@ public struct FlintOpenCreditState: Codable, Equatable, Sendable {
     public static let maximumTargets = 4096
     public static let maximumGrants = 128
     public static let maximumOperations = 8192
+    /// Upper bound for `resetRemaining`: up to two calendar days (+ DST fall-back margin)
+    /// when a post-reboot / post-drift reset realigns onto the following midnight without
+    /// ever shortening a period below one full day.
+    public static let maximumResetRemaining: TimeInterval = 52 * 3600
     public enum Availability: String, Codable, Sendable { case pendingImport, ready, unavailable }
     public var availability: Availability = .pendingImport
     public var quotaZone: String?
@@ -25,12 +29,16 @@ public struct FlintOpenCreditState: Codable, Equatable, Sendable {
     public var acceptedOperations: Set<String> = []
     public var previousAcceptedOperations: Set<String> = []
     public var enrolled: Bool = false
+    /// True only when an actual reboot (`last.elapsed(until: now) == nil`) occurred during
+    /// the current period, gating post-reset wall-clock midnight realignment so same-boot
+    /// forward wall-clock spoofs never contaminate `trustedWall` or `periodStart`.
+    public var rebootedInPeriod: Bool = false
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case availability, quotaZone, periodStart, checkpoint, trustedWall, resetRemaining
         case counters, knownTargets, pendingTargets, grants, carrierCheckpoints
-        case acceptedOperations, previousAcceptedOperations, enrolled
+        case acceptedOperations, previousAcceptedOperations, enrolled, rebootedInPeriod
     }
 
     public init(from decoder: Decoder) throws {
@@ -51,6 +59,7 @@ public struct FlintOpenCreditState: Codable, Equatable, Sendable {
         // protection without changing a current counter, grant or migration decision.
         previousAcceptedOperations = try values.decodeIfPresent(Set<String>.self, forKey: .previousAcceptedOperations) ?? []
         enrolled = try values.decode(Bool.self, forKey: .enrolled)
+        rebootedInPeriod = try values.decodeIfPresent(Bool.self, forKey: .rebootedInPeriod) ?? false
     }
 
     public struct Counter: Codable, Equatable, Sendable {
@@ -89,7 +98,7 @@ public struct FlintOpenCreditState: Codable, Equatable, Sendable {
               checkpoint.monotonic.isFinite, checkpoint.monotonic >= 0,
               checkpoint.wall.timeIntervalSince1970.isFinite, trustedWall.timeIntervalSince1970.isFinite,
               periodStart.timeIntervalSince1970.isFinite,
-              resetRemaining.isFinite, (0...26 * 3600).contains(resetRemaining),
+              resetRemaining.isFinite, (0...Self.maximumResetRemaining).contains(resetRemaining),
               counters.count <= Self.maximumTargets, pendingTargets.count <= Self.maximumTargets,
               Set(counters.keys) == knownTargets,
               grants.count <= Self.maximumGrants,
@@ -337,6 +346,8 @@ extension FlintLedgerState {
         if let elapsed = last.elapsed(until: now) {
             openCredits.resetRemaining = max(0, openCredits.resetRemaining - elapsed)
             openCredits.trustedWall = openCredits.trustedWall!.addingTimeInterval(elapsed)
+        } else {
+            openCredits.rebootedInPeriod = true
         }
         openCredits.checkpoint = now // reboot preserves remaining-to-reset; no wall-date refill
         if openCredits.resetRemaining <= 0 {
@@ -355,15 +366,36 @@ extension FlintLedgerState {
             openCredits.acceptedOperations.removeAll()
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = TimeZone(identifier: openCredits.quotaZone!)!
-            let trusted = openCredits.trustedWall!
-            openCredits.periodStart = calendar.startOfDay(for: trusted)
-            openCredits.resetRemaining = Self.untilMidnight(trusted, calendar: calendar)
+            let previousPeriodStart = openCredits.periodStart!
+            // Advance strictly into the next calendar day so IEEE-754 ULP lag between
+            // resetRemaining (small scale) and trustedWall (epoch scale) can never undershoot
+            // midnight and trigger a double-reset on the next reconcile.
+            let nextDayStart = calendar.dateInterval(of: .day, for: previousPeriodStart)?.end
+                ?? previousPeriodStart.addingTimeInterval(86_400)
+            let advancedTrusted = max(openCredits.trustedWall!, nextDayStart)
+            let drifted = abs(now.wall.timeIntervalSince(advancedTrusted)) > FlintTimeIntegrity.discontinuityThreshold
+            if openCredits.rebootedInPeriod && drifted && now.hasValidBootID && now.wall >= nextDayStart {
+                // Only after an actual reboot during the period and once the previous period's
+                // conservative resetRemaining reached 0 (preserving PC-54/55/59/60), realign
+                // trustedWall onto now.wall's day while guaranteeing the next reset lands on
+                // midnight in quotaZone and is NEVER shorter than one full day (blocking
+                // adversarial 23:59:50 spoofs).
+                openCredits.trustedWall = now.wall
+                openCredits.periodStart = calendar.startOfDay(for: now.wall)
+                openCredits.resetRemaining = Self.realignedResetRemaining(from: now.wall, calendar: calendar)
+            } else {
+                openCredits.trustedWall = advancedTrusted
+                openCredits.periodStart = calendar.startOfDay(for: advancedTrusted)
+                openCredits.resetRemaining = Self.untilMidnight(advancedTrusted, calendar: calendar)
+            }
+            openCredits.rebootedInPeriod = false
+            let effectiveTrusted = openCredits.trustedWall!
             // Replace old periods only after the trusted boundary. Keep bounded historical
             // identities so later reselection is provable, including across deletion/reset.
             // Unknown identities become eligible here, never in their first observed period.
             openCredits.counters = Dictionary(uniqueKeysWithValues: keys.map {
                 ($0, .init(targetKey: $0, periodStart: openCredits.periodStart!, used: 0,
-                          lastSeen: targetKeys.contains($0) ? trusted : openCredits.counters[$0]?.lastSeen))
+                          lastSeen: targetKeys.contains($0) ? effectiveTrusted : openCredits.counters[$0]?.lastSeen))
             })
             openCredits.knownTargets = keys
             openCredits.pendingTargets = []
@@ -382,6 +414,7 @@ extension FlintLedgerState {
                 openCredits.periodStart = setupCalendar.startOfDay(for: now.wall)
                 openCredits.trustedWall = now.wall
                 openCredits.resetRemaining = Self.untilMidnight(now.wall, calendar: setupCalendar)
+                openCredits.rebootedInPeriod = false
             }
             for key in targetKeys {
                 openCredits.counters[key] = .init(targetKey: key, periodStart: openCredits.periodStart!, used: 0)
@@ -496,6 +529,22 @@ extension FlintLedgerState {
     private static func untilMidnight(_ now: Date, calendar: Calendar) -> TimeInterval {
         guard let interval = calendar.dateInterval(of: .day, for: now) else { return 26 * 3600 }
         return min(26 * 3600, max(0, interval.end.timeIntervalSince(now)))
+    }
+
+    /// Computes remaining time to a midnight boundary in `calendar` that is never shorter than
+    /// one full calendar day: if `untilMidnight(now)` is under a full day, advances to the
+    /// following midnight so wall-clock spoofing right before a reset cannot shorten the next period.
+    private static func realignedResetRemaining(from now: Date, calendar: Calendar) -> TimeInterval {
+        guard let today = calendar.dateInterval(of: .day, for: now) else { return 26 * 3600 }
+        let untilTodayEnd = max(0, today.end.timeIntervalSince(now))
+        let fullDay = max(23 * 3600, today.duration)
+        if untilTodayEnd >= fullDay {
+            return min(FlintOpenCreditState.maximumResetRemaining, untilTodayEnd)
+        }
+        let followingEnd = calendar.dateInterval(of: .day, for: today.end)?.end
+            ?? today.end.addingTimeInterval(86_400)
+        return min(FlintOpenCreditState.maximumResetRemaining,
+                   max(fullDay, followingEnd.timeIntervalSince(now)))
     }
 }
 

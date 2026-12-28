@@ -492,8 +492,15 @@ public final class FlintProtectionLedger {
     /// the result atomically. Initialization may persist independently. If `body` throws, its edits are discarded and the error is returned
     /// as `.unavailable`. Never nest transactions on one thread (it would self-deadlock across
     /// file descriptors); a nested call fails instead.
+    private static func nestingKey(for directory: URL) -> String {
+        let standardized = directory.standardizedFileURL
+        let parent = standardized.deletingLastPathComponent().resolvingSymlinksInPath()
+        return "FlintProtectionLedger.inTransaction:"
+            + parent.appendingPathComponent(standardized.lastPathComponent, isDirectory: true).path
+    }
+
     public func transaction<T>(_ body: (inout FlintLedgerState) throws -> T) -> Result<T, FlintLedgerError> {
-        let nestingKey = "FlintProtectionLedger.inTransaction:" + directory.path
+        let nestingKey = Self.nestingKey(for: directory)
         if Thread.current.threadDictionary[nestingKey] != nil { return .failure(.nested) }
         Thread.current.threadDictionary[nestingKey] = true
         defer { Thread.current.threadDictionary.removeObject(forKey: nestingKey) }
@@ -682,12 +689,10 @@ public final class FlintProtectionLedger {
     /// `.busy`; a lock that can't be opened or taken at all is `.unavailable` (a permanent fault,
     /// not contention). The deadline runs on monotonic time, immune to clock changes.
     private func acquireLock() -> Result<Int32, FlintLedgerError> {
-        let path = directory.appendingPathComponent(Self.lockName).path
-        var fd: Int32
-        repeat { fd = open(path, O_CREAT | O_RDWR, 0o600) } while fd < 0 && errno == EINTR
+        let lockURL = directory.appendingPathComponent(Self.lockName)
+        let fd = FlintStorageLock.openFile(lockURL, stage: "Ledger lock open")
         guard fd >= 0 else {
             let code = errno
-            FlintStorageDiagnostics.note("Ledger lock open", code)
             return .failure(.unavailable("cannot open ledger lock (errno \(code))"))
         }
         let deadline = clock.monotonic() + lockTimeout

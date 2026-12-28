@@ -323,27 +323,37 @@ public enum FlintOrdinaryBreaks {
 
     static func recordHealthFailure(_ name: String, reason: String, in group: FlintGroupStore? = FlintGroupStore()) {
         guard let group else { return }
-        let previous = group.loadArmingHealth().domains["ordinaryBreaks"]
-        let failures = (previous?.failures ?? []).filter { $0.activityName != name } + [.init(activityName: name, reason: reason)]
-        FlintArmingHealth.record(domain: "ordinaryBreaks", enabled: max(1, previous?.enabled ?? 0),
-            attempted: max(1, previous?.attempted ?? 0), armed: previous?.armed ?? 0,
-            failures: failures, in: group, observedActivities: previous?.observedActivities)
+        group.updateArmingHealth { health in
+            let previous = health.domains["ordinaryBreaks"]
+            let failures = (previous?.failures ?? []).filter { $0.activityName != name } + [.init(activityName: name, reason: reason)]
+            health.domains["ordinaryBreaks"] = .init(
+                enabled: max(1, previous?.enabled ?? 0),
+                attempted: max(1, previous?.attempted ?? 0),
+                armed: previous?.armed ?? 0,
+                failures: failures,
+                observedActivities: previous?.observedActivities
+            )
+        }
     }
 
     static func clearHealthFailures(activeActivities: [String] = [], in group: FlintGroupStore? = FlintGroupStore()) {
         guard let group else { return }
-        var health = group.loadArmingHealth()
-        guard let previous = health.domains["ordinaryBreaks"] else { return }
-        let remainingFailures = previous.failures.filter { !isCarrier($0.activityName) }
-        if activeActivities.isEmpty && remainingFailures.isEmpty {
-            health.domains.removeValue(forKey: "ordinaryBreaks")
-            group.saveArmingHealth(health)
-            return
+        group.updateArmingHealth { health in
+            guard let previous = health.domains["ordinaryBreaks"] else { return }
+            let remainingFailures = previous.failures.filter { !isCarrier($0.activityName) }
+            if activeActivities.isEmpty && remainingFailures.isEmpty {
+                health.domains.removeValue(forKey: "ordinaryBreaks")
+                return
+            }
+            guard previous.failures.contains(where: { isCarrier($0.activityName) }) else { return }
+            health.domains["ordinaryBreaks"] = .init(
+                enabled: activeActivities.count,
+                attempted: activeActivities.count,
+                armed: activeActivities.count,
+                failures: remainingFailures,
+                observedActivities: activeActivities
+            )
         }
-        guard previous.failures.contains(where: { isCarrier($0.activityName) }) else { return }
-        FlintArmingHealth.record(domain: "ordinaryBreaks", enabled: activeActivities.count, attempted: activeActivities.count,
-            armed: activeActivities.count, failures: remainingFailures,
-            in: group, observedActivities: activeActivities)
     }
 
     private static func context(_ state: FlintLedgerState, at now: FlintLedgerInstant) -> FlintBreakContext? {

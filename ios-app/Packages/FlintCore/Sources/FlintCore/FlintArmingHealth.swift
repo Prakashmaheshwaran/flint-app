@@ -209,14 +209,12 @@ public struct FlintArmingHealth: Codable, Equatable {
         observedActivities: [String]? = nil
     ) {
         guard let store else { return }
-        let merged = store.loadArmingHealth()
-            .replacing(domain, with: DomainReport(
-                enabled: enabled,
-                attempted: attempted,
-                armed: armed,
-                failures: failures,
-                observedActivities: observedActivities
-            ))
-        store.saveArmingHealth(merged)
+        store.updateArmingHealthDomain(domain, with: DomainReport(
+            enabled: enabled,
+            attempted: attempted,
+            armed: armed,
+            failures: failures,
+            observedActivities: observedActivities
+        ))
     }
 }

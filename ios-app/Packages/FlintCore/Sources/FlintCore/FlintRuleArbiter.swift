@@ -407,6 +407,9 @@ final class FlintRuleArbiter {
                 return unavailableAfterAuthorization()
             }
             self.finish(prepared, replacing: previous)
+            if let limits = all as? [FlintLimitRule] {
+                FlintLimitThresholds.prune(keeping: limits, in: self.env.defaults)
+            }
             self.notify()
             return .applied
         }
@@ -474,18 +477,42 @@ final class FlintRuleArbiter {
         } ?? nil
     }
 
-    private func rawAnchorsValidOnCurrentBoot<Rule: FlintGatedRule>(_ type: Rule.Type) -> Bool {
+    static func domainRawAnchorsValidOnCurrentBoot<Rule: FlintGatedRule>(
+        _ type: Rule.Type,
+        environment env: FlintRuleReloadEnvironment
+    ) -> Bool {
         let instant = FlintLedgerInstant(clock: env.clock)
-        guard let raw = FlintDesiredRules.load(type, key: Rule.domain, from: env.defaults,
-            at: instant.wall, migrating: false, recoveryDirectory: env.recoveryDirectory) else {
+        guard FlintClock.isValidBootID(instant.bootID),
+              instant.monotonic.isFinite, instant.monotonic >= 0 else {
+            return false
+        }
+        guard let raw = FlintDesiredRules.load(
+            type,
+            key: Rule.domain,
+            from: env.defaults,
+            at: instant.wall,
+            migrating: false,
+            recoveryDirectory: env.recoveryDirectory,
+            nativeActivities: Set(env.center.activities.map(\.rawValue)),
+            ledgerState: { env.ledger().flatMap { try? $0.peek().get() } }
+        ) else {
             return false
         }
         return raw.allSatisfy { rule in
             guard rule.enabled else { return true }
             guard let anchor = rule.protection?.timeAnchor else { return false }
-            return anchor.isValid && anchor.bootID != nil && anchor.bootID == instant.bootID
-                && anchor.monotonic <= instant.monotonic
+            return anchor.isValidOnCurrentBoot(instant)
         }
+    }
+
+    static func allRuleDomainsRawAnchorsValidOnCurrentBoot(environment env: FlintRuleReloadEnvironment) -> Bool {
+        domainRawAnchorsValidOnCurrentBoot(FlintScheduleRule.self, environment: env)
+            && domainRawAnchorsValidOnCurrentBoot(FlintLimitRule.self, environment: env)
+            && domainRawAnchorsValidOnCurrentBoot(FlintOpenLimitRule.self, environment: env)
+    }
+
+    private func rawAnchorsValidOnCurrentBoot<Rule: FlintGatedRule>(_ type: Rule.Type) -> Bool {
+        Self.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: env)
     }
 
     /// Called before native reconciliation AND by monitor start/end callbacks. A queued batch
@@ -661,6 +688,9 @@ final class FlintRuleArbiter {
                 }
             }
             self.finish(prepared, replacing: due, resetTimeBudget: true)
+            if let limits = all as? [FlintLimitRule] {
+                FlintLimitThresholds.prune(keeping: limits, in: self.env.defaults)
+            }
             self.recordLateQueues(due, remaining: all)
             self.notify()
             return self.reconcilePendingEditDelays(type, canCommitHostDeletes: canCommitHostDeletes)
@@ -791,42 +821,62 @@ final class FlintRuleArbiter {
         }
 
         // Apply matured non-delete edits/turn-offs + checkpoints first.
+        // Roll back only failed matured edits so unaffected sibling checkpoints persist
+        // and sibling matured deletes still execute.
         if !maturedEdits.isEmpty {
-            var prepared: [Rule] = []
-            var previous: [Rule] = []
+            var succeededEdits: [(index: Int, old: Rule, next: Rule)] = []
+            var succeededSleepIDs: Set<String> = []
             for item in maturedEdits {
                 guard self.prepare(item.next, replacing: item.old) else {
-                    self.rollback(prepared, previous: previous)
-                    return true
+                    continue
                 }
-                prepared.append(item.next)
-                previous.append(item.old)
+                succeededEdits.append(item)
+                if maturedEditSleepIDs.contains(item.old.id) {
+                    succeededSleepIDs.insert(item.old.id)
+                }
                 all[item.index] = item.next
             }
             var editSleepDataToPublish: Data?
-            if Rule.domain == .schedules, !maturedEditSleepIDs.isEmpty {
-                guard let schedules = all as? [FlintScheduleRule],
-                      let reconciled = self.reconciledSleepConfigData(
-                          for: schedules,
-                          candidateData: maturedEditSleepData,
-                          maturedEditIDs: maturedEditSleepIDs
-                      ) else {
-                    self.rollback(prepared, previous: previous)
-                    return true
+            if Rule.domain == .schedules, !succeededSleepIDs.isEmpty {
+                if let schedules = all as? [FlintScheduleRule],
+                   let reconciled = self.reconciledSleepConfigData(
+                       for: schedules,
+                       candidateData: maturedEditSleepData,
+                       maturedEditIDs: succeededSleepIDs
+                   ) {
+                    editSleepDataToPublish = reconciled
+                } else {
+                    let failedSleep = succeededEdits.filter { succeededSleepIDs.contains($0.old.id) }
+                    self.rollback(failedSleep.map(\.next), previous: failedSleep.map(\.old))
+                    for item in failedSleep {
+                        all[item.index] = item.old
+                    }
+                    succeededEdits.removeAll { succeededSleepIDs.contains($0.old.id) }
+                    succeededSleepIDs.removeAll()
                 }
-                editSleepDataToPublish = reconciled
             }
-            let retiring = self.retiringActivities(prepared, replacing: previous, at: now)
-            FlintPendingRuleCleanup.record(retiring, in: env.defaults)
-            guard self.save(all, sleepData: editSleepDataToPublish) else {
-                FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
-                self.rollback(prepared, previous: previous)
-                return true
+            if !succeededEdits.isEmpty {
+                let prepared = succeededEdits.map(\.next)
+                let previous = succeededEdits.map(\.old)
+                let retiring = self.retiringActivities(prepared, replacing: previous, at: now)
+                FlintPendingRuleCleanup.record(retiring, in: env.defaults)
+                if self.save(all, sleepData: editSleepDataToPublish) {
+                    self.finish(prepared, replacing: previous)
+                    if let limits = all as? [FlintLimitRule] {
+                        FlintLimitThresholds.prune(keeping: limits, in: env.defaults)
+                    }
+                    self.notify()
+                    checkpointMutated = false
+                } else {
+                    FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
+                    self.rollback(prepared, previous: previous)
+                    for item in succeededEdits {
+                        all[item.index] = item.old
+                    }
+                }
             }
-            self.finish(prepared, replacing: previous)
-            self.notify()
-            checkpointMutated = false
-        } else if checkpointMutated && maturedDeleteIndices.isEmpty {
+        }
+        if checkpointMutated && maturedDeleteIndices.isEmpty {
             if self.save(all) {
                 self.notify()
             }
@@ -872,6 +922,9 @@ final class FlintRuleArbiter {
 
             if let write, self.deletionVeto(publishing: write) == nil {
                 self.finish([], replacing: deletedRules)
+                if let limits = remaining as? [FlintLimitRule] {
+                    FlintLimitThresholds.prune(keeping: limits, in: env.defaults)
+                }
                 self.notify()
                 return true
             }

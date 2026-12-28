@@ -221,7 +221,7 @@ extension FlintRemovalGuardReconciler.Environment {
                       state.hasValidPassRecovery else { return nil }
                 return state.emergencyRecovery?.releasePending == true
             }, storageReady: {
-                FlintSleepPair.ready(.flintGroup)
+                FlintSleepPair.readyForReconciler(.flintGroup)
             }, inventory: { clock in
                 FlintRemovalGuardInventory.load(environment: rules, store: FlintGroupStore(), clock: clock)
             }, isAuthorized: {
@@ -251,7 +251,7 @@ enum FlintRemovalGuardInventory {
                      clock: FlintClock) -> [FlintRemovalGuardOwner]? {
         guard let defaults = env.defaults, let store, store.isProtectionStateReadable(),
               let ledger = env.ledger() else { return nil }
-        return FlintSleepPair.access(defaults) { () -> [FlintRemovalGuardOwner]? in
+        return FlintSleepPair.access(defaults, recover: false, readOnlyScope: true, timeout: 0.1) { () -> [FlintRemovalGuardOwner]? in
             guard let input = FlintRuleDeletionGuard.Snapshot.load(env), let before = try? ledger.peek().get() else { return nil }
             let session = store.loadActiveSession(), present = store.hasActiveSessionRecord()
             let center = env.center
@@ -275,7 +275,7 @@ enum FlintRemovalGuardInventory {
                         pastActivityOK = true
                     }
                     if FlintActivityDefinition.schedulesMatch(actual, expected.schedule),
-                       FlintActivityDefinition(schedule: actual, events: events) == expected.definition,
+                       expected.definition.matchesLiveEvents(events),
                        pastActivityOK {
                         continue
                     }

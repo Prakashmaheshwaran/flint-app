@@ -458,7 +458,7 @@ struct FlintRuleReloadEnvironment {
             applyOpenShield: { FlintOpenLimitEnforcer.applyShield(for: $0) },
             record: { domain, report in
                 guard let group else { return }
-                group.saveArmingHealth(group.loadArmingHealth().replacing(domain, with: report))
+                group.updateArmingHealthDomain(domain, with: report)
             }, loadHealth: { group?.loadArmingHealth() ?? .init() },
             reconcileOpenCredits: { FlintOpenCredit.reconcile() },
             lockDirectory: FlintGroupStore.container?

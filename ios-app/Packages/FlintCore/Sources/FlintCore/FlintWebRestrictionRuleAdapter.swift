@@ -75,13 +75,13 @@ enum FlintWebRestrictionRuleAdapter {
     static func record(_ rule: FlintScheduleRule, note: String, clock: FlintClock = .system,
                        in group: FlintGroupStore? = FlintGroupStore()) {
         guard let group else { return }
-        var health = group.loadArmingHealth()
-        let domain = "webRestrictions"
-        var report = health.domains[domain] ?? .init(enabled: 0, attempted: 0, armed: 0, failures: [])
-        report.failures = Array((report.failures + [.init(activityName: rule.activityName, reason: note)]).suffix(64))
-        report.updatedAt = clock.now()
-        health = health.replacing(domain, with: report)
-        group.saveArmingHealth(health)
+        group.updateArmingHealth { health in
+            let domain = "webRestrictions"
+            var report = health.domains[domain] ?? .init(enabled: 0, attempted: 0, armed: 0, failures: [])
+            report.failures = Array((report.failures + [.init(activityName: rule.activityName, reason: note)]).suffix(64))
+            report.updatedAt = clock.now()
+            health.domains[domain] = report
+        }
     }
 }
 

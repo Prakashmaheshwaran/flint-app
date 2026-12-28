@@ -17,6 +17,17 @@ public struct FlintRuleTimeAnchor: Codable, Equatable, Sendable {
         timeline >= .distantPast && timeline <= .distantFuture && wall >= .distantPast && wall <= .distantFuture
             && monotonic.isFinite && monotonic >= 0
     }
+
+    /// Validates that this raw persisted anchor belongs to the current boot without requiring
+    /// exact string equality on iOS 27's wall-derived `boottime:` fallback (tolerant of ±1s NTP
+    /// drift while rejecting empty/malformed boot IDs and monotonic rollbacks).
+    func isValidOnCurrentBoot(_ instant: FlintLedgerInstant) -> Bool {
+        isValid
+            && FlintClock.isValidBootID(instant.bootID)
+            && instant.monotonic.isFinite && instant.monotonic >= 0
+            && FlintClock.isSameBootCandidate(bootID, instant.bootID)
+            && monotonic <= instant.monotonic
+    }
 }
 
 /// A bounded repair budget per resolved occurrence. Duplicate native callbacks must not

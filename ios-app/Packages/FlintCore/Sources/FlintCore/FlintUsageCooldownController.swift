@@ -263,7 +263,7 @@ struct FlintUsageEngineEnvironment {
             },
             recordHealth: { domain, report in
                 guard let group = FlintGroupStore() else { return }
-                group.saveArmingHealth(group.loadArmingHealth().replacing(domain, with: report))
+                group.updateArmingHealthDomain(domain, with: report)
             }
         )
     }

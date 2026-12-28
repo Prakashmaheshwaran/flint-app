@@ -302,7 +302,7 @@ public struct FlintSessionWebRestrictionAdapter: FlintSessionWebRestricting {
 
     private static func recordLiveHealth(_ report: FlintArmingHealth.DomainReport) {
         guard let group = FlintGroupStore() else { return }
-        group.saveArmingHealth(group.loadArmingHealth().replacing("webRestrictions", with: report))
+        group.updateArmingHealthDomain("webRestrictions", with: report)
     }
 }
 #endif
