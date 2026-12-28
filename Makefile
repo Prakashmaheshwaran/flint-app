@@ -58,27 +58,18 @@ ios-gen: ## Generate ios-app/Flint.xcodeproj from project.yml (XcodeGen)
 ios: ios-gen ## Generate the Xcode project and open it
 	open "$$IOS_DIR/Flint.xcodeproj"
 
-ios-build: ios-gen ## Compile the iOS app (app + 4 extensions) for the simulator, no signing
+ios-build: ios-gen ## Compile the iOS app (app + 5 extensions) for the simulator, no signing
 	xcodebuild -project "$$IOS_DIR/Flint.xcodeproj" -scheme Flint \
 		-derivedDataPath "$$IOS_DERIVED_DATA" \
 		-sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
 		CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
-# Mirrors the `Unit tests` step in .github/workflows/ios.yml, including the simulator pick.
-# An empty DEVICE would reach xcodebuild as `name=` and fail with an opaque destination
-# error, so name the real problem instead.
-ios-test: ios-gen ## Run the iOS unit tests on the first available iPhone simulator
-	@set -e; \
-	DEVICE=$$(xcrun simctl list devices available | \
-		grep -oE 'iPhone [^(]+' | head -1 | sed 's/ *$$//'); \
-	if [ -z "$$DEVICE" ]; then \
-		echo "No iPhone simulator available (Xcode > Settings > Platforms)." >&2; \
-		exit 1; \
-	fi; \
-	echo "Using simulator: $$DEVICE"; \
-	xcodebuild test -project "$$IOS_DIR/Flint.xcodeproj" -scheme Flint \
-		-derivedDataPath "$$IOS_DERIVED_DATA" \
-		-destination "platform=iOS Simulator,name=$$DEVICE" CODE_SIGNING_ALLOWED=NO
+.PHONY: iphone-readiness
+iphone-readiness: ## Check paired iPhone development connectivity without installing anything
+	@python3 -B scripts/agent/iphone-readiness.py
+
+ios-test: ## Run unit tests on the approved iPhone 17 simulator
+	@bash scripts/agent/ios-test.sh
 
 ios-ui: ## Run DEBUG UI fixtures (Large/AX5) on an empty dedicated IOS_SIM; no Screen Time proof
 	@bash scripts/ios-ui.sh

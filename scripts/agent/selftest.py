@@ -334,6 +334,26 @@ class AgentCommands(unittest.TestCase):
         self.assertIn("fetch origin/main", result.stderr)
         self.assertEqual(self.calls("fake-make"), [])
 
+    def test_ios_test_pins_one_approved_simulator(self):
+        udid = "11111111-2222-3333-4444-555555555555"
+        self.git("init", "-q")
+        self.assertNotEqual(self.make("ios-test").returncode, 0)
+        self.git("config", "--local", "flint.iosSimulatorUDID", udid)
+        devices = [{"name": "iPhone Duo", "udid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+                    "state": "Shutdown"},
+                   {"name": "iPhone 17", "udid": udid, "state": "Shutdown"}]
+        inventory = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": devices}})
+        for selector in ("booted", "iPhone Duo", devices[0]["udid"]):
+            self.assertNotEqual(self.make("ios-test", "IOS_SIM=" + selector,
+                                          SIM_DEVICES=inventory).returncode, 0)
+        self.assertNotEqual(self.make("ios-test", SIM_DEVICES=inventory.replace("27-2", "27-0")).returncode, 0)
+        self.assertNotEqual(self.make("ios-test", SIM_DEVICES=inventory.replace("Shutdown", "Booted", 1)).returncode, 0)
+        self.assertEqual(self.calls("xcodebuild"), [])
+        self.assert_ok(self.make("ios-test", SIM_DEVICES=inventory))
+        build, = self.calls("xcodebuild")
+        self.assertIn("platform=iOS Simulator,id=" + udid, build)
+        self.assertEqual(build[build.index("-parallel-testing-enabled") + 1], "NO")
+
     def test_ios_run_composes_scoped_build_install_and_launch(self):
         result = self.make("ios-run", "IOS_DERIVED_DATA=ios-app/Custom Data", "IOS_SIM=11111111-2222-3333-4444-555555555555")
         self.assert_ok(result)

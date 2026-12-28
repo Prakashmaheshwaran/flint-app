@@ -7,13 +7,13 @@
 
 ## Workspace
 - `scripts/flint-env.sh` resolves tool paths for Make/setup; source it for direct shell commands. Existing Xcode environment wins.
-- Run `make env` (or `make doctor`) for paths, sources, and missing tools. Worktree setup comes from the committed `orca.yaml`.
-- Drive devices through T3's device tools, not raw `adb` / `simctl` UI input.
+- Run `make env` (or `make doctor`) for paths, sources, and missing tools. Use a separate Git checkout for each independent task. Keep the base revision and all uncommitted files together.
+- Coordinate local work in OpenBot. Follow the device rules for this Mac below. Do not send raw UI input through simctl.
 - If `orca emulator ax` times out with `emulator_helper_failed`, recover the authorized helper using `orca emulator kill --device <UDID>`, then attach that exact UDID again and verify the returned `deviceUdid`.
 - Run targets validate exact returned device identity. An existing iOS helper may omit its backend only when its exact, valid UDID is independently verified in the simulator inventory. iOS names resolve exactly to a UDID; prefer exact UDIDs for direct Orca commands.
 - iOS runs wait for SpringBoard after bootstatus and retry launch once only for FBS code 5. A timed-out boot grants no shutdown rights; review the exact UDID in the "possibly booted, unclaimed" warning manually.
 - Before iOS input, require two fresh AX samples about one second apart showing Flint and an enabled target with a nonzero frame, plus an agreeing screenshot (bound readiness to eight polls). Tap once, then verify pixels and AX; a transition-time AX timeout is not a failed tap. Helper restart recovers AX availability only; never repeat taps blindly.
-- Orca iOS `tap` can return `ok` without observable input; prefer iPhone 17 for UI verification (now `284643C6-B980-454C-9FF6-7FF2A863AC46`; the earlier `1BD4732B-…` iPhone 17 that was reliable in most recorded runs was deleted and replaced on 2026-11-11). The latest iPhone 17e failure persisted with a fresh helper, and boot origin does not explain it. Device Hub running is a suspected cause per [Orca #23997](https://github.com/stablyai/orca/issues/23997), unconfirmed because the simulator flag was not captured. Verify every postcondition with screenshot + AX, never repeat taps blindly, and report unresolved failures using the [upstream investigation](https://github.com/stablyai/orca/issues/23997#issuecomment-6461183992).
+- Orca iOS `tap` can return `ok` without observable input; prefer iPhone 17 for UI verification. The latest iPhone 17e failure persisted with a fresh helper, and boot origin does not explain it. Device Hub running is a suspected cause per [Orca #23997](https://github.com/stablyai/orca/issues/23997), unconfirmed because the simulator flag was not captured. Verify every postcondition with screenshot + AX, never repeat taps blindly, and report unresolved failures using the [upstream investigation](https://github.com/stablyai/orca/issues/23997#issuecomment-6461183992).
 
 ## Verification
 - iOS changes: run `make verify-ios` when the toolchain is available.
@@ -29,8 +29,8 @@ Start with `make help` and the project `flint-dev` skill (`.agents/skills/flint-
 | --- | --- |
 | `make env` | Inspect the resolved local build environment. |
 | `make gates DRY_RUN=1` / `make gates` | Plan/run the gates for changed paths vs the local `origin/main` merge-base, including uncommitted work. |
-| `make ios-run IOS_SIM="<name or UDID>"` | Build, attach, install and launch Flint on the selected simulator. |
-| `make ios-ui FLINT_UI_DISPOSABLE=1 IOS_SIM="<name or UDID>"` | Run DEBUG UI fixtures on an empty dedicated simulator at Large/AX5; fixture-only evidence. |
+| `make verify-ios` | Check legal resources, build the app and extensions, and run unit tests on the approved iPhone 17 simulator. |
+| `make ios-ui FLINT_UI_DISPOSABLE=1 IOS_SIM="<name or UDID>"` | Only on an empty, dedicated simulator with the required controls. Never use on a shared simulator. |
 | `make logs-ios` | Inspect Flint logs using the same `IOS_SIM` selector as the run command. |
 | `make pr-status` | Read the current branch's PR, checks and recent CI runs. |
 | `make ancestry` | Fetch main and inspect ahead/behind counts and ancestry without remote writes. |
@@ -60,11 +60,11 @@ the supervised v1 build, local UI runs require both `flint-heavy device` and
 
 These rules take precedence over the Orca instructions above.
 
-- Flint development runs in T3 only. Drive devices with T3's device tools: `device_list`, `device_open`, and the `agent-device` command it returns. Orca is not installed here, so `make ios-run` does not work. Build with `make ios-build`, then install with `agent-device install`.
+- Use Git, XcodeGen and Xcode directly. Run `make verify-ios` for the local iOS gate. Orca is unavailable here, so neither `make ios-run` nor the local `make ios-ui` workflow is available. Never set CI flags to bypass local device checks.
 - Xcode is project-scoped here: open it only for Flint work and quit it as soon as the build or simulator session ends. Never leave it running between tasks.
 - `DeviceHub.app` and `Simulator.app` are separate processes from Xcode. Quit both when the run/finish step completes; quitting Xcode closes neither.
-- One iOS target only: runtime **iOS 27.0**, device **`iPhone 17`** (`284643C6-B980-454C-9FF6-7FF2A863AC46`, recreated 2026-11-11 after the previous `1BD4732B-…` device was removed; dated verification records keep the old UDID). Do not boot `iPhone Air`, `iPhone 17e`, or any iPad simulator, and do not install another iOS runtime.
+- One iOS target only: runtime **iOS 27.2**, device **`iPhone 17`** with the exact UDID pinned locally using `git config --local flint.iosSimulatorUDID <approved-UDID>`. Do not boot `iPhone Air`, `iPhone 17e`, or any iPad simulator, and do not install another iOS runtime.
 - At most one iOS simulator may be booted at a time.
-- A background guard on this Mac shuts down any simulator or emulator that is not open in T3 after 5 minutes, unless Xcode, Simulator, or a test run is holding it. A device open in T3 is protected for only 15 minutes from the last `device_open`, then shut down 5 minutes later, even if it is in use. Call `device_open` again within that window to keep working.
-- When simulator work ends, clean up immediately: call `device_close` with `shutdown: true` on each device this task opened, run `make clean-devices` (it releases claimed devices), then quit Simulator, DeviceHub, and Xcode. Shut down a simulator only when this task booted it and the Cleanup rules above are satisfied — never shut down a device you did not boot. A booted simulator with no active run is treated as a leak and must be released before `worker_done`.
+- Check live simulator inventory before and after testing. Stop if the approved simulator is busy, has restarted or has an unexpected identity. Do not rely on an external cleanup service.
+- Run `make clean-devices` and confirm shutdown at the end. Only release resources this run owns, following the Cleanup rules above. Preserve shared devices and user data. Real iPhone installs and tests need owner authorization.
 - OrbStack is not part of the build or test path: `orb start` before container work and `orb stop` immediately after.

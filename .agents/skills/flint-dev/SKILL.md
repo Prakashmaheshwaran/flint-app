@@ -8,9 +8,12 @@ description: Use when implementing or verifying changes in Flint's native iPhone
 Read `AGENTS.md`, then orient with `make help` and `make env`. Use `make help`
 for current targets and override options rather than duplicating their mechanics.
 
-On this Mac, the Local resource guardrails in `AGENTS.md` take precedence: drive devices
-with T3's `device_open` and the `agent-device` command it returns. The Orca notes below
-apply only where Orca is installed.
+Use OpenBot for coordination and Git for separate checkouts. On this Mac
+follow the local resource guardrails in `AGENTS.md`. Verify the current branch,
+uncommitted files and simulator identity before starting. Run `make verify-ios`
+for local build and unit tests. Keep the single approved iPhone 17 simulator
+available for one task at a time. Do not run disposable UI tests on a shared
+simulator. The Orca steps below only apply to hosts with Orca installed.
 
 1. Inspect the branch and preserve unrelated work. Build the affected platform with
    `make ios-build`. Generate iOS projects through `make ios-gen`;
@@ -39,15 +42,8 @@ apply only where Orca is installed.
    then inspect a screenshot and AX for the intended destination. AX may time out
    after a successful transition; never blindly repeat a tap. Orca iOS `tap`
    can acknowledge `ok` without observable input, intermittently and depending
-   on the device. Prefer iPhone 17, exact UDID
-   `284643C6-B980-454C-9FF6-7FF2A863AC46` (recreated 2026-11-11; the earlier
-   `1BD4732B-…` device was removed), for UI-driving verification: most
-   recorded runs on the earlier iPhone 17 worked, while the latest iPhone 17e run persistently failed
-   even with a fresh helper. Boot origin does not explain the failures; both
-   helper-driven and explicit simctl boots have successful and failed runs.
-   This remains unresolved. Preserve screenshot + AX postconditions and report
-   failures using the evidence and diagnostic limits in the
-   [upstream tap investigation](https://github.com/stablyai/orca/issues/23997#issuecomment-6461183992).
+   on the device. Check the exact approved simulator in AGENTS.md.
+   Preserve screenshot and accessibility evidence for the result.
 3. Review `make gates DRY_RUN=1`, then run `make gates` for the AGENTS.md path-based
    checks against the local `origin/main` merge-base, including uncommitted work.
    Selftest selects a Python on PATH supporting fd-safe cleanup if a CLT launcher
