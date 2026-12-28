@@ -38,7 +38,20 @@ final class SessionViewModel: ObservableObject {
     @Published var pomodoroRounds = FlintPomodoroConfig.standard.rounds
     @Published var pomodoroLongRestMinutes: Int?
     @Published var pomodoroLongRestEvery: Int?
-    @Published private(set) var active: FlintActiveSession?
+    @Published private(set) var active: FlintActiveSession? {
+        didSet {
+            if active?.id != oldValue?.id {
+                tightenConfirmationMessage = nil
+            }
+            if active?.monitorName != "preview" {
+                activeSelection = active.flatMap { loadActiveSelection($0.id) }
+            }
+        }
+    }
+    /// The running session's own frozen targets — published so tightening re-renders
+    /// `FlintAppIconStack` immediately even though `FlintActiveSession` is immutable (INV-3).
+    @Published private(set) var activeSelection: FamilyActivitySelection?
+    @Published var tightenConfirmationMessage: String?
     @Published private(set) var remaining: TimeInterval = 0
     /// The running chain's phase and its remaining time, derived from trusted logical time.
     @Published private(set) var pomodoroPhase: FlintPomodoroPlan.Phase?
@@ -51,6 +64,9 @@ final class SessionViewModel: ObservableObject {
     private let saveGroup: (FlintAppGroup) -> Result<[FlintAppGroup], FlintAppGroupMutationError>
     private let deleteGroupByID: (String) -> Result<[FlintAppGroup], FlintAppGroupMutationError>
     private let persistBlockSelection: (FamilyActivitySelection) -> Void
+    private let loadActiveSelection: (String) -> FamilyActivitySelection?
+    private let tightenBlockListAction: (String, FamilyActivitySelection) -> FlintSessionTightenOutcome
+    private let loadSleepAllowGroupID: () -> String?
     @Published var finished: Finished? {
         didSet {
             if finished == nil, let oldValue {
@@ -118,7 +134,10 @@ final class SessionViewModel: ObservableObject {
          loadGroups: (() -> [FlintAppGroup]?)? = nil,
          saveGroup: ((FlintAppGroup) -> Result<[FlintAppGroup], FlintAppGroupMutationError>)? = nil,
          deleteGroup: ((String) -> Result<[FlintAppGroup], FlintAppGroupMutationError>)? = nil,
-         persistBlockSelection: ((FamilyActivitySelection) -> Void)? = nil) {
+         persistBlockSelection: ((FamilyActivitySelection) -> Void)? = nil,
+         loadActiveSelection: ((String) -> FamilyActivitySelection?)? = nil,
+         tightenBlockList: ((String, FamilyActivitySelection) -> FlintSessionTightenOutcome)? = nil,
+         loadSleepAllowGroupID: (() -> String?)? = nil) {
         readBreakStatus = breakStatus; readBreakPreview = breakPreview; observesLifecycle = observeLifecycle
         self.readNoticeAcknowledgement = readNoticeAcknowledgement; self.saveNoticeAcknowledgement = saveNoticeAcknowledgement
         self.resumeOrdinaryBreak = resumeOrdinaryBreak
@@ -128,7 +147,26 @@ final class SessionViewModel: ObservableObject {
         self.saveGroup = saveGroup ?? { groupsController.saveGroup($0) }
         self.deleteGroupByID = deleteGroup ?? { groupsController.deleteGroup(id: $0) }
         self.persistBlockSelection = persistBlockSelection ?? { FlintGroupStore()?.saveSelection($0) }
-        if !observeLifecycle { active = initialSession; return }
+        let selectionLoader = loadActiveSelection ?? { FlintGroupStore()?.loadSessionSelection(sessionID: $0) }
+        self.loadActiveSelection = selectionLoader
+        let sessionController = self.controller
+        self.tightenBlockListAction = tightenBlockList ?? { expectedSessionID, additions in
+            sessionController.tightenBlockList(expectedSessionID: expectedSessionID, additions: additions)
+        }
+        #if DEBUG
+        let previewConfig = observeLifecycle ? SessionTightenPreviewFixture.loadConfiguration() : nil
+        self.loadSleepAllowGroupID = loadSleepAllowGroupID ?? {
+            if let previewConfig { return previewConfig.sleepAllowGroupID }
+            return FlintSleepConfig.load()?.allowGroupID
+        }
+        #else
+        self.loadSleepAllowGroupID = loadSleepAllowGroupID ?? { FlintSleepConfig.load()?.allowGroupID }
+        #endif
+        if !observeLifecycle {
+            active = initialSession
+            activeSelection = initialSession.flatMap { selectionLoader($0.id) }
+            return
+        }
         if let saved = FlintGroupStore()?.loadSelection() { selection = saved }
         refreshGroups()
         let savedPomodoro = FlintPomodoroConfig.load()
@@ -138,6 +176,7 @@ final class SessionViewModel: ObservableObject {
         pomodoroLongRestMinutes = savedPomodoro.longRestMinutes
         pomodoroLongRestEvery = savedPomodoro.longRestEvery
         active = controller.activeSession
+        activeSelection = active.flatMap { selectionLoader($0.id) }
         #if DEBUG
         // `-FlintUIPreviewSession <easy|harder|hardcore>` shows a running session in the Simulator,
         // which can't grant Screen Time. Nothing is shielded; the UI only.
@@ -146,11 +185,20 @@ final class SessionViewModel: ObservableObject {
         if let i = args.firstIndex(of: "-FlintUIPreviewSessionError"), args.indices.contains(i + 1) {
             errorText = args[i + 1]
         }
-        if let i = args.firstIndex(of: "-FlintUIPreviewSession"), args.indices.contains(i + 1),
-           let level = BreakLevel(rawValue: args[i + 1]) {
-            active = FlintActiveSession(name: "Deep work", startedAt: Date().addingTimeInterval(-13 * 60),
-                                        endsAt: Date().addingTimeInterval(32 * 60 + 18), breakLevel: level,
-                                        monitorName: "preview")
+        if let previewConfig {
+            active = previewConfig.session
+            activeSelection = previewConfig.activeSelection
+            pomodoroPhase = previewConfig.pomodoroPhase
+            phaseRemaining = previewConfig.phaseRemaining
+            ordinaryBreak = previewConfig.ordinaryBreak
+            breakRemaining = previewConfig.ordinaryBreak != nil ? 240 : 0
+            if let previewGroups = previewConfig.groups {
+                savedGroups = previewGroups
+                groupsUnavailable = false
+            } else {
+                savedGroups = []
+                groupsUnavailable = true
+            }
         }
         #endif
         startTicking()
@@ -167,11 +215,14 @@ final class SessionViewModel: ObservableObject {
         updateActive(controller.activeSession)
     }
 
-    /// Foreground/notification refresh must observe grant changes even for the same session.
+    /// Foreground/notification refresh must observe grant and selection changes even for the same session.
     func updateActive(_ current: FlintActiveSession?) {
         guard active?.monitorName != "preview" else { return }
         refreshBreakStatus()
-        guard current != active else { return }
+        if current == active {
+            refreshActiveSelection()
+            return
+        }
         active = current
         if current == nil {
             remaining = 0
@@ -183,6 +234,11 @@ final class SessionViewModel: ObservableObject {
         } else {
             startTicking()
         }
+    }
+
+    func refreshActiveSelection() {
+        guard active?.monitorName != "preview" else { return }
+        activeSelection = active.flatMap { loadActiveSelection($0.id) }
     }
 
     /// The running chain's phase line: "Focus · round 2 of 4 · 12:03 left" or
@@ -413,11 +469,114 @@ final class SessionViewModel: ObservableObject {
 
     var startSelectionCount: Int { Self.count(of: startSelection) }
 
-    /// The running session's own frozen targets — never the picker's draft, which a Shortcut-
-    /// or schedule-started session doesn't use. Nil when there is no session or it can't be read.
-    var activeSelection: FamilyActivitySelection? {
-        guard let active else { return nil }
-        return FlintGroupStore()?.loadSessionSelection(sessionID: active.id)
+    /// Saved groups eligible as block-list additions during an active session: excludes
+    /// `FlintSleepConfig.load()?.allowGroupID` so keep-open "Essentials" groups are never
+    /// offered as one-tap block additions (AT-S09).
+    var tightenEligibleSavedGroups: [FlintAppGroup] {
+        let excludedSleepGroupID = loadSleepAllowGroupID()
+        return savedGroups.filter { group in
+            if let excludedSleepGroupID, group.id == excludedSleepGroupID { return false }
+            return true
+        }
+    }
+
+    /// Reloads saved groups fresh and validates that `group` is unchanged, not bound as Sleep's
+    /// allow-list group, and valid as a block-list selection before staging its tokens as additions.
+    func validateTightenGroupAddition(_ group: FlintAppGroup) -> Result<FamilyActivitySelection, RuleGroupDraft.Problem> {
+        guard let latest = loadGroups() else {
+            savedGroups = []
+            groupsUnavailable = true
+            return .failure(.unavailable)
+        }
+        savedGroups = latest
+        groupsUnavailable = false
+        if let excludedSleepGroupID = loadSleepAllowGroupID(), group.id == excludedSleepGroupID {
+            return .failure(.changed)
+        }
+        guard !group.id.isEmpty, latest.filter({ $0.id == group.id }) == [group] else {
+            return .failure(.changed)
+        }
+        if let issue = FlintSelectionValidation.issue(for: group.selection, context: .blockList) {
+            return .failure(.invalid(issue, .blockList))
+        }
+        return .success(group.selection)
+    }
+
+    /// Commits add-only tightening through Core, updating `@Published activeSelection`, posting
+    /// `.flintProtectionConfigurationChanged`, refreshing break status, and deriving confirmation
+    /// copy strictly from Core's returned outcome (`.applied` vs `.appliedDeferredToFocus`).
+    @discardableResult
+    func tightenActiveBlockList(
+        expectedSessionID: String,
+        additions: FamilyActivitySelection
+    ) -> FlintSessionTightenOutcome {
+        #if DEBUG
+        if let previewSession = active, previewSession.monitorName == "preview" {
+            guard previewSession.id == expectedSessionID else { return .sessionChanged }
+            guard !previewSession.isAllowList else { return .notAllowedForAllowList }
+            guard ordinaryBreak == nil else { return .ordinaryBreakActive }
+            guard let frozen = activeSelection else { return .unavailable }
+            let evaluation = FlintSessionTightenDraftEvaluation.evaluate(frozen: frozen, additions: additions)
+            guard evaluation.addedCounts.total > 0 else { return .noNewTargets }
+            if evaluation.capOverflow.exceedsAny { return .tokenCapExceeded(evaluation.capOverflow) }
+            let outcome: FlintSessionTightenOutcome = pomodoroPhase?.isRest == true
+                ? .appliedDeferredToFocus(merged: evaluation.merged, added: evaluation.newlyAdded, addedCounts: evaluation.addedCounts)
+                : .applied(merged: evaluation.merged, added: evaluation.newlyAdded, addedCounts: evaluation.addedCounts)
+            activeSelection = evaluation.merged
+            tightenConfirmationMessage = Self.tightenConfirmationText(for: outcome)
+            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+            return outcome
+        }
+        #endif
+
+        let outcome = tightenBlockListAction(expectedSessionID, additions)
+        switch outcome {
+        case let .applied(merged, _, _), let .appliedDeferredToFocus(merged, _, _):
+            activeSelection = merged
+            tightenConfirmationMessage = Self.tightenConfirmationText(for: outcome)
+            errorText = nil
+            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
+            refreshBreakStatus()
+        case .sessionEnded:
+            if observesLifecycle {
+                controller.finishIfExpired()
+                syncActive()
+                refreshCompletion()
+            } else {
+                refreshActiveSelection()
+            }
+        case .sessionChanged, .noActiveSession:
+            if observesLifecycle {
+                syncActive()
+            } else {
+                refreshActiveSelection()
+            }
+        case .ordinaryBreakActive:
+            refreshBreakStatus()
+        case .noNewTargets, .notAllowedForAllowList, .notAuthorized, .recoverySuspended,
+             .tokenCapExceeded, .transitionBusy, .unavailable:
+            break
+        }
+        return outcome
+    }
+
+    func dismissTightenConfirmation() {
+        tightenConfirmationMessage = nil
+    }
+
+    static func tightenConfirmationText(for outcome: FlintSessionTightenOutcome) -> String? {
+        switch outcome {
+        case let .applied(_, added, _):
+            let summary = Self.summary(of: added)
+            return summary.isEmpty ? "Added to this session." : "Added \(summary) to this session."
+        case let .appliedDeferredToFocus(_, added, _):
+            let summary = Self.summary(of: added)
+            return summary.isEmpty
+                ? "Added. They'll block when focus resumes."
+                : "Added \(summary). They'll block when focus resumes."
+        default:
+            return nil
+        }
     }
 
     static func count(of selection: FamilyActivitySelection) -> Int {

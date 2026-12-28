@@ -1305,6 +1305,168 @@ public final class FlintSessionController {
         return session
     }
 
+    // MARK: Mid-session add-only tightening (INV-1..9)
+
+    /// Add-only tightening of the active block-list focus session.
+    ///
+    /// Enforces all nine anti-bypass invariants inside `withTransition`:
+    ///  - Distinguishes missing container/store from lock contention (`.unavailable` vs `.transitionBusy`);
+    ///  - Drains any committed Emergency Pass (`env.reconcileEmergencyPass()`) before checking `recoveryGate()`;
+    ///  - Resolves authoritative state via `persistence.resolve(in: store)` and verifies `active.id == expectedSessionID`;
+    ///  - Rejects Allow List sessions (`.notAllowedForAllowList`) and active 5-min ordinary breaks (`.ordinaryBreakActive`);
+    ///  - Loads `store.loadSessionSelection(sessionID: active.id)` directly (never falling back to Today's picker);
+    ///  - Computes a pure monotonic union (`FamilyActivitySelection(includeEntireCategory:)`) and validates
+    ///    both 50-token caps before persisting with verified readback;
+    ///  - Defers shield application during Pomodoro planned rests (`.rest` and `.longRest`), invalidates any
+    ///    pending Harder break wait, rolls back on shield throw with verified readback (preserving selection
+    ///    and logging `FlintSessionHealth.lastArmFailure` on double-fault), and leaves `FlintActiveSession`
+    ///    commitment fields and `DeviceActivityCenter` registrations untouched.
+    public func tightenBlockList(
+        expectedSessionID: String,
+        additions: FamilyActivitySelection
+    ) -> FlintSessionTightenOutcome {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        // Distinguish unavailable container/store/lock from another process holding the transition lock (INV-5).
+        guard env.store() != nil else { return .unavailable }
+        if Self.transitionDepth == 0, env.requiresTransitionLock, env.transitionLock() == nil {
+            FlintStorageDiagnostics.note("Session transition lock unavailable")
+            return .unavailable
+        }
+        guard let transition = beginTransition() else { return .transitionBusy }
+        defer { endTransition(transition) }
+
+        // Drain any committed Emergency Pass before checking recoveryGate or reading the session (INV-5).
+        guard env.reconcileEmergencyPass() else { return .unavailable }
+        switch env.recoveryGate() {
+        case .enforcing: break
+        case .suspended: return .recoverySuspended
+        case .unavailable: return .unavailable
+        }
+        guard env.isAuthorized() else { return .notAuthorized }
+
+        guard let store = env.store(), store.isProtectionStateReadable() else { return .unavailable }
+        let resolved = persistence.resolve(in: store)
+        guard resolved.available else { return .unavailable }
+        guard let active = resolved.session else {
+            if let ledger = env.ledger(), case let .success(state) = ledger.peek(),
+               state.sessionAuthority?.tombstone?.sessionID == expectedSessionID {
+                return .sessionEnded
+            }
+            return .noActiveSession
+        }
+
+        // Anti-TOCTOU session binding and logical expiry checks (INV-5).
+        guard active.id == expectedSessionID else { return .sessionChanged }
+        guard active.naturalEndObservedAt == nil, !isOver(active) else { return .sessionEnded }
+
+        // Block-list sessions only (INV-2).
+        guard !active.isAllowList else { return .notAllowedForAllowList }
+
+        // Option A ordinary break exclusion: reject while any 5-min break is active or restoring (INV-7).
+        guard let ledger = env.ledger(), case let .success(ledgerState) = ledger.peek() else {
+            return .unavailable
+        }
+        let nowInstant = FlintLedgerInstant(clock: env.clock)
+        if let grants = ledgerState.ordinaryGrants {
+            guard grants.isValid else { return .unavailable }
+            let hasActiveBreak = grants.records.contains { record in
+                record.endReason == nil || record.applicationPending || record.remaining(at: nowInstant) > 0
+            }
+            if hasActiveBreak {
+                return .ordinaryBreakActive
+            }
+        }
+
+        // Direct frozen snapshot read only — NEVER fall back to sessionSelection(for:in:) or loadSelection() (INV-5).
+        guard let frozen = store.loadSessionSelection(sessionID: active.id) else {
+            return .unavailable
+        }
+
+        // Pure monotonic set union and dual 50-token cap pre-validation (INV-1, INV-4).
+        let evaluation = FlintSessionTightenDraftEvaluation.evaluate(frozen: frozen, additions: additions)
+        guard evaluation.addedCounts.total > 0 else {
+            return .noNewTargets
+        }
+        if evaluation.capOverflow.exceedsAny {
+            return .tokenCapExceeded(evaluation.capOverflow)
+        }
+
+        // Persist merged selection and verify readback before touching OS shields (INV-6).
+        let merged = evaluation.merged
+        store.saveSessionSelection(merged, sessionID: active.id)
+        guard store.loadSessionSelection(sessionID: active.id) == merged else {
+            FlintSessionHealth.update(in: env.healthDefaults()) {
+                $0.lastArmFailure = .init(
+                    sessionName: active.name,
+                    reason: "tighten_selection_readback_failed",
+                    at: env.clock.now()
+                )
+            }
+            return .unavailable
+        }
+
+        // Pomodoro planned rest (.rest and .longRest): persist only; withhold shields until next focus round (INV-8).
+        if active.isInPomodoroRest(clock: env.clock) {
+            invalidatePendingBreakWait(in: ledger)
+            env.publishStatus()
+            return .appliedDeferredToFocus(
+                merged: merged,
+                added: evaluation.newlyAdded,
+                addedCounts: evaluation.addedCounts
+            )
+        }
+
+        // Apply merged block-list shield immediately; roll back to frozen on throw (INV-6).
+        do {
+            try Self.applyShield(merged, for: active, shield: env.shield)
+        } catch {
+            store.saveSessionSelection(frozen, sessionID: active.id)
+            let rollbackVerified = store.loadSessionSelection(sessionID: active.id) == frozen
+            FlintSessionHealth.update(in: env.healthDefaults()) {
+                $0.lastArmFailure = .init(
+                    sessionName: active.name,
+                    reason: rollbackVerified
+                        ? "tighten_shield_apply_failed: \(error)"
+                        : "tighten_rollback_readback_failed: \(error)",
+                    at: env.clock.now()
+                )
+            }
+            // Never call clearSessionSelection(); on double-fault, reconcile() heals forward once storage recovers.
+            return .unavailable
+        }
+
+        invalidatePendingBreakWait(in: ledger)
+        env.publishStatus()
+        return .applied(
+            merged: merged,
+            added: evaluation.newlyAdded,
+            addedCounts: evaluation.addedCounts
+        )
+    }
+
+    /// Clear any pending Harder break wait (`grants.pending` + `harder[key].pending` with kind `"break"`)
+    /// after tightening succeeds so a stale `waitScope` cannot fail `confirmBreak` later (INV-7).
+    /// Leaves `committedCount` and any pending `"stop"` wait untouched.
+    private func invalidatePendingBreakWait(in ledger: FlintProtectionLedger) {
+        guard case let .success(snapshot) = ledger.peek() else { return }
+        let hasPendingGrant = snapshot.ordinaryGrants?.pending != nil
+        let hasPendingHarderBreak = snapshot.harder.values.contains { $0.pending?.kind == "break" }
+        guard hasPendingGrant || hasPendingHarderBreak else { return }
+        _ = ledger.transaction { state in
+            if let pending = state.ordinaryGrants?.pending {
+                for key in state.harder.keys
+                    where state.harder[key]?.pending?.operationID == pending.operationID
+                    && state.harder[key]?.pending?.kind == "break" {
+                    state.cancelHarderWait(cause: key)
+                }
+                state.ordinaryGrants?.pending = nil
+            }
+            for key in state.harder.keys where state.harder[key]?.pending?.kind == "break" {
+                state.cancelHarderWait(cause: key)
+            }
+        }
+    }
+
     // MARK: Shield
 
     /// The one session shield write. The session's own recorded mode decides which adapter call

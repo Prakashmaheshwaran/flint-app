@@ -31,8 +31,20 @@ final class FlintFixtureUITests: XCTestCase {
     func testLegalDocumentsAtAccessibilitySize() throws { try legalDocuments(accessibility: true) }
     func testDualRemovalGuardAndFocusFilterAtDefaultSize() throws { try dualRemovalGuardAndFocusFilter(accessibility: false) }
     func testDualRemovalGuardAndFocusFilterAtAccessibilitySize() throws { try dualRemovalGuardAndFocusFilter(accessibility: true) }
+    func testAddOnlyTighteningEntryPointVisibilityAndAllowListHidden() throws { try tightenEntryPointVisibility() }
+    func testAddOnlyTighteningSheetLayoutDefaultAndAX5() throws {
+        try tightenSheetLayout(accessibility: false)
+        app.terminate()
+        try tightenSheetLayout(accessibility: true)
+    }
+    func testAddOnlyTighteningDraftValidationAndCancel() throws { try tightenDraftValidation() }
+    func testAddOnlyTighteningSavedGroupsAndUnavailable() throws { try tightenSavedGroupsAndUnavailable() }
+    func testAddOnlyTighteningDisabledProtectionGates() throws { try tightenDisabledGates() }
+    func testAddOnlyTighteningCommitUpdatesSessionAndAccessibility() throws { try tightenCommitAndAccessibility() }
+    func testAddOnlyTighteningPomodoroRestOrdinaryBreakAndNilSelection() throws { try tightenPomodoroBreakAndNilSelection() }
+    func testAddOnlyTighteningExcludesSleepAllowGroup() throws { try tightenSleepAllowGroupExcluded() }
 
-    private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true) {
+    private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true, extraArgs: [String] = []) {
         app = XCUIApplication()
         app.launchArguments = [
             "-flint.onboarded", onboarded ? "YES" : "NO",
@@ -43,6 +55,7 @@ final class FlintFixtureUITests: XCTestCase {
         app.launchArguments += approved ? ["-FlintUIPreview"] : [
             "-FlintUIPreviewAuthorizationScenario", "transient"
         ]
+        app.launchArguments += extraArgs
         needsLaunchReadiness = true
         app.launch()
     }
@@ -267,6 +280,169 @@ final class FlintFixtureUITests: XCTestCase {
         let tier = app.otherElements["focusFilter.strictness"].firstMatch
         if tier.exists { try reveal(tier) }
         capture(accessibility ? "focus-filter-ax5" : "focus-filter-default")
+    }
+
+    // MARK: - Add-Only Mid-Session Tightening Fixtures (AT-S01..AT-S09)
+
+    /// AT-S01: `session.tighten.button` visible & enabled on Easy/Harder/Hardcore Block List, absent on Allow List.
+    private func tightenEntryPointVisibility() throws {
+        for tier in ["easy", "harder", "hardcore"] {
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", tier])
+            let button = app.buttons["session.tighten.button"]
+            XCTAssertTrue(button.waitForExistence(timeout: 5), "Expected tighten button on \(tier)")
+            XCTAssertTrue(button.isEnabled, "Expected tighten button enabled on \(tier)")
+            capture("tighten-entry-\(tier)")
+            app.terminate()
+        }
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionAllowList"])
+        XCTAssertTrue(app.staticTexts["Breathe with the light."].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["session.tighten.button"].exists, "Tighten button must be absent on Allow List")
+        capture("tighten-entry-allow-list-hidden")
+    }
+
+    /// AT-S02 / AT-S07: Sheet renders cleanly at Default & AX5 with >=44pt buttons and 1-tap Pass reachable after dismiss.
+    private func tightenSheetLayout(accessibility: Bool) throws {
+        launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "hardcore"])
+        let openButton = app.buttons["session.tighten.button"]
+        if accessibility { try reveal(openButton) } else { XCTAssertTrue(openButton.waitForExistence(timeout: 5)) }
+        try tap(openButton)
+        XCTAssertTrue(app.staticTexts["tighten.title"].waitForExistence(timeout: 5))
+        let scroll = app.scrollViews["tighten.scroll"].firstMatch
+        let commit = app.buttons["tighten.commit.button"]
+        let cancel = app.buttons["tighten.cancel.button"]
+        if accessibility {
+            try reveal(commit, in: scroll)
+            try reveal(cancel, in: scroll)
+        } else {
+            XCTAssertTrue(commit.waitForExistence(timeout: 5))
+            XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        }
+        XCTAssertGreaterThanOrEqual(commit.frame.height, 48)
+        XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
+        capture(accessibility ? "tighten-sheet-ax5" : "tighten-sheet-default")
+        try tap(cancel)
+        XCTAssertTrue(openButton.waitForExistence(timeout: 5))
+        let pass = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Emergency Pass'")).firstMatch
+        if accessibility { try reveal(pass) } else { XCTAssertTrue(pass.waitForExistence(timeout: 5)) }
+        XCTAssertTrue(pass.isEnabled)
+    }
+
+    /// AT-S03: Empty, duplicate, >50 apps, >50 websites, and dual >50 overflow disable CTA with exact copy; Cancel leaves selection unchanged.
+    private func tightenDraftValidation() throws {
+        let cases: [(String?, String)] = [
+            (nil, "No new apps or websites chosen yet."),
+            ("duplicate", "Everything you chose is already blocked in this session."),
+            ("overApps", "Adding these would reach 51 apps. Apple's limit is 50 — pick fewer apps or use a category instead."),
+            ("overWebs", "Adding these would reach 51 websites. Apple's limit is 50 — pick fewer websites instead."),
+            ("overBoth", "Adding these would reach 51 apps and 51 websites. Apple's limit is 50 each — pick fewer items or use a category for apps.")
+        ]
+        for (draft, expectedCopy) in cases {
+            var args = ["-FlintUIPreviewSession", "hardcore"]
+            if let draft { args += ["-FlintUIPreviewTightenDraft", draft] }
+            launch(accessibility: false, extraArgs: args)
+            try tap(app.buttons["session.tighten.button"])
+            let status = app.staticTexts["tighten.status"]
+            XCTAssertTrue(status.waitForExistence(timeout: 5))
+            XCTAssertEqual(status.label, expectedCopy)
+            XCTAssertFalse(app.buttons["tighten.commit.button"].isEnabled)
+            try tap(app.buttons["tighten.cancel.button"])
+            XCTAssertFalse(app.staticTexts["session.tighten.banner"].exists)
+            app.terminate()
+        }
+    }
+
+    /// AT-S04: Saved groups stage additions; unavailable groups still allow opening the system picker.
+    private func tightenSavedGroupsAndUnavailable() throws {
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionGroups", "populated"])
+        try tap(app.buttons["session.tighten.button"])
+        let chip = app.buttons["tighten.group.preview-group-social"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 5))
+        try tap(chip)
+        XCTAssertTrue(app.buttons["tighten.commit.button"].isEnabled)
+        XCTAssertEqual(app.staticTexts["tighten.status"].label, "Adding 2 new apps.")
+        app.terminate()
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionGroups", "unavailable"])
+        try tap(app.buttons["session.tighten.button"])
+        XCTAssertTrue(app.buttons["tighten.choose.button"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["tighten.choose.button"].isEnabled)
+    }
+
+    /// AT-S05: Disabled in unauthorized, recovery suspended, and unavailable states; Emergency Pass stays reachable.
+    private func tightenDisabledGates() throws {
+        launch(accessibility: false, approved: false, extraArgs: ["-FlintUIPreviewSession", "hardcore"])
+        let unauthBtn = app.buttons["session.tighten.button"]
+        XCTAssertTrue(unauthBtn.waitForExistence(timeout: 5))
+        XCTAssertFalse(unauthBtn.isEnabled)
+        app.terminate()
+
+        for gate in ["suspended", "unavailable"] {
+            launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionRecoveryGate", gate])
+            let btn = app.buttons["session.tighten.button"]
+            XCTAssertTrue(btn.waitForExistence(timeout: 5))
+            XCTAssertFalse(btn.isEnabled, "Expected tighten button disabled for gate=\(gate)")
+            let pass = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Emergency Pass'")).firstMatch
+            XCTAssertTrue(pass.exists)
+            app.terminate()
+        }
+    }
+
+    /// AT-S06: Locked summary is combined; committing mock addition updates SessionView immediately with confirmation banner.
+    private func tightenCommitAndAccessibility() throws {
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewTightenDraft", "valid"])
+        let summaryBefore = app.otherElements["session.resting.summary"]
+        _ = summaryBefore.waitForExistence(timeout: 2)
+        try tap(app.buttons["session.tighten.button"])
+        XCTAssertTrue(app.staticTexts["tighten.title"].waitForExistence(timeout: 5))
+        let locked = app.otherElements["tighten.locked.card"]
+        XCTAssertTrue(locked.exists || app.staticTexts["tighten.locked.card"].exists)
+        let commit = app.buttons["tighten.commit.button"]
+        XCTAssertTrue(commit.isEnabled)
+        try tap(commit)
+        let banner = app.staticTexts["session.tighten.banner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 5))
+        XCTAssertEqual(banner.label, "Added 2 apps to this session.")
+        XCTAssertTrue(app.staticTexts["4 apps resting"].exists || app.otherElements["session.resting.summary"].label.contains("4 apps"))
+    }
+
+    /// AT-S08: Pomodoro .rest & .longRest CTA/banner, active 5-min break disabled, nil-selection disabled.
+    private func tightenPomodoroBreakAndNilSelection() throws {
+        for restKind in ["rest", "longRest"] {
+            launch(accessibility: false, extraArgs: [
+                "-FlintUIPreviewSession", "hardcore",
+                "-FlintUIPreviewSessionPomodoro", restKind,
+                "-FlintUIPreviewTightenDraft", "valid"
+            ])
+            try tap(app.buttons["session.tighten.button"])
+            let commit = app.buttons["tighten.commit.button"]
+            XCTAssertTrue(commit.waitForExistence(timeout: 5))
+            XCTAssertEqual(commit.label, "Add for next focus round")
+            try tap(commit)
+            let banner = app.staticTexts["session.tighten.banner"]
+            XCTAssertTrue(banner.waitForExistence(timeout: 5))
+            XCTAssertEqual(banner.label, "Added 2 apps. They'll block when focus resumes.")
+            app.terminate()
+        }
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewSessionOrdinaryBreak"])
+        let breakBtn = app.buttons["session.tighten.button"]
+        XCTAssertTrue(breakBtn.waitForExistence(timeout: 5))
+        XCTAssertFalse(breakBtn.isEnabled)
+        app.terminate()
+
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionNilSelection"])
+        let nilBtn = app.buttons["session.tighten.button"]
+        XCTAssertTrue(nilBtn.waitForExistence(timeout: 5))
+        XCTAssertFalse(nilBtn.isEnabled)
+    }
+
+    /// AT-S09: Sleep `allowGroupID` group is excluded from saved-group chips.
+    private func tightenSleepAllowGroupExcluded() throws {
+        launch(accessibility: false, extraArgs: ["-FlintUIPreviewSession", "hardcore", "-FlintUIPreviewSessionGroups", "withSleepAllow"])
+        try tap(app.buttons["session.tighten.button"])
+        XCTAssertTrue(app.buttons["tighten.group.preview-group-social"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["tighten.group.preview-sleep-essentials"].exists, "Sleep allowGroupID must be excluded")
+        capture("tighten-sleep-group-excluded")
     }
 
     /// The floating tab bar overlays the bottom of the scroll view, so a row can report
