@@ -1,5 +1,12 @@
 import SwiftUI
+import UIKit
 import FlintCore
+
+/// Shared presentation constants for PIN setup feedback and accessibility targets.
+enum PINSetupPresentation {
+    static let saveFailedMessage = "Couldn’t save your PIN. Please try again."
+    static let saveErrorIdentifier = "pin.setup.saveError"
+}
 
 /// New-PIN entry only. The presenter owns authentication before replacing an existing PIN.
 struct PINSetupView: View {
@@ -57,10 +64,12 @@ struct PINSetupView: View {
                                 .accessibilityIdentifier("pin.setup.validation")
                         }
                         if saveFailed {
-                            Text("Couldn’t save your PIN. Please try again.")
+                            Text(PINSetupPresentation.saveFailedMessage)
                                 .font(FlintFont.text(14))
                                 .foregroundStyle(FlintBrand.danger)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .id(PINSetupPresentation.saveErrorIdentifier)
+                                .accessibilityIdentifier(PINSetupPresentation.saveErrorIdentifier)
                         }
                     }
                     .padding(24)
@@ -71,6 +80,12 @@ struct PINSetupView: View {
                     guard let field else { return }
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                         proxy.scrollTo(field, anchor: .center)
+                    }
+                }
+                .onChange(of: saveFailed) { failed in
+                    guard failed else { return }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        proxy.scrollTo(PINSetupPresentation.saveErrorIdentifier, anchor: .bottom)
                     }
                 }
             }
@@ -120,7 +135,10 @@ struct PINSetupView: View {
 
     private func secureField(_ title: LocalizedStringKey, text: Binding<String>, identifier: String, field: Field) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(FlintFont.text(14)).foregroundStyle(FlintBrand.mist)
+            Text(title)
+                .font(FlintFont.text(14))
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
             SecureField(title, text: text)
                 .keyboardType(.numberPad)
                 .textInputAutocapitalization(.never)
@@ -128,6 +146,8 @@ struct PINSetupView: View {
                 .font(FlintFont.text(22))
                 .foregroundStyle(FlintBrand.bone)
                 .padding(14)
+                .frame(minHeight: 52)
+                .fixedSize(horizontal: false, vertical: true)
                 .background(RoundedRectangle(cornerRadius: 12).fill(FlintBrand.card))
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(FlintBrand.controlBorder))
                 .focused($focus, equals: field)
@@ -141,6 +161,9 @@ struct PINSetupView: View {
         guard canSave else { return }
         guard onSave(pin) else {
             saveFailed = true
+            DispatchQueue.main.async {
+                UIAccessibility.post(notification: .announcement, argument: PINSetupPresentation.saveFailedMessage)
+            }
             return
         }
         pin = ""

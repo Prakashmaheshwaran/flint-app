@@ -242,6 +242,10 @@ struct SleepModeView: View {
             .padding(.top, 8)
     }
 
+    static func nightsOpacity(disabled: Bool) -> Double {
+        disabled ? 0.45 : 1.0
+    }
+
     private var nights: some View {
         let daysDisabled = vm.config.sleepAssist == .off && vm.config.morningAssist == .off
         let selectedStroke = colorScheme == .dark ? FlintBrand.ember : FlintBrand.emberText.opacity(0.45)
@@ -267,6 +271,7 @@ struct SleepModeView: View {
         }
         .id(dynamicTypeSize)
         .disabled(daysDisabled)
+        .opacity(Self.nightsOpacity(disabled: daysDisabled))
     }
 
     @ViewBuilder private var status: some View {
@@ -379,7 +384,11 @@ struct SleepModeView: View {
 
     private var goodToKnow: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Good to know").flintSection().padding(.horizontal, 4)
+            Text("Good to know")
+                .flintSection()
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 8) {
                 Label("Sleep windows also appear in Schedules as “Sleep Mode” and “Morning Assist”. Changes here update those windows.",
                       systemImage: "calendar.badge.clock")
@@ -406,17 +415,23 @@ struct SleepModeView: View {
     @ViewBuilder private var savedProtection: some View {
         if !vm.effectiveRules.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Saved protection").flintSection().padding(.horizontal, 4)
+                Text("Saved protection")
+                    .flintSection()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
+                    .accessibilityAddTraits(.isHeader)
                 ForEach(vm.effectiveRules) { rule in
+                    let timeZoneID = rule.protection?.timeZoneID ?? TimeZone.current.identifier
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(rule.name) · \(rule.breakLevel.rawValue.capitalized)")
                             .font(FlintFont.text(14, weight: .semibold))
                             .foregroundStyle(FlintBrand.bone)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("\(SleepPresentation.timeSummary(rule.schedule)) · \(rule.protection?.timeZoneID ?? TimeZone.current.identifier)")
+                        Text("\(SleepPresentation.timeSummary(rule.schedule)) · \(timeZoneID)")
                             .font(FlintFont.text(12))
                             .foregroundStyle(FlintBrand.mist)
                             .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel(SleepPresentation.spokenTimeSummary(rule.schedule, timeZoneID: timeZoneID))
                         if let window = rule.currentOccurrence() {
                             Text("Current occurrence until \(window.end.formatted(date: .abbreviated, time: .shortened))")
                                 .font(FlintFont.text(12))

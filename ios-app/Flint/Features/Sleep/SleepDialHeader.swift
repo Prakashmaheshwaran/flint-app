@@ -39,7 +39,7 @@ struct SleepDialHeader: View {
     private var dial: some View {
         VStack(spacing: 16) {
             dialFace
-            if dynamicTypeSize.isAccessibilitySize { quietDuration }
+            if SleepDialHeaderLayout.showsDurationBelowDial(for: dynamicTypeSize) { quietDuration }
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
@@ -54,7 +54,9 @@ struct SleepDialHeader: View {
                 .monospacedDigit()
                 .foregroundStyle(FlintBrand.bone)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("of quiet").flintSecondary(12)
+            Text("of quiet")
+                .flintSecondary(12)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .multilineTextAlignment(.center)
     }
@@ -84,7 +86,7 @@ struct SleepDialHeader: View {
                 stroke: SleepDialKnobStyle.wakeStroke(for: colorScheme),
                 strokeWidth: SleepDialKnobStyle.strokeWidth(for: colorScheme)
             ) { EmptyView() }
-            if !dynamicTypeSize.isAccessibilitySize {
+            if !SleepDialHeaderLayout.showsDurationBelowDial(for: dynamicTypeSize) {
                 ForEach([0, 6, 12, 18], id: \.self) { hour in
                     Text(hour, format: .number.precision(.integerLength(2)))
                         .font(FlintFont.text(11))
@@ -125,7 +127,10 @@ struct SleepDialHeader: View {
         let time = SleepPresentation.clock(hour, minute)
         return Button(action: action) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(label).font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
+                Text(label)
+                    .font(FlintFont.text(12))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(time)
                     .font(FlintFont.display(26, relativeTo: .title2))
                     .monospacedDigit()
@@ -142,6 +147,14 @@ struct SleepDialHeader: View {
         .accessibilityLabel(Text(label))
         .accessibilityValue(Text(time))
         .accessibilityHint("Change the time")
+    }
+}
+
+/// Layout breakpoint for moving the quiet-duration label below the 24-hour Sleep dial
+/// before enlarged type collides with the `00`/`06`/`12`/`18` hour numerals.
+enum SleepDialHeaderLayout {
+    static func showsDurationBelowDial(for typeSize: DynamicTypeSize) -> Bool {
+        typeSize >= .xxLarge
     }
 }
 
@@ -221,6 +234,36 @@ enum SleepPresentation {
         return schedule.startMinuteOfDay >= schedule.endMinuteOfDay
             ? String(localized: "\(start) → \(end) next morning", locale: locale)
             : String(localized: "\(start) → \(end)", locale: locale)
+    }
+
+    static func spokenTimeZoneName(_ timeZoneID: String, locale: Locale = .current) -> String {
+        let trimmed = timeZoneID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let localized = TimeZone(identifier: trimmed)?.localizedName(for: .generic, locale: locale)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !localized.isEmpty,
+           !localized.contains("/"),
+           !localized.contains("_") {
+            return localized
+        }
+        return trimmed
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "/", with: ", ")
+    }
+
+    static func spokenTimeSummary(
+        _ schedule: FlintSchedule,
+        timeZoneID: String,
+        locale: Locale = .current
+    ) -> String {
+        let start = clock(schedule.startHour, schedule.startMinute, locale: locale)
+        let end = clock(schedule.endHour, schedule.endMinute, locale: locale)
+        let window = schedule.startMinuteOfDay >= schedule.endMinuteOfDay
+            ? String(localized: "\(start) to \(end) next morning", locale: locale)
+            : String(localized: "\(start) to \(end)", locale: locale)
+        let zone = spokenTimeZoneName(timeZoneID, locale: locale)
+        guard !zone.isEmpty else { return window }
+        return String(localized: "\(window), \(zone)", locale: locale)
     }
 
     static func duration(_ schedule: FlintSchedule, locale: Locale = .current,
