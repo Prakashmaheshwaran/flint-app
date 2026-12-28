@@ -331,14 +331,40 @@ struct EmergencyPassSheetTiles: Equatable {
 /// Shared by visible rows and accessible/disable confirmations so the PIN route cannot leak
 /// a name through a secondary dialog or VoiceOver label.
 enum EmergencyPassDisclosure {
+    private static let clockShiftTolerance: TimeInterval = 5
+
     static func session(_ session: FlintActiveSession, redacted: Bool, clock: FlintClock = .system) -> String {
         guard redacted else { return session.name }
         let end = session.stableLogicalEnd(clock: clock).map { FlintEmergencyPassStatus.dateText($0) } ?? "until ended"
         return "\(session.breakLevel.rawValue.capitalized) · \(end)"
     }
 
-    static func rule(_ rule: FlintPassCommitment, redacted: Bool) -> String {
+    static func rule(_ rule: FlintPassCommitment, redacted: Bool, clock: FlintClock = .system) -> String {
         let label = redacted ? (rule.tier?.rawValue.capitalized ?? "Protection") : rule.name
-        return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+        guard let checkpoint = rule.trustedRuleTime,
+              checkpoint.wall.timeIntervalSinceReferenceDate.isFinite,
+              checkpoint.monotonic.isFinite, checkpoint.monotonic >= 0,
+              let boot = checkpoint.bootID, !boot.isEmpty,
+              rule.naturalStart <= checkpoint.wall, checkpoint.wall < rule.naturalEnd,
+              let currentBoot = clock.bootSessionID(), currentBoot == boot else {
+            return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+        }
+        let nowWall = clock.now()
+        let nowMono = clock.monotonic()
+        guard nowWall.timeIntervalSinceReferenceDate.isFinite,
+              nowMono.isFinite, nowMono >= checkpoint.monotonic else {
+            return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+        }
+        let ruleNow = checkpoint.wall.addingTimeInterval(nowMono - checkpoint.monotonic)
+        let wallSkew = abs(nowWall.timeIntervalSince(ruleNow))
+        guard wallSkew > clockShiftTolerance else {
+            return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+        }
+        let remaining = rule.naturalEnd.timeIntervalSince(ruleNow)
+        guard remaining > 0 else {
+            return "\(label) · end time passed (refresh to confirm)"
+        }
+        let adjustedEnd = nowWall.addingTimeInterval(remaining)
+        return "\(label) · ends about \(FlintEmergencyPassStatus.dateText(adjustedEnd))"
     }
 }

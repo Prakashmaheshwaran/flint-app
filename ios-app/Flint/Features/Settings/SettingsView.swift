@@ -358,11 +358,7 @@ struct SettingsView: View {
     }
 
     private var health: FlintArmingHealth {
-        var domains = observation?.domains ?? [:]
-        for (name, report) in armingHealth.domains {
-            if domains[name] == nil || report.updatedAt >= domains[name]!.updatedAt { domains[name] = report }
-        }
-        return FlintArmingHealth(domains: domains)
+        SettingsDomainHealthPresentation.mergedHealth(observation: observation, armingHealth: armingHealth)
     }
 
     private var stale: Bool { observation?.isStale() ?? true }
@@ -422,27 +418,20 @@ struct SettingsView: View {
                 }
                 ForEach(health.domains.keys.sorted(), id: \.self) { domain in
                     if let report = health.domains[domain] {
-                        if let until = report.suspendedUntil {
-                            Text("\(domainTitle(domain)): suspended for recovery until \(FlintEmergencyPassStatus.dateText(until))")
-                                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
-                        } else if domain == "webRestrictions" {
-                            Text("Website rules: \(report.armed) applied (not independently verifiable)")
-                                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
-                        } else if domain == "removalGuard" {
-                            Text("App deletion restriction: \(report.armed == 1 ? "requested from Screen Time" : "not requested"). Behavior varies by iOS version.")
-                                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
-                        } else {
-                            let summary = "\(domainTitle(domain)): \(report.enabled) enabled · \(report.attempted) attempted · \(report.armed) armed · "
-                                + (report.observed.map { "\($0) observed registered" } ?? "registration not observed")
-                            let currentFailure = report.failures.contains {
-                                domain != "session" || $0.activityName == "session"
-                                    || (activeSession != nil && $0.activityName != "session.lastAttempt")
-                            }
-                            if !currentFailure && (report.enabled == 0 || (domain == "session" && !sessionHasCurrentIssue)) {
-                                Text(summary).font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
-                            } else {
-                                check(!currentFailure && report.observed != nil, summary)
-                            }
+                        let row = SettingsDomainHealthPresentation(
+                            domain: domain,
+                            report: report,
+                            activeSession: activeSession != nil,
+                            sessionHasCurrentIssue: sessionHasCurrentIssue
+                        )
+                        switch row.style {
+                        case .muted:
+                            Text(row.text)
+                                .font(FlintFont.text(13))
+                                .foregroundStyle(FlintBrand.stone)
+                                .fixedSize(horizontal: false, vertical: true)
+                        case let .check(ok):
+                            check(ok, row.text)
                         }
                         ForEach(Array(report.failures.enumerated()), id: \.offset) { _, failure in
                             Text("\(causeTitle(failure.activityName, domain: domain)) — \(failure.reason)")
@@ -594,17 +583,7 @@ struct SettingsView: View {
     }
 
     private func domainTitle(_ domain: String) -> String {
-        switch domain {
-        case "session": return "Focus session"
-        case "schedules": return "Schedules"
-        case "limits": return "Time Limits"
-        case "openLimits": return "Open Limits"
-        case "usageCooldowns": return "Usage Cooldowns"
-        case "delayedBlock": return "Delayed Block"
-        case "webRestrictions": return "Website rules"
-        case "removalGuard": return "App deletion restriction"
-        default: return "Protection"
-        }
+        SettingsDomainHealthPresentation.domainTitle(domain)
     }
 
     private func causeTitle(_ name: String, domain: String) -> String {
@@ -628,6 +607,80 @@ struct SettingsView: View {
                 .frame(width: 14)
             Text(text).font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Pure presentation for one domain row in the You screen's protection health card.
+/// Keeps emergency-recovery suspension, non-verifiable layers, and normal funnel rows
+/// consistent and directly testable without rendering SwiftUI views.
+struct SettingsDomainHealthPresentation: Equatable {
+    enum Style: Equatable {
+        case muted
+        case check(ok: Bool)
+    }
+
+    let text: String
+    let style: Style
+
+    static func domainTitle(_ domain: String) -> String {
+        switch domain {
+        case "session": return "Focus session"
+        case "schedules": return "Schedules"
+        case "limits": return "Time Limits"
+        case "openLimits": return "Open Limits"
+        case "usageCooldowns": return "Usage Cooldowns"
+        case "delayedBlock": return "Delayed Block"
+        case "webRestrictions": return "Website rules"
+        case "removalGuard": return "App deletion restriction"
+        default: return "Protection"
+        }
+    }
+
+    static func mergedHealth(
+        observation: FlintProtectionObservation?,
+        armingHealth: FlintArmingHealth
+    ) -> FlintArmingHealth {
+        var domains = observation?.domains ?? [:]
+        for (name, report) in armingHealth.domains {
+            if domains[name] == nil || report.updatedAt >= domains[name]!.updatedAt { domains[name] = report }
+        }
+        return FlintArmingHealth(domains: domains)
+    }
+
+    init(
+        domain: String,
+        report: FlintArmingHealth.DomainReport,
+        activeSession: Bool = false,
+        sessionHasCurrentIssue: Bool = false
+    ) {
+        let title = Self.domainTitle(domain)
+        if let until = report.suspendedUntil {
+            text = "\(title): suspended for recovery until \(FlintEmergencyPassStatus.dateText(until))"
+            style = .muted
+            return
+        }
+        if domain == "webRestrictions" {
+            text = "Website rules: \(report.armed) applied (not independently verifiable)"
+            style = .muted
+            return
+        }
+        if domain == "removalGuard" {
+            text = "App deletion restriction: \(report.armed == 1 ? "requested from Screen Time" : "not requested"). Behavior varies by iOS version."
+            style = .muted
+            return
+        }
+        let summary = "\(title): \(report.enabled) enabled · \(report.attempted) attempted · \(report.armed) armed · "
+            + (report.observed.map { "\($0) observed registered" } ?? "registration not observed")
+        let currentFailure = report.failures.contains {
+            domain != "session" || $0.activityName == "session"
+                || (activeSession && $0.activityName != "session.lastAttempt")
+        }
+        text = summary
+        if !currentFailure && (report.enabled == 0 || (domain == "session" && !sessionHasCurrentIssue)) {
+            style = .muted
+        } else {
+            style = .check(ok: !currentFailure && report.observed != nil)
         }
     }
 }

@@ -145,4 +145,36 @@ final class SettingsEmergencyPassPresentationTests: XCTestCase {
         XCTAssertEqual(pendingYou.checkLabel, "Emergency Pass · Saved recovery needs to finish applying")
         XCTAssertEqual(pendingYou.actionTrailing, "Details")
     }
+
+    func testDelayedBlockDomainShowsSuspendedDuringRecoveryAndNeverClaimsArmed() {
+        let resumeAt = now.addingTimeInterval(3600)
+        let staleArmed = FlintArmingHealth.DomainReport(
+            enabled: 1, attempted: 1, armed: 1, failures: [], updatedAt: now,
+            observedActivities: ["flint.db.m.1"]
+        )
+        let suspended = FlintArmingHealth.DomainReport(
+            enabled: 1, attempted: 0, armed: 0, failures: [], updatedAt: now,
+            suspendedUntil: resumeAt
+        )
+        let observation = FlintProtectionObservation(
+            observedAt: now, trigger: .foreground, domains: ["delayedBlock": staleArmed]
+        )
+        let merged = SettingsDomainHealthPresentation.mergedHealth(
+            observation: observation,
+            armingHealth: FlintArmingHealth(domains: ["delayedBlock": suspended])
+        )
+        let report = merged.domains["delayedBlock"]!
+        let row = SettingsDomainHealthPresentation(domain: "delayedBlock", report: report)
+        XCTAssertEqual(
+            row.text,
+            "Delayed Block: suspended for recovery until \(FlintEmergencyPassStatus.dateText(resumeAt))"
+        )
+        XCTAssertEqual(row.style, .muted)
+        XCTAssertFalse(row.text.contains("armed"))
+        XCTAssertFalse(row.text.contains("flint.db"))
+
+        let activeRow = SettingsDomainHealthPresentation(domain: "delayedBlock", report: staleArmed)
+        XCTAssertEqual(activeRow.style, .check(ok: true))
+        XCTAssertTrue(activeRow.text.hasPrefix("Delayed Block: 1 enabled · 1 attempted · 1 armed"))
+    }
 }

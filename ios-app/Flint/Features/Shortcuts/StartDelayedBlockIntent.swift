@@ -49,8 +49,8 @@ enum FlintDelayedBlockRunner {
     }
 
     /// Recomputes the displayed phase at reply time from the saved boundaries so an elapsed grace
-    /// window or finished block never reports stale wording, and distinguishes elapsed grace
-    /// awaiting monitor callback from confirmed active blocking.
+    /// window never reports stale wording, distinguishes elapsed grace awaiting monitor callback
+    /// from confirmed active blocking, and never claims the block has ended without confirmed release.
     static func dialog(
         _ result: FlintDelayedBlockTriggerResult,
         at replyNow: Date = Date(),
@@ -61,16 +61,13 @@ enum FlintDelayedBlockRunner {
             if status.needsRepair { return "Flint needs attention. Open Flint to check protection." }
             let phase = effectivePhase(for: status, at: replyNow)
             switch phase {
-            case .finished:
-                return "This block has ended."
+            case .awaitingRelease:
+                return "The scheduled end time has passed, and release is awaiting confirmation. Open Flint to check protection."
             case let .grace(start, end):
                 return "Blocking starts at \(clock(start)) and ends at \(clock(end))."
             case let .blocking(end):
                 let confirmed = blockingConfirmed ?? status.blockingConfirmed
                 if !confirmed {
-                    if let end {
-                        return "Grace has ended. Blocking is awaiting confirmation until \(clock(end))."
-                    }
                     return "Grace has ended. Blocking is awaiting confirmation."
                 }
                 if let end {
@@ -79,45 +76,42 @@ enum FlintDelayedBlockRunner {
                 return "Blocking is active."
             }
         case .alreadyActive(let status):
-            let phase = effectivePhase(for: status, at: replyNow)
-            if case .finished = phase { return "This block has ended." }
             if status.needsRepair {
                 return "Blocking is unconfirmed. The timer wasn’t extended. Open Flint to check protection."
             }
-            let message: String
+            let phase = effectivePhase(for: status, at: replyNow)
             switch phase {
-            case .finished:
-                return "This block has ended."
+            case .awaitingRelease:
+                return "The scheduled end time has passed and release is awaiting confirmation. The timer wasn’t extended. Open Flint to check protection."
             case let .grace(start, end):
-                message = "Grace is already running. Blocking starts at \(clock(start)) and ends at \(clock(end)). It wasn’t extended."
+                return "Grace is already running. Blocking starts at \(clock(start)) and ends at \(clock(end)). It wasn’t extended."
             case let .blocking(end):
                 // When grace elapsed before DeviceActivityMonitorExtension confirmed shield
                 // application, never mislead the user into thinking the shield is confirmed active.
                 let confirmed = blockingConfirmed ?? status.blockingConfirmed
                 if !confirmed {
-                    message = "Grace has ended and blocking is awaiting confirmation. The timer wasn’t extended."
+                    return "Grace has ended and blocking is awaiting confirmation. The timer wasn’t extended."
                 } else if let end {
-                    message = "Blocking is active until \(clock(end)). No grace was added. The end time is unchanged."
+                    return "Blocking is active until \(clock(end)). No grace was added. The end time is unchanged."
                 } else {
-                    message = "Blocking is active. No grace was added. The end time is unchanged."
+                    return "Blocking is active. No grace was added. The end time is unchanged."
                 }
             }
-            return message
         }
     }
 
     private enum ReplyPhase {
         case grace(start: Date, end: Date)
         case blocking(end: Date?)
-        case finished
+        case awaitingRelease
     }
 
     private static func effectivePhase(for status: FlintDelayedBlockStatus, at now: Date) -> ReplyPhase {
-        if case .finished = status.phase { return .finished }
+        if case .finished = status.phase { return .awaitingRelease }
         let startValid = status.blockStart.timeIntervalSince1970.isFinite
         let endValid = status.blockEnd.timeIntervalSince1970.isFinite && status.blockEnd > status.blockStart
         if endValid && now >= status.blockEnd {
-            return .finished
+            return .awaitingRelease
         }
         if status.phase.isBlocking || status.graceMinutes == 0 {
             return .blocking(end: endValid ? status.blockEnd : nil)

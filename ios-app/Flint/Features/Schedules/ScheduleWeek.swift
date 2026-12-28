@@ -62,7 +62,7 @@ struct ScheduleWeek {
         let counts = Dictionary(grouping: rules, by: \.id).mapValues(\.count)
         for rule in rules {
             let name = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
-            let zoneKnown = rule.protection.map { TimeZone(identifier: $0.timeZoneID) != nil } ?? true
+            let zoneKnown = !rule.enabled || (rule.protection.map { TimeZone(identifier: $0.timeZoneID) != nil } ?? true)
             guard counts[rule.id] == 1, zoneKnown, let projection = timeline[rule], !projection.unresolved else {
                 if !unknown.contains(name) { unknown.append(name) }
                 continue

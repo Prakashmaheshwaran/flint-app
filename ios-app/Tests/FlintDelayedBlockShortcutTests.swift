@@ -138,15 +138,45 @@ final class FlintDelayedBlockShortcutTests: XCTestCase {
             ),
             "Blocking is active until \(endText). No grace was added. The end time is unchanged."
         )
-        // Past blockEnd recomputes as finished even if trigger snapshot predated expiry.
-        XCTAssertEqual(
-            FlintDelayedBlockRunner.dialog(
-                .alreadyActive(status(grace: 3, blocking: true)),
-                at: end.addingTimeInterval(5),
-                blockingConfirmed: true
-            ),
-            "This block has ended."
+        // Past blockEnd without confirmed release must not assume the block has ended.
+        let pastEnd = FlintDelayedBlockRunner.dialog(
+            .alreadyActive(status(grace: 3, blocking: true)),
+            at: end.addingTimeInterval(5),
+            blockingConfirmed: true
         )
+        XCTAssertFalse(pastEnd.contains("has ended"))
+        XCTAssertTrue(pastEnd.contains("awaiting confirmation"))
+        XCTAssertTrue(pastEnd.contains("Open Flint to check protection."))
+
+        // Unconfirmed finished phase with needsRepair prioritizes repair guidance over finished phase.
+        let repairAtEnd = FlintDelayedBlockStatus(
+            id: UUID(), scopeName: "Quiet hours ", phase: .finished,
+            graceMinutes: 3, blockMinutes: 15, blockStart: start, blockEnd: end,
+            needsRepair: true, enteredBlocking: true
+        )
+        let repairDialog = FlintDelayedBlockRunner.dialog(.alreadyActive(repairAtEnd), at: end.addingTimeInterval(5))
+        XCTAssertFalse(repairDialog.contains("has ended"))
+        XCTAssertTrue(repairDialog.contains("Open Flint to check protection."))
+
+        // Unconfirmed finished phase without needsRepair still awaits release confirmation.
+        let unconfirmedEnd = FlintDelayedBlockStatus(
+            id: UUID(), scopeName: "Quiet hours ", phase: .finished,
+            graceMinutes: 3, blockMinutes: 15, blockStart: start, blockEnd: end,
+            needsRepair: false, enteredBlocking: true
+        )
+        let startedEndDialog = FlintDelayedBlockRunner.dialog(.started(unconfirmedEnd), at: end.addingTimeInterval(5))
+        XCTAssertFalse(startedEndDialog.contains("has ended"))
+        XCTAssertTrue(startedEndDialog.contains("awaiting confirmation"))
+        XCTAssertTrue(startedEndDialog.contains("Open Flint to check protection."))
+
+        // Unconfirmed started blocking after grace must not include a timestamp promising shields.
+        let unconfirmedStarted = FlintDelayedBlockRunner.dialog(
+            .started(status(grace: 3, blocking: true, enteredBlocking: false)),
+            at: start.addingTimeInterval(30)
+        )
+        XCTAssertEqual(unconfirmedStarted, "Grace has ended. Blocking is awaiting confirmation.")
+        XCTAssertFalse(unconfirmedStarted.contains(endText))
+
         XCTAssertTrue(
             FlintDelayedBlockRunner.dialog(
                 .alreadyActive(status(grace: 3, blocking: true, repair: true)),

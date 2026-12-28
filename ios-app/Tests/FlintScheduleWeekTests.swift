@@ -98,6 +98,15 @@ final class FlintScheduleWeekTests: XCTestCase {
         XCTAssertEqual(plan.overlapDays, 0)
     }
 
+    func testDisabledScheduleWithInvalidTimeZoneIsNotFlaggedUnresolved() throws {
+        var disabledInvalidZone = rule("off-zone", from: 11, to: 14, zone: "Invalid/Location")
+        disabledInvalidZone.enabled = false
+        let healthy = rule("work", from: 9, to: 10)
+        let plan = try sample([disabledInvalidZone, healthy])
+        XCTAssertEqual(plan.days.flatMap(\.entries).map(\.name), ["work"])
+        XCTAssertTrue(plan.unresolved.isEmpty)
+    }
+
     func testTwoDatedAppointmentsInRepeatedHourHaveDistinctTimeZoneLabels() throws {
         let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-01T05:15:00Z"))
         var first = rule("first", from: 1, to: 2)
