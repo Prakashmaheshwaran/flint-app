@@ -375,6 +375,10 @@ struct AddToSessionBlockSheet: View {
         additions = next
     }
 
+    static func commitButtonAccessibilityHint(for evaluation: FlintSessionTightenDraftEvaluation) -> String {
+        evaluation.canCommit ? "" : evaluation.statusMessage
+    }
+
     private var footer: some View {
         VStack(spacing: 8) {
             Button(action: commitAdditions) {
@@ -383,6 +387,7 @@ struct AddToSessionBlockSheet: View {
             .buttonStyle(BoneButtonStyle())
             .disabled(!evaluation.canCommit)
             .accessibilityIdentifier("tighten.commit.button")
+            .accessibilityHint(Self.commitButtonAccessibilityHint(for: evaluation))
 
             Button("Cancel", action: onClose)
                 .buttonStyle(QuietButtonStyle())

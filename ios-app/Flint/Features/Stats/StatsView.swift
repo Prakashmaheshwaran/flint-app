@@ -74,10 +74,15 @@ struct StatsView: View {
                     .id(reportID)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .frame(minHeight: 500)
-                Button("Report help") { showReportHelp = true }
-                    .font(FlintFont.text(14, weight: .semibold))
-                    .foregroundStyle(FlintBrand.emberText)
-                    .frame(minHeight: 44)
+                Button { showReportHelp = true } label: {
+                    Text("Report help")
+                        .font(FlintFont.text(14, weight: .semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
             }
         } else {
             unavailableContent

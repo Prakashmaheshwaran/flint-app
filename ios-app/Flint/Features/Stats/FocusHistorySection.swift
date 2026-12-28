@@ -53,6 +53,29 @@ struct FocusHistorySection: View {
         }
     }
 
+    // MARK: Accessibility helpers
+
+    static func periodHeaderAccessibilityLabel(range: InsightsRange, total: TimeInterval?) -> String {
+        "\(range == .week ? "7-day focused total" : "Focused today"), \(FocusHistoryText.spokenDuration(total))"
+    }
+
+    static func spokenComparisonSentence(today: TimeInterval?, difference: TimeInterval?) -> String {
+        var line = "You focused \(FocusHistoryText.spokenDuration(today)) today"
+        if let diff = difference {
+            line += ", \(FocusHistoryText.spokenDuration(abs(diff))) \(diff >= 0 ? "more" : "less") than your 7-day average"
+        }
+        return line + "."
+    }
+
+    static func barAccessibilityLabel(label: String, value: TimeInterval?) -> String {
+        "\(label), \(FocusHistoryText.spokenDuration(value))"
+    }
+
+    static func dayAccessibilityLabel(dateText: String, seconds: TimeInterval?) -> String {
+        guard let seconds else { return "\(dateText), no data" }
+        return "\(dateText), \(FocusHistoryText.spokenDuration(seconds))"
+    }
+
     // MARK: Total & sentence
 
     private var periodHeader: some View {
@@ -63,7 +86,8 @@ struct FocusHistorySection: View {
             Text(FocusHistoryText.duration(total))
                 .flintNumber(36)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.periodHeaderAccessibilityLabel(range: range, total: total))
     }
 
     @ViewBuilder private var comparison: some View {
@@ -121,11 +145,7 @@ struct FocusHistorySection: View {
     }
 
     private var spokenSentence: String {
-        var line = "You focused \(todayText) today"
-        if let diff = difference {
-            line += ", \(FocusHistoryText.duration(abs(diff))) \(diff >= 0 ? "more" : "less") than your 7-day average"
-        }
-        return line + "."
+        Self.spokenComparisonSentence(today: days.last?.focusedSeconds, difference: difference)
     }
 
     private var todayText: String {
@@ -216,7 +236,7 @@ struct FocusHistorySection: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label), \(FocusHistoryText.duration(value))")
+        .accessibilityLabel(Self.barAccessibilityLabel(label: label, value: value))
     }
 
     private func barColumn(value: TimeInterval?, peak: TimeInterval, label: String, ember: Bool) -> some View {
@@ -258,7 +278,7 @@ struct FocusHistorySection: View {
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label), \(FocusHistoryText.duration(value))")
+        .accessibilityLabel(Self.barAccessibilityLabel(label: label, value: value))
     }
 
     // MARK: Week chart
@@ -370,7 +390,8 @@ struct FocusHistorySection: View {
                         .overlay(alignment: .bottom) {
                             if index < rows.count - 1 { FlintHairline() }
                         }
-                        .accessibilityElement(children: .combine)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Self.dayAccessibilityLabel(dateText: dateTitle, seconds: day.focusedSeconds))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -382,7 +403,6 @@ struct FocusHistorySection: View {
 
     private func dayAccessibilityLabel(_ day: FlintHistoryDay) -> String {
         let date = day.start.formatted(date: .abbreviated, time: .omitted)
-        guard let seconds = day.focusedSeconds else { return "\(date), no data" }
-        return "\(date), \(FocusHistoryText.duration(seconds))"
+        return Self.dayAccessibilityLabel(dateText: date, seconds: day.focusedSeconds)
     }
 }

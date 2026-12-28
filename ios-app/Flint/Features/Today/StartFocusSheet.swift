@@ -35,20 +35,9 @@ struct StartFocusSheet: View {
                 VStack(alignment: .leading, spacing: 0) {
                     FlintSheetGrabber()
 
-                    HStack(alignment: .center, spacing: 12) {
-                        Text("Start focus")
-                            .flintTitle(30)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                        Spacer(minLength: 12)
-                        Button(action: onClose) {
-                            Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
-                        }
-                        .buttonStyle(CircleIconButtonStyle(size: 44, filled: true))
-                        .accessibilityLabel("Close")
-                    }
-                    .padding(.horizontal, gutter)
-                    .padding(.top, 10)
+                    headerRow
+                        .padding(.horizontal, gutter)
+                        .padding(.top, 10)
 
                     ScrollView(showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 20) {
@@ -208,8 +197,79 @@ struct StartFocusSheet: View {
         .onAppear { vm.refreshGroups() }
     }
 
+    private var headerRow: some View {
+        let titleView = Text("Start focus")
+            .flintTitle(30)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+        let closeButton = Button(action: onClose) {
+            Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
+        }
+        .buttonStyle(CircleIconButtonStyle(size: 44, filled: true))
+        .accessibilityLabel("Close")
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 12) {
+                titleView
+                Spacer(minLength: 12)
+                closeButton
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Spacer()
+                    closeButton
+                }
+                titleView
+            }
+        }
+    }
+
+    static func primaryButtonAccessibilityLabel(isPomodoro: Bool, committedMinutes: Int) -> String {
+        isPomodoro
+            ? "Begin Pomodoro, \(FocusHistoryText.spokenDuration(TimeInterval(committedMinutes * 60)))"
+            : "Begin \(committedMinutes) minutes"
+    }
+
+    static func primaryButtonDisabledHint(
+        startSelectionCount: Int,
+        allowListMode: Bool,
+        allowListIssueMessage: String?,
+        isPomodoro: Bool,
+        hasValidPomodoroPlan: Bool
+    ) -> String {
+        if startSelectionCount == 0 {
+            return allowListMode
+                ? (allowListIssueMessage ?? FlintSelectionIssue.emptyAllowList.message)
+                : "Choose what rests first."
+        }
+        if isPomodoro && !hasValidPomodoroPlan {
+            return "Choose valid Pomodoro focus, rest, and round values first."
+        }
+        return ""
+    }
+
+    static func spokenPomodoroValue(title: String, value: Int, unit: String) -> String {
+        switch unit {
+        case "min":
+            return "\(title), \(value) \(value == 1 ? "minute" : "minutes")"
+        case "rounds":
+            return "\(title), \(value) \(value == 1 ? "round" : "rounds")"
+        case "":
+            return "\(title), \(value)"
+        default:
+            return "\(title), \(value) \(unit)"
+        }
+    }
+
     private var footer: some View {
-        VStack(spacing: 8) {
+        let primaryHint = Self.primaryButtonDisabledHint(
+            startSelectionCount: vm.startSelectionCount,
+            allowListMode: vm.allowListMode,
+            allowListIssueMessage: vm.startSelectionIssue?.message(for: .allowList),
+            isPomodoro: vm.isPomodoro,
+            hasValidPomodoroPlan: vm.pomodoroPlan != nil
+        )
+        return VStack(spacing: 8) {
             Button {
                 vm.start()
                 if vm.active != nil { onClose() }
@@ -218,6 +278,11 @@ struct StartFocusSheet: View {
             }
             .buttonStyle(EmberButtonStyle())
             .disabled(vm.startSelectionCount == 0 || (vm.isPomodoro && vm.pomodoroPlan == nil))
+            .accessibilityLabel(Self.primaryButtonAccessibilityLabel(
+                isPomodoro: vm.isPomodoro,
+                committedMinutes: vm.committedMinutes
+            ))
+            .accessibilityHint(primaryHint)
             if let error = vm.errorText {
                 Text(error)
                     .font(FlintFont.text(13))
@@ -440,12 +505,17 @@ struct StartFocusSheet: View {
             .font(FlintFont.text(15, weight: .semibold))
             .foregroundStyle(FlintBrand.bone)
             .fixedSize(horizontal: false, vertical: true)
+        let atMin = value <= range.lowerBound
+        let atMax = value >= range.upperBound
         let controls = HStack(spacing: 10) {
             Button { set(max(range.lowerBound, value - step)) } label: {
                 Image(systemName: "minus").font(.system(size: 13, weight: .semibold))
             }
             .buttonStyle(CircleIconButtonStyle(size: 44))
+            .disabled(atMin)
+            .opacity(atMin ? 0.45 : 1)
             .accessibilityLabel("Less \(title.lowercased())")
+            .accessibilityHint(atMin ? "At minimum." : "Decreases \(title.lowercased()) by \(step).")
             Text(unit.isEmpty ? "\(value)" : "\(value) \(unit)")
                 .font(FlintFont.text(16, weight: .semibold))
                 .monospacedDigit()
@@ -453,11 +523,15 @@ struct StartFocusSheet: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(FlintBrand.bone)
+                .accessibilityLabel(Self.spokenPomodoroValue(title: title, value: value, unit: unit))
             Button { set(min(range.upperBound, value + step)) } label: {
                 Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
             }
             .buttonStyle(CircleIconButtonStyle(size: 44))
+            .disabled(atMax)
+            .opacity(atMax ? 0.45 : 1)
             .accessibilityLabel("More \(title.lowercased())")
+            .accessibilityHint(atMax ? "At maximum." : "Increases \(title.lowercased()) by \(step).")
         }
         return ViewThatFits(in: .horizontal) {
             if !typeSize.isAccessibilitySize {
@@ -573,15 +647,28 @@ struct StartFocusSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(groupTitle)
-                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                                .foregroundStyle(FlintBrand.bone)
-                            if let summary = countSummary {
-                                Text("· \(summary)")
-                                    .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
-                                    .foregroundStyle(FlintBrand.mist)
+                        let titleLabel = Text(groupTitle)
+                            .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                            .foregroundStyle(FlintBrand.bone)
+                        if let summary = countSummary {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 5) {
+                                    titleLabel.fixedSize()
+                                    Text("· \(summary)")
+                                        .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
+                                        .foregroundStyle(FlintBrand.mist)
+                                        .fixedSize()
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    titleLabel.fixedSize(horizontal: false, vertical: true)
+                                    Text(summary)
+                                        .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
+                                        .foregroundStyle(FlintBrand.mist)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
+                        } else {
+                            titleLabel.fixedSize(horizontal: false, vertical: true)
                         }
                         Text(vm.allowListMode ? "Tap to choose individual apps that stay open"
                                               : "Tap to change apps or pick a group")
@@ -641,15 +728,18 @@ struct StartFocusSheet: View {
                 let name = FlintDisplayText.trimmedName(group.name, fallback: "Group")
                 Button { _ = vm.applyGroup(group) } label: {
                     HStack(spacing: 8) {
-                        FlintAppIconStack(
-                            targets: group.selection.flintPickedTargets,
-                            size: 22,
-                            border: FlintBrand.card,
-                            limit: 2,
-                            totalCount: group.itemCount
-                        )
+                        if !typeSize.isAccessibilitySize {
+                            FlintAppIconStack(
+                                targets: group.selection.flintPickedTargets,
+                                size: 22,
+                                border: FlintBrand.card,
+                                limit: 2,
+                                totalCount: group.itemCount
+                            )
+                        }
                         Text(name)
                             .font(FlintFont.text(13, weight: .semibold))
+                            .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
                     }
                     .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
@@ -658,6 +748,9 @@ struct StartFocusSheet: View {
                 .accessibilityLabel("\(name), \(FlintDisplayText.itemCount(group.itemCount))")
                 .accessibilityAddTraits(group.selection == vm.selection ? .isSelected : [])
                 .accessibilityHint("Copies this group into your Block List draft.")
+                .accessibilityAction(named: "Delete group") {
+                    vm.deleteGroup(group)
+                }
                 .contextMenu {
                     Button(role: .destructive) { vm.deleteGroup(group) } label: {
                         Label("Delete group", systemImage: "trash")

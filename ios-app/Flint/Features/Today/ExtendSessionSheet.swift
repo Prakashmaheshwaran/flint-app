@@ -389,6 +389,12 @@ struct ExtendSessionSheet: View {
         }
     }
 
+    static let maxDurationReachedHint = "This session is already at the 23h 59m maximum."
+
+    static func commitButtonAccessibilityHint(canCommit: Bool) -> String {
+        canCommit ? "" : maxDurationReachedHint
+    }
+
     private var footer: some View {
         VStack(spacing: 8) {
             Button(action: commitExtension) {
@@ -397,6 +403,7 @@ struct ExtendSessionSheet: View {
             .buttonStyle(BoneButtonStyle(height: 52))
             .disabled(!canCommit)
             .accessibilityIdentifier("extend.commit.button")
+            .accessibilityHint(Self.commitButtonAccessibilityHint(canCommit: canCommit))
 
             Button("Cancel", action: onClose)
                 .buttonStyle(QuietButtonStyle())
