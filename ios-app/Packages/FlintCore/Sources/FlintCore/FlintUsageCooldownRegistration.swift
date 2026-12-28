@@ -136,7 +136,7 @@ public enum FlintUsageCooldownRegistration {
 
     /// Exact safe retirement set: stops ONLY owned activities that are no longer desired,
     /// and ONLY when their owning rule's replacement is already verified in `observed`
-    /// (or the rule is disabled/retired/deleted).
+    /// or its shield release has been verified.
     public static func cooldownRetirements(
         state: FlintUsageCooldownState,
         observed: Set<String>
@@ -144,17 +144,21 @@ public enum FlintUsageCooldownRegistration {
         guard state.hasValidStructure else { return [] }
         let desired = Set(cooldownSpecs(for: state).map(\.name))
         var retire = Set<String>()
-        // Retired activities from deleted rules can always be stopped.
-        retire.formUnion(observed.intersection(state.retiredActivities).subtracting(desired))
+        retire.formUnion(observed.intersection(state.releasableActivities()).subtracting(desired))
+        var awaitingRelease = !state.retiredStores.isEmpty
         for rule in state.rules {
             let candidates = observed.intersection(rule.ownedNames).subtracting(desired)
             if !rule.enabled || rule.retired {
+                if rule.pending || rule.needsRepair {
+                    awaitingRelease = true
+                    continue
+                }
                 retire.formUnion(candidates)
             } else if observed.contains(rule.meterActivity) && !rule.pending {
                 retire.formUnion(candidates)
             }
         }
-        if state.enabledRules.isEmpty && observed.contains(FlintUsageCooldownRule.heartbeatActivity) {
+        if !awaitingRelease && state.enabledRules.isEmpty && observed.contains(FlintUsageCooldownRule.heartbeatActivity) {
             retire.insert(FlintUsageCooldownRule.heartbeatActivity)
         }
         return retire.filter { $0.hasPrefix(FlintUsageCooldownRule.activityPrefix) }

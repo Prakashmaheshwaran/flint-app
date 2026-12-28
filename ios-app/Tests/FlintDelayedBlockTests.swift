@@ -2651,3 +2651,272 @@ extension FlintDelayedBlockTests {
         XCTAssertNil(controller().status())
     }
 }
+
+extension FlintDelayedBlockTests {
+    private func checkReleaseRetry(_ rule: FlintUsageCooldownRule, deleted: Bool = false) throws {
+        var env = makeEnv()
+        let apply = env.applyShield
+        let heartbeat = FlintUsageCooldownRule.heartbeatActivity
+        env.applyShield = { store, data in
+            if store == rule.storeName && data == nil { return false }
+            return apply(store, data)
+        }
+        let failed = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertFalse(failed.failures.isEmpty)
+        XCTAssertNotNil(shields[rule.storeName])
+        XCTAssertNotNil(registered[rule.meterActivity])
+        XCTAssertNotNil(registered[heartbeat])
+        let saved = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        if deleted {
+            XCTAssertTrue(saved.retiredStores.contains(rule.storeName))
+            XCTAssertTrue(saved.retiredActivities.contains(rule.meterActivity))
+        } else {
+            let pending = try XCTUnwrap(saved.rules.first)
+            XCTAssertFalse(pending.enabled)
+            XCTAssertTrue(pending.needsRepair)
+            XCTAssertTrue(pending.pending)
+            XCTAssertTrue(pending.displaced.contains(rule.meterActivity))
+        }
+
+        let retried = cooldownController().reconcile(activity: heartbeat)
+        XCTAssertTrue(retried.failures.isEmpty)
+        XCTAssertNil(shields[rule.storeName])
+        XCTAssertNil(registered[rule.meterActivity])
+        XCTAssertNil(registered[heartbeat])
+        let completed = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertTrue(completed.retiredStores.isEmpty)
+        XCTAssertTrue(completed.retiredActivities.isEmpty)
+        XCTAssertTrue(completed.rules.allSatisfy { !$0.pending && !$0.needsRepair && $0.ownedNames.isEmpty })
+    }
+
+    func testExpiredDamagedCooldownKeepsWakeUntilReleaseIsVerified() throws {
+        let rule = try XCTUnwrap(startCooldowns().first)
+        try ledger().transaction { $0.usageCooldowns?.rules[0].cooldownMinutes = 0 }.get()
+        advance(seconds: 1501)
+        try checkReleaseRetry(rule)
+    }
+
+    func testScheduledDisableKeepsWakeUntilReleaseIsVerified() throws {
+        let rule = try XCTUnwrap(startCooldowns().first)
+        _ = try cooldownController().queueRemovalAfterCooldown(id: rule.id).get()
+        advance(seconds: 1501)
+        try checkReleaseRetry(rule)
+    }
+
+    func testRemovedCooldownKeepsWakeUntilRetiredStoreIsClear() throws {
+        let rule = try XCTUnwrap(startCooldowns().first)
+        advance(seconds: 1501)
+        try ledger().transaction {
+            $0.usageCooldowns = .init(retiredActivities: rule.ownedNames, retiredStores: [rule.storeName])
+        }.get()
+        try checkReleaseRetry(rule, deleted: true)
+    }
+
+    private func assertResumeDeferred() throws {
+        let saved = try ledger().peek().get()
+        XCTAssertThrowsError(try FlintEmergencyPassRuleEffects.resumeProtection(state: saved,
+            current: { try? self.ledger().peek().get() }, rules: {},
+            cooldowns: { self.cooldownController().reconcile() },
+            delayedBlock: { self.controller().reconcile() }, finalize: { true })) { error in
+                XCTAssertEqual(error as? FlintEmergencyPassError, .applying)
+            }
+    }
+
+    func testSoleDamagedCooldownPreservesPassPauseAndRetriesAfterRevocation() throws {
+        _ = try startCooldowns()
+        try ledger().transaction { $0.usageCooldowns?.rules[0].cooldownMinutes = 0 }.get()
+        let pass = emergencyPass { state, _ in
+            try FlintEmergencyPassRuleEffects.resumeProtection(state: state,
+                current: { try? self.ledger().peek().get() }, rules: {},
+                cooldowns: { self.cooldownController().reconcile() },
+                delayedBlock: { self.controller().reconcile() }, finalize: { true })
+        }
+        _ = try pass.use(previewRevision: pass.preview().get().revision, operationID: "isolated-pause").get()
+        let report = cooldownController().reconcile()
+        XCTAssertEqual(report.recordUnreadable, true)
+        XCTAssertEqual(report.suspendedUntil, now.addingTimeInterval(FlintProtectionConstants.passRecovery))
+        try assertResumeDeferred()
+
+        authorizedEnforcement = false
+        _ = pass.resumeNow()
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, true)
+        XCTAssertEqual(cooldownController().reconcile().notAuthorized, true)
+        authorizedEnforcement = true
+        _ = try pass.reconcile().get()
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, false)
+    }
+
+    func testSoleDamagedCooldownCannotMaskUnknownPassState() throws {
+        let rule = try XCTUnwrap(startCooldowns().first)
+        try ledger().transaction {
+            $0.usageCooldowns?.rules[0].cooldownMinutes = 0
+            $0.pass.usage = .unknown
+        }.get()
+        let report = cooldownController().reconcile()
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertEqual(report.recordUnreadable, true)
+        XCTAssertEqual(report.enabled, 1)
+        try assertResumeDeferred()
+        XCTAssertNotNil(shields[rule.storeName])
+    }
+
+    func testRevocationCountsBothDamagedAndHealthyCooldowns() throws {
+        let rules = try startCooldowns(2)
+        try ledger().transaction { $0.usageCooldowns?.rules[0].cooldownMinutes = 0 }.get()
+        authorizedEnforcement = false
+        let report = cooldownController().reconcile()
+        XCTAssertEqual(report.enabled, 2)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertEqual(report.notAuthorized, true)
+        XCTAssertEqual(report.recordUnreadable, true)
+        XCTAssertNil(shields[rules[1].storeName])
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testRemovedCooldownReleasesOnlyTheVerifiedOwnersMeter() throws {
+        let rules = try startCooldowns(2)
+        advance(seconds: 1501)
+        try ledger().transaction {
+            $0.usageCooldowns = .init(retiredActivities: Set(rules.map(\.meterActivity)),
+                                     retiredStores: Set(rules.map(\.storeName)))
+        }.get()
+        var env = makeEnv()
+        let apply = env.applyShield
+        env.applyShield = { store, data in
+            if store == rules[0].storeName && data == nil { return false }
+            return apply(store, data)
+        }
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertNotNil(registered[rules[0].meterActivity])
+        XCTAssertNil(registered[rules[1].meterActivity])
+        XCTAssertNotNil(registered[FlintUsageCooldownRule.heartbeatActivity])
+        let saved = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertEqual(saved.retiredActivities, [rules[0].meterActivity])
+        XCTAssertEqual(saved.retiredStores, [rules[0].storeName])
+        XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
+        XCTAssertTrue(registered.isEmpty)
+        XCTAssertTrue(shields.isEmpty)
+    }
+}
+
+extension FlintDelayedBlockTests {
+    private func checkCleanupAfterConcurrentRemoval(damagedSibling: Bool, failedClears: Int) throws {
+        let rules = try startCooldowns(damagedSibling ? 2 : 1)
+        let removed = try XCTUnwrap(rules.last)
+        if damagedSibling {
+            try ledger().transaction { $0.usageCooldowns?.rules[0].cooldownMinutes = 0 }.get()
+        }
+        var env = makeEnv()
+        let apply = env.applyShield
+        var removedWhileWriting = false
+        var clears = 0
+        env.applyShield = { store, data in
+            if store == removed.storeName {
+                if data != nil && !removedWhileWriting {
+                    // Another reconciler completed removal, then the old apply lands last.
+                    removedWhileWriting = true
+                    _ = self.ledger().transaction { state in
+                        state.usageCooldowns?.rules.removeAll { $0.id == removed.id }
+                    }
+                    self.registered.removeValue(forKey: removed.meterActivity)
+                    _ = apply(store, nil)
+                } else if data == nil {
+                    clears += 1
+                    if clears <= failedClears { return false }
+                }
+            }
+            return apply(store, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(removedWhileWriting)
+        XCTAssertEqual(clears, min(2, failedClears + 1))
+        if failedClears >= 2 {
+            XCTAssertFalse(result.failures.isEmpty)
+            XCTAssertNotNil(registered[FlintUsageCooldownRule.heartbeatActivity])
+            XCTAssertEqual(try ledger().peek().get().usageCooldowns?.retiredStores, [removed.storeName])
+            XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
+        } else {
+            XCTAssertTrue(result.failures.isEmpty)
+        }
+        XCTAssertNil(shields[removed.storeName])
+        if damagedSibling {
+            XCTAssertNotNil(shields[rules[0].storeName])
+            XCTAssertEqual(result.recordUnreadable, true)
+        }
+    }
+
+    func testStaleApplyAfterCompletedDeletionIsClearedOnNextCommit() throws {
+        try checkCleanupAfterConcurrentRemoval(damagedSibling: false, failedClears: 0)
+    }
+
+    func testStaleApplyAfterCompletedDeletionRetriesClearWithDamagedSibling() throws {
+        try checkCleanupAfterConcurrentRemoval(damagedSibling: true, failedClears: 1)
+    }
+
+    func testFailedOrphanReleaseRetainsAnExactReceiptAndHeartbeatForRetry() throws {
+        try checkCleanupAfterConcurrentRemoval(damagedSibling: false, failedClears: 2)
+    }
+
+    func testExitRestoreRetriesAfterFirstWriteFailsAndFlagsPersistentFailure() throws {
+        let rule = try XCTUnwrap(startCooldowns().first)
+        for failureCount in [1, 2] {
+            var env = makeEnv()
+            let apply = env.applyShield
+            var clears = 0
+            var restores = 0
+            authorizedEnforcement = false
+            env.applyShield = { name, data in
+                if name == rule.storeName {
+                    if data == nil {
+                        clears += 1
+                        if clears < 3 {
+                            _ = self.ledger().transaction { $0.usageCooldowns?.rules[0].name = "Conflict \(clears)" }
+                        } else {
+                            self.authorizedEnforcement = true
+                            XCTAssertTrue(self.cooldownController().reconcile().failures.isEmpty)
+                        }
+                    } else {
+                        restores += 1
+                        if restores <= failureCount { return false }
+                    }
+                }
+                return apply(name, data)
+            }
+            let report = FlintUsageCooldownController(environment: env).reconcile()
+            XCTAssertEqual(restores, 2)
+            if failureCount == 2 {
+                XCTAssertFalse(report.failures.isEmpty)
+                XCTAssertEqual(try ledger().peek().get().usageCooldowns?.rules[0].needsRepair, true)
+                XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
+            }
+            XCTAssertEqual(shields[rule.storeName], rule.selectionData)
+        }
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testCooldownExitComparesSelectionEvenWhenBothWritesApplyAShield() throws {
+        let rule = try XCTUnwrap(startCooldowns().first)
+        var replacement = FamilyActivitySelection()
+        replacement.applicationTokens = [try fictionalRuleToken("replacement")]
+        let selection = try JSONEncoder().encode(replacement)
+        var env = makeEnv()
+        let apply = env.applyShield
+        var attempts = 0
+        env.applyShield = { store, data in
+            if store == rule.storeName && data == rule.selectionData {
+                attempts += 1
+                _ = self.ledger().transaction { state in
+                    state.usageCooldowns?.rules[0].name = "Edited \(attempts)"
+                    if attempts == 3 { state.usageCooldowns?.rules[0].selectionData = selection }
+                }
+            }
+            return apply(store, data)
+        }
+        _ = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(shields[rule.storeName], selection)
+    }
+}

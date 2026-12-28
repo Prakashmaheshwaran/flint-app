@@ -487,16 +487,28 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
     /// Validate this domain separately so unrelated protections and recovery remain readable.
     var hasValidStructure: Bool { ownsRetainedResources && rules.allSatisfy(\.hasValidTiming) }
 
+    // Store and meter names encode the same exact rule ID. Releasing one
+    // retired store must not stop another owner's last opportunity to retry.
+    func releasableActivities(afterClearing cleared: Set<String> = []) -> Set<String> {
+        let blocked = retiredStores.subtracting(cleared)
+        return retiredActivities.filter { name in
+            guard let id = meterOwner(name) else { return false }
+            return !blocked.contains(FlintUsageCooldownRule.storePrefix + id)
+        }
+    }
+
+    private func meterOwner(_ name: String) -> String? {
+        typealias Rule = FlintUsageCooldownRule
+        let prefix = Rule.activityPrefix + "m."
+        guard name.hasPrefix(prefix) else { return nil }
+        let parts = name.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, Rule.isValidID(String(parts[0])),
+              UUID(uuidString: String(parts[1])) != nil else { return nil }
+        return String(parts[0])
+    }
+
     var ownsRetainedResources: Bool {
         typealias Rule = FlintUsageCooldownRule
-        func meterOwner(_ name: String) -> String? {
-            let prefix = Rule.activityPrefix + "m."
-            guard name.hasPrefix(prefix) else { return nil }
-            let parts = name.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
-            guard parts.count == 2, Rule.isValidID(String(parts[0])),
-                  UUID(uuidString: String(parts[1])) != nil else { return nil }
-            return String(parts[0])
-        }
         var ids = Set<String>()
         for rule in rules {
             guard Rule.isValidID(rule.id), ids.insert(rule.id).inserted,
