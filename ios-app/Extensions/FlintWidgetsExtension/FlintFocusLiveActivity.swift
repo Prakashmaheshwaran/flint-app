@@ -20,12 +20,7 @@ struct FlintFocusLiveActivity: Widget {
                         .environment(\.colorScheme, .dark)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.displayTier)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .foregroundStyle(context.state.isEmergencyRecovery ? FlintBrand.emberText : FlintBrand.mist)
-                        .privacySensitive()
+                    DynamicIslandExpandedTrailingView(state: context.state)
                         .environment(\.colorScheme, .dark)
                 }
                 DynamicIslandExpandedRegion(.center) {
@@ -67,14 +62,25 @@ private struct DynamicIslandExpandedLeadingView: View {
 
     var body: some View {
         Group {
-            if resting {
+            if isPrivacyRedacted {
+                Label {
+                    Text("Flint")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } icon: {
+                    Image(systemName: "flame.fill")
+                        .foregroundStyle(FlintBrand.ember)
+                        .accessibilityHidden(true)
+                }
+            } else if resting {
                 Label {
                     Text("Planned rest")
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
+                        .privacySensitive()
                 } icon: {
-                    Image(systemName: isPrivacyRedacted ? "flame.fill" : state.symbolName)
-                        .foregroundStyle(isPrivacyRedacted ? FlintBrand.ember : FlintBrand.mist)
+                    Image(systemName: state.symbolName)
+                        .foregroundStyle(FlintBrand.mist)
                         .accessibilityHidden(true)
                 }
             } else if state.isBreakOrRecovery {
@@ -84,7 +90,7 @@ private struct DynamicIslandExpandedLeadingView: View {
                         .minimumScaleFactor(0.8)
                         .privacySensitive()
                 } icon: {
-                    Image(systemName: isPrivacyRedacted ? "flame.fill" : state.symbolName)
+                    Image(systemName: state.symbolName)
                         .foregroundStyle(iconTint)
                         .accessibilityHidden(true)
                 }
@@ -121,7 +127,7 @@ private struct DynamicIslandExpandedCenterView: View {
 
     var body: some View {
         Group {
-            if stale {
+            if isPrivacyRedacted || stale {
                 Text("Open Flint to check")
                     .foregroundStyle(FlintBrand.bone)
                     .fixedSize(horizontal: false, vertical: true)
@@ -130,12 +136,12 @@ private struct DynamicIslandExpandedCenterView: View {
                     Text(state.countdownLabel)
                         .font(.caption)
                         .foregroundStyle(FlintBrand.mist)
-                        .privacySensitive(state.isBreakOrRecovery)
+                        .privacySensitive()
                     Text(timerInterval: state.startedAt...max(state.startedAt, state.countdownEnd), countsDown: true)
                         .monospacedDigit()
                         .font(.title2)
                         .foregroundStyle(FlintBrand.bone)
-                        .privacySensitive(state.isBreakOrRecovery)
+                        .privacySensitive()
                 }
             }
         }
@@ -154,8 +160,12 @@ private struct DynamicIslandExpandedBottomView: View {
     private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
 
     var body: some View {
-        if isPrivacyRedacted && state.isBreakOrRecovery && !stale {
-            bottomContent
+        if isPrivacyRedacted {
+            Text("Open Flint")
+                .foregroundStyle(FlintBrand.mist)
+                .font(.caption)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Open Flint")
         } else {
@@ -186,19 +196,22 @@ private struct DynamicIslandExpandedBottomView: View {
             } else if state.isPlannedRest {
                 if let phaseEndsAt = state.phaseEndsAt {
                     HStack(spacing: 3) {
-                        Text("Rest · focus resumes")
-                        Text(phaseEndsAt, style: .time)
+                        Text("Rest · focus resumes").privacySensitive()
+                        Text(phaseEndsAt, style: .time).privacySensitive()
                         Text("· Open Flint")
                     }
                     .foregroundStyle(FlintBrand.mist)
                 } else {
-                    Text("Pomodoro · planned rest · Open Flint")
-                        .foregroundStyle(FlintBrand.mist)
+                    HStack(spacing: 3) {
+                        Text("Pomodoro · planned rest").privacySensitive()
+                        Text("· Open Flint")
+                    }
+                    .foregroundStyle(FlintBrand.mist)
                 }
             } else {
                 HStack(spacing: 3) {
-                    Text("Planned end")
-                    Text(state.endsAt, style: .time)
+                    Text("Planned end").privacySensitive()
+                    Text(state.endsAt, style: .time).privacySensitive()
                     Text("· Open Flint")
                 }
                 .foregroundStyle(FlintBrand.mist)
@@ -244,11 +257,17 @@ private struct DynamicIslandCompactTrailingView: View {
     private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
 
     var body: some View {
-        if stale {
+        if isPrivacyRedacted {
+            Image(systemName: "ellipsis")
+                .font(.caption)
+                .foregroundStyle(FlintBrand.mist)
+                .accessibilityLabel(state.compactTrailingAccessibilityLabel(stale: stale,
+                                                                            privacyRedacted: true))
+        } else if stale {
             Image(systemName: "questionmark")
                 .foregroundStyle(FlintBrand.bone)
                 .accessibilityLabel(state.compactTrailingAccessibilityLabel(stale: true,
-                                                                            privacyRedacted: isPrivacyRedacted))
+                                                                            privacyRedacted: false))
         } else {
             HStack(spacing: 2) {
                 if state.showsCheckInIndicator {
@@ -264,10 +283,10 @@ private struct DynamicIslandCompactTrailingView: View {
                     .font(.caption)
                     .foregroundStyle(FlintBrand.bone)
             }
-            .privacySensitive(state.isBreakOrRecovery)
+            .privacySensitive()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(state.compactTrailingAccessibilityLabel(stale: false,
-                                                                        privacyRedacted: isPrivacyRedacted))
+                                                                        privacyRedacted: false))
         }
     }
 }

@@ -1,4 +1,6 @@
 import XCTest
+import SwiftUI
+import UIKit
 @testable import FlintCore
 @testable import Flint
 
@@ -850,7 +852,7 @@ final class FlintGlanceBreakPassTests: XCTestCase {
             XCTAssertEqual(state.minimalSymbol(stale: false, privacyRedacted: true), "flame.fill")
             XCTAssertEqual(state.minimalAccessibilityLabel(stale: false, privacyRedacted: true), "Flint")
             XCTAssertEqual(state.expandedCenterAccessibilityLabel(stale: false, privacyRedacted: true), "Flint")
-            XCTAssertEqual(state.expandedCenterAccessibilityLabel(stale: true, privacyRedacted: true), "Open Flint to check")
+            XCTAssertEqual(state.expandedCenterAccessibilityLabel(stale: true, privacyRedacted: true), "Flint")
         }
 
         // Unredacted Lock Screen header icon, Dynamic Island symbols, and static Expanded Center labels.
@@ -1127,5 +1129,253 @@ final class FlintGlanceBreakPassTests: XCTestCase {
         XCTAssertEqual(planBase.sessionID, planMinus.sessionID)
         XCTAssertFalse(planPlus.mayRequest(lastRequestedSession: planBase.sessionID),
                        "Sub-second drift on legacy nil-ID snapshot must not bypass user dismissal")
+    }
+
+    // MARK: - Live Activity Lock Screen Privacy (P1-6, LA-U01..LA-U05)
+
+    @available(iOS 16.1, *)
+    private func makePrivacyModeFixtures() -> [(name: String, state: FlintFocusActivityAttributes.ContentState, stale: Bool)] {
+        let restEnd = now.addingTimeInterval(300)
+        let breakEnd = now.addingTimeInterval(240)
+        let passEnd = now.addingTimeInterval(3000)
+        let chainEnd = now.addingTimeInterval(1800)
+
+        let baseStates: [(String, FlintFocusActivityAttributes.ContentState)] = [
+            ("focus", .init(
+                cause: "Deep Work", tier: "Hardcore", startedAt: now.addingTimeInterval(-300),
+                endsAt: chainEnd, staleAt: chainEnd, needsCheck: false, mode: .focus
+            )),
+            ("plannedRest", .init(
+                cause: "Deep Work", tier: "Harder", startedAt: now.addingTimeInterval(-300),
+                endsAt: chainEnd, staleAt: restEnd, needsCheck: false,
+                phase: .rest, phaseEndsAt: restEnd, mode: .plannedRest
+            )),
+            ("ordinaryBreak", .init(
+                cause: "5-min break", tier: "Harder", startedAt: now.addingTimeInterval(-60),
+                endsAt: chainEnd, staleAt: breakEnd, needsCheck: false,
+                mode: .ordinaryBreak, windowEndsAt: breakEnd
+            )),
+            ("emergencyRecovery", .init(
+                cause: "Emergency Pass", tier: "Recovery", startedAt: now.addingTimeInterval(-600),
+                endsAt: passEnd, staleAt: passEnd, needsCheck: false,
+                mode: .emergencyRecovery, windowEndsAt: passEnd
+            )),
+        ]
+
+        var fixtures: [(String, FlintFocusActivityAttributes.ContentState, Bool)] = []
+        for (name, state) in baseStates {
+            fixtures.append((name, state, false))
+            let staleState = FlintFocusActivityAttributes.ContentState(
+                cause: state.cause, tier: state.tier, startedAt: state.startedAt,
+                endsAt: state.endsAt, staleAt: state.staleAt, needsCheck: true,
+                phase: state.phase, phaseEndsAt: state.phaseEndsAt,
+                mode: state.mode, windowEndsAt: state.windowEndsAt
+            )
+            fixtures.append(("\(name)-stale", staleState, true))
+        }
+        return fixtures
+    }
+
+    private func assertColorEqual(_ actual: Color, _ expected: Color,
+                                  context: String,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+            var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+            XCTAssertTrue(
+                UIColor(actual).resolvedColor(with: traits).getRed(&r1, green: &g1, blue: &b1, alpha: &a1),
+                "\(context): failed to resolve actual color", file: file, line: line
+            )
+            XCTAssertTrue(
+                UIColor(expected).resolvedColor(with: traits).getRed(&r2, green: &g2, blue: &b2, alpha: &a2),
+                "\(context): failed to resolve expected color", file: file, line: line
+            )
+            XCTAssertEqual(r1, r2, accuracy: 0.001, "\(context) red (\(style.rawValue))", file: file, line: line)
+            XCTAssertEqual(g1, g2, accuracy: 0.001, "\(context) green (\(style.rawValue))", file: file, line: line)
+            XCTAssertEqual(b1, b2, accuracy: 0.001, "\(context) blue (\(style.rawValue))", file: file, line: line)
+            XCTAssertEqual(a1, a2, accuracy: 0.001, "\(context) alpha (\(style.rawValue))", file: file, line: line)
+        }
+    }
+
+    // LA-U01: Header symbol collapses to flame.fill for all 4 modes x stale when privacy redacted.
+    func testLAU01_HeaderSymbolCollapsesToFlameFillWhenPrivacyRedacted() {
+        guard #available(iOS 16.1, *) else { return }
+        let fixtures = makePrivacyModeFixtures()
+        XCTAssertEqual(fixtures.count, 8)
+        for fixture in fixtures {
+            XCTAssertEqual(
+                FlintFocusActivityView.headerSymbol(state: fixture.state, privacyRedacted: true),
+                "flame.fill",
+                "Redacted headerSymbol must return flame.fill for \(fixture.name)"
+            )
+            let expectedUnlocked: String
+            switch fixture.state.effectiveMode {
+            case .focus: expectedUnlocked = "flame.fill"
+            case .plannedRest: expectedUnlocked = "pause.circle.fill"
+            case .ordinaryBreak: expectedUnlocked = "timer"
+            case .emergencyRecovery: expectedUnlocked = "key.viewfinder"
+            }
+            XCTAssertEqual(
+                FlintFocusActivityView.headerSymbol(state: fixture.state, privacyRedacted: false),
+                expectedUnlocked,
+                "Unlocked headerSymbol mismatch for \(fixture.name)"
+            )
+        }
+    }
+
+    // LA-U02: Lock Screen and Dynamic Island trailing tints stay neutral when privacy redacted.
+    func testLAU02_TrailingTintsStayNeutralWhenPrivacyRedactedAndDistinctWhenUnlocked() {
+        guard #available(iOS 16.1, *) else { return }
+        for fixture in makePrivacyModeFixtures() {
+            // Redacted: zero emberText orange leak across all 4 modes x stale.
+            assertColorEqual(
+                FlintFocusActivityView.headerTrailingTint(state: fixture.state, privacyRedacted: true),
+                FlintBrand.bone,
+                context: "Lock Screen redacted tint (\(fixture.name))"
+            )
+            assertColorEqual(
+                DynamicIslandExpandedTrailingView.tint(for: fixture.state, privacyRedacted: true),
+                FlintBrand.mist,
+                context: "DI Expanded Trailing redacted tint (\(fixture.name))"
+            )
+
+            // Unlocked: break/recovery uses emberText as specified.
+            let expectedLockScreenUnlocked = fixture.state.isBreakOrRecovery ? FlintBrand.emberText : FlintBrand.bone
+            assertColorEqual(
+                FlintFocusActivityView.headerTrailingTint(state: fixture.state, privacyRedacted: false),
+                expectedLockScreenUnlocked,
+                context: "Lock Screen unlocked tint (\(fixture.name))"
+            )
+            let expectedDIUnlocked = fixture.state.isEmergencyRecovery ? FlintBrand.emberText : FlintBrand.mist
+            assertColorEqual(
+                DynamicIslandExpandedTrailingView.tint(for: fixture.state, privacyRedacted: false),
+                expectedDIUnlocked,
+                context: "DI Expanded Trailing unlocked tint (\(fixture.name))"
+            )
+        }
+    }
+
+    // LA-U03: VoiceOver labels evaluate privacyRedacted BEFORE stale across all 4 modes x freshness.
+    func testLAU03_VoiceOverLabelsEvaluatePrivacyBeforeStaleAcrossAllModes() {
+        guard #available(iOS 16.1, *) else { return }
+        for fixture in makePrivacyModeFixtures() {
+            XCTAssertEqual(
+                FlintFocusActivityView.accessibilitySummary(
+                    state: fixture.state, needsCheck: fixture.stale, privacyRedacted: true
+                ),
+                "Flint. Open Flint to check.",
+                "Lock Screen VoiceOver mismatch for \(fixture.name)"
+            )
+            XCTAssertEqual(
+                fixture.state.expandedCenterAccessibilityLabel(stale: fixture.stale, privacyRedacted: true),
+                "Flint",
+                "DI Expanded Center VoiceOver must prioritize privacyRedacted before stale for \(fixture.name)"
+            )
+            XCTAssertEqual(
+                fixture.state.compactTrailingAccessibilityLabel(stale: fixture.stale, privacyRedacted: true),
+                "Flint",
+                "DI Compact Trailing VoiceOver mismatch for \(fixture.name)"
+            )
+            XCTAssertEqual(
+                fixture.state.minimalAccessibilityLabel(stale: fixture.stale, privacyRedacted: true),
+                "Flint",
+                "DI Minimal VoiceOver mismatch for \(fixture.name)"
+            )
+
+            if fixture.stale {
+                XCTAssertEqual(
+                    fixture.state.expandedCenterAccessibilityLabel(stale: true, privacyRedacted: false),
+                    "Open Flint to check",
+                    "Unlocked stale DI Expanded Center mismatch for \(fixture.name)"
+                )
+                XCTAssertEqual(
+                    fixture.state.compactTrailingAccessibilityLabel(stale: true, privacyRedacted: false),
+                    "Open Flint to check",
+                    "Unlocked stale DI Compact Trailing mismatch for \(fixture.name)"
+                )
+                XCTAssertEqual(
+                    fixture.state.minimalAccessibilityLabel(stale: true, privacyRedacted: false),
+                    "Open Flint to check",
+                    "Unlocked stale DI Minimal mismatch for \(fixture.name)"
+                )
+            }
+        }
+    }
+
+    // LA-U04: Compact Leading and Minimal symbols collapse to flame.fill for all 4 modes x stale.
+    func testLAU04_CompactLeadingAndMinimalSymbolsCollapseToFlameFillWhenPrivacyRedacted() {
+        guard #available(iOS 16.1, *) else { return }
+        let fixtures = makePrivacyModeFixtures()
+        XCTAssertEqual(fixtures.count, 8)
+        for fixture in fixtures {
+            XCTAssertEqual(
+                fixture.state.compactLeadingSymbol(stale: fixture.stale, privacyRedacted: true),
+                "flame.fill",
+                "Redacted compactLeadingSymbol mismatch for \(fixture.name)"
+            )
+            XCTAssertEqual(
+                fixture.state.minimalSymbol(stale: fixture.stale, privacyRedacted: true),
+                "flame.fill",
+                "Redacted minimalSymbol mismatch for \(fixture.name)"
+            )
+        }
+    }
+
+    // LA-U05: Static source audit for unconditional .privacySensitive(), zero raw FlintBrand.ember,
+    // and privacy-before-stale ordering in Live Activity surfaces.
+    func testLAU05_StaticSourceAuditUnconditionalPrivacySensitiveAndZeroRawEmber() throws {
+        let iosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let viewURL = iosRoot.appendingPathComponent("GlanceShared/FlintFocusActivityView.swift")
+        let liveURL = iosRoot.appendingPathComponent("Extensions/FlintWidgetsExtension/FlintFocusLiveActivity.swift")
+
+        let stripComments: (String) -> String = { source in
+            source
+                .components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+        }
+
+        let viewCode = stripComments(try String(contentsOf: viewURL, encoding: .utf8))
+        let liveCode = stripComments(try String(contentsOf: liveURL, encoding: .utf8))
+
+        // Zero conditional .privacySensitive(state.isBreakOrRecovery) or any conditional argument.
+        for (name, code) in [("FlintFocusActivityView.swift", viewCode), ("FlintFocusLiveActivity.swift", liveCode)] {
+            XCTAssertFalse(
+                code.contains(".privacySensitive(state.isBreakOrRecovery)"),
+                "\(name) must not use conditional .privacySensitive(state.isBreakOrRecovery)"
+            )
+            let conditionalSensitive = code
+                .components(separatedBy: ".privacySensitive(")
+                .dropFirst()
+                .filter { !$0.hasPrefix(")") }
+            XCTAssertTrue(
+                conditionalSensitive.isEmpty,
+                "\(name) must only use unconditional .privacySensitive()"
+            )
+            XCTAssertTrue(
+                code.contains(".privacySensitive()"),
+                "\(name) must retain unconditional .privacySensitive() defense-in-depth"
+            )
+        }
+
+        // Zero raw FlintBrand.ember (only FlintBrand.emberText) on adaptive Light ground in FlintFocusActivityView.swift.
+        let rawEmberMatches = viewCode
+            .components(separatedBy: "FlintBrand.ember")
+            .dropFirst()
+            .filter { !$0.hasPrefix("Text") }
+        XCTAssertTrue(
+            rawEmberMatches.isEmpty,
+            "FlintFocusActivityView.swift must never use raw FlintBrand.ember on Light ground"
+        )
+
+        // Verify tint helper delegation and AX5 wrapping guards remain wired.
+        XCTAssertTrue(viewCode.contains("Self.headerTrailingTint("))
+        XCTAssertTrue(viewCode.contains(".fixedSize(horizontal: false, vertical: true)"))
+        XCTAssertTrue(liveCode.contains("DynamicIslandExpandedTrailingView(state:"))
+        XCTAssertTrue(liveCode.contains("if isPrivacyRedacted || stale"))
+        XCTAssertTrue(liveCode.contains("if isPrivacyRedacted {\n            Image(systemName: \"ellipsis\")"))
     }
 }

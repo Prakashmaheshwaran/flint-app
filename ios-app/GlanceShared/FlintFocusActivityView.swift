@@ -13,45 +13,61 @@ struct FlintFocusActivityView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    headerLeading
-                    Spacer(minLength: 8)
-                    headerTrailing
+            if isPrivacyRedacted {
+                Label {
+                    Text("Flint")
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: Self.headerSymbol(state: state, privacyRedacted: true))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .accessibilityHidden(true)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    headerLeading
-                    headerTrailing
-                }
-            }
-            .font(.headline)
+                .font(.headline)
 
-            if needsCheck {
                 Text("Open Flint to check")
                     .foregroundStyle(FlintBrand.bone)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 12) {
-                        countdownBlock
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        headerLeading
                         Spacer(minLength: 8)
-                        targetEndBlock(alignment: .trailing)
+                        headerTrailing
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        countdownBlock
-                        targetEndBlock(alignment: .leading)
+                    VStack(alignment: .leading, spacing: 4) {
+                        headerLeading
+                        headerTrailing
                     }
                 }
-                // On 16.1 the timer stays bounded even without staleDate support.
-                Text("At zero, open Flint to check")
-                    .font(.caption)
-                    .foregroundStyle(FlintBrand.mist)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                .font(.headline)
 
-            Text("Open Flint")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(FlintBrand.bone)
+                if needsCheck {
+                    Text("Open Flint to check")
+                        .foregroundStyle(FlintBrand.bone)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .top, spacing: 12) {
+                            countdownBlock
+                            Spacer(minLength: 8)
+                            targetEndBlock(alignment: .trailing)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            countdownBlock
+                            targetEndBlock(alignment: .leading)
+                        }
+                    }
+                    // On 16.1 the timer stays bounded even without staleDate support.
+                    Text("At zero, open Flint to check")
+                        .font(.caption)
+                        .foregroundStyle(FlintBrand.mist)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("Open Flint")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(FlintBrand.bone)
+            }
         }
         .padding(16)
         .foregroundStyle(FlintBrand.bone)
@@ -67,8 +83,10 @@ struct FlintFocusActivityView: View {
         if resting {
             Label {
                 Text("Pomodoro · planned rest")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .privacySensitive()
             } icon: {
-                Image(systemName: state.symbolName)
+                Image(systemName: Self.headerSymbol(state: state, privacyRedacted: isPrivacyRedacted))
                     .foregroundStyle(FlintBrand.emberText)
                     .accessibilityHidden(true)
             }
@@ -113,7 +131,7 @@ struct FlintFocusActivityView: View {
 
     private var headerTrailing: some View {
         Text(state.displayTier)
-            .foregroundStyle(state.isBreakOrRecovery ? FlintBrand.emberText : FlintBrand.bone)
+            .foregroundStyle(Self.headerTrailingTint(state: state, privacyRedacted: isPrivacyRedacted))
             .privacySensitive()
     }
 
@@ -122,12 +140,12 @@ struct FlintFocusActivityView: View {
             Text(state.countdownLabel)
                 .font(.caption)
                 .foregroundStyle(FlintBrand.mist)
-                .privacySensitive(state.isBreakOrRecovery)
+                .privacySensitive()
             Text(timerInterval: state.startedAt...max(state.startedAt, state.countdownEnd), countsDown: true)
                 .monospacedDigit()
                 .font(.title2)
                 .foregroundStyle(FlintBrand.bone)
-                .privacySensitive(state.isBreakOrRecovery)
+                .privacySensitive()
         }
     }
 
@@ -136,19 +154,23 @@ struct FlintFocusActivityView: View {
             Text(state.displayEndLabel)
                 .font(.caption)
                 .foregroundStyle(FlintBrand.mist)
-                .privacySensitive(state.isBreakOrRecovery)
+                .privacySensitive()
             Text(state.displayEndDate, style: .time)
                 .foregroundStyle(FlintBrand.bone)
-                .privacySensitive(state.isBreakOrRecovery)
+                .privacySensitive()
         }
     }
 
     static func headerSymbol(state: FlintFocusActivityAttributes.ContentState,
                              privacyRedacted: Bool) -> String {
-        if state.isBreakOrRecovery {
-            return privacyRedacted ? "flame.fill" : state.symbolName
-        }
-        return state.isPlannedRest ? state.symbolName : "flame.fill"
+        if privacyRedacted { return "flame.fill" }
+        return state.symbolName
+    }
+
+    static func headerTrailingTint(state: FlintFocusActivityAttributes.ContentState,
+                                   privacyRedacted: Bool) -> Color {
+        if privacyRedacted { return FlintBrand.bone }
+        return state.isBreakOrRecovery ? FlintBrand.emberText : FlintBrand.bone
     }
 
     /// Static VoiceOver summary evaluated at focus time (zero per-second tick spam).
@@ -194,5 +216,32 @@ struct FlintFocusActivityView: View {
             }
             return "Flint \(state.cause), \(state.displayTier). Planned end at \(endTime). At zero, open Flint to check."
         }
+    }
+}
+
+/// Shared between `FlintWidgetsExtension` and `FlintTests` so Dynamic Island trailing
+/// redaction and tinting remain directly unit-testable without booting a simulator.
+@available(iOS 16.1, *)
+struct DynamicIslandExpandedTrailingView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    var body: some View {
+        if !isPrivacyRedacted {
+            Text(state.displayTier)
+                .font(.caption)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(Self.tint(for: state, privacyRedacted: isPrivacyRedacted))
+                .privacySensitive()
+        }
+    }
+
+    static func tint(for state: FlintFocusActivityAttributes.ContentState,
+                     privacyRedacted: Bool) -> Color {
+        if privacyRedacted { return FlintBrand.mist }
+        return state.isEmergencyRecovery ? FlintBrand.emberText : FlintBrand.mist
     }
 }

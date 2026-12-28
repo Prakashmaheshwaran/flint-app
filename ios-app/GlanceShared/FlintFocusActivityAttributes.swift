@@ -199,8 +199,8 @@ struct FlintFocusActivityAttributes: ActivityAttributes {
         }
 
         func expandedCenterAccessibilityLabel(stale: Bool, privacyRedacted: Bool) -> String {
-            if stale { return "Open Flint to check" }
             if privacyRedacted { return "Flint" }
+            if stale { return "Open Flint to check" }
             let endTime = displayEndDate.formatted(date: .omitted, time: .shortened)
             let staleTime = staleAt.formatted(date: .omitted, time: .shortened)
             if showsCheckInIndicator {
