@@ -105,21 +105,33 @@ struct RuleDeletionGuardPresentation: Equatable, Sendable {
         customHeading ?? "Can’t delete \(itemName)"
     }
 
-    var reasonText: String {
+    var reasonText: String { reasonText(during: .unavailable) }
+
+    /// Recovery can explain a refused deletion. It can never authorize one.
+    func reasonText(during recovery: RuleRecoveryStatus?) -> String {
+        let explanation: String
         switch status {
         case .allowed:
             return ""
         case .blocked:
-            if let customLead, !customLead.isEmpty {
-                return "\(customLead) Rules and groups can’t be deleted while protection is active."
-            }
-            return "Rules and groups can’t be deleted while protection is active."
+            explanation = "Rules and groups can’t be deleted while protection is active."
         case .unavailable:
-            if let customLead, !customLead.isEmpty {
-                return "\(customLead) Flint can’t check protection right now. Nothing was deleted. Try again when protection is available."
+            switch recovery {
+            case nil:
+                explanation = "Checking Emergency Pass status. Nothing was deleted."
+            case .paused:
+                explanation = "You can’t delete rules or groups during Emergency Pass recovery."
+                    + " Check again after recovery ends."
+            case .applying:
+                explanation = "Emergency Pass recovery needs to finish."
+                    + " Open Emergency Pass to check its progress. Nothing was deleted."
+            case .enforcing, .unavailable:
+                explanation = "Flint can’t check protection right now. Nothing was deleted."
+                    + " Try again when protection is available."
             }
-            return "Flint can’t check protection right now. Nothing was deleted. Try again when protection is available."
         }
+        guard let customLead, !customLead.isEmpty else { return explanation }
+        return "\(customLead) \(explanation)"
     }
 
     var blockers: [RuleDeletionBlockerItem] {
@@ -150,7 +162,7 @@ struct RuleDeletionGuardPresentation: Equatable, Sendable {
         case .allowed:
             return nil
         case .unavailable:
-            return "Protection state unavailable. Tap for details."
+            return "Deletion unavailable. Tap for details."
         case .blocked:
             if let next = nextOpportunityText { return next }
             return "Protection is active. Tap for details."
@@ -224,6 +236,7 @@ struct RuleDeletionGuardContent: View {
     let onCheckAgain: () -> Void
     let onEmergencyPass: () -> Void
     let onBack: () -> Void
+    var recovery: RuleRecoveryStatus? = .unavailable
 
     @AccessibilityFocusState private var reasonFocused: Bool
     @State private var didFocusReason = false
@@ -235,7 +248,7 @@ struct RuleDeletionGuardContent: View {
                     Text(presentation.heading)
                         .flintTitle(22)
                         .accessibilityAddTraits(.isHeader)
-                    Text(presentation.reasonText)
+                    Text(presentation.reasonText(during: recovery))
                         .font(FlintFont.text(15, relativeTo: .body))
                         .foregroundStyle(FlintBrand.mist)
                         .fixedSize(horizontal: false, vertical: true)
@@ -340,13 +353,15 @@ struct RuleDeletionGuardSheet: View {
     let onDismiss: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var passStatus: FlintEmergencyPassStatus?
+    @State private var refreshID = UUID()
+    @State private var passRead: Result<FlintEmergencyPassStatus, FlintEmergencyPassError>?
 
     var body: some View {
+        let status = try? passRead?.get()
         NavigationStack {
             RuleDeletionGuardContent(
                 presentation: presentation,
-                passSummary: RuleDeletionGuardPresentation.passSummary(from: passStatus),
+                passSummary: passRead == nil ? "Checking…" : RuleDeletionGuardPresentation.passSummary(from: status),
                 onCheckAgain: {
                     refreshPass()
                     onCheckAgain()
@@ -356,7 +371,8 @@ struct RuleDeletionGuardSheet: View {
                     onOpenEmergencyPass()
                     NotificationCenter.default.post(name: .flintOpenEmergencyPass, object: nil)
                 },
-                onBack: onDismiss
+                onBack: onDismiss,
+                recovery: passRead == nil ? nil : RuleRecoveryStatus(status)
             )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -365,7 +381,11 @@ struct RuleDeletionGuardSheet: View {
                 }
             }
         }
-        .onAppear { refreshPass() }
+        .task(id: refreshID) { [request = refreshID] in
+            let result = await FlintEmergencyPassController.displayStatus()
+            guard !Task.isCancelled, request == refreshID else { return }
+            passRead = result
+        }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 refreshPass()
@@ -379,11 +399,8 @@ struct RuleDeletionGuardSheet: View {
     }
 
     private func refreshPass() {
-        Task {
-            passStatus = await Task.detached(priority: .userInitiated) {
-                try? FlintEmergencyPassController().status().get()
-            }.value
-        }
+        passRead = nil
+        refreshID = UUID()
     }
 }
 
@@ -395,12 +412,15 @@ final class RuleDeletionGuardMonitor: ObservableObject {
     private var generation = 0
 
     func refresh() {
+        refresh { FlintRuleDeletionGuard.evaluate() }
+    }
+
+    @discardableResult
+    func refresh(using evaluate: @escaping @Sendable () -> FlintDeletionGuardState) -> Task<Void, Never> {
         generation += 1
         let token = generation
-        Task {
-            let evaluated = await Task.detached(priority: .userInitiated) {
-                FlintRuleDeletionGuard.evaluate()
-            }.value
+        return Task {
+            let evaluated = await Task.detached(priority: .userInitiated, operation: evaluate).value
             guard token == generation else { return }
             status = RuleDeletionGuardPresentation.Status(from: evaluated)
         }
@@ -411,6 +431,8 @@ final class RuleDeletionGuardMonitor: ObservableObject {
         nextOpportunity: Date?,
         hasOpenEnded: Bool
     ) {
+        // A commit-time refusal supersedes any editor read still in flight.
+        generation += 1
         status = .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
     }
 
