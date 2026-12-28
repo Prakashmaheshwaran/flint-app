@@ -29,6 +29,7 @@ enum PickedTarget: Hashable, Identifiable {
 /// "Apps and sites": everything picked in a saved rule, limit or Open Limit, each linking to what
 /// covers it today. Categories are listed by their rules, not here — their members are opaque.
 struct AppsListView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var inventory: AppTargetInventory?
     @State private var hasLoaded = false
     @State private var refreshAt: Date?
@@ -60,12 +61,28 @@ struct AppsListView: View {
                         ForEach(inventory.targets) { target in
                             NavigationLink { AppDetailView(target: target) } label: {
                                 HStack(spacing: 14) {
-                                    FlintAppTile(target: target, size: 40)
-                                    target.label
-                                        .labelStyle(.titleOnly)
-                                        .font(FlintFont.text(15, weight: .semibold))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Spacer(minLength: 8)
+                                    if dynamicTypeSize.isAccessibilitySize {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            FlintAppTile(target: target, size: 40)
+                                            target.label
+                                                .labelStyle(.titleOnly)
+                                                .font(FlintFont.text(15, weight: .semibold))
+                                                .foregroundStyle(FlintBrand.bone)
+                                                .multilineTextAlignment(.leading)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.vertical, 10)
+                                    } else {
+                                        FlintAppTile(target: target, size: 40)
+                                        target.label
+                                            .labelStyle(.titleOnly)
+                                            .font(FlintFont.text(15, weight: .semibold))
+                                            .foregroundStyle(FlintBrand.bone)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 8)
+                                    }
                                     FlintChevron()
                                 }
                                 .frame(minHeight: 58)

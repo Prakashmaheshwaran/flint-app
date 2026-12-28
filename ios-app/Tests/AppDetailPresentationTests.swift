@@ -1,5 +1,7 @@
 import XCTest
-import FlintCore
+import FamilyControls
+import ManagedSettings
+@testable import FlintCore
 @testable import Flint
 
 /// App/Site detail wording follows only what the contributors query returned (ADR-012 §3/§5/§8).
@@ -96,8 +98,8 @@ final class AppDetailPresentationTests: XCTestCase {
         let metering = cause("instagram:cycle", .hardcore, end: 3_600, enforcing: false, kind: .timeLimit)
         let detail = make(.notProtected, [metering])
         let row = try XCTUnwrap(detail.rows.first)
-        XCTAssertEqual(row.kind, "Usage cooldown")
-        XCTAssertEqual(row.tier, "Pro")
+        XCTAssertEqual(row.kind, "Instagram preset")
+        XCTAssertEqual(row.tier, "Hardcore")
         XCTAssertFalse(row.detail.contains("today"))
         XCTAssertFalse(row.detail.contains("until"))
     }
@@ -116,13 +118,179 @@ final class AppDetailPresentationTests: XCTestCase {
         input.state = .degraded
         let detail = AppDetailPresentation(input)
         XCTAssertNil(detail.ordinaryBreakEnd)
+        XCTAssertTrue(detail.showsDegradedNote)
+        XCTAssertEqual(detail.headline, .blocked(name: "Study", others: 0, until: schedule.end))
+        let row = try XCTUnwrap(detail.rows.first)
+        XCTAssertEqual(row.detail, "Active in Flint until \(AppDetailPresentation.endText(try XCTUnwrap(schedule.end)))")
+    }
+
+    func testDegradedNonEnforcingCauseStaysUncertainWithoutPromisingNotBlockingOrUntil() throws {
+        let unconfirmed = cause("Study", .easy, end: 600, enforcing: false)
+        let detail = AppDetailPresentation(.init(
+            state: .degraded,
+            causes: [unconfirmed],
+            coverageUncertain: false,
+            ordinaryBreakEnd: now.addingTimeInterval(30)
+        ))
         XCTAssertEqual(detail.headline, .uncertain)
-        XCTAssertFalse(try XCTUnwrap(detail.rows.first).detail.contains("until"))
+        XCTAssertNil(detail.ordinaryBreakEnd)
+        XCTAssertTrue(detail.showsDegradedNote)
+        let row = try XCTUnwrap(detail.rows.first)
+        XCTAssertEqual(row.detail, "Flint can’t confirm this block right now")
+        XCTAssertFalse(row.detail.lowercased().contains("not blocking"))
+        XCTAssertFalse(row.detail.lowercased().contains("until"))
     }
 
     func testDegradedAndUncertaintyNotes() {
         XCTAssertTrue(make(.degraded).showsDegradedNote)
         XCTAssertTrue(make(.protected, [cause("a", .easy, end: 60)], uncertain: true).showsUncertaintyNote)
         XCTAssertFalse(make(.protected, [], uncertain: true).showsUncertaintyNote)
+    }
+
+    func testMixedDegradedFixturesPreserveHealthySiblingAndKeepUnconfirmedPresetUncertain() throws {
+        let daytime = ISO8601DateFormatter().date(from: "2026-10-28T15:00:00Z")!
+        let triggerTime = daytime.addingTimeInterval(300)
+        let workEnd = ISO8601DateFormatter().date(from: "2026-10-28T23:00:00Z")!
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let siblingApp: ApplicationToken = try fictionalRuleToken("app-detail-healthy-sibling")
+        let instagramApp: ApplicationToken = try fictionalRuleToken("app-detail-instagram-wake")
+        let instagramBytes = try JSONEncoder().encode(instagramApp)
+        let siblingKey = FlintProtectionStatus.targetKey(for: siblingApp)
+        let instagramKey = FlintProtectionStatus.targetKey(for: instagramApp)
+
+        func makeFixtureStore(at date: Date) throws -> (UserDefaults, FlintGroupStore, String) {
+            let suite = "AppDetailPresentationTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let store = try XCTUnwrap(FlintGroupStore(suiteName: suite))
+            XCTAssertTrue(store.saveLimits([]))
+            XCTAssertTrue(FlintOpenLimitRule.saveAll([], to: defaults))
+            var selection = FamilyActivitySelection()
+            selection.applicationTokens = [siblingApp]
+            let rule = FlintScheduleRule(
+                id: "schedule",
+                name: "Work",
+                schedule: .init(startHour: 0, endHour: 23),
+                selection: selection,
+                protection: .init(timeZoneID: "UTC")
+            )
+            XCTAssertTrue(store.saveRules([rule]))
+            var health = store.loadArmingHealth()
+            health.domains["schedules"] = .init(
+                enabled: 1,
+                attempted: 1,
+                armed: 1,
+                failures: [],
+                updatedAt: date,
+                observedActivities: [rule.monitorName]
+            )
+            store.saveArmingHealth(health)
+            addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+            return (defaults, store, rule.monitorName)
+        }
+
+        func makeLedger(at date: Date, instagram: InstagramCycle) -> FlintLedgerState {
+            var state = FlintLedgerState(initializedAt: date)
+            state.version = 2
+            state.sessionAuthority = nil
+            state.sessionAuthorityVersion = nil
+            state.pass.usage = .neverUsed
+            state.instagram = instagram
+            return state
+        }
+
+        func makeEnv(at date: Date, monotonic: TimeInterval, store: FlintGroupStore,
+                     activities: Set<String>, state: FlintLedgerState) -> FlintProtectionStatus.ObservationEnvironment {
+            .init(
+                authorized: { true },
+                registeredActivities: { activities },
+                clock: .init(
+                    now: { date },
+                    monotonic: { monotonic },
+                    bootSessionID: { "fixture-boot" },
+                    calendar: { utcCalendar }
+                ),
+                loadActiveSession: { store.loadActiveSession() },
+                hasActiveSessionRecord: { store.loadActiveSession() != nil },
+                loadArmingHealth: { store.loadArmingHealth() },
+                loadLedgerState: { state }
+            )
+        }
+
+        // 1. Mixed degraded fixture (malformed preset token -> `state_unavailable` + healthy enforcing Work sibling).
+        do {
+            let (defaults, store, monitorName) = try makeFixtureStore(at: daytime)
+            var malformedCycle = InstagramCycle(
+                token: Data([0x01]),
+                now: .init(wall: daytime, monotonic: 1_000, bootID: "fixture-boot"),
+                calendar: utcCalendar
+            )
+            malformedCycle.installing = false
+            malformedCycle.pending = false
+            malformedCycle.needsRepair = false
+            malformedCycle.wakeUnavailable = false
+            let activities = InstagramRegistration(malformedCycle, calendar: utcCalendar, now: daytime)
+                .required.union([monitorName])
+            let env = makeEnv(at: daytime, monotonic: 1_000, store: store, activities: activities,
+                              state: makeLedger(at: daytime, instagram: malformedCycle))
+
+            var coverage = FlintProtectionStatus.currentCoverage(now: daytime, defaults: defaults, environment: env) { _ in nil }
+            coverage.ordinaryBreakEnd = daytime.addingTimeInterval(300)
+            let detail = AppDetailLoader.presentation(for: siblingKey, coverage: coverage)
+            XCTAssertEqual(detail.headline, .blocked(name: "Work", others: 0, until: workEnd))
+            XCTAssertTrue(detail.showsDegradedNote)
+            XCTAssertTrue(detail.showsUncertaintyNote)
+            XCTAssertNil(detail.ordinaryBreakEnd)
+            let row = try XCTUnwrap(detail.rows.first)
+            XCTAssertEqual(row.detail, "Active in Flint until \(AppDetailPresentation.endText(workEnd))")
+        }
+
+        // 2. Mixed degraded fixture (`wakeUnavailable` preset cooldown + healthy enforcing Work sibling).
+        do {
+            let (defaults, store, monitorName) = try makeFixtureStore(at: triggerTime)
+            var wakeCycle = InstagramCycle(
+                token: instagramBytes,
+                now: .init(wall: daytime, monotonic: 1_000, bootID: "fixture-boot"),
+                calendar: utcCalendar
+            )
+            wakeCycle.installing = false
+            wakeCycle.pending = false
+            wakeCycle.needsRepair = false
+            wakeCycle.wakeUnavailable = false
+            let spentMeter = wakeCycle.meter
+            let spentEvent = wakeCycle.event
+            wakeCycle.advance(.init(wall: triggerTime, monotonic: 1_300, bootID: "fixture-boot"),
+                              calendar: utcCalendar, activity: spentMeter, threshold: spentEvent)
+            XCTAssertTrue(wakeCycle.cooling)
+            wakeCycle.wakeUnavailable = true
+            wakeCycle.needsRepair = false
+            wakeCycle.pending = false
+            let activities = InstagramRegistration(wakeCycle, calendar: utcCalendar, now: triggerTime)
+                .required.union([monitorName])
+            let env = makeEnv(at: triggerTime, monotonic: 1_300, store: store, activities: activities,
+                              state: makeLedger(at: triggerTime, instagram: wakeCycle))
+
+            var coverage = FlintProtectionStatus.currentCoverage(now: triggerTime, defaults: defaults, environment: env) { _ in nil }
+            coverage.ordinaryBreakEnd = triggerTime.addingTimeInterval(300)
+
+            let siblingDetail = AppDetailLoader.presentation(for: siblingKey, coverage: coverage)
+            XCTAssertEqual(siblingDetail.headline, .blocked(name: "Work", others: 0, until: workEnd))
+            XCTAssertTrue(siblingDetail.showsDegradedNote)
+            XCTAssertFalse(siblingDetail.showsUncertaintyNote)
+            XCTAssertNil(siblingDetail.ordinaryBreakEnd)
+            let siblingRow = try XCTUnwrap(siblingDetail.rows.first)
+            XCTAssertEqual(siblingRow.detail, "Active in Flint until \(AppDetailPresentation.endText(workEnd))")
+
+            let instagramDetail = AppDetailLoader.presentation(for: instagramKey, coverage: coverage)
+            XCTAssertEqual(instagramDetail.headline, .uncertain)
+            XCTAssertTrue(instagramDetail.showsDegradedNote)
+            XCTAssertFalse(instagramDetail.showsUncertaintyNote)
+            XCTAssertNil(instagramDetail.ordinaryBreakEnd)
+            let presetRow = try XCTUnwrap(instagramDetail.rows.first)
+            XCTAssertEqual(presetRow.kind, "Instagram preset")
+            XCTAssertEqual(presetRow.tier, "Hardcore")
+            XCTAssertEqual(presetRow.detail, "Flint can’t confirm this block right now")
+        }
     }
 }

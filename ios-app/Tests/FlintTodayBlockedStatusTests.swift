@@ -815,6 +815,203 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
         }
     }
 
+    func testMixedDegradedPresetAndHealthySiblingPreservesEnforcingTimingAndOverlapCallout() throws {
+        let workEnd = baseNow.addingTimeInterval(3_600)
+        let presetEnd = baseNow.addingTimeInterval(7_200)
+        let causes: [FlintProtectionStatusSnapshot.Cause] = [
+            .init(id: "schedule", kind: .recurringSchedule, displayName: "Work", tier: .harder, end: workEnd, enforcing: true),
+            .init(id: InstagramCycle.ruleID, kind: .timeLimit, displayName: "Instagram preset", tier: .hardcore, end: presetEnd, enforcing: false),
+        ]
+
+        let variants: [(label: String, reasons: [String], presetHint: FlintProtectionStatus.CoverageInputs.SelectionHint, expectedScope: String?)] = [
+            ("malformed_state_unavailable", ["state_unavailable"], .unknown, nil),
+            ("wake_unavailable", ["registration_failed"], .chosen(items: 1, includesCategories: false), "1 item"),
+        ]
+
+        for variant in variants {
+            let presentation = BlockedStatusPresentation(.init(
+                snapshot: makeSnapshot(state: .degraded, causes: causes, degradedReasons: variant.reasons),
+                selectionHints: [
+                    "schedule": .chosen(items: 1, includesCategories: false),
+                    InstagramCycle.ruleID: variant.presetHint,
+                ],
+                unavailableSources: [],
+                ordinaryBreakEnd: baseNow.addingTimeInterval(300),
+                now: baseNow
+            ))
+
+            XCTAssertEqual(presentation.state, .degraded, variant.label)
+            XCTAssertEqual(presentation.headline, "Some rules need a check", variant.label)
+            XCTAssertNil(presentation.ordinaryBreakEnd, variant.label)
+            XCTAssertTrue(presentation.showsOverlapCallout, variant.label)
+            XCTAssertTrue(presentation.showsCheckAgain, variant.label)
+            XCTAssertTrue(presentation.showsEmergencyPass, variant.label)
+            XCTAssertFalse(presentation.allowsQuietIdle, variant.label)
+
+            let workRow = try XCTUnwrap(presentation.rows.first { $0.causeID == "schedule" }, variant.label)
+            XCTAssertEqual(workRow.timingDetail, "Until \(AppDetailPresentation.endText(workEnd, now: baseNow))", variant.label)
+
+            let presetRow = try XCTUnwrap(presentation.rows.first { $0.causeID == InstagramCycle.ruleID }, variant.label)
+            XCTAssertEqual(presetRow.kindLabel, "Instagram preset", variant.label)
+            XCTAssertEqual(presetRow.tierLabel, "Hardcore", variant.label)
+            XCTAssertEqual(presetRow.timingDetail, "Flint can’t confirm this rule right now", variant.label)
+            XCTAssertEqual(presetRow.scopeSummary, variant.expectedScope, variant.label)
+            XCTAssertEqual(presetRow.noEarlyStopNote, "No breaks or early stop.", variant.label)
+
+            let content = BlockedStatusContent(
+                presentation: presentation,
+                onCheckAgain: {},
+                onCheckApp: {},
+                onOpenRules: {},
+                onEmergencyPass: {}
+            )
+            XCTAssertTrue(content.noteTexts.contains(BlockedStatusPresentation.overlapCallout), variant.label)
+            XCTAssertEqual(content.noteTexts.last, BlockedStatusPresentation.honestySentence, variant.label)
+        }
+    }
+
+    func testMalformedPresetAloneRecoveryPriorityAndStaleSnapshotGuard() throws {
+        let presetEnd = baseNow.addingTimeInterval(7_200)
+        let workEnd = baseNow.addingTimeInterval(3_600)
+        let recoveryUntil = baseNow.addingTimeInterval(1_800)
+        let presetCause = FlintProtectionStatusSnapshot.Cause(
+            id: InstagramCycle.ruleID,
+            kind: .timeLimit,
+            displayName: "Instagram preset",
+            tier: .hardcore,
+            end: presetEnd,
+            enforcing: false
+        )
+        let workCause = FlintProtectionStatusSnapshot.Cause(
+            id: "schedule",
+            kind: .recurringSchedule,
+            displayName: "Work",
+            tier: .harder,
+            end: workEnd,
+            enforcing: true
+        )
+
+        // 1. Malformed preset alone stays `.degraded` (not `.unavailable`) when no source domain failed.
+        let malformedAlone = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(state: .degraded, causes: [presetCause], degradedReasons: ["state_unavailable"]),
+            selectionHints: [InstagramCycle.ruleID: .unknown],
+            unavailableSources: [],
+            now: baseNow
+        ))
+        XCTAssertEqual(malformedAlone.state, .degraded)
+        XCTAssertEqual(malformedAlone.headline, "Some rules need a check")
+        XCTAssertTrue(malformedAlone.showsEmergencyPass)
+        XCTAssertFalse(malformedAlone.allowsQuietIdle)
+        let aloneRow = try XCTUnwrap(malformedAlone.rows.first)
+        XCTAssertEqual(aloneRow.kindLabel, "Instagram preset")
+        XCTAssertEqual(aloneRow.tierLabel, "Hardcore")
+        XCTAssertEqual(aloneRow.timingDetail, "Flint can’t confirm this rule right now")
+        XCTAssertNil(aloneRow.scopeSummary)
+
+        // 2. Active Emergency Pass (`.suspended`) takes priority over `state_unavailable`.
+        let suspended = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .suspended,
+                causes: [workCause, presetCause],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: recoveryUntil),
+                degradedReasons: ["state_unavailable"]
+            ),
+            now: baseNow
+        ))
+        XCTAssertEqual(suspended.state, .recovery(until: recoveryUntil))
+        XCTAssertEqual(suspended.headline, "Paused for Emergency Pass")
+        XCTAssertTrue(suspended.rows.allSatisfy { $0.timingDetail == "Paused by Emergency Pass" })
+
+        // 3. `recovery_applying` takes priority over `.suspended` and keeps enforcing sibling rows unconfirmed.
+        let applying = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .suspended,
+                causes: [workCause, presetCause],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: recoveryUntil),
+                degradedReasons: ["recovery_applying", "state_unavailable"]
+            ),
+            now: baseNow
+        ))
+        XCTAssertTrue(applying.isApplyingRecovery)
+        XCTAssertEqual(applying.state, .degraded)
+        XCTAssertEqual(applying.headline, "Recovery needs to finish")
+        XCTAssertTrue(applying.rows.allSatisfy { $0.timingDetail == "Flint can’t confirm this rule right now" })
+
+        // 4. Stale snapshots (past `validUntil` or future `observedAt`) always degrade to `.unavailable`.
+        let staleSnapshots: [FlintProtectionStatusSnapshot] = [
+            makeSnapshot(
+                state: .suspended,
+                causes: [workCause],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: recoveryUntil),
+                observedAt: baseNow.addingTimeInterval(-600),
+                validUntil: baseNow
+            ),
+            makeSnapshot(
+                state: .suspended,
+                causes: [workCause],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: recoveryUntil),
+                degradedReasons: ["recovery_applying"],
+                observedAt: baseNow.addingTimeInterval(-600),
+                validUntil: baseNow.addingTimeInterval(-1)
+            ),
+            makeSnapshot(
+                state: .protected,
+                causes: [workCause, presetCause],
+                observedAt: baseNow.addingTimeInterval(60),
+                validUntil: baseNow.addingTimeInterval(3_600)
+            ),
+        ]
+        for staleSnapshot in staleSnapshots {
+            let stale = BlockedStatusPresentation(.init(
+                snapshot: staleSnapshot,
+                selectionHints: ["schedule": .allowList(exceptions: 2)],
+                ordinaryBreakEnd: baseNow.addingTimeInterval(300),
+                now: baseNow
+            ))
+            XCTAssertFalse(stale.isApplyingRecovery)
+            XCTAssertEqual(stale.state, .unavailable)
+            XCTAssertEqual(stale.headline, "Can’t check blocks")
+            XCTAssertTrue(stale.rows.isEmpty)
+            XCTAssertNil(stale.ordinaryBreakEnd)
+            XCTAssertFalse(stale.showsOverlapCallout)
+            XCTAssertFalse(stale.showsAllowListCallout)
+            XCTAssertFalse(stale.showsCategoryCallout)
+            XCTAssertTrue(stale.showsCheckAgain)
+            XCTAssertTrue(stale.showsEmergencyPass)
+        }
+
+        // 5. Stale snapshot with unreadable source domains keeps missing-domain headline parity.
+        let staleWithMissingDomain = BlockedStatusPresentation(.init(
+            snapshot: staleSnapshots[0],
+            unavailableSources: [.schedules],
+            now: baseNow
+        ))
+        XCTAssertEqual(staleWithMissingDomain.state, .unavailable)
+        XCTAssertEqual(staleWithMissingDomain.headline, "Some rules can’t be read")
+        XCTAssertEqual(staleWithMissingDomain.missingDomains, ["Schedules"])
+        XCTAssertTrue(staleWithMissingDomain.rows.isEmpty)
+
+        // 6. Paid/Pro usage cooldown keeps "Usage cooldown" + "Pro" alongside free Instagram preset "Hardcore".
+        let proCooldown = FlintProtectionStatusSnapshot.Cause(
+            id: "usageCooldown:social",
+            kind: .timeLimit,
+            displayName: "Social cooldown",
+            tier: .hardcore,
+            end: workEnd,
+            enforcing: true
+        )
+        let mixedTiers = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(state: .protected, causes: [proCooldown, presetCause]),
+            now: baseNow
+        ))
+        let cooldownRow = try XCTUnwrap(mixedTiers.rows.first { $0.causeID == "usageCooldown:social" })
+        XCTAssertEqual(cooldownRow.kindLabel, "Usage cooldown")
+        XCTAssertEqual(cooldownRow.tierLabel, "Pro")
+        let pairedPresetRow = try XCTUnwrap(mixedTiers.rows.first { $0.causeID == InstagramCycle.ruleID })
+        XCTAssertEqual(pairedPresetRow.kindLabel, "Instagram preset")
+        XCTAssertEqual(pairedPresetRow.tierLabel, "Hardcore")
+    }
+
     func testCheckAppCallbackIsIndependentOfRetryAndRecovery() {
         var didTapCheckApp = false
         let clear = BlockedStatusPresentation(.init(snapshot: makeSnapshot(state: .notProtected, causes: []), now: baseNow))
@@ -833,11 +1030,14 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
         state: FlintProtectionStatusSnapshot.State,
         causes: [FlintProtectionStatusSnapshot.Cause],
         pass: FlintProtectionStatusSnapshot.Pass = .init(eligibility: .available),
-        degradedReasons: [String] = []
+        degradedReasons: [String] = [],
+        observedAt: Date? = nil,
+        validUntil: Date? = nil
     ) -> FlintProtectionStatusSnapshot {
-        FlintProtectionStatusSnapshot(
-            observedAt: baseNow,
-            validUntil: baseNow.addingTimeInterval(3_600),
+        let observed = observedAt ?? baseNow
+        return FlintProtectionStatusSnapshot(
+            observedAt: observed,
+            validUntil: validUntil ?? observed.addingTimeInterval(3_600),
             state: state,
             session: nil,
             headline: causes.first(where: \.enforcing),

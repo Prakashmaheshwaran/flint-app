@@ -139,14 +139,16 @@ struct BlockedStatusPresentation: Equatable {
     }
 
     init(_ input: Input) {
-        isApplyingRecovery = input.snapshot?.degradedReasons.contains("recovery_applying") == true
         honestyNote = Self.honestySentence
         let domains = Self.domainNames(for: input.unavailableSources)
         missingDomains = domains
 
-        guard let snapshot = input.snapshot else {
+        guard let snapshot = input.snapshot,
+              !(snapshot.observedAt > input.now),
+              !(snapshot.validUntil.map { $0 <= input.now } ?? false) else {
+            isApplyingRecovery = false
             state = .unavailable
-            headline = "Can’t check blocks"
+            headline = domains.isEmpty ? "Can’t check blocks" : "Some rules can’t be read"
             bodyCopy = Self.unavailableBody(domains: domains)
             rows = []
             ordinaryBreakEnd = nil
@@ -158,6 +160,10 @@ struct BlockedStatusPresentation: Equatable {
             return
         }
 
+        let reasons = Set(snapshot.degradedReasons)
+        let applyingRecovery = reasons.contains("recovery_applying")
+        isApplyingRecovery = applyingRecovery
+
         let orderedCauses = AppDetailPresentation.ordered(snapshot.causes)
         let mappedRows: [Row] = snapshot.state == .unavailable
             ? []
@@ -165,7 +171,8 @@ struct BlockedStatusPresentation: Equatable {
                 Self.makeRow(
                     offset: offset,
                     cause: cause,
-                    snapshotState: snapshot.degradedReasons.contains("recovery_applying") ? .degraded : snapshot.state,
+                    snapshotState: applyingRecovery ? .degraded : snapshot.state,
+                    isApplyingRecovery: applyingRecovery,
                     hint: input.selectionHints[cause.id] ?? .unknown,
                     now: input.now
                 )
@@ -175,14 +182,12 @@ struct BlockedStatusPresentation: Equatable {
         showsAllowListCallout = mappedRows.contains(where: \.isAllowList)
         showsCategoryCallout = mappedRows.contains(where: \.includesCategories)
 
-        let reasons = Set(snapshot.degradedReasons)
         let isUnauthorized = reasons.contains("not_authorized")
         let recoveryUntil = snapshot.pass.recoveryUntil.flatMap { $0 > input.now ? $0 : nil }
         let isRecovery = snapshot.state == .suspended || recoveryUntil != nil
         let isUnavailable = snapshot.state == .unavailable
             || !domains.isEmpty
             || reasons.contains("record_unreadable")
-            || reasons.contains("state_unavailable")
         let isDegraded = snapshot.state == .degraded || !reasons.isEmpty
 
         if isUnauthorized {
@@ -192,7 +197,7 @@ struct BlockedStatusPresentation: Equatable {
             ordinaryBreakEnd = nil
             showsCheckAgain = true
             showsEmergencyPass = false
-        } else if reasons.contains("recovery_applying") {
+        } else if applyingRecovery {
             state = .degraded
             headline = "Recovery needs to finish"
             bodyCopy = "Flint hasn’t confirmed all changes yet. Open Emergency Pass to check the saved recovery."
@@ -276,15 +281,17 @@ struct BlockedStatusPresentation: Equatable {
         offset: Int,
         cause: FlintProtectionStatusSnapshot.Cause,
         snapshotState: FlintProtectionStatusSnapshot.State,
+        isApplyingRecovery: Bool,
         hint: FlintProtectionStatus.CoverageInputs.SelectionHint,
         now: Date
     ) -> Row {
         let isCooldown = cause.isCooldown
+        let isUsageCooldown = FlintUsageCooldownRule.isCooldownCommitment(cause.id)
         let isDelayedBlock = cause.kind == .oneShotSchedule && cause.id == FlintDelayedBlock.commitmentID
-        let kindLabel = isCooldown && !FlintUsageCooldownRule.isCooldownCommitment(cause.id) ? "Instagram preset" : isCooldown
+        let kindLabel = isCooldown && !isUsageCooldown ? "Instagram preset" : isCooldown
             ? "Usage cooldown"
             : (isDelayedBlock ? "Delayed block" : AppDetailPresentation.kindName(cause.kind))
-        let tierLabel = isCooldown && cause.tier == .hardcore ? "Pro" : AppDetailPresentation.tierName(cause.tier)
+        let tierLabel = isUsageCooldown && cause.tier == .hardcore ? "Pro" : AppDetailPresentation.tierName(cause.tier)
         let name = FlintDisplayText.trimmedName(cause.displayName, fallback: kindLabel)
         let end = cause.end.map { AppDetailPresentation.endText($0, now: now) }
 
@@ -292,12 +299,14 @@ struct BlockedStatusPresentation: Equatable {
         switch (cause.enforcing, end) {
         case _ where snapshotState == .suspended:
             timingDetail = "Paused by Emergency Pass"
-        case _ where snapshotState == .degraded:
+        case _ where isApplyingRecovery:
             timingDetail = "Flint can’t confirm this rule right now"
         case (true, let end?):
             timingDetail = "Until \(end)"
         case (true, nil):
             timingDetail = "Until stopped"
+        case _ where snapshotState == .degraded:
+            timingDetail = "Flint can’t confirm this rule right now"
         case (false, let end?) where isCooldown:
             timingDetail = "Starts blocking when usage limit is reached · resets \(end)"
         case (false, nil) where isCooldown:
@@ -520,7 +529,8 @@ struct BlockedStatusContent: View {
     var noteTexts: [String] {
         var notes: [String] = []
         if !presentation.rows.isEmpty {
-            if presentation.showsOverlapCallout && !presentation.missingDomains.isEmpty {
+            if presentation.showsOverlapCallout
+                && (!presentation.missingDomains.isEmpty || presentation.state == .degraded || presentation.state == .unavailable) {
                 notes.append(BlockedStatusPresentation.overlapCallout)
             }
             if presentation.showsAllowListCallout {

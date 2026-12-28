@@ -5,18 +5,26 @@ import FlintCore
 /// A read-only explanation of the rules covering one picked target and its committed credits.
 struct AppDetailView: View {
     let target: PickedTarget
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var presentation: AppDetailPresentation?
     @State private var refreshAt: Date?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 12) {
-                    FlintAppTile(target: target, size: 44)
-                    target.label
-                        .labelStyle(.titleOnly)
-                        .flintTitle(26)
-                        .accessibilityAddTraits(.isHeader)
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 10) {
+                            FlintAppTile(target: target, size: 44)
+                            targetTitle
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            FlintAppTile(target: target, size: 44)
+                            targetTitle
+                        }
+                    }
                 }
                 .padding(.top, 8)
 
@@ -29,7 +37,7 @@ struct AppDetailView: View {
                             .padding(.top, 12)
                     }
                     if presentation.showsDegradedNote {
-                        Text("Some rules need a check. Open You to review them.")
+                        Text("Some rules need a check. Open Rules to review them.")
                             .flintSecondary()
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 8)
@@ -97,6 +105,15 @@ struct AppDetailView: View {
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
         .modifier(AppProtectionRefresh(deadline: refreshAt, reload: load))
+    }
+
+    private var targetTitle: some View {
+        target.label
+            .labelStyle(.titleOnly)
+            .flintTitle(26)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func load() {

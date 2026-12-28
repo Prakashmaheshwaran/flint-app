@@ -57,7 +57,7 @@ struct AppDetailPresentation: Equatable {
         case .suspended:
             headline = .paused
         default:
-            if let strongest, input.state != .degraded {
+            if let strongest {
                 // "Until" is when the last known enforcing contributor ends; nil = until stopped.
                 let enforcing = causes.filter(\.enforcing)
                 let until = enforcing.contains { $0.end == nil } ? nil : enforcing.compactMap(\.end).max()
@@ -122,17 +122,19 @@ struct AppDetailPresentation: Equatable {
     private static func row(_ cause: FlintProtectionStatusSnapshot.Cause, input: Input) -> Row {
         let end = cause.end.map { endText($0) }
         let cooldown = cause.isCooldown
+        let isUsageCooldown = FlintUsageCooldownRule.isCooldownCommitment(cause.id)
         let delayed = cause.kind == .oneShotSchedule && cause.id == FlintDelayedBlock.commitmentID
-        let kind = cooldown ? String(localized: "Usage cooldown")
+        let kind = cooldown && !isUsageCooldown ? String(localized: "Instagram preset")
+            : cooldown ? String(localized: "Usage cooldown")
             : delayed ? String(localized: "Delayed block") : kindName(cause.kind)
         let detail: String
         switch (cause.enforcing, end) {
         case _ where input.state == .suspended:
             detail = String(localized: "Paused by Emergency Pass")
-        case _ where input.state == .degraded:
-            detail = String(localized: "Flint can’t confirm this block right now")
         case (true, let end?): detail = String(localized: "Active in Flint until \(end)")
         case (true, nil): detail = String(localized: "Active in Flint with no set end time")
+        case _ where input.state == .degraded:
+            detail = String(localized: "Flint can’t confirm this block right now")
         case (false, _) where input.coverageUncertain:
             detail = String(localized: "Flint can’t confirm this block right now")
         case (false, _) where cooldown:
@@ -148,7 +150,7 @@ struct AppDetailPresentation: Equatable {
         }
         let name = FlintDisplayText.trimmedName(cause.displayName, fallback: kind)
         return Row(id: cause.id, name: name, kind: kind,
-                   tier: cooldown && cause.tier == .hardcore ? "Pro" : tierName(cause.tier), detail: detail)
+                   tier: isUsageCooldown && cause.tier == .hardcore ? "Pro" : tierName(cause.tier), detail: detail)
     }
 
     static func kindName(_ kind: FlintProtectionStatusSnapshot.Kind) -> String {
