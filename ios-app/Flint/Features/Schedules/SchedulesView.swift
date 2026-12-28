@@ -150,10 +150,9 @@ struct RulesView: View {
     @State private var startingTemplate: FlintRoutinePreset?
     @State private var now = Date()
     @State private var sleep: FlintSleepConfig?
-    @State private var limits: [FlintLimitRule] = []
-    @State private var openLimits: [FlintOpenLimitRule] = []
+    @State private var limits: [FlintLimitRule]?
+    @State private var openLimits: [FlintOpenLimitRule]?
     @State private var openLimitCount: Int?
-    @State private var openLimitReadFailed = false
     @State private var limitReadFailed = false
     @State private var groupReadFailed = false
     @State private var cooldownReadFailed = false
@@ -178,7 +177,7 @@ struct RulesView: View {
         FlintTravelTimeZoneSummary.evaluate(
             schedules: vm.readFailed ? nil : vm.rules,
             limits: limitReadFailed ? nil : limits,
-            openLimits: openLimitReadFailed ? nil : openLimits,
+            openLimits: openLimits,
             at: now,
             currentTimeZone: currentTimeZone
         )
@@ -257,7 +256,8 @@ struct RulesView: View {
                 ScheduleWeekView(vm: vm, refresh: refresh)
             }
             .sheet(isPresented: $showTravelTimeZoneSheet) {
-                if case let .mismatch(mismatch) = travelTimeZoneSummary {
+                switch travelTimeZoneSummary {
+                case let .mismatch(mismatch):
                     TravelTimeZoneSheet(
                         mismatch: mismatch,
                         editDelayState: editDelayState,
@@ -267,8 +267,10 @@ struct RulesView: View {
                             return outcome
                         }
                     )
-                } else {
+                case .aligned:
                     TravelTimeZoneAlignedSheet()
+                case .unavailable:
+                    TravelTimeZoneUnavailableSheet()
                 }
             }
             .sheet(isPresented: $showAdd) {
@@ -373,10 +375,9 @@ struct RulesView: View {
         sleep = FlintSleepRulesController().editorSnapshot()?.config
         let savedLimits = FlintLimitsController().limitsIfAvailable()
         limitReadFailed = savedLimits == nil
-        limits = savedLimits ?? []
+        limits = savedLimits
         let savedOpenLimits = FlintOpenLimitsController().rulesIfAvailable()
-        openLimitReadFailed = savedOpenLimits == nil
-        openLimits = savedOpenLimits ?? []
+        openLimits = savedOpenLimits
         openLimitCount = savedOpenLimits?.count
         currentTimeZone = .current
         dismissedTimeZoneID = FlintTravelTimeZoneDismissal.dismissedZoneID()
@@ -1225,8 +1226,9 @@ struct RulesView: View {
     // MARK: Limits (daily time limits)
 
     private var limitsSection: some View {
+        let loadedLimits = limits ?? []
         let trailing = HStack(spacing: 6) {
-            Text(limitReadFailed ? "Unavailable" : limits.isEmpty ? "Set up" : "All (\(limits.count))")
+            Text(limitReadFailed ? "Unavailable" : loadedLimits.isEmpty ? "Set up" : "All (\(loadedLimits.count))")
                 .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
                 .foregroundStyle(FlintBrand.emberText)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1254,7 +1256,7 @@ struct RulesView: View {
 
             if limitReadFailed {
                 RuleReadFailureCard(list: .timeLimits, retry: refresh)
-            } else if limits.isEmpty {
+            } else if loadedLimits.isEmpty {
                 FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                     Text("No daily time limits yet")
                         .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
@@ -1270,7 +1272,7 @@ struct RulesView: View {
                 }
             } else {
                 VStack(spacing: 10) {
-                    ForEach(limits) { limit in
+                    ForEach(loadedLimits) { limit in
                         NavigationLink { LimitsView(destination: .edit(limit.id)) } label: { limitCard(limit) }
                             .buttonStyle(.plain)
                     }

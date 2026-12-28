@@ -317,14 +317,21 @@ final class FlintTravelTimeZoneTests: XCTestCase {
         XCTAssertEqual(byID["skipped-upcoming"], .lockedPendingChange)
         XCTAssertEqual(byID["skipped-expired"], .idleEligible)
 
-        // 2. Also verify during the skipped window itself (10:00 EDT = 14:00 UTC): still .lockedPendingChange!
+        // 2. Also verify during the skipped window itself (10:00 EDT = 14:00 UTC) with monotonic
+        //    time genuinely advanced by 3 hours so FlintRuleOccurrenceClock.date reaches 14:00Z.
         let midSkip = try date("2026-10-26T14:00:00Z")
+        let midSkipElapsed = midSkip.timeIntervalSince(h.now)
+        XCTAssertEqual(midSkipElapsed, 3 * 3_600)
+        var midSkipClock = h.clock
+        midSkipClock.now = { midSkip }
+        midSkipClock.monotonic = { h.monotonic + midSkipElapsed }
+        XCTAssertEqual(FlintRuleOccurrenceClock.date(for: installed[0], clock: midSkipClock), midSkip)
         let midSkipSummary = FlintTravelTimeZoneSummary.evaluate(
             schedules: [installed[0]],
             limits: [],
             openLimits: [],
             at: midSkip,
-            clock: h.clock,
+            clock: midSkipClock,
             currentTimeZone: tokyo
         )
         XCTAssertEqual(midSkipSummary.lockedRules.first?.disposition, .lockedPendingChange)
@@ -350,6 +357,24 @@ final class FlintTravelTimeZoneTests: XCTestCase {
         XCTAssertEqual(reloaded["skipped-upcoming"]?.skippedOccurrence, upcomingSkip)
         XCTAssertEqual(reloaded["skipped-expired"]?.protection?.timeZoneID, "Asia/Tokyo")
         XCTAssertNil(reloaded["skipped-expired"]?.skippedOccurrence)
+
+        // 4. Advance the live harness clock to midSkip (14:00Z wall + monotonic) and confirm
+        //    the arbiter lock still rejects rebasing the skipped rule mid-skip.
+        h.advance(to: midSkip)
+        let midSkipRule = try XCTUnwrap(reloaded["skipped-upcoming"])
+        XCTAssertEqual(FlintRuleOccurrenceClock.date(for: midSkipRule, clock: h.clock), midSkip)
+        let midSkipOutcome = controller.rebaseIdleTimeZone(
+            ruleIDs: ["skipped-upcoming"],
+            to: tokyo,
+            origin: .interactive
+        )
+        XCTAssertEqual(
+            midSkipOutcome,
+            .noEligibleRules(skipped: [.init(ruleID: "skipped-upcoming", reason: .skippedOccurrence)])
+        )
+        let afterMidSkip = Dictionary(uniqueKeysWithValues: h.load(FlintScheduleRule.self).map { ($0.id, $0) })
+        XCTAssertEqual(afterMidSkip["skipped-upcoming"]?.protection?.timeZoneID, "America/New_York")
+        XCTAssertEqual(afterMidSkip["skipped-upcoming"]?.skippedOccurrence, upcomingSkip)
     }
 
     // MARK: - TZ-U03: Fail-closed unreadable store
@@ -638,8 +663,17 @@ final class FlintTravelTimeZoneTests: XCTestCase {
             enabled: true,
             protection: FlintRuleProtection(timeZoneID: "America/New_York")
         )
+        let limitOccurrence = limit.templateOccurrence(at: h.now)
+        limit.protection?.occurrence = limitOccurrence
         FlintRuleOccurrenceClock.observe(&limit, clock: h.clock)
         XCTAssertTrue(FlintDesiredRules.save([limit], key: .limits, to: h.defaults))
+
+        // Persist real spent daily time-limit threshold observation in h.defaults
+        FlintLimitThresholds.markReached(limit, at: h.now, in: h.defaults, clock: h.clock)
+        XCTAssertTrue(FlintLimitThresholds.hasReached(limit, at: h.now, in: h.defaults, clock: h.clock))
+        let thresholdBytesBefore = try XCTUnwrap(
+            h.defaults.ruleObject(FlintLimitThresholds.observationKey) as? Data
+        )
 
         var openLimit = FlintOpenLimitRule(
             id: "open-news",
@@ -648,19 +682,75 @@ final class FlintTravelTimeZoneTests: XCTestCase {
             enabled: true,
             protection: FlintRuleProtection(timeZoneID: "America/New_York")
         )
+        let openLimitOccurrence = openLimit.templateOccurrence(at: h.now)
+        openLimit.protection?.occurrence = openLimitOccurrence
         FlintRuleOccurrenceClock.observe(&openLimit, clock: h.clock)
         XCTAssertTrue(FlintDesiredRules.save([openLimit], key: .openLimits, to: h.defaults))
 
-        // Record spent open count in FlintOpenLimitState
-        var openState = FlintOpenLimitState(dayStart: h.now, counts: [:])
-        let (afterOpen, verdict) = FlintOpenLimit.requestOpen("app-key", opensAllowed: 5, in: openState, now: h.now)
-        openState = afterOpen
+        // Persist real spent open count in h.defaults ("flint.openLimit.state")
+        let (openStateBefore, verdict) = FlintOpenLimit.requestOpen(
+            "app-key",
+            opensAllowed: 5,
+            in: FlintOpenLimitState(dayStart: h.now, counts: [:]),
+            now: h.now
+        )
         XCTAssertEqual(verdict, .granted(count: 1, remaining: 4))
+        let openStateKey = "flint.openLimit.state"
+        let openStateBytesBefore = try JSONEncoder().encode(openStateBefore)
+        h.defaults.set(openStateBytesBefore, forKey: openStateKey)
 
-        // Attempt to pass schedule + limit + open limit IDs to rebaseIdleTimeZone
+        // Persist a real active Focus Session in h.defaults ("flint.activeSession")
+        let activeSessionBefore = FlintActiveSession(
+            id: "active-session-tz",
+            name: "Deep Focus",
+            startedAt: h.now.addingTimeInterval(-900),
+            endsAt: h.now.addingTimeInterval(2_700),
+            breakLevel: .hardcore,
+            monitorName: "flint.session.tz",
+            monotonicStart: h.monotonic - 900,
+            bootSessionID: h.boot,
+            plannedDuration: 3_600
+        )
+        let activeSessionKey = "flint.activeSession"
+        let activeSessionBytesBefore = try JSONEncoder().encode(activeSessionBefore)
+        h.defaults.set(activeSessionBytesBefore, forKey: activeSessionKey)
+        XCTAssertTrue(h.defaults.synchronize())
+
+        // Persist a real cooling FlintUsageCooldownRule and a used Emergency Pass in h.ledger
+        let instantNow = FlintLedgerInstant(clock: h.clock)
+        let emptySelectionData = try JSONEncoder().encode(FamilyActivitySelection())
+        var cooldownRule = FlintUsageCooldownRule(
+            id: "cd-social",
+            name: "Social Cooldown",
+            selectionData: emptySelectionData,
+            usageMinutes: 15,
+            cooldownMinutes: 30,
+            enabled: true,
+            now: instantNow
+        )
+        cooldownRule.cooling = true
+        cooldownRule.cooldownEnd = h.now.addingTimeInterval(1_200)
+        cooldownRule.carried = 600
+        cooldownRule.pending = false
+
+        var expectedPass = FlintLedgerState.Pass()
+        expectedPass.usage = .used
+        expectedPass.cooldownRemaining = 43_200
+        expectedPass.recoveryRemaining = 300
+        expectedPass.checkpoint = instantNow
+        expectedPass.lastOperationID = "op-emergency-pass-tz"
+
+        _ = try h.ledger.transaction { state in
+            state.usageCooldowns = FlintUsageCooldownState(rules: [cooldownRule])
+            state.pass = expectedPass
+        }.get()
+        let ledgerStateBefore = try h.ledger.read().get()
+        let ledgerBytesBefore = try Data(contentsOf: h.ledger.fileURL)
+
+        // Attempt to pass schedule + limit + open limit + cooldown IDs to rebaseIdleTimeZone
         let controller = FlintSchedulesController(environment: h.environment)
         let outcome = controller.rebaseIdleTimeZone(
-            ruleIDs: ["work", "limit-social", "open-news"],
+            ruleIDs: ["work", "limit-social", "open-news", "cd-social"],
             to: tokyo,
             origin: .interactive
         )
@@ -671,19 +761,43 @@ final class FlintTravelTimeZoneTests: XCTestCase {
                 skipped: [
                     .init(ruleID: "limit-social", reason: .notFound),
                     .init(ruleID: "open-news", reason: .notFound),
+                    .init(ruleID: "cd-social", reason: .notFound),
                 ],
                 targetTimeZoneID: "Asia/Tokyo"
             )
         )
 
-        // Daily limit, open limit, and open counter are completely untouched
+        // Daily limit, open limit, threshold mark, open state, active session, cooldown, and Emergency Pass are byte-for-byte untouched
         let reloadedLimit = try XCTUnwrap(h.load(FlintLimitRule.self).first(where: { $0.id == "limit-social" }))
         let reloadedOpen = try XCTUnwrap(h.load(FlintOpenLimitRule.self).first(where: { $0.id == "open-news" }))
         XCTAssertEqual(reloadedLimit.protection?.timeZoneID, "America/New_York")
         XCTAssertEqual(reloadedLimit.thresholdMinutes, 30)
         XCTAssertEqual(reloadedOpen.protection?.timeZoneID, "America/New_York")
         XCTAssertEqual(reloadedOpen.opensAllowed, 5)
-        XCTAssertEqual(FlintOpenLimit.count("app-key", in: openState, now: h.now), 1)
+
+        XCTAssertEqual(
+            h.defaults.ruleObject(FlintLimitThresholds.observationKey) as? Data,
+            thresholdBytesBefore
+        )
+        XCTAssertTrue(FlintLimitThresholds.hasReached(reloadedLimit, at: h.now, in: h.defaults, clock: h.clock))
+
+        let openStateBytesAfter = try XCTUnwrap(h.defaults.data(forKey: openStateKey))
+        XCTAssertEqual(openStateBytesAfter, openStateBytesBefore)
+        let openStateAfter = try JSONDecoder().decode(FlintOpenLimitState.self, from: openStateBytesAfter)
+        XCTAssertEqual(openStateAfter, openStateBefore)
+        XCTAssertEqual(FlintOpenLimit.count("app-key", in: openStateAfter, now: h.now), 1)
+
+        let activeSessionBytesAfter = try XCTUnwrap(h.defaults.data(forKey: activeSessionKey))
+        XCTAssertEqual(activeSessionBytesAfter, activeSessionBytesBefore)
+        let activeSessionAfter = try JSONDecoder().decode(FlintActiveSession.self, from: activeSessionBytesAfter)
+        XCTAssertEqual(activeSessionAfter, activeSessionBefore)
+
+        let ledgerBytesAfter = try Data(contentsOf: h.ledger.fileURL)
+        XCTAssertEqual(ledgerBytesAfter, ledgerBytesBefore)
+        let ledgerStateAfter = try h.ledger.read().get()
+        XCTAssertEqual(ledgerStateAfter, ledgerStateBefore)
+        XCTAssertEqual(ledgerStateAfter.usageCooldowns?.rules, [cooldownRule])
+        XCTAssertEqual(ledgerStateAfter.pass, expectedPass)
     }
 
     // MARK: - TZ-U09: Dismiss-per-zone persistence
@@ -733,6 +847,9 @@ final class FlintTravelTimeZoneTests: XCTestCase {
         XCTAssertEqual(FlintTimeZoneFormatting.displayCityName("Invalid/Fake_Zone"), "Fake Zone")
         XCTAssertEqual(FlintTimeZoneFormatting.displayCityName(""), "")
         XCTAssertEqual(FlintTimeZoneFormatting.displayCityName("///"), "")
+        XCTAssertEqual(FlintTimeZoneFormatting.spokenName("///", locale: english), "")
+        XCTAssertEqual(FlintTimeZoneFormatting.spokenName(" / _ / ", locale: english), "")
+        XCTAssertEqual(FlintTimeZoneFormatting.spokenName("Not/A_Real_Zone", locale: english), "Not, A Real Zone")
 
         let samples = [
             "America/New_York",
@@ -816,5 +933,10 @@ final class FlintTravelTimeZoneTests: XCTestCase {
         )
         XCTAssertEqual(queuedFeedback.message, "Edit Delay started for 1 schedule. Ready in 1 hour.")
         XCTAssertTrue(queuedFeedback.shouldDismissSheet)
+
+        let unavailableFeedback = FlintTimeZonePresentation.outcomeFeedback(for: .unavailable, locale: english)
+        XCTAssertEqual(unavailableFeedback.message, FlintTimeZonePresentation.unavailableMessage)
+        XCTAssertTrue(unavailableFeedback.isError)
+        XCTAssertFalse(unavailableFeedback.shouldDismissSheet)
     }
 }

@@ -125,7 +125,8 @@ struct ScheduleWeekView: View {
             }
         }
         .sheet(isPresented: $showTravelTimeZoneSheet) {
-            if case let .mismatch(mismatch) = travelTimeZoneSummary {
+            switch travelTimeZoneSummary {
+            case let .mismatch(mismatch):
                 TravelTimeZoneSheet(
                     mismatch: mismatch,
                     editDelayState: editDelayState,
@@ -136,8 +137,10 @@ struct ScheduleWeekView: View {
                         return outcome
                     }
                 )
-            } else {
+            case .aligned:
                 TravelTimeZoneAlignedSheet()
+            case .unavailable:
+                TravelTimeZoneUnavailableSheet()
             }
         }
         .onAppear {

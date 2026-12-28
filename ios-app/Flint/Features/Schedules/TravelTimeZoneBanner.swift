@@ -79,6 +79,9 @@ enum FlintTimeZonePresentation {
     static let sheetLeadCopy =
         "Schedules and daily limits keep the time zone they were saved in until you update them. Active blocks and today’s limits stay locked."
 
+    static let unavailableMessage =
+        "Couldn’t update schedules right now. Your saved rules weren’t changed."
+
     static func editDelayNotice(for state: FlintEditDelayReadState) -> String? {
         switch state {
         case .absent:
@@ -213,14 +216,14 @@ enum FlintTimeZonePresentation {
                     : "\(becameActiveCount) schedules became active and stayed on saved time."
                 return OutcomeFeedback(message: text, announcement: text, isError: true, shouldDismissSheet: false)
             }
-            let text = "Couldn’t update schedules right now. Your saved rules weren’t changed."
+            let text = unavailableMessage
             return OutcomeFeedback(message: text, announcement: text, isError: true, shouldDismissSheet: false)
 
         case let .failed(message, _):
             return OutcomeFeedback(message: message, announcement: message, isError: true, shouldDismissSheet: false)
 
         case .unavailable, .interactiveOriginRequired:
-            let text = "Couldn’t update schedules right now. Your saved rules weren’t changed."
+            let text = unavailableMessage
             return OutcomeFeedback(message: text, announcement: text, isError: true, shouldDismissSheet: false)
         }
     }
@@ -530,6 +533,45 @@ struct TravelTimeZoneAlignedSheet: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(FlintGroundBackground(fadeHeight: 220, glow: 0.10))
+            .navigationTitle(FlintTimeZonePresentation.sheetTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .foregroundStyle(FlintBrand.emberText)
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+    }
+}
+
+/// Fail-closed fallback if rule storage becomes unreadable while the sheet is open.
+struct TravelTimeZoneUnavailableSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    FlintCard(radius: 16, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                        Label {
+                            Text(FlintTimeZonePresentation.unavailableMessage)
+                                .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                                .foregroundStyle(FlintBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(FlintBrand.danger)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityIdentifier("rules.timezone.sheet.unavailable")
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
             .background(FlintGroundBackground(fadeHeight: 220, glow: 0.10))
             .navigationTitle(FlintTimeZonePresentation.sheetTitle)
             .navigationBarTitleDisplayMode(.inline)

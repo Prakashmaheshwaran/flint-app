@@ -32,9 +32,14 @@ public enum FlintTimeZoneFormatting {
            !localized.contains("_") {
             return localized
         }
-        return trimmed
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "/", with: ", ")
+        let segments = trimmed
+            .split(separator: "/")
+            .map {
+                $0.replacingOccurrences(of: "_", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+        return segments.joined(separator: ", ")
     }
 }
 
