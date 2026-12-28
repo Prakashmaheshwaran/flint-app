@@ -244,7 +244,8 @@ public enum FlintOrdinaryBreaks {
         stop: { FlintScheduling.stopMonitoring([$0]) }, apply: apply,
         gate: { FlintPassRecoveryGate.read() },
         reportFailure: { recordHealthFailure($0, reason: $1) }, reportRecovery: { clearHealthFailures(activeActivities: $0) },
-        history: FlintProtectionHistoryProjection.liveBreakAppend)
+        history: FlintProtectionHistoryProjection.liveBreakAppend,
+        publish: { FlintProtectionStatus.publishAfterCommit() })
     }
 
     static func recordHealthFailure(_ name: String, reason: String, in group: FlintGroupStore? = FlintGroupStore()) {

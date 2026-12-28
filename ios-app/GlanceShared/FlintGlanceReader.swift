@@ -43,12 +43,19 @@ struct FlintGlanceReader: FlintGlanceReading {
         let next = status.nextOccurrence.map {
             FlintGlanceInput.Occurrence(startsAt: $0.start, endsAt: $0.end, name: $0.displayName)
         }
+        let ordinaryBreak = status.ordinaryBreak.flatMap { source -> FlintGlanceInput.OrdinaryBreak? in
+            guard source.tier == .easy || source.tier == .harder else { return nil }
+            return .init(id: source.id, tier: source.tier.rawValue.capitalized,
+                         startedAt: source.startedAt, endsAt: source.endsAt)
+        }
         let history = FlintGlanceInput.unavailable(at: date).history
         var input = FlintGlanceStatusAdapter.project(version: status.version, observedAt: status.observedAt,
             validUntil: status.validUntil, state: status.state.rawValue, session: session,
             enforcingEnds: status.causes.filter(\.enforcing).map(\.end), next: next,
             recoveryUntil: status.pass.recoveryUntil, degradedReasons: status.degradedReasons,
-            history: history, headline: headline, at: date)
+            history: history, headline: headline,
+            recoveryID: status.pass.recoveryID, recoveryStartedAt: status.pass.recoveryStartedAt,
+            ordinaryBreak: ordinaryBreak, at: date)
         if [.armed, .enforcing, .degraded, .suspended].contains(input.protection),
            let source = status.session, source.armed {
             input.activeFocusSessionID = source.id

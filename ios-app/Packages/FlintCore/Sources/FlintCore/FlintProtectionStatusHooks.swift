@@ -86,6 +86,9 @@ extension FlintProtectionStatus {
         if matchesStoredPass(stored.pass, probe.pass) {
             probe.pass = stored.pass
         }
+        if matchesStoredOrdinaryBreak(stored.ordinaryBreak, probe.ordinaryBreak) {
+            probe.ordinaryBreak = stored.ordinaryBreak
+        }
         let projected = FlintProtectionStatusBuilder.make(probe)
         guard stored.hasSameContent(as: projected) else { return nil }
         return stored
@@ -103,6 +106,20 @@ extension FlintProtectionStatus {
         return stored.eligibility == current.eligibility
             && sameDate(stored.nextAvailableAt, current.nextAvailableAt)
             && sameDate(stored.recoveryUntil, current.recoveryUntil)
+            && stored.recoveryID == current.recoveryID
+            && sameDate(stored.recoveryStartedAt, current.recoveryStartedAt)
+    }
+
+    private static func matchesStoredOrdinaryBreak(_ stored: FlintProtectionStatusSnapshot.OrdinaryBreak?,
+                                                   _ current: FlintProtectionStatusSnapshot.OrdinaryBreak?) -> Bool {
+        switch (stored, current) {
+        case (nil, nil): return true
+        case let (lhs?, rhs?):
+            return lhs.id == rhs.id && lhs.tier == rhs.tier
+                && abs(lhs.startedAt.timeIntervalSince(rhs.startedAt)) <= 1
+                && abs(lhs.endsAt.timeIntervalSince(rhs.endsAt)) <= 1
+        default: return false
+        }
     }
 
     static func storedSnapshot(in defaults: UserDefaults?) -> FlintProtectionStatusSnapshot? {
@@ -130,7 +147,8 @@ extension FlintProtectionStatusSnapshot {
         guard version == other.version && state == other.state
             && session == other.session && headline == other.headline && causes == other.causes
             && nextOccurrence == other.nextOccurrence && pass == other.pass
-            && degradedReasons == other.degradedReasons else { return false }
+            && degradedReasons == other.degradedReasons
+            && ordinaryBreak == other.ordinaryBreak else { return false }
         switch (validUntil, other.validUntil) {
         case (nil, nil): return true
         case let (stored?, new?): return new >= stored && new.timeIntervalSince(stored) < Self.validityNudge

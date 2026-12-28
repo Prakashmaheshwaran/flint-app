@@ -584,6 +584,7 @@ final class SessionViewModel: ObservableObject {
         guard let ordinaryBreak else { return }
         let outcome = resumeOrdinaryBreak(ordinaryBreak.grant.id)
         refreshBreakStatus()
+        NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
         switch outcome {
         case .ended: break
         case .applying: resumingBreak = true
@@ -627,6 +628,7 @@ final class SessionViewModel: ObservableObject {
             breakRequest = nil; breakWait = nil; confirmingBreak = false
             if reason != .reboot && reason != .carrierFailed { errorText = reason.message }
             refreshBreakStatus()
+            NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
         case let .refused(error):
             errorText = error.localizedDescription
             if error == .pendingMismatch || error == .expiredRequest { cancelBreak() }
@@ -708,6 +710,7 @@ final class SessionViewModel: ObservableObject {
         await reconcileOrdinaryBreak()
         breakReconcilePending = false
         refreshBreakStatus()
+        NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
     }
 
     private func tick() {

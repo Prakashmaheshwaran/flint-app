@@ -61,7 +61,8 @@ public enum FlintProtectionStatus {
             return .init(version: snapshot.version, observedAt: snapshot.observedAt, validUntil: snapshot.validUntil,
                 state: .degraded, session: nil, headline: nil, causes: causes,
                 nextOccurrence: snapshot.nextOccurrence, pass: snapshot.pass,
-                degradedReasons: snapshot.degradedReasons, writer: snapshot.writer)
+                degradedReasons: snapshot.degradedReasons, writer: snapshot.writer,
+                ordinaryBreak: nil)
         }
         return snapshot
     }
@@ -164,6 +165,7 @@ extension FlintProtectionStatusSnapshot {
     func withWriter(_ writer: String) -> Self {
         Self(version: version, observedAt: observedAt, validUntil: validUntil, state: state,
              session: session, headline: headline, causes: causes, nextOccurrence: nextOccurrence,
-             pass: pass, degradedReasons: degradedReasons, writer: writer)
+             pass: pass, degradedReasons: degradedReasons, writer: writer,
+             ordinaryBreak: ordinaryBreak)
     }
 }

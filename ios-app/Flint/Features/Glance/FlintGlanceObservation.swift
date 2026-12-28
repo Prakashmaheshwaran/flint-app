@@ -113,7 +113,8 @@ final class FlintGlanceActivityController {
         guard !refreshQueue.hasPending, let plan else { return }
         let state = FlintFocusActivityAttributes.ContentState(cause: plan.cause, tier: plan.tier,
             startedAt: plan.startedAt, endsAt: plan.endsAt, staleAt: plan.staleAt, needsCheck: false,
-            phase: plan.phase, phaseEndsAt: plan.phaseEndsAt)
+            phase: plan.phase, phaseEndsAt: plan.phaseEndsAt,
+            mode: plan.mode, windowEndsAt: plan.windowEndsAt)
         if let activity = kept {
             rememberRequest(plan.sessionID)
             guard lastStates[activity.id] != state else { return }

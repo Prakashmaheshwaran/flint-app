@@ -363,11 +363,15 @@ extension FlintProtectionStatus {
             FlintProtectionStatusSnapshot.Pass($0,
                 at: instant, hasActiveCommitment: hasActiveCommitment)
         } ?? pass
+        let breakProjection = FlintProtectionStatusSnapshot.OrdinaryBreak.project(from: state?.ordinaryGrants, at: instant)
+        if breakProjection.isInvalid { unavailable.append(.protection) }
         var result = FlintProtectionStatusBuilder.Inputs(now: now, quotaCalendar: quotaCalendar, activeSession: session,
             recordUnreadable: !unavailable.isEmpty, rules: rules,
             authorized: environment.authorized(),
             pass: projectedPass, timeIntegrity: verdict, available: defaults != nil,
-            timeIntegrityApplies: timeIntegrityApplies, recoveryApplying: applying)
+            timeIntegrityApplies: timeIntegrityApplies, recoveryApplying: applying,
+            ordinaryBreak: breakProjection.ordinaryBreak,
+            ordinaryBreakRestoring: breakProjection.isRestoring)
         if let token = preset {
             result.instagramTarget = targetKey(for: token)
         }
@@ -396,36 +400,3 @@ extension FlintProtectionStatus {
     }
 }
 #endif
-
-extension FlintProtectionStatusSnapshot.Pass {
-    /// Projects a read-only ledger observation without migrating or checkpointing its state.
-    public init(_ state: FlintLedgerState, at instant: FlintLedgerInstant,
-                hasActiveCommitment: Bool) {
-        guard state.hasValidPassRecovery else { self.init(eligibility: .unavailable); return }
-        self.init(state.pass, at: instant, hasActiveCommitment: hasActiveCommitment)
-    }
-
-    /// Uses the ledger's elapsed-time status; never projects its raw stored remainders.
-    public init(_ pass: FlintLedgerState.Pass, at instant: FlintLedgerInstant,
-                hasActiveCommitment: Bool) {
-        guard instant.wall.timeIntervalSinceReferenceDate.isFinite, instant.monotonic.isFinite, instant.monotonic >= 0 else {
-            self.init(eligibility: .unavailable); return
-        }
-        let status = pass.status(at: instant, hasActiveCommitment: hasActiveCommitment)
-        guard instant.bootID != nil || (status.eligibility != .available && status.eligibility != .nothingToRecover) else {
-            self.init(eligibility: .unavailable); return
-        }
-        let eligibility: Eligibility
-        let next: Date?
-        switch status.eligibility {
-        case .available: eligibility = .available; next = nil
-        case .nothingToRecover: eligibility = .nothingToRecover; next = nil
-        case .unavailable: eligibility = .unavailable; next = nil
-        case .coolingDown(let remaining):
-            eligibility = .coolingDown
-            next = instant.wall.addingTimeInterval(remaining)
-        }
-        self.init(eligibility: eligibility, nextAvailableAt: next,
-                  recoveryUntil: status.isRecovering ? instant.wall.addingTimeInterval(status.recoveryRemaining) : nil)
-    }
-}

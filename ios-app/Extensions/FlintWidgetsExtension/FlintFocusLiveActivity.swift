@@ -8,75 +8,43 @@ struct FlintFocusLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: FlintFocusActivityAttributes.self) { context in
             FlintFocusActivityView(state: context.state, needsCheck: needsCheck(context))
-            .activityBackgroundTint(FlintBrand.ground)
-            .activitySystemActionForegroundColor(FlintBrand.bone)
-            .foregroundStyle(FlintBrand.bone)
-            .widgetURL(FlintGlancePresentation.openURL)
+                .activityBackgroundTint(FlintBrand.ground)
+                .activitySystemActionForegroundColor(FlintBrand.bone)
+                .foregroundStyle(FlintBrand.bone)
+                .widgetURL(FlintGlancePresentation.openURL)
         } dynamicIsland: { context in
             let stale = needsCheck(context)
-            let resting = context.state.isPlannedRest && !stale
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    if resting {
-                        Label("Planned rest", systemImage: context.state.symbolName).font(.headline)
-                    } else {
-                        Label {
-                            Text(context.state.cause).privacySensitive()
-                        } icon: {
-                            Image(systemName: "flame.fill")
-                        }
-                        .font(.headline)
-                    }
+                    DynamicIslandExpandedLeadingView(state: context.state, stale: stale)
+                        .environment(\.colorScheme, .dark)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.tier).font(.caption).privacySensitive()
+                    Text(context.state.displayTier)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(context.state.isEmergencyRecovery ? FlintBrand.emberText : FlintBrand.mist)
+                        .privacySensitive()
+                        .environment(\.colorScheme, .dark)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    if stale { Text("Open Flint to check") }
-                    else {
-                        VStack {
-                            Text(context.state.countdownLabel).font(.caption)
-                            countdown(context.state).font(.title2)
-                        }
-                    }
+                    DynamicIslandExpandedCenterView(state: context.state, stale: stale)
+                        .environment(\.colorScheme, .dark)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if stale {
-                        Text("Open Flint").font(.caption)
-                    } else if resting {
-                        if let phaseEndsAt = context.state.phaseEndsAt {
-                            HStack(spacing: 3) {
-                                Text("Rest · focus resumes")
-                                Text(phaseEndsAt, style: .time)
-                                Text("· Open Flint")
-                            }.font(.caption)
-                        } else {
-                            Text("Pomodoro · planned rest · Open Flint").font(.caption)
-                        }
-                    } else {
-                        HStack(spacing: 3) {
-                            Text("Planned end")
-                            Text(context.state.endsAt, style: .time)
-                            Text("· Open Flint")
-                        }.font(.caption)
-                    }
+                    DynamicIslandExpandedBottomView(state: context.state, stale: stale)
+                        .environment(\.colorScheme, .dark)
                 }
             } compactLeading: {
-                Image(systemName: resting ? context.state.symbolName : "flame.fill")
-                    .foregroundStyle(resting ? FlintBrand.mist : FlintBrand.ember)
+                DynamicIslandCompactLeadingView(state: context.state, stale: stale)
+                    .environment(\.colorScheme, .dark)
             } compactTrailing: {
-                if stale { Image(systemName: "questionmark") }
-                else {
-                    HStack(spacing: 2) {
-                        if context.state.showsCheckInIndicator {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 8))
-                        }
-                        countdown(context.state).frame(maxWidth: 55).font(.caption)
-                    }
-                    .accessibilityLabel(context.state.countdownLabel)
-                }
+                DynamicIslandCompactTrailingView(state: context.state, stale: stale)
+                    .environment(\.colorScheme, .dark)
             } minimal: {
-                Image(systemName: stale ? "questionmark" : (resting ? context.state.symbolName : "flame.fill"))
+                DynamicIslandMinimalView(state: context.state, stale: stale)
+                    .environment(\.colorScheme, .dark)
             }
             .widgetURL(FlintGlancePresentation.openURL)
         }
@@ -86,9 +54,246 @@ struct FlintFocusLiveActivity: Widget {
         if #available(iOS 16.2, *) { return context.isStale || context.state.needsCheck }
         return context.state.needsCheck
     }
+}
 
-    private func countdown(_ state: FlintFocusActivityAttributes.ContentState) -> some View {
-        Text(timerInterval: state.startedAt...max(state.startedAt, state.countdownEnd), countsDown: true)
-            .monospacedDigit()
+@available(iOS 16.1, *)
+private struct DynamicIslandExpandedLeadingView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    let stale: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+    private var resting: Bool { state.isPlannedRest && !stale }
+
+    var body: some View {
+        Group {
+            if resting {
+                Label {
+                    Text("Planned rest")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } icon: {
+                    Image(systemName: isPrivacyRedacted ? "flame.fill" : state.symbolName)
+                        .foregroundStyle(isPrivacyRedacted ? FlintBrand.ember : FlintBrand.mist)
+                        .accessibilityHidden(true)
+                }
+            } else if state.isBreakOrRecovery {
+                Label {
+                    Text(state.displayCause)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .privacySensitive()
+                } icon: {
+                    Image(systemName: isPrivacyRedacted ? "flame.fill" : state.symbolName)
+                        .foregroundStyle(iconTint)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                Label {
+                    Text(state.cause)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .privacySensitive()
+                } icon: {
+                    Image(systemName: "flame.fill")
+                        .foregroundStyle(FlintBrand.ember)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .font(.headline)
+        .foregroundStyle(FlintBrand.bone)
+    }
+
+    private var iconTint: Color {
+        if isPrivacyRedacted { return FlintBrand.ember }
+        return state.isEmergencyRecovery ? FlintBrand.emberText : FlintBrand.ember
+    }
+}
+
+@available(iOS 16.1, *)
+private struct DynamicIslandExpandedCenterView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    let stale: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    var body: some View {
+        Group {
+            if stale {
+                Text("Open Flint to check")
+                    .foregroundStyle(FlintBrand.bone)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 2) {
+                    Text(state.countdownLabel)
+                        .font(.caption)
+                        .foregroundStyle(FlintBrand.mist)
+                        .privacySensitive(state.isBreakOrRecovery)
+                    Text(timerInterval: state.startedAt...max(state.startedAt, state.countdownEnd), countsDown: true)
+                        .monospacedDigit()
+                        .font(.title2)
+                        .foregroundStyle(FlintBrand.bone)
+                        .privacySensitive(state.isBreakOrRecovery)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.expandedCenterAccessibilityLabel(stale: stale,
+                                                                   privacyRedacted: isPrivacyRedacted))
+    }
+}
+
+@available(iOS 16.1, *)
+private struct DynamicIslandExpandedBottomView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    let stale: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    var body: some View {
+        if isPrivacyRedacted && state.isBreakOrRecovery && !stale {
+            bottomContent
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Open Flint")
+        } else {
+            bottomContent
+                .accessibilityElement(children: .combine)
+        }
+    }
+
+    private var bottomContent: some View {
+        Group {
+            if stale {
+                Text("Open Flint")
+                    .foregroundStyle(FlintBrand.bone)
+            } else if state.isOrdinaryBreak {
+                HStack(spacing: 3) {
+                    Text("Break ends").privacySensitive()
+                    Text(state.displayEndDate, style: .time).privacySensitive()
+                    Text("· Open Flint")
+                }
+                .foregroundStyle(FlintBrand.mist)
+            } else if state.isEmergencyRecovery {
+                HStack(spacing: 3) {
+                    Text("Resumes").privacySensitive()
+                    Text(state.displayEndDate, style: .time).privacySensitive()
+                    Text("· Open Flint")
+                }
+                .foregroundStyle(FlintBrand.mist)
+            } else if state.isPlannedRest {
+                if let phaseEndsAt = state.phaseEndsAt {
+                    HStack(spacing: 3) {
+                        Text("Rest · focus resumes")
+                        Text(phaseEndsAt, style: .time)
+                        Text("· Open Flint")
+                    }
+                    .foregroundStyle(FlintBrand.mist)
+                } else {
+                    Text("Pomodoro · planned rest · Open Flint")
+                        .foregroundStyle(FlintBrand.mist)
+                }
+            } else {
+                HStack(spacing: 3) {
+                    Text("Planned end")
+                    Text(state.endsAt, style: .time)
+                    Text("· Open Flint")
+                }
+                .foregroundStyle(FlintBrand.mist)
+            }
+        }
+        .font(.caption)
+        .lineLimit(2)
+        .minimumScaleFactor(0.85)
+    }
+}
+
+@available(iOS 16.1, *)
+private struct DynamicIslandCompactLeadingView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    let stale: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    var body: some View {
+        let symbol = state.compactLeadingSymbol(stale: stale, privacyRedacted: isPrivacyRedacted)
+        Image(systemName: symbol)
+            .foregroundStyle(tint(for: symbol))
+            .accessibilityHidden(true)
+    }
+
+    private func tint(for symbol: String) -> Color {
+        switch symbol {
+        case "key.viewfinder": return FlintBrand.emberText
+        case "pause.circle.fill": return FlintBrand.mist
+        case "questionmark": return FlintBrand.bone
+        default: return FlintBrand.ember
+        }
+    }
+}
+
+@available(iOS 16.1, *)
+private struct DynamicIslandCompactTrailingView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    let stale: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    var body: some View {
+        if stale {
+            Image(systemName: "questionmark")
+                .foregroundStyle(FlintBrand.bone)
+                .accessibilityLabel(state.compactTrailingAccessibilityLabel(stale: true,
+                                                                            privacyRedacted: isPrivacyRedacted))
+        } else {
+            HStack(spacing: 2) {
+                if state.showsCheckInIndicator {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 8))
+                        .foregroundStyle(FlintBrand.mist)
+                        .accessibilityHidden(true)
+                }
+                Text(timerInterval: state.startedAt...max(state.startedAt, state.countdownEnd), countsDown: true)
+                    .monospacedDigit()
+                    .frame(minWidth: 38, maxWidth: 58)
+                    .minimumScaleFactor(state.showsCheckInIndicator ? 0.8 : 0.85)
+                    .font(.caption)
+                    .foregroundStyle(FlintBrand.bone)
+            }
+            .privacySensitive(state.isBreakOrRecovery)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(state.compactTrailingAccessibilityLabel(stale: false,
+                                                                        privacyRedacted: isPrivacyRedacted))
+        }
+    }
+}
+
+@available(iOS 16.1, *)
+private struct DynamicIslandMinimalView: View {
+    let state: FlintFocusActivityAttributes.ContentState
+    let stale: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
+
+    private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
+
+    var body: some View {
+        let symbol = state.minimalSymbol(stale: stale, privacyRedacted: isPrivacyRedacted)
+        Image(systemName: symbol)
+            .foregroundStyle(tint(for: symbol))
+            .accessibilityLabel(state.minimalAccessibilityLabel(stale: stale,
+                                                                privacyRedacted: isPrivacyRedacted))
+    }
+
+    private func tint(for symbol: String) -> Color {
+        switch symbol {
+        case "key.viewfinder": return FlintBrand.emberText
+        case "pause.circle.fill": return FlintBrand.mist
+        case "questionmark": return FlintBrand.bone
+        default: return FlintBrand.ember
+        }
     }
 }

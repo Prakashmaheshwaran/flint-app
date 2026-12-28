@@ -1,5 +1,9 @@
 import Foundation
 
+enum FlintGlanceActivityMode: String, Codable, Hashable, Sendable {
+    case focus, plannedRest, ordinaryBreak, emergencyRecovery
+}
+
 /// A presentation boundary, never an enforcement decision. The production adapter reads only
 /// B's versioned status snapshot and F's public history projection; fixtures implement this seam.
 protocol FlintGlanceReading {
@@ -39,6 +43,17 @@ struct FlintGlanceInput: Equatable {
         let tier: String
         var endsAt: Date? = nil
     }
+    struct OrdinaryBreak: Equatable {
+        let id: String
+        let tier: String
+        let startedAt: Date
+        let endsAt: Date
+    }
+    struct PassRecovery: Equatable {
+        let id: String
+        let startedAt: Date
+        let endsAt: Date
+    }
     struct History: Equatable {
         enum Availability: CaseIterable { case unavailable, degraded, empty, value }
         let availability: Availability
@@ -55,6 +70,8 @@ struct FlintGlanceInput: Equatable {
     let history: History
     var headline: Cause? = nil
     var activeFocusSessionID: String? = nil
+    var ordinaryBreak: OrdinaryBreak? = nil
+    var passRecovery: PassRecovery? = nil
 
     static func unavailable(at date: Date, history: History? = nil) -> Self {
         .init(protection: .unavailable, checkedAt: nil, validUntil: nil, session: nil,
@@ -65,7 +82,8 @@ struct FlintGlanceInput: Equatable {
     func replacingHistory(_ value: History) -> Self {
         .init(protection: protection, checkedAt: checkedAt, validUntil: validUntil, session: session,
               protectionEndsAt: protectionEndsAt, next: next, history: value, headline: headline,
-              activeFocusSessionID: activeFocusSessionID)
+              activeFocusSessionID: activeFocusSessionID, ordinaryBreak: ordinaryBreak,
+              passRecovery: passRecovery)
     }
 }
 
@@ -209,13 +227,16 @@ struct FlintGlancePresentation: Equatable {
     static func boundaries(_ input: FlintGlanceInput, after date: Date, calendar: Calendar = .current) -> [Date] {
         let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: date))
         return Set([input.validUntil, input.protectionEndsAt, input.session?.endsAt,
-                    input.session?.phaseEndsAt, input.headline?.endsAt, input.next?.startsAt, midnight]
+                    input.session?.phaseEndsAt, input.ordinaryBreak?.endsAt,
+                    input.passRecovery?.endsAt, input.headline?.endsAt, input.next?.startsAt, midnight]
                     .compactMap { $0 }.filter { $0 > date }).sorted()
     }
 }
 
 /// Eligibility is based on the authority's armed status, never the existence of activeSession.
 struct FlintGlanceActivityPlan: Equatable {
+    typealias Mode = FlintGlanceActivityMode
+
     let sessionID: String
     let cause: String
     let tier: String
@@ -224,9 +245,12 @@ struct FlintGlanceActivityPlan: Equatable {
     let staleAt: Date
     let phase: FlintGlanceInput.Session.Phase?
     let phaseEndsAt: Date?
+    let mode: Mode
+    let windowEndsAt: Date?
 
     init(sessionID: String, cause: String, tier: String, startedAt: Date, endsAt: Date,
-         staleAt: Date, phase: FlintGlanceInput.Session.Phase? = nil, phaseEndsAt: Date? = nil) {
+         staleAt: Date, phase: FlintGlanceInput.Session.Phase? = nil, phaseEndsAt: Date? = nil,
+         mode: Mode? = nil, windowEndsAt: Date? = nil) {
         self.sessionID = sessionID
         self.cause = cause
         self.tier = tier
@@ -235,31 +259,104 @@ struct FlintGlanceActivityPlan: Equatable {
         self.staleAt = staleAt
         self.phase = phase
         self.phaseEndsAt = phaseEndsAt
+        self.mode = mode ?? (phase == .rest ? .plannedRest : .focus)
+        self.windowEndsAt = windowEndsAt
     }
 
     static func countdownLabel(endsAt: Date, staleAt: Date,
                                phase: FlintGlanceInput.Session.Phase? = nil,
-                               phaseEndsAt: Date? = nil) -> String {
-        if phase == .rest {
+                               phaseEndsAt: Date? = nil,
+                               mode: Mode? = nil,
+                               windowEndsAt: Date? = nil) -> String {
+        let resolvedMode = mode ?? (phase == .rest ? .plannedRest : .focus)
+        switch resolvedMode {
+        case .ordinaryBreak:
+            let target = windowEndsAt ?? endsAt
+            return staleAt < target ? "Check in" : "Break time left"
+        case .emergencyRecovery:
+            let target = windowEndsAt ?? endsAt
+            return staleAt < target ? "Check in" : "Recovery left"
+        case .plannedRest:
             guard let phaseEndsAt else { return "Check in" }
             return staleAt < phaseEndsAt ? "Check in" : "Planned rest left"
+        case .focus:
+            return staleAt < endsAt ? "Check in" : "Planned time left"
         }
-        return staleAt < endsAt ? "Check in" : "Planned time left"
+    }
+
+    var countdownLabel: String {
+        Self.countdownLabel(endsAt: endsAt, staleAt: staleAt, phase: phase,
+                            phaseEndsAt: phaseEndsAt, mode: mode, windowEndsAt: windowEndsAt)
     }
 
     func mayRequest(lastRequestedSession: String?) -> Bool { lastRequestedSession != sessionID }
 
     static func make(_ input: FlintGlanceInput, optedIn: Bool, systemEnabled: Bool,
                      at date: Date) -> Self? {
+        guard optedIn, systemEnabled,
+              let checked = input.checkedAt, checked <= date,
+              let valid = input.validUntil, valid > date, valid > checked else { return nil }
+
+        // Priority 1: Emergency Pass recovery (global 60-minute window).
+        if input.protection == .pass,
+           let recovery = input.passRecovery,
+           !recovery.id.isEmpty,
+           recovery.startedAt <= date, recovery.endsAt > date,
+           recovery.endsAt > recovery.startedAt {
+            let staleAt = min(valid, recovery.endsAt)
+            return .init(sessionID: "recovery:\(recovery.id)",
+                         cause: "Emergency Pass",
+                         tier: "Recovery",
+                         startedAt: recovery.startedAt,
+                         endsAt: recovery.endsAt,
+                         staleAt: staleAt,
+                         mode: .emergencyRecovery,
+                         windowEndsAt: recovery.endsAt)
+        }
+
+        // Priority 2: Active 5-minute ordinary break (Easy/Harder only; never Hardcore/cooldowns).
+        if [.armed, .enforcing, .idle].contains(input.protection),
+           let ordinaryBreak = input.ordinaryBreak,
+           !ordinaryBreak.id.isEmpty,
+           ["Easy", "Harder"].contains(ordinaryBreak.tier),
+           ordinaryBreak.startedAt <= date, ordinaryBreak.endsAt > date,
+           ordinaryBreak.endsAt > ordinaryBreak.startedAt {
+            if let session = input.session {
+                if session.cause != .other, session.isArmed, !session.id.isEmpty,
+                   ["Easy", "Harder"].contains(session.tier),
+                   session.startedAt <= date, session.endsAt > date,
+                   session.endsAt > session.startedAt {
+                    let breakEnd = min(ordinaryBreak.endsAt, session.endsAt)
+                    let staleAt = min(valid, breakEnd)
+                    return .init(sessionID: session.id,
+                                 cause: "5-min break",
+                                 tier: ordinaryBreak.tier,
+                                 startedAt: ordinaryBreak.startedAt,
+                                 endsAt: session.endsAt,
+                                 staleAt: staleAt,
+                                 mode: .ordinaryBreak,
+                                 windowEndsAt: breakEnd)
+                }
+            } else {
+                let staleAt = min(valid, ordinaryBreak.endsAt)
+                return .init(sessionID: "break:\(ordinaryBreak.id)",
+                             cause: "5-min break",
+                             tier: ordinaryBreak.tier,
+                             startedAt: ordinaryBreak.startedAt,
+                             endsAt: ordinaryBreak.endsAt,
+                             staleAt: staleAt,
+                             mode: .ordinaryBreak,
+                             windowEndsAt: ordinaryBreak.endsAt)
+            }
+        }
+
+        // Priority 3 & 4: Pomodoro planned rest and active focus session.
         // A planned rest is not enforcing, but the chain is still the active commitment: keep
         // showing it while its own phase boundary is ahead (design §8).
         let resting = input.protection == .idle
             && input.session?.phase == .rest
             && (input.session?.phaseEndsAt.map { $0 > date } ?? false)
-        guard optedIn, systemEnabled,
-              [.armed, .enforcing].contains(input.protection) || resting,
-              let checked = input.checkedAt, checked <= date,
-              let valid = input.validUntil, valid > date, valid > checked,
+        guard [.armed, .enforcing].contains(input.protection) || resting,
               let session = input.session, session.cause != .other,
               session.isArmed, !session.id.isEmpty,
               ["Easy", "Harder", "Hardcore"].contains(session.tier),
@@ -282,7 +379,9 @@ struct FlintGlanceActivityPlan: Equatable {
                      cause: FlintGlancePresentation.sanitizedName(session.name ?? session.cause.rawValue.capitalized),
                      tier: session.tier, startedAt: session.startedAt,
                      endsAt: session.endsAt, staleAt: staleAt,
-                     phase: activePhase, phaseEndsAt: activePhaseEndsAt)
+                     phase: activePhase, phaseEndsAt: activePhaseEndsAt,
+                     mode: activePhase == .rest ? .plannedRest : .focus,
+                     windowEndsAt: nil)
     }
 }
 

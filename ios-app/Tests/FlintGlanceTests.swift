@@ -223,8 +223,13 @@ final class FlintGlanceTests: XCTestCase {
                                   ("suspended", .suspended), ("unavailable", .unavailable)] {
             XCTAssertEqual(project(state: state).protection, expected)
         }
-        XCTAssertEqual(project(state: "suspended", recovery: now.addingTimeInterval(600)).protection, .pass)
-        XCTAssertNil(plan(project(state: "suspended", recovery: now.addingTimeInterval(600))))
+        let passRecoveryInput = project(state: "suspended", recovery: now.addingTimeInterval(600))
+        XCTAssertEqual(passRecoveryInput.protection, .pass)
+        let passPlan = plan(passRecoveryInput)
+        XCTAssertEqual(passPlan?.mode, .emergencyRecovery)
+        XCTAssertEqual(passPlan?.cause, "Emergency Pass")
+        XCTAssertEqual(passPlan?.tier, "Recovery")
+        XCTAssertTrue(passPlan?.sessionID.hasPrefix("recovery:") == true)
         XCTAssertEqual(project(reasons: ["registration_unobserved"]).protection, .degraded)
         XCTAssertNil(plan(project(reasons: ["registration_unobserved"])))
     }
@@ -564,6 +569,21 @@ final class FlintGlanceTests: XCTestCase {
                                     width: 340, height: 180, label: "Live Activity stale check")
             assertHostedViewLaysOut(FlintFocusActivityView(state: focusState, needsCheck: false),
                                     width: 340, height: 180, label: "Live Activity focus")
+            #if DEBUG
+            let fixtures = FlintUIPreviewGlance.liveActivityFixtures(at: now, filter: .allBreakPass)
+            XCTAssertEqual(fixtures.map(\.id), ["break-active", "break-checkin", "break-stale", "pass-recovery", "pass-stale"])
+            XCTAssertTrue(fixtures.allSatisfy { $0.sessionID.hasPrefix("glance-preview-") })
+            for fixture in fixtures {
+                assertHostedViewLaysOut(
+                    FlintFocusActivityView(state: fixture.state, needsCheck: fixture.needsCheck),
+                    width: 375, height: 220, label: "Live Activity \(fixture.id)"
+                )
+            }
+            #endif
+            XCTAssertTrue(FlintLiveActivitySetting.bodyCopy.contains("5-minute breaks"))
+            XCTAssertTrue(FlintLiveActivitySetting.bodyCopy.contains("Emergency Pass recovery"))
+            XCTAssertTrue(FlintLiveActivitySetting.bodyCopy.contains("Open Flint to check"))
+            XCTAssertTrue(FlintLiveActivitySetting.bodyCopy.contains("App names, sites, and rule names are never shown."))
         }
         let entry = FlintGlanceEntry(date: now, input: input())
         XCTAssertEqual(entry.presentation.status, .enforcing)

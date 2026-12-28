@@ -125,11 +125,16 @@ public enum FlintProtectionStatusBuilder {
         /// A committed pass outbox still needs release/disable/resume acknowledgement.
         /// Advisory only: never use this projection to authorize a mutation.
         public var recoveryApplying: Bool
+        /// Active 5-minute ordinary break projected from durable grant state (Easy/Harder only).
+        public var ordinaryBreak: Snapshot.OrdinaryBreak?
+        /// True while an ordinary break is still applying shield release or restoring shields.
+        public var ordinaryBreakRestoring: Bool
 
         public init(now: Date, quotaCalendar: Calendar = .current, activeSession: SessionInput? = nil,
                     recordUnreadable: Bool = false, rules: [RuleInput] = [], authorized: Bool?,
                     pass: Snapshot.Pass, timeIntegrity: FlintTimeIntegrity.Verdict?, available: Bool = true,
-                    timeIntegrityApplies: Bool = true, recoveryApplying: Bool = false) {
+                    timeIntegrityApplies: Bool = true, recoveryApplying: Bool = false,
+                    ordinaryBreak: Snapshot.OrdinaryBreak? = nil, ordinaryBreakRestoring: Bool = false) {
             self.now = now
             self.quotaCalendar = quotaCalendar
             self.activeSession = activeSession
@@ -141,6 +146,8 @@ public enum FlintProtectionStatusBuilder {
             self.timeIntegrityApplies = timeIntegrityApplies
             self.available = available
             self.recoveryApplying = recoveryApplying
+            self.ordinaryBreak = ordinaryBreak
+            self.ordinaryBreakRestoring = ordinaryBreakRestoring
         }
     }
 
@@ -158,16 +165,17 @@ public enum FlintProtectionStatusBuilder {
         if unavailable { reasons.insert("state_unavailable") }
         if inputs.authorized == false { reasons.insert("not_authorized") }
         if inputs.recoveryApplying { reasons.insert("recovery_applying") }
+        if inputs.ordinaryBreakRestoring { reasons.insert("state_unavailable") }
         let timeTrusted = !inputs.timeIntegrityApplies || inputs.timeIntegrity == .consistent
         if inputs.timeIntegrityApplies && inputs.timeIntegrity != nil && !timeTrusted { reasons.insert("time_uncertain") }
         let recovery = inputs.pass.recoveryUntil.flatMap { $0 > now ? $0 : nil }
-        let canEnforce = !unavailable && inputs.authorized == true && timeTrusted && recovery == nil && !inputs.recoveryApplying
+        let canEnforce = !unavailable && inputs.authorized == true && timeTrusted && recovery == nil && !inputs.recoveryApplying && !inputs.ordinaryBreakRestoring
         var boundaries = [now.addingTimeInterval(24 * 3600)]
         var causes: [Snapshot.Cause] = []
         var session: Snapshot.Session?
         var occurrences: [Snapshot.Occurrence] = []
         if let recovery { boundaries.append(recovery) }
-        if inputs.recoveryApplying { boundaries.append(now.addingTimeInterval(60)) }
+        if inputs.recoveryApplying || inputs.ordinaryBreakRestoring { boundaries.append(now.addingTimeInterval(60)) }
         if let next = inputs.pass.nextAvailableAt, next > now { boundaries.append(next) }
 
         if let input = inputs.activeSession {
@@ -179,7 +187,7 @@ public enum FlintProtectionStatusBuilder {
             } else if input.logicalEnd.map({ now < $0 }) ?? true {
                 if let end = input.logicalEnd { boundaries.append(end) }
                 if !input.armed { reasons.insert("registration_failed") }
-                if input.armed && !inputs.recordUnreadable && !unavailable && recovery == nil && !inputs.recoveryApplying {
+                if input.armed && !inputs.recordUnreadable && !unavailable && recovery == nil && !inputs.recoveryApplying && !inputs.ordinaryBreakRestoring {
                     // A phase claim is truthful only until its own boundary; past it, no phase
                     // is published rather than a stale one (design §8).
                     let phaseEndsAt = input.phaseEndsAt.flatMap { $0 > now ? $0 : nil }
@@ -245,10 +253,30 @@ public enum FlintProtectionStatusBuilder {
         else if !reasons.isEmpty { state = .degraded }
         else if headline != nil { state = .protected }
         else { state = .notProtected }
+        let projectedOrdinaryBreak: Snapshot.OrdinaryBreak?
+        if canEnforce, reasons.isEmpty, let candidate = inputs.ordinaryBreak,
+           !candidate.id.isEmpty,
+           candidate.tier == .easy || candidate.tier == .harder,
+           candidate.startedAt.timeIntervalSinceReferenceDate.isFinite,
+           candidate.endsAt.timeIntervalSinceReferenceDate.isFinite,
+           candidate.endsAt > now {
+            let boundedStart = min(candidate.startedAt, now)
+            let boundedEnd = min(candidate.endsAt, now.addingTimeInterval(FlintProtectionConstants.breakDuration))
+            if boundedEnd > now && boundedEnd > boundedStart {
+                projectedOrdinaryBreak = .init(id: candidate.id, tier: candidate.tier,
+                                               startedAt: boundedStart, endsAt: boundedEnd)
+                boundaries.append(boundedEnd)
+            } else {
+                projectedOrdinaryBreak = nil
+            }
+        } else {
+            projectedOrdinaryBreak = nil
+        }
         occurrences.sort { $0.start == $1.start ? $0.causeID < $1.causeID : $0.start < $1.start }
         return Snapshot(observedAt: now, validUntil: boundaries.filter { $0 > now }.min(),
             state: state, session: session, headline: headline, causes: causes,
-            nextOccurrence: occurrences.first, pass: inputs.pass, degradedReasons: reasons.sorted())
+            nextOccurrence: occurrences.first, pass: inputs.pass, degradedReasons: reasons.sorted(),
+            ordinaryBreak: projectedOrdinaryBreak)
     }
 
     /// nil end is an ongoing Easy commitment and sorts after every finite end.

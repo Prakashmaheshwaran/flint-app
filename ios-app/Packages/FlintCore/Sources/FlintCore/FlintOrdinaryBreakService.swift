@@ -213,6 +213,7 @@ public final class FlintOrdinaryBreakService {
     private let reportFailure: (String, String) -> Void
     private let reportRecovery: ([String]) -> Void
     private let history: FlintProtectionHistoryProjection.BreakAppend?
+    private let publish: () -> Void
 
     public init(ledger: FlintProtectionLedger, clock: FlintClock,
                 transition: @escaping (() -> Void) -> Bool,
@@ -223,18 +224,25 @@ public final class FlintOrdinaryBreakService {
                 gate: @escaping () -> FlintPassRecoveryGate = { .enforcing },
                 reportFailure: @escaping (String, String) -> Void = { _, _ in },
                 reportRecovery: @escaping ([String]) -> Void = { _ in },
-                history: FlintProtectionHistoryProjection.BreakAppend? = nil) {
+                history: FlintProtectionHistoryProjection.BreakAppend? = nil,
+                publish: @escaping () -> Void = {}) {
         self.ledger = ledger; self.clock = clock; self.transition = transition; self.context = context
         self.register = register; self.registered = registered; self.stop = stop; self.apply = apply; self.gate = gate
         self.reportFailure = reportFailure
         self.reportRecovery = reportRecovery
         self.history = history
+        self.publish = publish
+    }
+
+    private struct ReconcileResult {
+        let applied: Bool
+        let shouldPublish: Bool
     }
 
     public func request(scope: FlintBreakScope, operationID: String? = nil) -> FlintBreakOutcome {
         var answer: FlintBreakOutcome = .refused(.unavailable)
         guard transition({
-            guard self.gate().permitsApplication, self.reconcileLocked() else { return }
+            guard self.gate().permitsApplication, self.reconcileLocked().applied else { return }
             let result = self.ledger.transaction { state -> FlintBreakOutcome in
                 let now = FlintLedgerInstant(clock: self.clock)
                 guard let context = self.context(state, now), scope.isValid,
@@ -283,7 +291,7 @@ public final class FlintOrdinaryBreakService {
         var answer: FlintBreakOutcome = .refused(.unavailable)
         guard transition({
             guard self.gate().permitsApplication else { return }
-            guard self.reconcileLocked() else {
+            guard self.reconcileLocked().applied else {
                 if case let .success(state) = self.ledger.peek(),
                    let record = state.ordinaryGrants?.records.first(where: {
                        $0.grant.operationID == request.operationID && $0.grant.scope == request.scope &&
@@ -344,7 +352,8 @@ public final class FlintOrdinaryBreakService {
             }
             // Acceptance is durable even if native application needs retry. Surface that
             // pending state, rather than suggesting the accepted/charged request failed.
-            _ = self.reconcileLocked()
+            let reconciled = self.reconcileLocked()
+            if !reconciled.shouldPublish { self.publish() }
             guard case let .success(state) = self.ledger.peek() else { return }
             if let receipt = state.ordinaryGrants?.receipt(for: request) { answer = .ended(receipt.reason); return }
             guard let record = state.ordinaryGrants?.records.first(where: { $0.grant.id == id }) else { return }
@@ -376,7 +385,9 @@ public final class FlintOrdinaryBreakService {
                 }
                 state.ordinaryGrants?.records[i].end(.resumeNow, at: .init(clock: self.clock))
             }) else { return }
-            outcome = self.reconcileLocked() ? .ended : .applying
+            let reconciled = self.reconcileLocked()
+            if !reconciled.shouldPublish { self.publish() }
+            outcome = reconciled.applied ? .ended : .applying
         }) else { return .unavailable }
         return outcome
     }
@@ -384,23 +395,26 @@ public final class FlintOrdinaryBreakService {
     @discardableResult
     public func reconcile(activity: String? = nil, callback: Callback? = nil) -> Bool {
         var success = false
-        guard transition({ success = self.reconcileLocked(activity: activity, callback: callback) }) else { return false }
+        guard transition({ success = self.reconcileLocked(activity: activity, callback: callback).applied }) else { return false }
         return success
     }
 
     /// Every break transition in any process passes through here. After the enforcement
-    /// work, committed break intents are projected into history (ADR-012 §11). Projection
-    /// is best effort and never changes this result: a failed receipt leaves the intent in
-    /// the ledger outbox for the next drain or host refresh.
-    private func reconcileLocked(activity: String? = nil, callback: Callback? = nil) -> Bool {
-        let result = reconcileEnforcementLocked(activity: activity, callback: callback)
+    /// work, committed break intents are projected into history (ADR-012 §11) and any
+    /// committed state change publishes the shared status snapshot. Projection is best
+    /// effort and never changes this result: a failed receipt leaves the intent in the
+    /// ledger outbox for the next drain or host refresh.
+    private func reconcileLocked(activity: String? = nil, callback: Callback? = nil) -> ReconcileResult {
+        let outcome = reconcileEnforcementLocked(activity: activity, callback: callback)
         if let history { FlintProtectionHistoryProjection.drainOrdinaryBreaks(ledger: ledger, append: history) }
-        return result
+        if outcome.shouldPublish { publish() }
+        return outcome
     }
 
-    private func reconcileEnforcementLocked(activity: String?, callback: Callback?) -> Bool {
-        let result = ledger.transaction { state -> [FlintOrdinaryGrantState.Record] in
-            guard var grants = state.ordinaryGrants else { return [] }
+    private func reconcileEnforcementLocked(activity: String?, callback: Callback?) -> ReconcileResult {
+        let result = ledger.transaction { state -> (records: [FlintOrdinaryGrantState.Record], mutated: Bool) in
+            guard var grants = state.ordinaryGrants else { return ([], false) }
+            let initialRecords = grants.records
             let now = FlintLedgerInstant(clock: self.clock)
             guard FlintOrdinaryGrantState.validObservation(now) else { throw FlintOrdinaryBreakError.unavailable }
             let context = self.context(state, now)
@@ -454,29 +468,35 @@ public final class FlintOrdinaryBreakService {
                 }
             }
             state.ordinaryGrants = grants
-            return grants.records
+            return (grants.records, grants.records != initialRecords)
         }
-        guard case let .success(records) = result else { return false }
+        guard case let .success((records, mutated)) = result else {
+            return .init(applied: false, shouldPublish: false)
+        }
+        let hadPendingOrEnded = records.contains(where: { $0.applicationPending || $0.endReason != nil })
+        let shouldPublish = mutated || hadPendingOrEnded
         if let activity, !records.contains(where: { $0.activityName == activity }) { stop(activity) }
         if records.isEmpty {
-            guard gate() != .unavailable else { return false }
+            guard gate() != .unavailable else { return .init(applied: false, shouldPublish: shouldPublish) }
             reportRecovery([])
-            return true
+            return .init(applied: true, shouldPublish: shouldPublish)
         }
         // Native application follows a fresh durable snapshot while the outer transition
         // still excludes callbacks and policy changes. Deadlines are checked again here.
-        guard case let .success(state) = ledger.peek() else { return false }
+        guard case let .success(state) = ledger.peek() else {
+            return .init(applied: false, shouldPublish: shouldPublish)
+        }
         let now = FlintLedgerInstant(clock: clock)
         let current = context(state, now)
         switch gate() {
         case .enforcing:
-            do { try apply(records, current, now) } catch { return false }
+            do { try apply(records, current, now) } catch { return .init(applied: false, shouldPublish: shouldPublish) }
         case .suspended:
             // Active Emergency Pass owns shield release; do not re-apply shields during recovery.
             break
         case .unavailable:
             // Fail closed: never stop carriers, clear applicationPending, archive, or clear arming health.
-            return false
+            return .init(applied: false, shouldPublish: shouldPublish)
         }
         for record in records where record.endReason != nil {
             stop(record.activityName)
@@ -490,7 +510,7 @@ public final class FlintOrdinaryBreakService {
         if applied && !records.contains(where: { $0.endReason == .carrierFailed }) {
             reportRecovery(records.filter { $0.remaining(at: now) > 0 }.map(\.activityName))
         }
-        return applied
+        return .init(applied: applied, shouldPublish: shouldPublish)
     }
 
     /// Delivers committed break intents to `append` (a durable history receipt) under the
