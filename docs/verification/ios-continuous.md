@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `9ae955b` passed 2,038 simulator tests with zero failures (2,039 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `24d2e4b` passed 2,046 simulator tests with zero failures (2,047 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -66,7 +66,9 @@ Seven additional Focus Session authority hotfix regression tests reproduced 28 a
 
 Five pre-fix Ordinary Breaks, Open Credit and Emergency Pass clock regression tests reproduced 25 assertion failures on `0f90a37` before the fix. After independent code review and integrating `9ae955b`, all 15 tests in `FlintBreaksCreditAntiBypassTests` passed, and the full iOS gate passed 2,038 tests (2,039 executed) with one signed-host skip, zero failures and zero runtime UI warnings. The checks cover validated iOS 27 `boottime:` release and NTP tolerance, fail-closed `.unavailable` versus `.suspended` break gates, Hardcore ledger timer break context, Open Credit contributor and retained stores, and lock-safe read-only Sleep pair reads.
 
-Independent review closed `9ae955b` and remains open for the Focus Session authority hotfix follow-up and interrupted preset recovery (Scout closed `52ec586` and `3b4b1cf`). Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
+Eight additional Focus Session authority anti-bypass regression tests reproduced 73 assertion failures on `2407100` before the fix. After independent code review and integrating `24d2e4b`, all 28 tests in `FlintSessionAntiBypassTests` and all 9 tests in `FlintSessionAuthorityProjectionTests` passed, and the full iOS gate passed 2,046 tests (2,047 executed) with one signed-host skip, zero failures, zero Swift compiler warnings and zero runtime UI warnings. The checks cover strict deadline conservation across shifted iOS 27 `boottime:` checkpoints, rejecting tampered uncheckpointed projections with `monotonic < start`, missing or forged `bootID`s, or future current-boot monotonic values, bounded wall-rollback and zero-delta reboot crash recovery, preserving the real-UUID post-reboot guard, Emergency Pass and installation-drain recovery during interrupted Pomodoro carrier repairs, negative re-arm rejection, single clock sampling, and equal-duration Pomodoro cadence tightening.
+
+Independent review closed `9ae955b` and `24d2e4b`, and remains open for interrupted preset recovery and queued anti-bypass follow-ups (Scout closed `52ec586` and `3b4b1cf`). Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
