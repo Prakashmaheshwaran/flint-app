@@ -33,28 +33,32 @@ The improvements below are implemented on `ios/continuous-improvement` and verif
 - **Shortcuts status, repair, and counter refresh:** Read-only "Check Focus Status" Shortcut, one-tap monotonic "Re-apply rules" repair action, and immediate foreground refresh for break and open-credit counters.
 - **Break-state hierarchy & iOS hardening checklist:** Visually separate **Resume block now** from **End session** during Easy breaks, and add a collapsible, factual "Harden iOS Settings" checklist in Help (with the travel/auto-timezone caveat).
 - **Duplicate saved schedule:** Tap **Duplicate** on any saved schedule to open an independent draft pre-filled with its apps, days, times, and strictness (explicit Save required; editing the copy never alters the original).
+- **Back-to-back schedule handover clarity:** Adjacent schedules now display a calm **Back-to-back** seam marker and handover label in the 7-day preview (never shown when schedules overlap or are skipped), with unit-tested monotonic handoff across both callback orderings, midnight, DST, and Hardcore removal-guard continuity.
 - **Everyday UX, accessibility & durability hardening:** Follow-up removal-guard, open-credit clock, arming-health locking, and Shield extension fail-closed repairs, plus PIN setup VoiceOver save-error announcements, Sleep dial large-text reflow, disabled weekday dimming, and spoken timezone summaries.
 
 ## In progress on this branch
 
 These items are specified or in verification on `ios/continuous-improvement` and will move to **On this branch** once simulator and review checks pass:
 
-- **Back-to-back schedule handover clarity:** Label adjacent handoffs in the 7-day preview and verify monotonic handoff without gaps across callback orderings, midnight, and DST.
 - **Calm 7-day focus consistency & local CSV export:** Show an "Active focus days (last 7 days)" summary and optional local-only 13-column CSV export of durations and breaks without app names or Screen Time tokens.
+- **Planned one-time schedule skip:** Allow skipping one upcoming occurrence of an idle recurring schedule without disabling it, routing through Voluntary Edit Delay when enabled and automatically resuming on the next occurrence.
 
 ## Next candidates under review
 
 | Priority and need | Proposed change | Acceptance check |
 | --- | --- | --- |
 | 1. [Take a planned holiday or day off without losing a recurring schedule](https://github.com/foqos-community/foqos/issues/694) | Allow skipping one upcoming occurrence of an idle recurring schedule, with automatic resumption on the next scheduled day. | Blocked while the schedule is active, routed through Voluntary Edit Delay when enabled, limited to one future occurrence, and never weakens active sessions or Pro cooldowns. |
-| 2. [Confirm back-to-back schedule handovers leave no gap](https://github.com/foqos-community/foqos/issues/603) | Label adjacent handoffs in the 7-day preview and verify monotonic handoff when one schedule ends as the next begins. | An expiring schedule callback cannot clear the next schedule's shield. Adjacent windows stay visually distinct in the 7-day view. |
-| 3. [See calm local focus consistency without punitive streaks or accounts](https://github.com/foqos-community/foqos/issues/268) and [export local break history](https://github.com/foqos-community/foqos/pull/664) | Show an "Active focus days (last 7 days)" count that credits multi-day sessions, plus an optional local CSV export of durations and break intervals only. | Multi-day sessions credit each covered calendar day. Export never includes Screen Time app tokens, app names, or network uploads. |
+| 2. [See calm local focus consistency without punitive streaks or accounts](https://github.com/foqos-community/foqos/issues/268) and [export local break history](https://github.com/foqos-community/foqos/pull/664) | Show an "Active focus days (last 7 days)" count that credits multi-day sessions, plus an optional local CSV export of durations and break intervals only. | Multi-day sessions credit each covered calendar day. Export never includes Screen Time app tokens, app names, or network uploads. |
+| 3. [Time-zone shift guidance while travelling](https://discussions.apple.com/thread/250886171) and [time-zone predictability](https://apps.apple.com/us/app/opal-screen-time-control/id1497465230) | Show a calm in-app notice (no push notifications) when saved rules follow a different time zone from local phone time, with an opt-in review sheet to rebase idle rules only. | Never shifts active occurrences, active timed sessions, Pro cooldowns, or Emergency Pass; respects Voluntary Edit Delay; preserves daily-limit counters and uses zero Location permission. |
+| 4. [Keep unattended Shortcut chains working after a backgrounded session ends](https://github.com/foqos-community/foqos/issues/645) | Reconcile a genuinely elapsed timed session before rejecting the next unattended Start Session / Start Pomodoro Shortcut. | Strictly fail-closed when remaining time > 0, clock/boot state is uncertain, or Emergency Pass recovery is active; preserves generic Lock Screen speech. |
+| 5. [See how often Flint stepped in without per-app tracking](https://github.com/foqos-community/foqos/issues/574) | Show a local aggregate 7-day count of shield screens shown, with no app names, tokens, or Lock Screen exposure. | Non-blocking best-effort write never delays or weakens fail-closed shields; cleared with local history. |
+| 6. [Add deliberate typing friction before ending a Harder session early](https://github.com/foqos-community/foqos/issues/529) | Offer an opt-in, paste-disabled typing check after a Harder session's normal wait completes. | Strictly additive on Harder only; never unlocks Hardcore, Pro cooldowns, or delays Emergency Pass; works with VoiceOver and Dictation. |
 
 ## Changes requiring more evidence or deferred
 
 | Request | Decision and next test |
 | --- | --- |
-| [Time-zone shift guidance while travelling](https://discussions.apple.com/thread/250886171) | Deferred until higher-priority schedule features land. Verify that recurring schedules follow local phone time while active timed sessions and Emergency Pass cooldowns keep real elapsed duration. |
+| [Add websites from the iOS Share Sheet](https://github.com/foqos-community/foqos/issues/605) | Deferred due to Apple `FamilyControls` `WebDomainToken` picker constraints; avoid splitting Safari URL rules from native Screen Time selections. |
 | [Share lists across devices](https://www.reddit.com/r/nosurf/comments/1nbiaba/app_blocker_recommendations/) | Deferred. Keep lists local and private. Do not export Screen Time tokens or require an account. |
 
 ## Evidence standard
