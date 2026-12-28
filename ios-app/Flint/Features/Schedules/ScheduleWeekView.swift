@@ -212,6 +212,15 @@ struct ScheduleDayCard: View {
                             .foregroundStyle(FlintBrand.emberText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if day.hasHandover {
+                        Label("Back-to-back · \(day.handoverTimes.joined(separator: ", "))",
+                              systemImage: "arrow.right")
+                            .font(FlintFont.text(14, weight: .medium, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.mist)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Back-to-back schedule handover at \(day.handoverTimes.joined(separator: ", ")), no gap.")
+                            .accessibilityIdentifier("scheduleWeek.day.handover")
+                    }
                     ForEach(day.entries) { item in
                         FlintHairline().accessibilityHidden(true)
                         entry(item)
@@ -245,6 +254,16 @@ struct ScheduleDayCard: View {
                             .fill(period.overlapping ? FlintBrand.emberText : FlintBrand.ember)
                             .frame(width: max(1, proxy.size.width * width), height: period.overlapping ? 14 : 7)
                             .offset(x: proxy.size.width * start)
+                    }
+                    ForEach(day.handovers) { handover in
+                        if handover.at > day.window.start && handover.at < day.window.end {
+                            let fraction = handover.at.timeIntervalSince(day.window.start) / day.window.duration
+                            let seamX = min(max(0, proxy.size.width * fraction - 0.75), max(0, proxy.size.width - 1.5))
+                            Rectangle()
+                                .fill(FlintBrand.card)
+                                .frame(width: 1.5, height: 7)
+                                .offset(x: seamX)
+                        }
                     }
                     ForEach(day.ticks, id: \.self) { tick in
                         Rectangle().fill(FlintBrand.mist.opacity(0.52))
@@ -284,6 +303,12 @@ struct ScheduleDayCard: View {
         .accessibilityHidden(true)
     }
 
+    static func entryAccessibilityValue(for item: ScheduleWeek.Entry) -> String {
+        if item.overlaps { return "Overlaps another schedule" }
+        if let at = item.handsOffAt { return "Hands off to next schedule at \(at), no gap" }
+        return ""
+    }
+
     private func entry(_ item: ScheduleWeek.Entry) -> some View {
         let name = Text(item.name)
             .font(FlintFont.text(16, weight: .semibold, relativeTo: .body))
@@ -309,6 +334,6 @@ struct ScheduleDayCard: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityValue(item.overlaps ? "Overlaps another schedule" : "")
+        .accessibilityValue(Self.entryAccessibilityValue(for: item))
     }
 }

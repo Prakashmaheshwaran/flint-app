@@ -14,6 +14,32 @@ struct ScheduleWeek {
         let time: String
         let once: Bool
         let overlaps: Bool
+        let handsOffAt: String?
+        let isSkipped: Bool
+
+        init(
+            id: ID,
+            name: String,
+            time: String,
+            once: Bool,
+            overlaps: Bool,
+            handsOffAt: String? = nil,
+            isSkipped: Bool = false
+        ) {
+            self.id = id
+            self.name = name
+            self.time = time
+            self.once = once
+            self.overlaps = overlaps
+            self.handsOffAt = handsOffAt
+            self.isSkipped = isSkipped
+        }
+    }
+
+    struct Handover: Identifiable, Equatable {
+        var id: Date { at }
+        let at: Date
+        let time: String
     }
 
     struct Period: Identifiable {
@@ -30,9 +56,12 @@ struct ScheduleWeek {
         let entries: [Entry]
         let periods: [Period]
         let overlapTimes: [String]
+        let handovers: [Handover]
         let ticks: [Double]
 
         var hasOverlap: Bool { !overlapTimes.isEmpty }
+        var hasHandover: Bool { !handovers.isEmpty }
+        var handoverTimes: [String] { handovers.map(\.time) }
     }
 
     private struct Occurrence {
@@ -40,6 +69,7 @@ struct ScheduleWeek {
         let name: String
         let window: DateInterval
         let once: Bool
+        let isSkipped: Bool
     }
 
     let days: [Day]
@@ -50,7 +80,12 @@ struct ScheduleWeek {
     var scheduledDays: Int { days.filter { !$0.entries.isEmpty }.count }
     var overlapDays: Int { days.filter(\.hasOverlap).count }
 
-    init(rules: [FlintScheduleRule], timeline: ScheduleTimeline, locale: Locale = .autoupdatingCurrent) {
+    init(
+        rules: [FlintScheduleRule],
+        timeline: ScheduleTimeline,
+        locale: Locale = .autoupdatingCurrent,
+        isOccurrenceSkipped: (_ rule: FlintScheduleRule, _ window: DateInterval) -> Bool = { _, _ in false }
+    ) {
         let calendar = timeline.calendar
         let now = timeline.now
         let timeFormatter = Self.makeTimeFormatter(for: locale, calendar: calendar)
@@ -71,7 +106,13 @@ struct ScheduleWeek {
             if rule.protection?.queuedChange != nil { deferred.append(name) }
             let windows = [projection.current].compactMap { $0 } + projection.upcoming
             for window in windows where window.end > now {
-                planned.append(.init(rule: rule.id, name: name, window: window, once: rule.oneShot != nil))
+                planned.append(.init(
+                    rule: rule.id,
+                    name: name,
+                    window: window,
+                    once: rule.oneShot != nil,
+                    isSkipped: isOccurrenceSkipped(rule, window)
+                ))
             }
         }
         pending = deferred
@@ -81,6 +122,7 @@ struct ScheduleWeek {
             if lhs.window.end != rhs.window.end { return lhs.window.end < rhs.window.end }
             return lhs.rule < rhs.rule
         }
+        let enforcingPlanned = planned.filter { !$0.isSkipped }
 
         var result: [Day] = []
         let formatter = DateFormatter()
@@ -93,13 +135,40 @@ struct ScheduleWeek {
             guard let day = calendar.dateInterval(of: .day, for: cursor), day.end > cursor else { break }
             let from = max(now, day.start)
             let visible = planned.filter { $0.window.start < day.end && $0.window.end > from }
-            let periods = Self.periods(for: visible, from: from, to: day.end)
+            let visibleEnforcing = visible.filter { !$0.isSkipped }
+            let periods = Self.periods(for: visibleEnforcing, from: from, to: day.end)
             let overlaps = periods.filter(\.overlapping).map(\.window)
+            let handovers = Self.handovers(
+                in: enforcingPlanned,
+                day: day,
+                from: from,
+                overlaps: overlaps,
+                calendar: calendar,
+                formatter: timeFormatter
+            )
             let entries = visible.map { item in
-                let crosses = overlaps.contains { item.window.start < $0.end && item.window.end > $0.start }
-                return Entry(id: .init(rule: item.rule, start: item.window.start), name: item.name,
+                let crosses = !item.isSkipped
+                    && overlaps.contains { item.window.start < $0.end && item.window.end > $0.start }
+                let handsOffAt: String?
+                if !item.isSkipped && !crosses
+                    && item.window.end > from
+                    && item.window.end <= day.end
+                    && Self.isHandoverInstant(item.window.end, in: enforcingPlanned, overlaps: overlaps) {
+                    handsOffAt = item.window.end == day.end
+                        ? "midnight"
+                        : Self.time(item.window.end, calendar: calendar, formatter: timeFormatter)
+                } else {
+                    handsOffAt = nil
+                }
+                return Entry(
+                    id: .init(rule: item.rule, start: item.window.start),
+                    name: item.name,
                     time: Self.label(for: item.window, on: day, calendar: calendar, formatter: timeFormatter),
-                    once: item.once, overlaps: crosses)
+                    once: item.once,
+                    overlaps: crosses,
+                    handsOffAt: handsOffAt,
+                    isSkipped: item.isSkipped
+                )
             }
             let title = (index == 0 ? "Today · " : "") + formatter.string(from: day.start)
             let ticks = [6, 12, 18].compactMap { hour -> Double? in
@@ -111,10 +180,58 @@ struct ScheduleWeek {
                               overlapTimes: overlaps.map {
                                   Self.range($0, calendar: calendar, midnight: day.end, formatter: timeFormatter)
                               },
+                              handovers: handovers,
                               ticks: ticks))
             cursor = day.end
         }
         days = result
+    }
+
+    /// Detects deterministic, non-overlapping back-to-back handovers on `day` (`[from, day.end)`).
+    /// Midnight handovers (`t == day.start`) appear once on the day the incoming schedule begins.
+    private static func handovers(
+        in enforcing: [Occurrence],
+        day: DateInterval,
+        from: Date,
+        overlaps: [DateInterval],
+        calendar: Calendar,
+        formatter: DateFormatter?
+    ) -> [Handover] {
+        let candidates = Set(
+            enforcing.compactMap { item -> Date? in
+                let t = item.window.start
+                return (t >= from && t < day.end) ? t : nil
+            }
+        )
+        return candidates
+            .filter { isHandoverInstant($0, in: enforcing, overlaps: overlaps) }
+            .sorted()
+            .map { instant in
+                let label = instant == day.start
+                    ? "midnight"
+                    : Self.time(instant, calendar: calendar, formatter: formatter)
+                return Handover(at: instant, time: label)
+            }
+    }
+
+    /// True iff at least one enforcing schedule ends at `instant`, a distinct enforcing schedule
+    /// starts at `instant`, and no enforcing schedule (or overlap period) spans strictly across it.
+    private static func isHandoverInstant(
+        _ instant: Date,
+        in enforcing: [Occurrence],
+        overlaps: [DateInterval]
+    ) -> Bool {
+        guard !overlaps.contains(where: { $0.start < instant && instant < $0.end }),
+              !enforcing.contains(where: { $0.window.start < instant && instant < $0.window.end }) else {
+            return false
+        }
+        let endingRules = Set(enforcing.lazy.filter { $0.window.end == instant }.map(\.rule))
+        guard !endingRules.isEmpty else { return false }
+        let startingRules = Set(enforcing.lazy.filter { $0.window.start == instant }.map(\.rule))
+        guard !startingRules.isEmpty else { return false }
+        return endingRules.contains { endRule in
+            startingRules.contains { startRule in startRule != endRule }
+        }
     }
 
     /// Split at real endpoints and count distinct schedules. A half-open end is never an
