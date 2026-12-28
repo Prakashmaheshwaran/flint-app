@@ -7,6 +7,34 @@ import FlintCore
 /// Offscreen production components, with synthetic values only. No permission or shared store.
 @MainActor
 final class FlintRuleLayoutTests: XCTestCase {
+    func testSavedGroupChoiceAndIncompatibleSelectionsStayReadable() throws {
+        let allowed = RuleGroupLabel(name: "Everyday essentials", counts: .init(apps: 4), problem: nil, selected: true)
+        let mixed = RuleGroupLabel(name: "Study and reading", counts: .init(apps: 2, categories: 1, sites: 1),
+                                   problem: .allowAppsOnly, selected: false)
+        let sample = VStack(alignment: .leading, spacing: 14) {
+            RuleGroupIntroduction(context: .allowList)
+            FlintCard {
+                allowed
+                RuleGroupConfirmation(replacing: true, action: {})
+            }
+            FlintCard { mixed }
+        }
+        for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
+            let normal = try capture(sample, name: "Groups", width: width, scheme: scheme)
+            let large = try capture(sample, name: "Groups", width: width, scheme: scheme, size: .accessibility5)
+            XCTAssertGreaterThan(large.height, normal.height)
+        }
+        for width: CGFloat in [240, 305, 335] {
+            for size: DynamicTypeSize in [.large, .xxxLarge, .accessibility5] {
+                for label in [allowed, mixed] {
+                    let frame = measure(label, width: width, size: size)
+                    XCTAssertGreaterThanOrEqual(frame.height, 44)
+                    XCTAssertLessThanOrEqual(frame.width, width + 0.5)
+                }
+            }
+        }
+    }
+
     func testWeekPlanFitsBothWidthsAndKeepsOverlapsLegibleAtAccessibilitySizes() throws {
         let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-28T08:00:00Z"))
         var calendar = Calendar(identifier: .gregorian)

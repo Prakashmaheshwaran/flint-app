@@ -534,6 +534,10 @@ struct UsageCooldownEditor: View {
                         .buttonStyle(.plain)
                         .disabled(editsLocked)
 
+                        if !editsLocked {
+                            SavedRuleGroup(selection: $selection)
+                        }
+
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Name").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
                             TextField("", text: $name, prompt: Text("Rule name").foregroundColor(FlintBrand.faint))

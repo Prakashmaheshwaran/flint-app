@@ -321,6 +321,9 @@ struct LimitEditor: View {
                         .buttonStyle(.plain)
                         .padding(.top, 16)
 
+                        SavedRuleGroup(selection: $selection)
+                            .padding(.top, 4)
+
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Name").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
                             TextField("", text: $name, prompt: Text("Social").foregroundColor(FlintBrand.faint))

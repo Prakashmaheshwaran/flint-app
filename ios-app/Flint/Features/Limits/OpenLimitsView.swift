@@ -285,6 +285,8 @@ struct OpenLimitEditor: View {
                         }
                         .buttonStyle(.plain)
 
+                        SavedRuleGroup(selection: $selection, context: .openLimit)
+
                         footerNote
 
                         VStack(alignment: .leading, spacing: 6) {

@@ -1305,6 +1305,9 @@ struct ScheduleEditor: View {
                         .buttonStyle(.plain)
                         .padding(.top, 20)
 
+                        SavedRuleGroup(selection: $selection, context: allowList ? .allowList : .blockList)
+                            .padding(.top, 4)
+
                         if let issue = selectionIssue {
                             Text(issue.message(for: allowList ? .allowList : .blockList))
                                 .font(FlintFont.text(13))
@@ -1327,7 +1330,7 @@ struct ScheduleEditor: View {
                         .overlay(alignment: .bottom) { FlintHairline() }
 
                         if allowList {
-                            Text("Only individually picked apps stay open. Website and category picks are ignored; websites remain blocked.")
+                            Text("Only individual apps on this list stay open. Websites stay blocked. Picking a category won’t allow the apps in it.")
                                 .flintSecondary(12)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.top, 8)
