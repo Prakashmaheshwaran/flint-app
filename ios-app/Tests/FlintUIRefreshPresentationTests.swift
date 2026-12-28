@@ -304,7 +304,7 @@ final class FlintUIRefreshPresentationTests: XCTestCase {
             name: "Quiet hours",
             schedule: FlintSchedule(daysOfWeek: [], startHour: 22, startMinute: 0, endHour: 10, endMinute: 0),
             selection: FamilyActivitySelection(),
-            enabled: true
+            enabled: true, protection: .init(timeZoneID: "UTC")
         )
         let disabled = FlintScheduleRule(
             name: "Off",
@@ -312,7 +312,7 @@ final class FlintUIRefreshPresentationTests: XCTestCase {
             selection: FamilyActivitySelection(),
             enabled: false
         )
-        let deadlines = FlintExpiryRefreshSchedule.scheduleDeadlines(in: [overnight, disabled], at: now, calendar: cal)
+        let deadlines = FlintExpiryRefreshSchedule.scheduleDeadlines(in: [overnight, disabled], at: now)
         let expectedEnd = cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10, minute: 0))!
         XCTAssertEqual(deadlines, [expectedEnd])
     }

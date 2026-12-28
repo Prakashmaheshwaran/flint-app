@@ -7,6 +7,7 @@ final class SchedulesViewModel: RuleReadSource {
     @Published private(set) var readFailed = false
     @Published private(set) var retry = RetryFeedback()
     @Published private(set) var rules: [FlintScheduleRule] = []
+    @Published private(set) var timeline = ScheduleTimeline()
     @Published private(set) var listFailure: String?
     /// Enabled rules iOS would not register — shown, never swallowed. See `armFailuresSection`.
     @Published private(set) var armFailures: [FlintScheduleArmFailure] = []
@@ -40,6 +41,7 @@ final class SchedulesViewModel: RuleReadSource {
         let saved = controller.rulesIfAvailable()
         readFailed = saved == nil
         rules = saved ?? []
+        timeline = ScheduleTimeline(rules: rules)
         health = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         listFailure = health.scheduleListFailure(readFailed: saved == nil)
         if reportRetry {
@@ -200,6 +202,9 @@ struct RulesView: View {
                     refresh()
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                refresh()
+            }
             .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in
                 auth.refresh()
                 refresh()
@@ -219,7 +224,7 @@ struct RulesView: View {
 
     private func refresh() {
         vm.refresh()
-        now = Date()
+        now = vm.timeline.now
         recoveryGate = readRecoveryGate()
         sleep = FlintSleepRulesController().editorSnapshot()?.config
         let savedLimits = FlintLimitsController().limitsIfAvailable()
@@ -241,7 +246,7 @@ struct RulesView: View {
     }
 
     private var expiryRefreshDate: Date? {
-        var extra = FlintExpiryRefreshSchedule.scheduleDeadlines(in: vm.rules, at: now)
+        var extra = vm.timeline.deadlines
         if let end = activeSession?.endsAt { extra.append(end) }
         return FlintExpiryRefreshSchedule.nextRefreshDate(
             now: now,
@@ -322,7 +327,7 @@ struct RulesView: View {
         if let selection = restingSelection {
             selections.append(selection)
         }
-        for rule in vm.rules where rule.enabled && !rule.allowListMode && FlintTodaySchedule.current(in: [rule], at: now) != nil {
+        for rule in vm.rules where rule.enabled && !rule.allowListMode && vm.timeline[rule]?.current != nil {
             selections.append(rule.selection)
         }
         for rule in cooldownRules where FlintUsageCooldownRowState.resolve(
@@ -344,9 +349,9 @@ struct RulesView: View {
             let left = session.endsAt.map { " · \(leftText(until: $0)) left" } ?? ""
             return session.isAllowList ? "\(name) · allow list\(left)" : "\(name)\(left)"
         }
-        if let current = FlintTodaySchedule.current(in: vm.rules, at: now) {
+        if let current = vm.timeline.current(in: vm.rules) {
             let name = FlintDisplayText.trimmedName(current.name, fallback: "Schedule")
-            let left = current.endsAtToday(now: now).map { " · \(leftText(until: $0)) left" } ?? ""
+            let left = vm.timeline[current]?.current.map { " · \(leftText(until: $0.end)) left" } ?? ""
             return "\(name)\(left)"
         }
         if let cooling = cooldownRules.first(where: {
@@ -508,8 +513,7 @@ struct RulesView: View {
 
     private func scheduleCard(_ rule: FlintScheduleRule) -> some View {
         let phase = rule.oneShotPhase(at: now)
-        let current = FlintTodaySchedule.current(in: vm.rules, at: now)?.id == rule.id
-        let active = liveGate.isEnforcing && rule.enabled && current
+        let current = vm.timeline[rule]?.current != nil
         let finished = phase?.isFinished == true
         let status = FlintRuleProtectionStatus.status(
             enabled: rule.enabled,
@@ -519,6 +523,7 @@ struct RulesView: View {
             observation: vm.observation,
             authorized: auth.isApproved
         )
+        let active = liveGate.isEnforcing && current && status != .needsAttention
         let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
         let cadence = scheduleSubtitle(rule, phase: phase)
         let statePill = pillText(rule, phase: phase, current: current, status: status, liveGate: liveGate)
@@ -698,7 +703,11 @@ struct RulesView: View {
     }
 
     private func scheduleSubtitle(_ rule: FlintScheduleRule, phase: FlintOneShotPhase?) -> String {
-        guard let phase else { return "\(Self.daysSummary(rule.schedule)) · \(timeRange(rule.schedule))" }
+        guard let phase else {
+            let zone = FlintOneShotCopy.zone(rule)
+            let zoneName = zone.identifier == TimeZone.current.identifier ? "" : " · \(zone.identifier)"
+            return "\(Self.daysSummary(rule.schedule)) · \(timeRange(rule.schedule))\(zoneName)"
+        }
         let zone = FlintOneShotCopy.zone(rule)
         if phase.isFinished { return "One time · \(FlintOneShotCopy.day(phase.window.start, zone: zone)) · finished" }
         return FlintOneShotCopy.summary(phase.window, zone: zone)
@@ -719,10 +728,15 @@ struct RulesView: View {
         if !rule.enabled { return "Off" }
         if let paused = liveGate.scheduleStatePill { return paused }
         if status == .needsAttention { return "Needs attention" }
-        if current {
-            return "Active until \(FlintTodaySchedule.clock(rule.schedule.endHour, rule.schedule.endMinute))"
+        if current, let end = vm.timeline[rule]?.current?.end {
+            return "Active until \(FlintDisplayText.clockTime(end))"
         }
-        return "Next · \(FlintTodaySchedule.clock(rule.schedule.startHour, rule.schedule.startMinute))"
+        if rule.protection?.queuedChange != nil { return "Change pending" }
+        guard let next = vm.timeline[rule]?.next?.start else { return "Check schedule" }
+        let time = FlintDisplayText.clockTime(next)
+        if Calendar.current.isDate(next, inSameDayAs: vm.timeline.now) { return "Next today · \(time)" }
+        let day = next.formatted(.dateTime.weekday(.abbreviated))
+        return "Next \(day) · \(time)"
     }
 
     private func timeRange(_ s: FlintSchedule) -> String {
@@ -1164,26 +1178,20 @@ struct ScheduleEditor: View {
         let now = Date()
         _mode = State(initialValue: rule?.oneShot == nil ? .repeats : .oneTime)
         _name = State(initialValue: rule?.name ?? "")
-        _days = State(initialValue: (rule?.schedule.daysOfWeek ?? []).filter(FlintSchedule.weekdayRange.contains))
+        _days = State(initialValue: ScheduleDraftDays.editing(rule?.schedule.daysOfWeek ?? []))
         _breakLevel = State(initialValue: rule?.breakLevel ?? .easy)
         _allowList = State(initialValue: rule?.allowListMode ?? false)
         _selection = State(initialValue: rule?.selection ?? FamilyActivitySelection())
-        let cal = Calendar.current
         if let window = rule?.oneShot {
-            let day = savedCalendar.dateComponents([.year, .month, .day], from: window.start)
-            let startTime = savedCalendar.dateComponents([.hour, .minute], from: window.start)
-            let endTime = savedCalendar.dateComponents([.hour, .minute], from: window.end)
-            _date = State(initialValue: savedCalendar.date(from: day) ?? now)
-            _start = State(initialValue: savedCalendar.date(from: DateComponents(year: day.year, month: day.month,
-                day: day.day, hour: startTime.hour, minute: startTime.minute)) ?? now)
-            _end = State(initialValue: savedCalendar.date(from: DateComponents(year: day.year, month: day.month,
-                day: day.day, hour: endTime.hour, minute: endTime.minute)) ?? now)
+            _date = State(initialValue: savedCalendar.startOfDay(for: window.start))
+            _start = State(initialValue: ScheduleDraftTime.value(of: window.start, in: savedCalendar))
+            _end = State(initialValue: ScheduleDraftTime.value(of: window.end, in: savedCalendar))
         } else {
             _date = State(initialValue: savedCalendar.startOfDay(for: now))
-            _start = State(initialValue: cal.date(bySettingHour: rule?.schedule.startHour ?? 9,
-                                                  minute: rule?.schedule.startMinute ?? 0, second: 0, of: now) ?? now)
-            _end = State(initialValue: cal.date(bySettingHour: rule?.schedule.endHour ?? 17,
-                                                minute: rule?.schedule.endMinute ?? 0, second: 0, of: now) ?? now)
+            _start = State(initialValue: ScheduleDraftTime.value(hour: rule?.schedule.startHour ?? 9,
+                                                                  minute: rule?.schedule.startMinute ?? 0))
+            _end = State(initialValue: ScheduleDraftTime.value(hour: rule?.schedule.endHour ?? 17,
+                                                                minute: rule?.schedule.endMinute ?? 0))
         }
     }
 
@@ -1193,14 +1201,8 @@ struct ScheduleEditor: View {
         return calendar
     }
 
-    private var timeCalendar: Calendar { isOneTime ? oneShotCalendar : .current }
     private var isOneTime: Bool { mode == .oneTime }
     private var showsModeControl: Bool { original == nil }
-
-    private let weekdays: [(day: Int, short: String, full: String)] = [
-        (2, "M", "Monday"), (3, "T", "Tuesday"), (4, "W", "Wednesday"), (5, "T", "Thursday"),
-        (6, "F", "Friday"), (7, "S", "Saturday"), (1, "S", "Sunday"),
-    ]
 
     var body: some View {
         ZStack {
@@ -1360,7 +1362,7 @@ struct ScheduleEditor: View {
         .sheet(item: $editingTime) { field in
             TimePickerSheet(title: field == .start ? "Starts" : "Ends",
                             time: field == .start ? $start : $end,
-                            timeZone: timeCalendar.timeZone)
+                            timeZone: ScheduleDraftTime.calendar.timeZone)
         }
         .sheet(isPresented: $showDeletionGuardSheet) {
             if let existingID {
@@ -1394,8 +1396,7 @@ struct ScheduleEditor: View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(label).font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
-                Text(FlintTodaySchedule.clock(timeCalendar.component(.hour, from: time),
-                                              timeCalendar.component(.minute, from: time)))
+                Text(ScheduleDraftTime.label(time))
                     .font(FlintFont.display(28, relativeTo: .title2))
                     .monospacedDigit()
                     .foregroundStyle(FlintBrand.bone)
@@ -1407,7 +1408,7 @@ struct ScheduleEditor: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(label) \(time.formatted(date: .omitted, time: .shortened))")
+        .accessibilityLabel("\(label) \(ScheduleDraftTime.label(time))")
     }
 
     private var dateCard: some View {
@@ -1430,7 +1431,7 @@ struct ScheduleEditor: View {
     }
 
     @ViewBuilder private var weeklyTiming: some View {
-        Text("Times use \(original?.protection?.timeZoneID ?? TimeZone.current.identifier).")
+        Text("Times use \(zone.identifier).")
             .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone).padding(.top, 6)
         if let issue = draftSchedule.issues.first {
             Text(issue.message).font(FlintFont.text(13)).foregroundStyle(FlintBrand.danger)
@@ -1439,42 +1440,7 @@ struct ScheduleEditor: View {
         } else if draftSchedule.isOvernight {
             Text("Runs overnight, ending the next morning.").flintSecondary().padding(.top, 8)
         }
-        HStack(spacing: 5) {
-            Text("Repeats")
-                .font(FlintFont.text(14, weight: .semibold))
-                .foregroundStyle(FlintBrand.bone)
-            Text("· \(daysLabel)")
-                .font(FlintFont.text(14, weight: .medium))
-                .foregroundStyle(FlintBrand.mist)
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 20)
-        weekdayChips
-    }
-
-    private var weekdayChips: some View {
-        HStack(spacing: 6) {
-            ForEach(weekdays, id: \.day) { item in
-                let on = days.contains(item.day)
-                Button {
-                    if on { days.remove(item.day) } else { days.insert(item.day) }
-                } label: {
-                    Text(item.short)
-                        .font(FlintFont.text(14, weight: .bold))
-                        .foregroundStyle(on ? FlintBrand.onEmber : FlintBrand.mist)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(on ? FlintBrand.ember : FlintBrand.card))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(on ? FlintBrand.emberText.opacity(0.6) : FlintBrand.controlBorder.opacity(0.6)))
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.full)
-                .accessibilityAddTraits(on ? .isSelected : [])
-            }
-        }
-        .padding(.top, 10)
+        ScheduleWeekdays(days: $days).padding(.top, 20)
     }
 
     @ViewBuilder private var oneShotNotes: some View {
@@ -1518,12 +1484,6 @@ struct ScheduleEditor: View {
         return counts.total == 0 ? "nothing yet" : counts.summary
     }
 
-    private var daysLabel: String {
-        if days.isEmpty || days.count == 7 { return "Every day" }
-        if days == [2, 3, 4, 5, 6] { return "Weekdays" }
-        return "\(days.count) \(days.count == 1 ? "day" : "days")"
-    }
-
     private var levelNote: String {
         switch breakLevel {
         case .easy: "You can end it whenever you like."
@@ -1536,14 +1496,15 @@ struct ScheduleEditor: View {
         displayedSelection.applicationTokens.count + displayedSelection.categoryTokens.count + displayedSelection.webDomainTokens.count
     }
 
+    private var storedDays: Set<Int>? {
+        ScheduleDraftDays.stored(days, original: original?.schedule.daysOfWeek)
+    }
+
     private var draftSchedule: FlintSchedule {
-        let cal = Calendar.current
-        return FlintSchedule(
-            daysOfWeek: days,
-            startHour: cal.component(.hour, from: start),
-            startMinute: cal.component(.minute, from: start),
-            endHour: cal.component(.hour, from: end),
-            endMinute: cal.component(.minute, from: end)
+        FlintSchedule(
+            daysOfWeek: storedDays ?? days,
+            startHour: startMinuteOfDay / 60, startMinute: startMinuteOfDay % 60,
+            endHour: endMinuteOfDay / 60, endMinute: endMinuteOfDay % 60
         )
     }
 
@@ -1554,11 +1515,11 @@ struct ScheduleEditor: View {
     }
 
     private var startMinuteOfDay: Int {
-        timeCalendar.component(.hour, from: start) * 60 + timeCalendar.component(.minute, from: start)
+        ScheduleDraftTime.minutes(start)
     }
 
     private var endMinuteOfDay: Int {
-        timeCalendar.component(.hour, from: end) * 60 + timeCalendar.component(.minute, from: end)
+        ScheduleDraftTime.minutes(end)
     }
 
     private var oneShotWallMinutes: Int {
@@ -1579,7 +1540,7 @@ struct ScheduleEditor: View {
 
     private var canSave: Bool {
         guard selectionIssue == nil else { return false }
-        return isOneTime ? oneShotIssue == nil : draftSchedule.isValid
+        return isOneTime ? oneShotIssue == nil : storedDays != nil && draftSchedule.isValid
     }
 
     private var selectionIssue: FlintSelectionIssue? {
@@ -1606,7 +1567,7 @@ struct ScheduleEditor: View {
             selection: selection,
             allowListMode: allowList,
             enabled: existingEnabled,
-            protection: original?.protection ?? .init(), oneShot: window
+            protection: original?.protection ?? .init(timeZoneID: zone.identifier), oneShot: window
         )
         flow.run(scope: rule.name, operation: { onSave(rule, $0) },
             cancel: { ticket in if let existingID { FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket) } },
@@ -1619,16 +1580,17 @@ struct TimePickerSheet: View {
     let title: String
     @Binding var time: Date
     var timeZone: TimeZone = .current
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ZStack {
             FlintBrand.sheet.ignoresSafeArea()
             VStack(spacing: 8) {
-                HStack {
+                (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout())) {
                     Text(title).flintTitle(26)
-                    Spacer()
-                    Button("Done") { dismiss() }.buttonStyle(BoneButtonStyle(height: 36))
+                    if !typeSize.isAccessibilitySize { Spacer() }
+                    Button("Done") { dismiss() }.buttonStyle(BoneButtonStyle(height: 44))
                 }
                 .padding(.top, 20)
                 DatePicker(title, selection: $time, displayedComponents: .hourAndMinute)
@@ -1639,7 +1601,7 @@ struct TimePickerSheet: View {
             }
             .padding(.horizontal, 24)
         }
-        .presentationDetents([.height(320)])
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(340), .large])
     }
 }
 
@@ -1684,17 +1646,5 @@ enum FlintOneShotCopy {
         if format.contains("MMM") { formatter.setLocalizedDateFormatFromTemplate(format) }
         else { formatter.dateFormat = format }
         return formatter
-    }
-}
-
-extension FlintScheduleRule {
-    func endsAtToday(now: Date = Date(), clock: FlintClock = .system) -> Date? {
-        if let phase = oneShotPhase(at: now, clock: clock) {
-            return phase.isActive ? phase.window.end : nil
-        }
-        let calendar = Calendar.current
-        guard let end = calendar.date(bySettingHour: schedule.endHour, minute: schedule.endMinute,
-                                      second: 0, of: now) else { return nil }
-        return end > now ? end : calendar.date(byAdding: .day, value: 1, to: end)
     }
 }

@@ -827,49 +827,9 @@ enum FlintExpiryRefreshSchedule {
         return earliest.addingTimeInterval(expiryLeeway)
     }
 
-    /// Computes upcoming transition boundaries for enabled schedules (end of active windows
-    /// or start of pending one-shot windows) strictly after `now`.
-    static func scheduleDeadlines(
-        in rules: [FlintScheduleRule],
-        at now: Date,
-        calendar: Calendar = .current
-    ) -> [Date] {
-        var deadlines: [Date] = []
-        for rule in rules where rule.enabled {
-            if let phase = rule.oneShotPhase(at: now) {
-                switch phase {
-                case let .pending(window):
-                    if window.start > now { deadlines.append(window.start) }
-                case let .active(window):
-                    if window.end > now { deadlines.append(window.end) }
-                case .finished:
-                    break
-                }
-            } else if let end = activeRecurringEnd(rule.schedule, at: now, calendar: calendar), end > now {
-                deadlines.append(end)
-            }
-        }
-        return deadlines
-    }
-
-    private static func activeRecurringEnd(_ s: FlintSchedule, at now: Date, calendar: Calendar) -> Date? {
-        let minute = calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
-        let weekday = calendar.component(.weekday, from: now)
-        let yesterday = weekday == 1 ? 7 : weekday - 1
-        let start = s.startHour * 60 + s.startMinute
-        let end = s.endHour * 60 + s.endMinute
-        let runs: (Int) -> Bool = { s.daysOfWeek.isEmpty || s.daysOfWeek.contains($0) }
-        if start < end {
-            guard runs(weekday), minute >= start, minute < end else { return nil }
-            return calendar.date(bySettingHour: s.endHour, minute: s.endMinute, second: 0, of: now)
-        }
-        if runs(yesterday), minute < end {
-            return calendar.date(bySettingHour: s.endHour, minute: s.endMinute, second: 0, of: now)
-        }
-        if runs(weekday), minute >= start {
-            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) else { return nil }
-            return calendar.date(bySettingHour: s.endHour, minute: s.endMinute, second: 0, of: tomorrow)
-        }
-        return nil
+    /// Include the start of an inactive recurring schedule so a visible screen never
+    /// has to wait for a foreground transition to learn that its window started.
+    static func scheduleDeadlines(in rules: [FlintScheduleRule], at now: Date) -> [Date] {
+        ScheduleTimeline(rules: rules, at: now).deadlines
     }
 }

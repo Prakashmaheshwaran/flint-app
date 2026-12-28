@@ -14,6 +14,7 @@ struct TodayView: View {
 
     @State private var now = Date()
     @State private var rules: [FlintScheduleRule] = []
+    @State private var timeline = ScheduleTimeline()
     @State private var cooldownReadFailed = false
     @State private var cooldownRules: [FlintUsageCooldownRule] = []
     @State private var cooldownStatuses: [FlintUsageCooldownRuleStatus] = []
@@ -109,7 +110,15 @@ struct TodayView: View {
                 refreshHealth(evidence, at: sample)
                 refreshHistory(at: sample)
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                reloadAll()
+            }
             .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { date in
+                if timeline.needsRefresh(at: date) {
+                    readLiveProtection(at: date)
+                    refreshHealth(Self.loadEvidence(), at: date)
+                    return
+                }
                 now = date
                 recoveryGate = readRecoveryGate()
                 delayedBlock = FlintDelayedBlockController().status(at: date)
@@ -223,7 +232,7 @@ struct TodayView: View {
     // MARK: Current protection
 
     private var currentSchedule: FlintScheduleRule? {
-        FlintTodaySchedule.current(in: rules, at: now)
+        timeline.current(in: rules)
     }
 
     private var enforcingCoolingStatuses: [FlintUsageCooldownRuleStatus] {
@@ -242,7 +251,7 @@ struct TodayView: View {
     }
 
     private var expiryRefreshDate: Date? {
-        var extra = FlintExpiryRefreshSchedule.scheduleDeadlines(in: rules, at: now)
+        var extra = timeline.deadlines
         if let end = vm.active?.endsAt { extra.append(end) }
         if let delayed = delayedBlock, delayed.phase.isActive {
             extra.append(delayed.phase.isBlocking ? delayed.blockEnd : delayed.blockStart)
@@ -591,7 +600,7 @@ struct TodayView: View {
         includeDelayed: Bool
     ) -> some View {
         let extraSchedules = rules.filter {
-            $0.enabled && $0.id != excludingScheduleID && FlintTodaySchedule.current(in: [$0], at: now) != nil
+            $0.enabled && $0.id != excludingScheduleID && timeline[$0]?.current != nil
         }
         let extraEnforcingCooldowns = enforcingCoolingStatuses.filter { $0.id != excludingCooldownID }
         let extraRepairCooldowns = repairCoolingStatuses.filter { $0.id != excludingCooldownID }
@@ -864,7 +873,7 @@ struct TodayView: View {
     // MARK: Up next
 
     @ViewBuilder private var upNext: some View {
-        let next = upcoming(limit: 2)
+        let next = Array(timeline.upcomingToday(in: rules).prefix(2))
         if !next.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
@@ -891,7 +900,7 @@ struct TodayView: View {
 
     private func nextRow(_ rule: FlintScheduleRule) -> some View {
         let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
-        let nextTime = nextTimeText(rule)
+        let nextTime = timeline[rule]?.next.map { "Starts \(FlintDisplayText.clockTime($0.start))" }
         return Button(action: onOpenRules) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
@@ -1085,7 +1094,7 @@ struct TodayView: View {
         if let active = vm.active, !active.isAllowList, let selection = vm.activeSelection {
             selections.append(selection)
         }
-        for rule in rules where rule.enabled && !rule.allowListMode && FlintTodaySchedule.current(in: [rule], at: now) != nil {
+        for rule in rules where rule.enabled && !rule.allowListMode && timeline[rule]?.current != nil {
             selections.append(rule.selection)
         }
         let coolingIDs = FlintUsageCooldownSummary.enforcingIDs(
@@ -1137,26 +1146,15 @@ struct TodayView: View {
     }
 
     private func scheduleEndText(_ rule: FlintScheduleRule) -> String {
-        if let window = activeOneShotWindow(rule) {
-            return FlintOneShotCopy.time(window.end, zone: FlintOneShotCopy.zone(rule))
-        }
-        return FlintTodaySchedule.clock(rule.schedule.endHour, rule.schedule.endMinute)
+        guard let end = timeline[rule]?.current?.end else { return "end time unavailable" }
+        return FlintDisplayText.clockTime(end)
     }
 
     private func ruleLine(_ rule: FlintScheduleRule) -> String {
         var parts = [levelName(rule.breakLevel)]
-        if let phase = rule.oneShotPhase(at: now) {
-            let zone = FlintOneShotCopy.zone(rule)
-            switch phase {
-            case let .active(window):
-                parts.append("One time · until \(FlintOneShotCopy.time(window.end, zone: zone))")
-            case let .pending(window):
-                parts.append("One time · \(FlintOneShotCopy.detail(window, zone: zone))")
-            case .finished:
-                parts.append("One time · finished")
-            }
-        } else {
-            parts.append("\(FlintTodaySchedule.clock(rule.schedule.startHour, rule.schedule.startMinute)) — \(FlintTodaySchedule.clock(rule.schedule.endHour, rule.schedule.endMinute))")
+        if rule.isOneShot { parts.append("One time") }
+        if let window = timeline[rule]?.next {
+            parts.append("Until \(FlintDisplayText.clockTime(window.end))")
         }
         let count = Self.selectionTotal(rule.selection.scheduleSelection(allowList: rule.allowListMode))
         if rule.allowListMode {
@@ -1176,82 +1174,11 @@ struct TodayView: View {
     }
 
     private func timeLeft(_ rule: FlintScheduleRule) -> String? {
-        if let window = activeOneShotWindow(rule) {
-            return FlintOneShotCopy.duration(.init(start: now, end: window.end))
-        }
-        let cal = Calendar.current
-        let minute = cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
-        let end = rule.schedule.endHour * 60 + rule.schedule.endMinute
-        var left = end - minute
-        if left <= 0 { left += 1440 }
-        let h = left / 60, m = left % 60
-        if h == 0 { return "\(m)m" }
-        return m == 0 ? "\(h)h" : String(format: "%dh %02dm", h, m)
+        timeline[rule]?.current.map { FlintDisplayText.shortDuration(until: $0.end, from: now) }
     }
 
     private func occurrenceProgress(_ rule: FlintScheduleRule) -> Double {
-        if let window = activeOneShotWindow(rule) {
-            let span = window.end.timeIntervalSince(window.start)
-            guard span > 0 else { return 0 }
-            return now.timeIntervalSince(window.start) / span
-        }
-        let cal = Calendar.current
-        let minute = Double(cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now))
-        var start = Double(rule.schedule.startHour * 60 + rule.schedule.startMinute)
-        var end = Double(rule.schedule.endHour * 60 + rule.schedule.endMinute)
-        if end <= start { if minute < end { start -= 1440 } else { end += 1440 } }
-        let span = end - start
-        guard span > 0 else { return 0 }
-        return (minute - start) / span
-    }
-
-    private func activeOneShotWindow(_ rule: FlintScheduleRule) -> FlintRuleWindow? {
-        guard let phase = rule.oneShotPhase(at: now), phase.isActive else { return nil }
-        return phase.window
-    }
-
-    private func upcoming(limit: Int) -> [FlintScheduleRule] {
-        let cal = Calendar.current
-        let minute = cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
-        let weekday = cal.component(.weekday, from: now)
-        let currentID = currentSchedule?.id
-        return rules
-            .filter { rule in
-                guard rule.enabled, rule.id != currentID else { return false }
-                if let phase = rule.oneShotPhase(at: now) {
-                    guard case let .pending(window) = phase else { return false }
-                    return cal.isDate(window.start, inSameDayAs: now) && window.start > now
-                }
-                return runs(rule.schedule, on: weekday)
-                    && rule.schedule.startHour * 60 + rule.schedule.startMinute > minute
-            }
-            .sorted { upcomingStart($0) < upcomingStart($1) }
-            .prefix(limit)
-            .map { $0 }
-    }
-
-    private func upcomingStart(_ rule: FlintScheduleRule) -> Date {
-        if let phase = rule.oneShotPhase(at: now), case let .pending(window) = phase { return window.start }
-        let cal = Calendar.current
-        return cal.date(bySettingHour: rule.schedule.startHour, minute: rule.schedule.startMinute,
-                        second: 0, of: now) ?? now
-    }
-
-    private func nextTimeText(_ rule: FlintScheduleRule) -> String? {
-        if let phase = rule.oneShotPhase(at: now), case let .pending(window) = phase {
-            let delta = window.start.timeIntervalSince(now)
-            guard delta > 0 else { return nil }
-            return "Starts \(FlintOneShotCopy.time(window.start, zone: FlintOneShotCopy.zone(rule)))"
-        }
-        let cal = Calendar.current
-        let minute = cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
-        let start = rule.schedule.startHour * 60 + rule.schedule.startMinute
-        guard start > minute else { return nil }
-        return "Starts \(FlintTodaySchedule.clock(rule.schedule.startHour, rule.schedule.startMinute))"
-    }
-
-    private func runs(_ s: FlintSchedule, on weekday: Int) -> Bool {
-        s.daysOfWeek.isEmpty || s.daysOfWeek.contains(weekday)
+        timeline.progress(for: rule, at: now)
     }
 
     static func retryOutcome(readFailed: Bool, health: FlintArmingHealth) -> String {
@@ -1323,6 +1250,7 @@ struct TodayView: View {
         recoveryGate = snapshot.recoveryGate
         scheduleReadFailed = snapshot.rules == nil
         rules = snapshot.rules ?? []
+        timeline = ScheduleTimeline(rules: rules, at: snapshot.sampledAt)
         cooldownReadFailed = snapshot.cooldownRules == nil
         cooldownRules = snapshot.cooldownRules ?? []
         cooldownStatuses = snapshot.cooldownStatuses
@@ -1342,15 +1270,9 @@ struct TodayView: View {
 
     private var subline: String {
         var parts: [String] = []
-        if let next = FlintTodaySchedule.next(in: rules, at: now) {
+        if let next = timeline.upcomingToday(in: rules).first, let start = timeline[next]?.next?.start {
             let name = FlintDisplayText.trimmedName(next.name, fallback: "Schedule")
-            let start: String
-            if let phase = next.oneShotPhase(at: now), case let .pending(window) = phase {
-                start = FlintOneShotCopy.time(window.start, zone: FlintOneShotCopy.zone(next))
-            } else {
-                start = FlintTodaySchedule.clock(next.schedule.startHour, next.schedule.startMinute)
-            }
-            parts.append("Next: \(name) at \(start)")
+            parts.append("Next: \(name) at \(FlintDisplayText.clockTime(start))")
         }
         parts.append(contentsOf: FlintUsageCooldownSummary.idleSublineParts(
             rules: cooldownRules,
@@ -1385,63 +1307,5 @@ struct TodayView: View {
     private func refreshHealth(_ evidence: Evidence, at date: Date = Date()) {
         (health, observation) = evidence
         now = date
-    }
-}
-
-/// Which enabled rule is running now, and which starts next today. A date-specific (one-time)
-/// rule is decided by its own dated window on the trusted clock — never by weekday math, which
-/// would make it look current every week on that weekday.
-enum FlintTodaySchedule {
-    static func current(in rules: [FlintScheduleRule], at date: Date,
-                        clock: FlintClock = .system) -> FlintScheduleRule? {
-        let cal = Calendar.current
-        let minute = cal.component(.hour, from: date) * 60 + cal.component(.minute, from: date)
-        let weekday = cal.component(.weekday, from: date)
-        let yesterday = weekday == 1 ? 7 : weekday - 1
-        return rules.first { rule in
-            guard rule.enabled else { return false }
-            if let phase = rule.oneShotPhase(at: date, clock: clock) { return phase.isActive }
-            let s = rule.schedule
-            let start = s.startHour * 60 + s.startMinute, end = s.endHour * 60 + s.endMinute
-            if start < end { return runs(s, on: weekday) && minute >= start && minute < end }
-            // Overnight: the evening part belongs to today, the morning part to yesterday's run.
-            return (runs(s, on: weekday) && minute >= start) || (runs(s, on: yesterday) && minute < end)
-        }
-    }
-
-    static func next(in rules: [FlintScheduleRule], at date: Date,
-                     clock: FlintClock = .system) -> FlintScheduleRule? {
-        let cal = Calendar.current
-        let minute = cal.component(.hour, from: date) * 60 + cal.component(.minute, from: date)
-        let weekday = cal.component(.weekday, from: date)
-        return rules
-            .filter { rule in
-                guard rule.enabled else { return false }
-                if let phase = rule.oneShotPhase(at: date, clock: clock) {
-                    // Only a pending session that starts on this device day is "next today".
-                    guard case let .pending(window) = phase else { return false }
-                    return cal.isDate(window.start, inSameDayAs: date)
-                }
-                return runs(rule.schedule, on: weekday)
-                    && rule.schedule.startHour * 60 + rule.schedule.startMinute > minute
-            }
-            .min { startOfDay($0, at: date, clock: clock, calendar: cal)
-                < startOfDay($1, at: date, clock: clock, calendar: cal) }
-    }
-
-    /// A comparable start within this day: a dated window's own start, else the clock time.
-    private static func startOfDay(_ rule: FlintScheduleRule, at date: Date, clock: FlintClock,
-                                   calendar: Calendar) -> Date {
-        if let phase = rule.oneShotPhase(at: date, clock: clock), case let .pending(window) = phase {
-            return window.start
-        }
-        return calendar.date(bySettingHour: rule.schedule.startHour, minute: rule.schedule.startMinute,
-                             second: 0, of: date) ?? date
-    }
-
-    static func clock(_ hour: Int, _ minute: Int) -> String { String(format: "%02d:%02d", hour, minute) }
-
-    private static func runs(_ s: FlintSchedule, on weekday: Int) -> Bool {
-        s.daysOfWeek.isEmpty || s.daysOfWeek.contains(weekday)
     }
 }

@@ -7,6 +7,23 @@ import FlintCore
 /// Offscreen production components, with synthetic values only. No permission or shared store.
 @MainActor
 final class FlintRuleLayoutTests: XCTestCase {
+    func testWeekdayPickerFitsFullWidthWithoutShrinkingTouchTargets() throws {
+        for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
+            let view = ScheduleWeekdays(days: .constant(ScheduleDraftDays.weekdays))
+            let standard = try capture(view, name: "Days", width: width, scheme: scheme)
+            let large = try capture(view, name: "Days", width: width, scheme: scheme, size: .accessibility5)
+            XCTAssertGreaterThan(large.height, standard.height)
+            XCTAssertGreaterThan(standard.height, 110)
+        }
+        let empty = ScheduleWeekdays(days: .constant([]))
+        for width: CGFloat in [260, 280, 325, 335, 360] {
+            for size: DynamicTypeSize in [.large, .xxxLarge, .accessibility5] {
+                let bounds = measure(empty, width: width, size: size)
+                XCTAssertLessThanOrEqual(bounds.width, width + 0.5)
+            }
+        }
+    }
+
     func testRuleControlsKeepAUsableLayoutAndSpokenUnits() {
         let minute = RuleCountControl(title: "Use for", value: .constant(1), range: 1...720)
         let day = RuleCountControl(title: "Block for", value: .constant(1_440), range: 1...1_440)

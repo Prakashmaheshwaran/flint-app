@@ -7,7 +7,10 @@ import Foundation
 public enum FlintScheduleWindow {
     public struct Resolution: Equatable, Sendable {
         public let current: DateInterval?
-        public let next: DateInterval?
+        public var next: DateInterval? { upcoming.first }
+        // The resolver already visits a full week to find the next selected weekday.
+        // Preserve those same DST-aware endpoints for previews without a second calendar policy.
+        let upcoming: [DateInterval]
     }
 
     public static func resolve(_ schedule: FlintSchedule, at now: Date,
@@ -15,7 +18,7 @@ public enum FlintScheduleWindow {
         guard schedule.isValid else { return nil }
         let today = calendar.startOfDay(for: now)
         var current: DateInterval?
-        var next: DateInterval?
+        var upcoming: [DateInterval] = []
         // Yesterday captures an overnight tail; eight days captures the next weekly start.
         for offset in -1...8 {
             guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
@@ -29,9 +32,9 @@ public enum FlintScheduleWindow {
                   end > start, end.timeIntervalSince(start) <= 26 * 3600 else { return nil }
             let interval = DateInterval(start: start, end: end)
             if start <= now && now < end { current = interval }
-            if start > now && (next == nil || start < next!.start) { next = interval }
+            if start > now { upcoming.append(interval) }
         }
-        return Resolution(current: current, next: next)
+        return Resolution(current: current, upcoming: upcoming)
     }
 
     /// One local endpoint on `day` under the §9 policy. Shared with `FlintOneShotSchedule`, so a
