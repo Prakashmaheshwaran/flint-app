@@ -21,9 +21,17 @@ struct InstagramPresetView: View {
 
     private struct Confirmation: Identifiable, Sendable {
         let id = UUID()
-        let owner: UUID?
+        enum Action: Sendable {
+            case enable(FlintInstagramEnableExpectation, Data)
+            case disable(UUID)
+        }
+        let action: Action
         let end: Date
-        let selection: Data
+
+        var enabling: Bool {
+            if case .enable = action { return true }
+            return false
+        }
     }
 
     private var canEnable: Bool {
@@ -74,19 +82,20 @@ struct InstagramPresetView: View {
                     Button("Review and enable") {
                         let owner = status.id
                         checkStatus()
-                        guard status.access.permitsSetup, owner == status.id,
+                        guard status.access.permitsSetup, owner == status.id, status.queued == nil,
+                              owner == nil || status.disabled,
                               let end = FlintInstagram.boundary(),
                               let data = try? JSONEncoder().encode(effectiveSelection) else { reportFailure(); return }
-                        confirmation = Confirmation(owner: nil, end: end, selection: data)
+                        let expected = owner.map { FlintInstagramEnableExpectation.disabledPreset(id: $0) } ?? .absent
+                        confirmation = Confirmation(action: .enable(expected, data), end: end)
                     }
                     .disabled(!canEnable)
                 } else if let owner = status.id {
                     Button("Disable at next boundary") {
                         checkStatus()
-                        guard status.access.permitsSetup, owner == status.id,
-                              let end = FlintInstagram.boundary(),
-                              let data = try? JSONEncoder().encode(effectiveSelection) else { reportFailure(); return }
-                        confirmation = Confirmation(owner: owner, end: end, selection: data)
+                        guard status.access.permitsSetup, owner == status.id, !status.disabled,
+                              status.queued == nil, let end = FlintInstagram.boundary() else { reportFailure(); return }
+                        confirmation = Confirmation(action: .disable(owner), end: end)
                     }
                     .disabled(!status.access.permitsSetup)
                 }
@@ -162,7 +171,7 @@ struct InstagramPresetView: View {
             }
         }
         .alert(item: $confirmation) { review in
-            let enabling = review.owner == nil
+            let enabling = review.enabling
             return Alert(title: Text(enabling ? "Enable Hardcore?" : "Disable at next boundary?"),
                 message: Text("No ordinary early exit before \(review.end.formatted()). " +
                     (enabling ? "Renews daily until disabled." : "Protection continues until then; the preset stays saved as off.")),
@@ -217,16 +226,17 @@ struct InstagramPresetView: View {
         guard !busy else { return }
         checkStatus()
         if review != nil, !status.access.permitsSetup { reportFailure(); return }
-        if let review, let owner = review.owner, owner != status.id { reportFailure(); return }
         busy = true
         Task {
             let success = await Task.detached(priority: .userInitiated) {
                 guard let review else { FlintInstagram.reconcile(); return true }
-                if let id = review.owner {
+                switch review.action {
+                case let .disable(id):
                     return FlintInstagram.disable(id: id, confirmedEnd: review.end) == .disabledOnly
+                case let .enable(expected, data):
+                    guard let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) else { return false }
+                    return FlintInstagram.enable(selection, confirmedEnd: review.end, expected: expected)
                 }
-                guard let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: review.selection) else { return false }
-                return FlintInstagram.enable(selection, confirmedEnd: review.end)
             }.value
             status = FlintInstagram.status()
             deletionGuard.refresh()

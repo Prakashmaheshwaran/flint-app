@@ -9,6 +9,13 @@ public enum FlintInstagramRemovalResult: Equatable, Sendable {
     case deletionBlocked(blockers: [FlintDeletionBlocker], nextOpportunity: Date?, hasOpenEnded: Bool)
 }
 
+public enum FlintInstagramEnableExpectation: Equatable, Sendable {
+    /// Reviewed fresh setup when no Instagram preset existed in the ledger.
+    case absent
+    /// Reviewed re-enable of one specific settled disabled Instagram preset.
+    case disabledPreset(id: UUID)
+}
+
 @available(iOS 17.4, *)
 public enum FlintInstagram {
     public struct Status {
@@ -64,50 +71,123 @@ public enum FlintInstagram {
 
     /// Reserve the single slot before registering. No native API runs inside a transaction.
     /// A dead installer is rolled back after the lease; it never becomes an active rule.
-    public static func enable(_ selection: FamilyActivitySelection, confirmedEnd: Date) -> Bool {
+    public static func enable(
+        _ selection: FamilyActivitySelection,
+        confirmedEnd: Date,
+        expected: FlintInstagramEnableExpectation
+    ) -> Bool {
         guard let token = selected(selection), let encoded = try? JSONEncoder().encode(token),
               authorized, let ledger = FlintProtectionLedger.appGroup() else { return false }
         let center = DeviceActivityCenter()
-        var candidate = InstagramCycle(token: encoded, now: .init(clock: .system))
-        candidate.guardWindow = InstagramCycle.occurrence(candidate.anchor.wall, calendar: .current)
+        return enable(
+            encodedToken: encoded,
+            confirmedEnd: confirmedEnd,
+            expected: expected,
+            currentCalendar: { .current },
+            now: { FlintLedgerInstant(clock: .system) },
+            authorized: { authorized },
+            peek: { ledger.peek() },
+            transaction: { body in ledger.transaction(body) },
+            inventory: { Set(center.activities.map(\.rawValue)) },
+            ensure: { ensure($0, token: token, center: center) },
+            withFiniteConsent: { body in
+                FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, _ in
+                    body(consent)
+                }
+            },
+            stop: { FlintScheduling.stopMonitoring(Array($0)) },
+            reconcile: { reconcile() }
+        )
+    }
+
+    static func matchesEnableExpectation(
+        _ current: InstagramCycle?,
+        expected: FlintInstagramEnableExpectation,
+        token encoded: Data
+    ) -> Bool {
+        switch expected {
+        case .absent:
+            return current == nil
+        case let .disabledPreset(expectedID):
+            guard let current else { return false }
+            return current.id == expectedID
+                && !current.installing
+                && !current.retired
+                && current.disabled == true
+                && current.disableAt == nil
+                && current.pending == false
+                && current.token == encoded
+        }
+    }
+
+    static func enable(
+        encodedToken encoded: Data,
+        confirmedEnd: Date,
+        expected: FlintInstagramEnableExpectation,
+        currentCalendar: @escaping () -> Calendar,
+        now: @escaping () -> FlintLedgerInstant,
+        authorized: () -> Bool,
+        peek: () -> Result<FlintLedgerState, FlintLedgerError>,
+        transaction: @escaping ((inout FlintLedgerState) -> Bool) -> Result<Bool, FlintLedgerError>,
+        inventory: () -> Set<String>,
+        ensure: (InstagramRegistration.Monitor) -> Bool,
+        withFiniteConsent: ((UUID?) -> Bool) -> Bool,
+        stop: (Set<String>) -> Void,
+        reconcile: () -> Void
+    ) -> Bool {
+        guard authorized() else { return false }
+        guard case let .success(peeked) = peek() else { return false }
+        let previous = peeked.instagram
+        guard matchesEnableExpectation(previous, expected: expected, token: encoded) else { return false }
+
+        let calendar = currentCalendar()
+        var candidate = InstagramCycle(token: encoded, now: now(), calendar: calendar)
+        candidate.guardWindow = InstagramCycle.occurrence(candidate.anchor.wall, calendar: calendar)
         candidate.guardAnchor = candidate.anchor
-        let previous = try? ledger.peek().get().instagram
         candidate.restoringDisabledPreset = previous?.disabled
-        let plan = InstagramRegistration(candidate, calendar: .current)
-        let committed = plan.setup(inventory: { Set(center.activities.map(\.rawValue)) }, reserve: {
-            (try? ledger.transaction { state in
-                let now = FlintLedgerInstant(clock: .system)
-                guard state.instagram == previous,
-                      previous == nil || (previous?.disabled == true && previous?.token == encoded && previous?.pending == false),
-                      FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication,
-                      InstagramCycle.occurrence(now.wall, calendar: .current)?.end == confirmedEnd else { return false }
-                state.instagram = candidate
-                return true
-            }.get()) == true
-        }, ensure: {
-            ensure($0, token: token, center: center)
-        }, prepare: {
-            authorized && (try? ledger.peek().get().instagram) == candidate
+        let plan = InstagramRegistration(candidate, calendar: calendar)
+        let committed = plan.setup(inventory: inventory, reserve: {
+            guard authorized(),
+                  case .success(true) = transaction({ state in
+                      let instant = now()
+                      guard state.instagram == previous,
+                            matchesEnableExpectation(state.instagram, expected: expected, token: encoded),
+                            FlintPassRecoveryGate.evaluate(state, at: instant).permitsApplication,
+                            InstagramCycle.occurrence(instant.wall, calendar: currentCalendar())?.end == confirmedEnd else {
+                          return false
+                      }
+                      state.instagram = candidate
+                      return true
+                  }) else { return false }
+            return true
+        }, ensure: ensure, prepare: {
+            guard authorized(), case let .success(current) = peek() else { return false }
+            return current.instagram == candidate
         }, finish: { ready in
-            FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, _ in
-                return (try? ledger.transaction { state in
-                    let now = FlintLedgerInstant(clock: .system)
+            withFiniteConsent { consent in
+                guard case .success(true) = transaction({ state in
+                    let instant = now()
                     guard state.instagram == candidate else { return false }
-                    let accept = ready && candidate.elapsed(at: now) < 120
-                        && InstagramCycle.occurrence(now.wall, calendar: .current)?.end == confirmedEnd
-                        && FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication
+                    let accept = ready && candidate.elapsed(at: instant) < 120
+                        && InstagramCycle.occurrence(instant.wall, calendar: currentCalendar())?.end == confirmedEnd
+                        && FlintPassRecoveryGate.evaluate(state, at: instant).permitsApplication
                     if accept {
                         state.instagram?.installing = false
                         state.instagram?.restoringDisabledPreset = nil
                         state.instagram?.allFiniteGuard = consent
                         state.instagram?.usageRegistered = true
-                    } else if previous?.disabled == true { state.instagram = previous }
-                    else { state.instagram?.retired = true; state.instagram?.installing = false }
+                    } else if previous?.disabled == true {
+                        state.instagram = previous
+                    } else {
+                        state.instagram?.retired = true
+                        state.instagram?.installing = false
+                    }
                     return accept
-                }.get()) == true
+                }) else { return false }
+                return true
             }
-        }, stop: { FlintScheduling.stopMonitoring(Array($0)) })
-        if (try? ledger.peek().get().instagram?.id) == candidate.id { reconcile() }
+        }, stop: stop)
+        if case let .success(after) = peek(), after.instagram?.id == candidate.id { reconcile() }
         return committed
     }
 
