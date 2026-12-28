@@ -501,3 +501,43 @@ final class InstagramCycleTests: XCTestCase {
         XCTAssertFalse(InstagramAccess.unavailable.permitsSetup)
     }
 }
+
+extension InstagramCycleTests {
+    func testRetryIdentityKeepsLegacyWholeSecondSuffix() throws {
+        var cycle = enabled(instant(3, 12))
+        let prefix = InstagramCycle.prefix + "retry." + cycle.generation.uuidString + "."
+        XCTAssertEqual(cycle.retry, prefix + "0")
+        for stamp in [102.75, -102.75, 0.5, -0.5] {
+            cycle.retryAnchor = Date(timeIntervalSince1970: stamp)
+            XCTAssertEqual(cycle.retry, prefix + String(Int(stamp)))
+        }
+    }
+
+    #if !INSTAGRAM_HOST
+    func testInvalidPersistedRetryNeverTakesAnotherIdentityOrChangesDeadline() throws {
+        var cycle = enabled(instant(3, 12))
+        cycle.advance(instant(3, 12, 5), calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+        let missingRetry = try XCTUnwrap(cycle.retry)
+        for stamp in [1e21, -1e21, Double(Int.max), Double(Int.min).nextDown] {
+            var state = FlintLedgerState(initializedAt: cycle.anchor.wall)
+            cycle.retryAnchor = Date(timeIntervalSince1970: stamp)
+            state.instagram = cycle
+            let data = try FlintProtectionLedger.makeEncoder().encode(state)
+            var saved = try XCTUnwrap(FlintProtectionLedger.makeDecoder().decode(FlintLedgerState.self, from: data).instagram)
+            XCTAssertNil(saved.retry)
+            XCTAssertFalse(saved.names.contains(missingRetry))
+            XCTAssertFalse(saved.owned.contains(missingRetry))
+            XCTAssertEqual(saved.orphaned(in: [missingRetry, saved.backup], current: nil), [saved.backup])
+            let plan = InstagramRegistration(saved, calendar: calendar)
+            XCTAssertNil(plan.retry)
+            XCTAssertEqual(plan.backup?.interval?.start, instant(3, 12, 30).wall)
+            saved.advance(instant(3, 12, 29), calendar: calendar)
+            XCTAssertTrue(saved.cooling)
+            saved.advance(instant(3, 12, 30), calendar: calendar)
+            XCTAssertFalse(saved.cooling)
+            saved.advance(instant(3, 12, 31), calendar: calendar)
+            XCTAssertFalse(saved.cooling)
+        }
+    }
+    #endif
+}

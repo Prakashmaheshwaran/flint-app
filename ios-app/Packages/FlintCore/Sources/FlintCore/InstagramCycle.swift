@@ -66,20 +66,30 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     var daytime: String { Self.prefix + "day." + id.uuidString }
     var reservations: [String] { [night + ".reserve.0", night + ".reserve.1"] }
     var retryAnchor: Date?
-    var retry: String { Self.prefix + "retry." + generation.uuidString + "." + String(Int(retryAnchor?.timeIntervalSince1970 ?? 0)) }
+    var retry: String? {
+        let seconds = (retryAnchor?.timeIntervalSince1970 ?? 0).rounded(.towardZero)
+        guard let suffix = Int(exactly: seconds) else { return nil }
+        return Self.prefix + "retry." + generation.uuidString + "." + String(suffix)
+    }
     var names: Set<String> {
         guard !retired, disabled != true else { return [] }
         var result = Set((windows ?? []).map(\.meter))
         result.insert(night)
         result.insert(daytime)
-        if cooling { result.formUnion([backup, retry]) }
+        if cooling {
+            result.insert(backup)
+            if let retry { result.insert(retry) }
+        }
         return result
     }
 
     var owned: Set<String> {
         var result = Set((windows ?? []).map(\.meter))
         result.formUnion([night, daytime])
-        if cooling { result.formUnion([backup, retry]) }
+        if cooling {
+            result.insert(backup)
+            if let retry { result.insert(retry) }
+        }
         return result.union(displaced ?? []).union(reservations).union(cleanup ?? [])
             .filter { $0.hasPrefix(Self.prefix) }
     }
@@ -193,7 +203,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         if cooling {
             let remaining = Self.cooldown - elapsed
             if remaining > 0 {
-                if wakeUnavailable, activity == retry, threshold == retry + ".event" {
+                if wakeUnavailable, let retry, activity == retry, threshold == retry + ".event" {
                     retryAnchor = now.wall
                 }
                 // Re-anchor once across reboot. A backwards wall change must not

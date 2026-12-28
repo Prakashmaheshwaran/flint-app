@@ -90,8 +90,13 @@ struct InstagramRegistration {
         successorWakes = meters.first?.interval?.start == start
         backup = Monitor(cycle.backup, start: start, end: end)
         // During the day a fresh event retries failed registrations without Flint.
-        let retryStart = min(start, Date(timeIntervalSince1970: ceil((cycle.retryAnchor ?? cycle.anchor.wall).timeIntervalSince1970) + 60))
-        retry = Monitor(cycle.retry, event: cycle.retry + ".event", start: retryStart, end: end)
+        let anchor = cycle.retryAnchor ?? cycle.anchor.wall
+        guard let name = cycle.retry, (Date.distantPast...Date.distantFuture).contains(anchor) else {
+            retry = nil
+            return
+        }
+        let retryStart = min(start, Date(timeIntervalSince1970: ceil(anchor.timeIntervalSince1970) + 60))
+        retry = Monitor(name, event: name + ".event", start: retryStart, end: end)
     }
 
     var required: Set<String> {
