@@ -18,8 +18,11 @@ struct PINSetupView: View {
 
     private var canSave: Bool {
         // Use FlintAppLock's live edit precondition even before an interrupted sheet dismisses.
-        appLock.state.phase == .active && !appLock.isLocked
-            && FlintPIN.isValidNewPIN(pin) && pin == confirmation
+        appLock.state.phase == .active
+            && !appLock.isLocked
+            && appLock.state.pinStatus != .unavailable
+            && FlintPIN.isValidNewPIN(pin)
+            && pin == confirmation
     }
 
     private var validationMessage: String? {

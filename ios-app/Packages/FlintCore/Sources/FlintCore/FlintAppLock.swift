@@ -1,39 +1,232 @@
 import Combine
 import Foundation
 
+/// Visual and spoken formatting for App Lock brute-force wait countdowns (PIN-U-05).
+public enum FlintPINLockoutFormatting {
+    /// Whole remaining seconds rounded up while a wait is active (`0` once expired).
+    public static func wholeSeconds(remaining: TimeInterval) -> Int {
+        guard remaining.isFinite, remaining > 0 else { return 0 }
+        return max(1, Int(ceil(remaining)))
+    }
+
+    /// Compact tabular visual text for `.monospacedDigit()` rendering.
+    public static func visualCountdown(remaining: TimeInterval) -> String {
+        let total = wholeSeconds(remaining: remaining)
+        guard total > 0 else { return "" }
+        let minutes = total / 60
+        let seconds = total % 60
+        if minutes == 0 {
+            return "Try again in \(seconds)s"
+        }
+        return String(format: "Try again in %dm %02ds", minutes, seconds)
+    }
+
+    /// Natural singular/plural spoken English duration (e.g. "1 second", "4 minutes and 12 seconds").
+    public static func spokenDuration(remaining: TimeInterval) -> String {
+        let total = wholeSeconds(remaining: remaining)
+        guard total > 0 else { return "0 seconds" }
+        let minutes = total / 60
+        let seconds = total % 60
+        if minutes == 0 {
+            return seconds == 1 ? "1 second" : "\(seconds) seconds"
+        }
+        let minuteText = minutes == 1 ? "1 minute" : "\(minutes) minutes"
+        if seconds == 0 {
+            return minuteText
+        }
+        let secondText = seconds == 1 ? "1 second" : "\(seconds) seconds"
+        return "\(minuteText) and \(secondText)"
+    }
+
+    /// Natural spoken English countdown for VoiceOver `.accessibilityLabel` and announcements.
+    public static func spokenCountdown(remaining: TimeInterval) -> String {
+        guard wholeSeconds(remaining: remaining) > 0 else { return "" }
+        return "Try again in \(spokenDuration(remaining: remaining))"
+    }
+
+    public static func wrongPINMessage(attemptsBeforeLockout: Int) -> String {
+        if attemptsBeforeLockout == 1 {
+            return "Incorrect PIN. 1 try left before a short wait."
+        }
+        return "Incorrect PIN"
+    }
+
+    public static func lockoutEnteredAnnouncement(
+        remaining: TimeInterval,
+        includesRecoveryHint: Bool
+    ) -> String {
+        let base = "Too many wrong PIN tries. \(spokenCountdown(remaining: remaining))."
+        if includesRecoveryHint {
+            return "\(base) Emergency Pass and recovery is still available."
+        }
+        return base
+    }
+}
+
+/// Transition-only VoiceOver announcement state machine for PIN entry and lockout countdowns.
+/// Guarantees zero per-second countdown chatter while announcing wrong PINs, lockout entry,
+/// an optional single 1-minute milestone on long waits (>= 2m), and lockout expiry.
+public struct FlintPINAnnouncementTracker: Equatable, Sendable {
+    public private(set) var wasLockedOut = false
+    public private(set) var initialLockoutSeconds = 0
+    public private(set) var announcedOneMinuteMilestone = false
+
+    public init() {}
+
+    /// Synchronize initial state (e.g. when a view appears already locked out) without announcing.
+    public mutating func sync(remaining: TimeInterval) {
+        let seconds = FlintPINLockoutFormatting.wholeSeconds(remaining: remaining)
+        if seconds > 0 {
+            if !wasLockedOut {
+                wasLockedOut = true
+                initialLockoutSeconds = seconds
+                announcedOneMinuteMilestone = seconds <= 60
+            }
+        } else {
+            wasLockedOut = false
+            initialLockoutSeconds = 0
+            announcedOneMinuteMilestone = false
+        }
+    }
+
+    /// Returns the single announcement to post after a rejected PIN submission.
+    public mutating func onFailedAttempt(
+        remaining: TimeInterval,
+        attemptsBeforeLockout: Int,
+        includesRecoveryHint: Bool
+    ) -> String {
+        let seconds = FlintPINLockoutFormatting.wholeSeconds(remaining: remaining)
+        if seconds > 0 {
+            wasLockedOut = true
+            initialLockoutSeconds = seconds
+            announcedOneMinuteMilestone = seconds <= 60
+            return FlintPINLockoutFormatting.lockoutEnteredAnnouncement(
+                remaining: remaining,
+                includesRecoveryHint: includesRecoveryHint
+            )
+        }
+        return FlintPINLockoutFormatting.wrongPINMessage(attemptsBeforeLockout: attemptsBeforeLockout)
+    }
+
+    /// Evaluates a 1-second UI tick and emits an announcement ONLY on state transitions.
+    public mutating func onTick(
+        remaining: TimeInterval,
+        includesRecoveryHint: Bool
+    ) -> String? {
+        let seconds = FlintPINLockoutFormatting.wholeSeconds(remaining: remaining)
+        if seconds > 0 {
+            if !wasLockedOut {
+                wasLockedOut = true
+                initialLockoutSeconds = seconds
+                announcedOneMinuteMilestone = seconds <= 60
+                return FlintPINLockoutFormatting.lockoutEnteredAnnouncement(
+                    remaining: remaining,
+                    includesRecoveryHint: includesRecoveryHint
+                )
+            }
+            if initialLockoutSeconds >= 120 && !announcedOneMinuteMilestone && seconds <= 60 {
+                announcedOneMinuteMilestone = true
+                return "1 minute remaining before you can try your PIN again."
+            }
+            return nil
+        }
+        guard wasLockedOut else { return nil }
+        wasLockedOut = false
+        initialLockoutSeconds = 0
+        announcedOneMinuteMilestone = false
+        return "You can try your PIN again."
+    }
+
+    public mutating func reset() {
+        wasLockedOut = false
+        initialLockoutSeconds = 0
+        announcedOneMinuteMilestone = false
+    }
+}
+
 /// UI access to Flint only; this does not change OS Screen Time enforcement.
 /// One instance is shared by the scene's gate and Settings. Inactive scenes are obscured;
 /// only actual backgrounding re-locks and invalidates pending PIN-change authentication.
+/// When PIN storage is unavailable, partial, or corrupt, the lock fails closed (P1-1).
+/// Failed attempts across unlock, change, and remove share one monotonic progressive lockout (P1-2).
 @MainActor
 public final class FlintAppLock: ObservableObject {
     public enum Phase: Sendable { case active, inactive, background }
 
+    public enum PINStatus: Equatable, Sendable {
+        case notSet
+        case set
+        case unavailable
+    }
+
+    /// Explicit outcome for PIN authentication actions so UI callers distinguish wrong PINs
+    /// from unavailable storage, active lockouts, and clear-write failures.
+    public enum AuthOutcome: Equatable, Sendable {
+        case succeeded
+        case wrongPIN
+        case lockedOut
+        case unavailable
+        case storageWriteFailed
+        case rejected
+    }
+
     public struct State: Equatable {
-        public fileprivate(set) var pinIsSet: Bool
+        public fileprivate(set) var pinStatus: PINStatus
         public fileprivate(set) var isLocked: Bool
         public fileprivate(set) var phase: Phase = .inactive
+        public fileprivate(set) var failedAttempts: Int = 0
+        public fileprivate(set) var lockoutCooldownSeconds: TimeInterval = 0
+        public fileprivate(set) var lockoutAnchor: FlintLedgerInstant? = nil
+        public fileprivate(set) var lockoutReanchoredAfterReboot: Bool = false
 
-        public var isProtected: Bool { pinIsSet && (isLocked || phase != .active) }
+        public var pinIsSet: Bool { pinStatus == .set }
+
+        public var isProtected: Bool {
+            pinStatus == .unavailable || (pinStatus == .set && (isLocked || phase != .active))
+        }
+
+        public var attemptsBeforeLockout: Int {
+            max(0, FlintPINLockoutPolicy.thresholdAttempt - failedAttempts)
+        }
     }
 
     @Published public private(set) var state: State
     public var pinIsSet: Bool { state.pinIsSet }
     public var isLocked: Bool { state.isLocked }
 
-    private struct Record: Equatable {
-        let hash: String
-        let salt: String
-    }
-
     private let store: FlintGroupStore?
-    private var knownRecord: Record?
-    private var changeAuthorization: Record?
+    private let clock: FlintClock
+    private var knownRecord: FlintPINRecord?
+    private var changeAuthorization: FlintPINRecord?
+    private var lockout: FlintPINLockoutState
 
-    public init(store: FlintGroupStore? = FlintGroupStore()) {
+    public init(store: FlintGroupStore? = FlintGroupStore(), clock: FlintClock = .system) {
         self.store = store
-        let record = store?.pinRecord().map { Record(hash: $0.hash, salt: $0.salt) }
-        knownRecord = record
-        state = State(pinIsSet: record != nil, isLocked: record != nil)
+        self.clock = clock
+        let storage = store?.pinStorageState() ?? .unavailable
+        switch storage {
+        case .notSet:
+            knownRecord = nil
+            lockout = .empty
+            state = State(pinStatus: .notSet, isLocked: false)
+        case .unavailable:
+            knownRecord = nil
+            lockout = .empty
+            state = State(pinStatus: .unavailable, isLocked: true)
+        case let .set(record):
+            knownRecord = record
+            let loaded = Self.loadAndReconcileLockout(from: store, current: .empty, at: FlintLedgerInstant(clock: clock))
+            lockout = loaded
+            state = State(
+                pinStatus: .set,
+                isLocked: true,
+                phase: .inactive,
+                failedAttempts: loaded.failedAttempts,
+                lockoutCooldownSeconds: loaded.cooldownSeconds,
+                lockoutAnchor: loaded.anchor,
+                lockoutReanchoredAfterReboot: loaded.reanchoredAfterReboot
+            )
+        }
     }
 
     public func transition(to phase: Phase) {
@@ -41,7 +234,7 @@ public final class FlintAppLock: ObservableObject {
         var next = state
         next.phase = phase
         if phase == .background {
-            next.isLocked = next.pinIsSet
+            next.isLocked = next.pinStatus != .notSet
             changeAuthorization = nil
         }
         if next != state { state = next }
@@ -69,28 +262,140 @@ public final class FlintAppLock: ObservableObject {
         if next != state { state = next }
     }
 
-    /// A changed/removed record cannot leave stale authentication or a stale gate behind.
+    /// A changed, removed, or unreadable record cannot leave stale authentication or an open
+    /// gate behind. Also reconciles persisted monotonic lockout state against the live clock.
     public func refresh() {
-        let record = currentRecord
-        guard record != knownRecord else { return }
-        knownRecord = record
-        changeAuthorization = nil
-        state = State(pinIsSet: record != nil, isLocked: record != nil, phase: state.phase)
+        let storage = store?.pinStorageState() ?? .unavailable
+        switch storage {
+        case .unavailable:
+            knownRecord = nil
+            changeAuthorization = nil
+            lockout = .empty
+            let next = State(pinStatus: .unavailable, isLocked: true, phase: state.phase)
+            if next != state { state = next }
+        case .notSet:
+            knownRecord = nil
+            changeAuthorization = nil
+            lockout = .empty
+            let next = State(pinStatus: .notSet, isLocked: false, phase: state.phase)
+            if next != state { state = next }
+        case let .set(record):
+            let now = FlintLedgerInstant(clock: clock)
+            let recordChanged = (record != knownRecord) || (state.pinStatus != .set)
+            let baseLockout = recordChanged ? .empty : lockout
+            let reconciled = Self.loadAndReconcileLockout(from: store, current: baseLockout, at: now)
+            lockout = reconciled
+            let locked: Bool
+            if recordChanged {
+                knownRecord = record
+                changeAuthorization = nil
+                locked = true
+            } else {
+                if reconciled.cooldownSeconds > 0 {
+                    changeAuthorization = nil
+                }
+                locked = state.isLocked
+            }
+            let next = State(
+                pinStatus: .set,
+                isLocked: locked,
+                phase: state.phase,
+                failedAttempts: reconciled.failedAttempts,
+                lockoutCooldownSeconds: reconciled.cooldownSeconds,
+                lockoutAnchor: reconciled.anchor,
+                lockoutReanchoredAfterReboot: reconciled.reanchoredAfterReboot
+            )
+            if next != state { state = next }
+        }
+    }
+
+    /// Pure, read-only remaining lockout duration at `instant` (defaults to the injected clock).
+    /// Safe to invoke during SwiftUI view rendering; does not mutate `@Published state`.
+    public func remainingLockout(at instant: FlintLedgerInstant? = nil) -> TimeInterval {
+        guard state.pinStatus == .set,
+              lockout.cooldownSeconds > 0,
+              let anchor = lockout.anchor else {
+            return 0
+        }
+        let now = instant ?? FlintLedgerInstant(clock: clock)
+        guard let elapsed = anchor.elapsed(until: now) else {
+            // Across reboot or monotonic discontinuity, conservatively report the full tier wait.
+            return lockout.cooldownSeconds
+        }
+        return max(0, lockout.cooldownSeconds - elapsed)
+    }
+
+    /// Explicitly reconciles active lockout state (clearing expired waits or persisting a
+    /// reboot re-anchor). Call on timer expiry or scene reactivation outside view body evaluation.
+    public func reconcileLockout() {
+        guard state.pinStatus == .set else { return }
+        let now = FlintLedgerInstant(clock: clock)
+        let reconciled = Self.reconcile(lockout, at: now, store: store)
+        lockout = reconciled
+        applyLockoutToState(reconciled)
     }
 
     public func unlock(with pin: String) -> Bool {
+        unlockResult(with: pin) == .succeeded
+    }
+
+    public func unlockResult(with pin: String) -> AuthOutcome {
         refresh()
-        guard state.phase == .active, FlintPIN.verify(pin, store) else { return false }
-        state.isLocked = false
-        return true
+        if state.pinStatus == .unavailable {
+            return .unavailable
+        }
+        guard state.phase == .active,
+              state.pinStatus == .set,
+              let record = knownRecord,
+              !pin.isEmpty else {
+            return .rejected
+        }
+        let now = FlintLedgerInstant(clock: clock)
+        guard remainingLockout(at: now) <= 0 else { return .lockedOut }
+        guard FlintPIN.verify(pin, against: record) else {
+            recordFailedAttempt(at: now)
+            return remainingLockout(at: now) > 0 ? .lockedOut : .wrongPIN
+        }
+        clearLockoutState()
+        let next = State(
+            pinStatus: .set,
+            isLocked: false,
+            phase: state.phase,
+            failedAttempts: 0,
+            lockoutCooldownSeconds: 0,
+            lockoutAnchor: nil,
+            lockoutReanchoredAfterReboot: false
+        )
+        if next != state { state = next }
+        return .succeeded
     }
 
     public func authorizePINChange(currentPIN: String) -> Bool {
+        authorizePINChangeResult(currentPIN: currentPIN) == .succeeded
+    }
+
+    public func authorizePINChangeResult(currentPIN: String) -> AuthOutcome {
         refresh()
         changeAuthorization = nil
-        guard canEdit, FlintPIN.verify(currentPIN, store) else { return false }
-        changeAuthorization = knownRecord
-        return true
+        if state.pinStatus == .unavailable {
+            return .unavailable
+        }
+        guard canEdit,
+              state.pinStatus == .set,
+              let record = knownRecord,
+              !currentPIN.isEmpty else {
+            return .rejected
+        }
+        let now = FlintLedgerInstant(clock: clock)
+        guard remainingLockout(at: now) <= 0 else { return .lockedOut }
+        guard FlintPIN.verify(currentPIN, against: record) else {
+            recordFailedAttempt(at: now)
+            return remainingLockout(at: now) > 0 ? .lockedOut : .wrongPIN
+        }
+        clearLockoutState()
+        applyLockoutToState(.empty)
+        changeAuthorization = record
+        return .succeeded
     }
 
     public func cancelPINChange() {
@@ -99,31 +404,199 @@ public final class FlintAppLock: ObservableObject {
 
     /// New-PIN format/confirmation belongs to the setup form and FlintPIN's storage policy.
     /// Existing records may only be replaced using current-PIN authentication in this visit.
+    /// Unavailable storage or an active lockout can never be overwritten or cleared.
     @discardableResult
     public func savePIN(_ pin: String) -> Bool {
         refresh()
-        guard canEdit, !pin.isEmpty,
-              !pinIsSet || changeAuthorization == knownRecord else { return false }
+        let now = FlintLedgerInstant(clock: clock)
+        guard canEdit,
+              state.pinStatus != .unavailable,
+              remainingLockout(at: now) <= 0,
+              !pin.isEmpty,
+              state.pinStatus == .notSet || (knownRecord != nil && changeAuthorization == knownRecord) else {
+            return false
+        }
         let previous = knownRecord
-        FlintPIN.set(pin, store)
-        guard let saved = currentRecord, saved != previous,
-              FlintPIN.verify(pin, store) else { return false }
+        guard FlintPIN.set(pin, store) else { return false }
+        guard case let .set(saved) = store?.pinStorageState() ?? .unavailable,
+              saved != previous,
+              FlintPIN.verify(pin, against: saved) else {
+            return false
+        }
         knownRecord = saved
         changeAuthorization = nil
-        state = State(pinIsSet: true, isLocked: false, phase: state.phase)
+        clearLockoutState()
+        state = State(
+            pinStatus: .set,
+            isLocked: false,
+            phase: state.phase,
+            failedAttempts: 0,
+            lockoutCooldownSeconds: 0,
+            lockoutAnchor: nil,
+            lockoutReanchoredAfterReboot: false
+        )
         return true
     }
 
     public func removePIN(currentPIN: String) -> Bool {
-        refresh()
-        guard canEdit, FlintPIN.verify(currentPIN, store) else { return false }
-        FlintPIN.clear(store)
-        refresh()
-        return !pinIsSet
+        removePINResult(currentPIN: currentPIN) == .succeeded
     }
 
-    private var canEdit: Bool { state.phase == .active && !state.isLocked }
-    private var currentRecord: Record? {
-        store?.pinRecord().map { Record(hash: $0.hash, salt: $0.salt) }
+    public func removePINResult(currentPIN: String) -> AuthOutcome {
+        refresh()
+        changeAuthorization = nil
+        if state.pinStatus == .unavailable {
+            return .unavailable
+        }
+        guard canEdit,
+              state.pinStatus == .set,
+              let record = knownRecord,
+              !currentPIN.isEmpty else {
+            return .rejected
+        }
+        let now = FlintLedgerInstant(clock: clock)
+        guard remainingLockout(at: now) <= 0 else { return .lockedOut }
+        guard FlintPIN.verify(currentPIN, against: record) else {
+            recordFailedAttempt(at: now)
+            return remainingLockout(at: now) > 0 ? .lockedOut : .wrongPIN
+        }
+        let cleared = FlintPIN.clear(store)
+        if cleared {
+            lockout = .empty
+        }
+        refresh()
+        if state.pinStatus == .notSet {
+            return .succeeded
+        }
+        if state.pinStatus == .unavailable {
+            return .unavailable
+        }
+        return .storageWriteFailed
+    }
+
+    private var canEdit: Bool {
+        state.phase == .active && !state.isLocked && state.pinStatus != .unavailable
+    }
+
+    private func recordFailedAttempt(at now: FlintLedgerInstant) {
+        changeAuthorization = nil
+        var next = lockout
+        if next.failedAttempts < FlintPINLockoutState.maxFailedAttempts {
+            next.failedAttempts += 1
+        } else {
+            next.failedAttempts = FlintPINLockoutState.maxFailedAttempts
+        }
+        let cooldown = FlintPINLockoutPolicy.cooldownDuration(forFailedAttempts: next.failedAttempts)
+        if cooldown > 0 {
+            next.cooldownSeconds = cooldown
+            next.anchor = now
+            next.reanchoredAfterReboot = false
+        } else {
+            next.cooldownSeconds = 0
+            next.anchor = nil
+            next.reanchoredAfterReboot = false
+        }
+        lockout = next
+        _ = store?.savePINLockoutState(next)
+        applyLockoutToState(next)
+    }
+
+    private func clearLockoutState() {
+        lockout = .empty
+        _ = store?.clearPINLockoutState()
+    }
+
+    private func applyLockoutToState(_ lockout: FlintPINLockoutState) {
+        var next = state
+        next.failedAttempts = lockout.failedAttempts
+        next.lockoutCooldownSeconds = lockout.cooldownSeconds
+        next.lockoutAnchor = lockout.anchor
+        next.lockoutReanchoredAfterReboot = lockout.reanchoredAfterReboot
+        if next != state { state = next }
+    }
+
+    private static func loadAndReconcileLockout(
+        from store: FlintGroupStore?,
+        current: FlintPINLockoutState,
+        at now: FlintLedgerInstant
+    ) -> FlintPINLockoutState {
+        let candidate: FlintPINLockoutState
+        switch store?.pinLockoutStorageState() ?? .unavailable {
+        case .absent:
+            candidate = current
+        case let .loaded(stored):
+            // Never allow a stale or unpersisted store read to weaken a stricter in-memory lockout,
+            // or a failed reboot re-anchor write to reset an active same-boot wait on every refresh.
+            if stored.failedAttempts > current.failedAttempts {
+                candidate = stored
+            } else if current.failedAttempts > stored.failedAttempts {
+                candidate = current
+            } else if stored.cooldownSeconds > current.cooldownSeconds {
+                candidate = stored
+            } else if current.cooldownSeconds > stored.cooldownSeconds {
+                candidate = current
+            } else if current.cooldownSeconds > 0,
+                      let currentElapsed = current.anchor?.elapsed(until: now) {
+                if let storedElapsed = stored.anchor?.elapsed(until: now) {
+                    let currentRemaining = max(0, current.cooldownSeconds - currentElapsed)
+                    let storedRemaining = max(0, stored.cooldownSeconds - storedElapsed)
+                    candidate = currentRemaining >= storedRemaining ? current : stored
+                } else {
+                    candidate = current
+                }
+            } else {
+                candidate = stored.cooldownSeconds > 0 ? stored : current
+            }
+        case .unavailable:
+            // Corrupt lockout state fails conservatively to the maximum cap tier rather than resetting.
+            // Preserve an existing same-boot conservative cap anchor if overwriting storage failed so
+            // repeated refreshes do not extend the 30-minute wait indefinitely.
+            let cap = FlintPINLockoutPolicy.maxTierCooldown
+            if current.failedAttempts >= FlintPINLockoutPolicy.maxTierAttempt,
+               current.cooldownSeconds >= cap,
+               current.anchor?.elapsed(until: now) != nil {
+                return reconcile(current, at: now, store: store)
+            }
+            let conservative = FlintPINLockoutState(
+                failedAttempts: max(current.failedAttempts, FlintPINLockoutPolicy.maxTierAttempt),
+                cooldownSeconds: cap,
+                anchor: now,
+                reanchoredAfterReboot: false
+            )
+            _ = store?.savePINLockoutState(conservative)
+            return conservative
+        }
+        return reconcile(candidate, at: now, store: store)
+    }
+
+    private static func reconcile(
+        _ input: FlintPINLockoutState,
+        at now: FlintLedgerInstant,
+        store: FlintGroupStore?
+    ) -> FlintPINLockoutState {
+        var next = input
+        guard next.cooldownSeconds > 0 else { return next }
+        guard let anchor = next.anchor, let elapsed = anchor.elapsed(until: now) else {
+            // Reboot or monotonic discontinuity while a wait is active: re-anchor conservatively
+            // for the current tier so a device restart can never clear or shorten the wait.
+            let tierCooldown = max(
+                next.cooldownSeconds,
+                FlintPINLockoutPolicy.cooldownDuration(forFailedAttempts: next.failedAttempts)
+            )
+            next.cooldownSeconds = tierCooldown
+            next.anchor = now
+            next.reanchoredAfterReboot = true
+            _ = store?.savePINLockoutState(next)
+            return next
+        }
+        if elapsed >= next.cooldownSeconds {
+            // Wait elapsed within the same boot; clear the active cooldown anchor while retaining
+            // `failedAttempts` so another wrong PIN escalates to the next tier.
+            next.cooldownSeconds = 0
+            next.anchor = nil
+            next.reanchoredAfterReboot = false
+            _ = store?.savePINLockoutState(next)
+        }
+        return next
     }
 }

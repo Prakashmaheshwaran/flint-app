@@ -116,22 +116,22 @@ struct SettingsView: View {
             }
             .sheet(item: $pinAction, onDismiss: finishPINAuthentication) { action in
                 PINAuthenticationView(title: action == .change ? "Change PIN" : "Remove PIN",
+                                      appLock: appLock,
                                       authenticate: { pin in
-                    action == .change ? appLock.authorizePINChange(currentPIN: pin)
-                        : appLock.removePIN(currentPIN: pin)
+                    action == .change ? appLock.authorizePINChangeResult(currentPIN: pin)
+                        : appLock.removePINResult(currentPIN: pin)
                 }, onSuccess: {
                     openSetupAfterAuthentication = action == .change
                 })
             }
             .onChange(of: appLock.state.phase) { phase in
                 if phase == .background {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        openSetupAfterAuthentication = false
-                        pinAction = nil
-                        showSetPIN = false
-                    }
+                    dismissPINFlowsWithoutAnimation()
+                }
+            }
+            .onChange(of: appLock.state.pinStatus) { status in
+                if status == .unavailable {
+                    dismissPINFlowsWithoutAnimation()
                 }
             }
             .sheet(isPresented: $showSetPIN, onDismiss: appLock.cancelPINChange) {
@@ -204,12 +204,26 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 Button {
                     appLock.cancelPINChange()
-                    if appLock.pinIsSet { pinAction = .change } else { showSetPIN = true }
+                    appLock.refresh()
+                    switch appLock.state.pinStatus {
+                    case .set:
+                        pinAction = .change
+                    case .notSet:
+                        showSetPIN = true
+                    case .unavailable:
+                        break
+                    }
                 } label: {
-                    FlintRow(title: "App lock", value: appLock.pinIsSet ? "On" : "Off", chevron: true)
+                    FlintRow(title: "App lock", value: appLockRowValue, chevron: appLock.state.pinStatus != .unavailable)
                 }
-                if appLock.pinIsSet {
-                    Button { pinAction = .remove } label: {
+                if appLock.state.pinStatus == .set {
+                    Button {
+                        appLock.cancelPINChange()
+                        appLock.refresh()
+                        if appLock.state.pinStatus == .set {
+                            pinAction = .remove
+                        }
+                    } label: {
                         FlintRow(title: "Remove PIN")
                     }
                 }
@@ -338,8 +352,29 @@ struct SettingsView: View {
         var id: String { rawValue }
     }
 
+    private var appLockRowValue: String {
+        switch appLock.state.pinStatus {
+        case .set: "On"
+        case .notSet: "Off"
+        case .unavailable: "Unavailable"
+        }
+    }
+
+    private func dismissPINFlowsWithoutAnimation() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            openSetupAfterAuthentication = false
+            pinAction = nil
+            showSetPIN = false
+        }
+    }
+
     private func finishPINAuthentication() {
-        if openSetupAfterAuthentication && !appLock.isLocked && appLock.state.phase == .active {
+        if openSetupAfterAuthentication
+            && !appLock.isLocked
+            && appLock.state.phase == .active
+            && appLock.state.pinStatus != .unavailable {
             showSetPIN = true
         } else {
             appLock.cancelPINChange()

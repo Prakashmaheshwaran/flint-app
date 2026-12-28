@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(FamilyControls)
+#if canImport(FamilyControls) && os(iOS)
 import FamilyControls
 #endif
 
@@ -26,6 +26,8 @@ public final class FlintGroupStore {
         static let limits = FlintRuleStoreKey.limits.rawValue
         static let appGroups = "flint.appGroups"
         static let emergencyPassLastUsed = "flint.emergencyPass.lastUsed"
+        static let pinRecord = "flint.pin.record"
+        static let pinLockout = "flint.pin.lockout"
         static let pinHash = "flint.pin.hash"
         static let pinSalt = "flint.pin.salt"
         static let openLimitState = "flint.openLimit.state"
@@ -106,20 +108,119 @@ public final class FlintGroupStore {
 
     // MARK: App PIN
 
+    /// Distinguishes an absent PIN from a valid saved PIN and from unreadable, partial, or
+    /// corrupt storage so `FlintAppLock` fails closed instead of silently unlocking (P1-1).
+    public func pinStorageState() -> FlintPINStorageState {
+        guard defaults.flintSynchronize() else { return .unavailable }
+        if let rawRecord = defaults.object(forKey: Key.pinRecord) {
+            guard let data = rawRecord as? Data,
+                  let record = try? JSONDecoder().decode(FlintPINRecord.self, from: data),
+                  record.isValid else {
+                return .unavailable
+            }
+            return .set(record)
+        }
+        let rawHash = defaults.object(forKey: Key.pinHash)
+        let rawSalt = defaults.object(forKey: Key.pinSalt)
+        if rawHash == nil && rawSalt == nil {
+            return .notSet
+        }
+        guard let hash = rawHash as? String,
+              let salt = rawSalt as? String else {
+            return .unavailable
+        }
+        let legacy = FlintPINRecord(
+            version: 1,
+            algorithm: .sha256Salted,
+            hash: hash,
+            salt: salt,
+            iterations: nil
+        )
+        return legacy.isValid ? .set(legacy) : .unavailable
+    }
+
+    /// Writes a single encoded PIN record and verifies read-back before removing legacy keys.
+    /// A write failure leaves any previously stored PIN intact.
+    @discardableResult
+    public func savePINRecord(_ record: FlintPINRecord) -> Bool {
+        guard record.isValid, let data = try? JSONEncoder().encode(record) else { return false }
+        let previous = defaults.object(forKey: Key.pinRecord)
+        defaults.set(data, forKey: Key.pinRecord)
+        guard defaults.flintSynchronize(),
+              let stored = defaults.data(forKey: Key.pinRecord),
+              stored == data,
+              let decoded = try? JSONDecoder().decode(FlintPINRecord.self, from: stored),
+              decoded == record else {
+            if let previous {
+                defaults.set(previous, forKey: Key.pinRecord)
+            } else {
+                defaults.removeObject(forKey: Key.pinRecord)
+            }
+            defaults.flintSynchronize()
+            return false
+        }
+        defaults.removeObject(forKey: Key.pinHash)
+        defaults.removeObject(forKey: Key.pinSalt)
+        defaults.flintSynchronize()
+        return true
+    }
+
     public func pinRecord() -> (hash: String, salt: String)? {
-        guard let hash = defaults.string(forKey: Key.pinHash),
-              let salt = defaults.string(forKey: Key.pinSalt) else { return nil }
-        return (hash, salt)
+        guard case let .set(record) = pinStorageState() else { return nil }
+        return (record.hash, record.salt)
     }
 
     public func setPINRecord(hash: String, salt: String) {
-        defaults.set(hash, forKey: Key.pinHash)
-        defaults.set(salt, forKey: Key.pinSalt)
+        let record = FlintPINRecord(
+            version: 1,
+            algorithm: .sha256Salted,
+            hash: hash,
+            salt: salt,
+            iterations: nil
+        )
+        _ = savePINRecord(record)
     }
 
-    public func clearPINRecord() {
+    @discardableResult
+    public func clearPINRecord() -> Bool {
+        defaults.removeObject(forKey: Key.pinRecord)
         defaults.removeObject(forKey: Key.pinHash)
         defaults.removeObject(forKey: Key.pinSalt)
+        defaults.removeObject(forKey: Key.pinLockout)
+        guard defaults.flintSynchronize() else { return false }
+        return defaults.object(forKey: Key.pinRecord) == nil
+            && defaults.object(forKey: Key.pinHash) == nil
+            && defaults.object(forKey: Key.pinSalt) == nil
+    }
+
+    public func pinLockoutStorageState() -> FlintPINLockoutStorageState {
+        guard defaults.flintSynchronize() else { return .unavailable }
+        guard let raw = defaults.object(forKey: Key.pinLockout) else { return .absent }
+        guard let data = raw as? Data,
+              let state = try? JSONDecoder().decode(FlintPINLockoutState.self, from: data),
+              state.isValid else {
+            return .unavailable
+        }
+        return .loaded(state)
+    }
+
+    @discardableResult
+    public func savePINLockoutState(_ state: FlintPINLockoutState) -> Bool {
+        guard state.isValid, let data = try? JSONEncoder().encode(state) else { return false }
+        defaults.set(data, forKey: Key.pinLockout)
+        guard defaults.flintSynchronize(),
+              let stored = defaults.data(forKey: Key.pinLockout),
+              stored == data else {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    public func clearPINLockoutState() -> Bool {
+        defaults.removeObject(forKey: Key.pinLockout)
+        guard defaults.flintSynchronize() else { return false }
+        return defaults.object(forKey: Key.pinLockout) == nil
     }
 
     // MARK: Open-limit counters
@@ -237,7 +338,7 @@ public final class FlintGroupStore {
 
     // MARK: Selection (opaque tokens)
 
-    #if canImport(FamilyControls)
+    #if canImport(FamilyControls) && os(iOS)
     public func saveSelection(_ selection: FamilyActivitySelection) {
         defaults.set(try? JSONEncoder().encode(selection), forKey: Key.selection)
     }

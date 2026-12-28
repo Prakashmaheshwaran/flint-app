@@ -182,7 +182,8 @@ struct AppLockWindow: UIViewRepresentable {
             guard let window = gateWindow, let source = sourceWindow else { return }
             syncAppearance()
             let covered = awaitingFirstPhase || state.phase != .active
-            let protected = state.isProtected || (state.pinIsSet && covered)
+            let requiresProtection = state.pinIsSet || state.pinStatus == .unavailable
+            let protected = state.isProtected || (requiresProtection && covered)
             source.accessibilityElementsHidden = protected
             source.isUserInteractionEnabled = !protected
             (window.rootViewController as? GateContainer)?.cover(covered)
@@ -227,7 +228,7 @@ private struct GateContent: View {
 
     var body: some View {
         Group {
-            if lock.isLocked && lock.state.phase == .active {
+            if (lock.isLocked || lock.state.pinStatus == .unavailable) && lock.state.phase == .active {
                 PINGateView(lock: lock)
             } else {
                 FlintBrand.ground.ignoresSafeArea()

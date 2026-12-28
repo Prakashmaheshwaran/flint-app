@@ -222,6 +222,10 @@ struct QuietButtonStyle: ButtonStyle {
         configuration.label
             .font(FlintFont.text(15, weight: .semibold))
             .foregroundStyle(isEnabled ? color : FlintBrand.faint)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 48)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.6 : 1)

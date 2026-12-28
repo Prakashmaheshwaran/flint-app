@@ -317,8 +317,37 @@ final class FlintAppLockTests: XCTestCase {
 
     @MainActor func testUnavailableStoreCannotReportSuccessfulSetup() async {
         let lock = FlintAppLock(store: nil)
+        XCTAssertEqual(lock.state.pinStatus, .unavailable)
+        XCTAssertTrue(lock.isLocked)
+        XCTAssertTrue(lock.state.isProtected)
         lock.transition(to: .active)
         XCTAssertFalse(lock.savePIN("2468"))
         XCTAssertFalse(lock.pinIsSet)
+        XCTAssertEqual(lock.state.pinStatus, .unavailable)
+        XCTAssertTrue(lock.state.isProtected)
+    }
+
+    @MainActor func testUnavailableStateKeepsPrivacyCurtainProtectedAcrossBackgroundAndResize() async throws {
+        let lock = FlintAppLock(store: nil)
+        XCTAssertEqual(lock.state.pinStatus, .unavailable)
+        XCTAssertTrue(lock.state.isProtected)
+        lock.transition(to: .inactive)
+        XCTAssertTrue(lock.state.isProtected)
+        lock.transition(to: .background)
+        XCTAssertTrue(lock.state.isProtected)
+        XCTAssertTrue(lock.isLocked)
+
+        let host = UIHostingController(rootView: PINGateView(lock: lock))
+        let container = AppLockWindow.GateContainer(content: host)
+        container.loadViewIfNeeded()
+        for size in [CGSize(width: 375, height: 812), CGSize(width: 874, height: 402)] {
+            container.view.frame = CGRect(origin: .zero, size: size)
+            container.view.layoutIfNeeded()
+            container.cover(true)
+            XCTAssertTrue(container.view.subviews.last === container.curtain)
+            XCTAssertFalse(container.curtain.isHidden)
+            XCTAssertTrue(host.view.accessibilityElementsHidden)
+            XCTAssertFalse(host.view.isUserInteractionEnabled)
+        }
     }
 }
