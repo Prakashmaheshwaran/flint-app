@@ -4,11 +4,12 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `f3addb4` passed 1,936 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `31f35e6` passed 1,952 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
 | Today and recovery | Overlapping rules, unreadable rules, direct Emergency Pass access, wrapping at the largest text size and out-of-order refreshes | FlintTodayBlockedStatusTests, FlintAccessibleControlTests, SettingsEmergencyPassPresentationTests |
+| Instagram preset | Manual checks keep unconfirmed changes visible without retrying saves. A saved preset cannot reuse an old picker selection. Compact light and dark check rows fit at standard and maximum text sizes. | FlintInstagramPresetFeedbackTests, FlintInstagramEnableReservationTests |
 | Daily allowance | Missing or stale usage events, late callbacks, trusted midnight, uncertain clocks, legacy backups, failed edits at rollover and peer limits through Emergency Pass | FlintActivityRegistrationTests, FlintRuleThresholdTests |
 | Damaged timers | Healthy sibling expiry and resume, recovery with a shifted clock, retained wake-ups after a failed release, late writes after deletion and invalid preset retry dates | FlintDelayedBlockTests, InstagramCycleTests |
 | Cooldown integrity | Unavailable storage versus an empty list, independent timers, selection identity, lost wake-up before or after a shield change and retry at the existing deadline | FlintUsageCooldownPolicyTests |
