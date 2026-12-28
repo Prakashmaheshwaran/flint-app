@@ -363,9 +363,9 @@ enum FlintEmergencyPassRuleEffects {
         let arbiter = FlintRuleArbiter(environment: env)
         guard arbiter.applyQueued(FlintScheduleRule.self), arbiter.applyQueued(FlintLimitRule.self),
               arbiter.applyQueued(FlintOpenLimitRule.self) else { throw FlintEmergencyPassError.applying }
-        FlintSchedulesController(environment: env).reload()
-        FlintLimitsController(environment: env).reload()
-        FlintOpenLimitsController(environment: env).reload(reapplyShields: false)
+        FlintSchedulesController(environment: env).reload(allowHostDeletes: false)
+        FlintLimitsController(environment: env).reload(allowHostDeletes: false)
+        FlintOpenLimitsController(environment: env).reload(reapplyShields: false, allowHostDeletes: false)
         let fresh = FlintLedgerInstant(clock: env.clock)
         // SDK registration can take time; observations may persist without the outer session
         // lock during it. Derive native writes from a fresh durable threshold view.

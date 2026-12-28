@@ -44,6 +44,9 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
     public var timeAnchor: FlintRuleTimeAnchor?
     public var carrierRepair: FlintRuleCarrierRepair?
     public var queuedChange: FlintQueuedRuleChange?
+    /// Dedicated Voluntary Edit Delay payload for strictly inactive rules, isolated from
+    /// `queuedChange` so active-occurrence logic, `isValid`, and `FlintRuleDeletionGuard` stay untouched.
+    public var pendingEditDelay: FlintPendingEditDelay?
 
     public init(revision: Int = 1, timeZoneID: String = TimeZone.current.identifier,
                 legacyRightsUntil: Date? = nil, usesLegacyActivityName: Bool = false,
@@ -60,7 +63,7 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case incarnation, revision, contractVersion, activityRevision, timeZoneID, legacyRightsUntil
-        case usesLegacyActivityName, requiresTierReview, occurrence, removalGuard, allFiniteGuard, hardcoreGeneration, timeAnchor, carrierRepair, queuedChange
+        case usesLegacyActivityName, requiresTierReview, occurrence, removalGuard, allFiniteGuard, hardcoreGeneration, timeAnchor, carrierRepair, queuedChange, pendingEditDelay
     }
 
     public init(from decoder: Decoder) throws {
@@ -78,6 +81,20 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
         allFiniteGuard = try values.decodeIfPresent(UUID.self, forKey: .allFiniteGuard)
         removalGuard = try values.decodeIfPresent(Bool.self, forKey: .removalGuard)
         queuedChange = try values.decodeIfPresent(FlintQueuedRuleChange.self, forKey: .queuedChange)
+        // Voluntary Edit Delay decodes defensively: corrupt bytes never disable active rule enforcement.
+        if values.contains(.pendingEditDelay) {
+            do {
+                if let decoded = try values.decodeIfPresent(FlintPendingEditDelay.self, forKey: .pendingEditDelay) {
+                    pendingEditDelay = decoded.isValid ? decoded : .corruptSentinel
+                } else {
+                    pendingEditDelay = nil
+                }
+            } catch {
+                pendingEditDelay = .corruptSentinel
+            }
+        } else {
+            pendingEditDelay = nil
+        }
         // Policy decoding stays strict. Bookkeeping cannot disable the recovery surface;
         // retain an unavailable sentinel so absence is still distinguishable from legacy.
         do { timeAnchor = try values.decodeIfPresent(FlintRuleTimeAnchor.self, forKey: .timeAnchor) }
@@ -176,6 +193,7 @@ public enum FlintRuleMutationResult: Equatable, Sendable {
     case confirmationRequired(FlintRuleConfirmation, raisesTier: Bool)
     case waiting(FlintRuleConfirmation, remaining: TimeInterval, required: TimeInterval)
     case deferRequired(FlintRuleConfirmation, until: Date)
+    case editDelayRequired(FlintRuleConfirmation, duration: TimeInterval, action: FlintQueuedRuleChange.Action)
     case nextOccurrenceRequired(FlintRuleConfirmation, until: Date)
     case authorizedButNotSaved(FlintRuleConfirmation, until: Date)
     case staleRevision

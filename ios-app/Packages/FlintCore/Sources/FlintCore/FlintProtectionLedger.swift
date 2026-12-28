@@ -184,6 +184,12 @@ public struct FlintLedgerState: Codable, Equatable, Sendable {
     public var usageCooldowns: FlintUsageCooldownState?
     /// Additive on v3: generic grace-then-block timer (used by the Shortcuts App Intent).
     public var delayedBlock: FlintDelayedBlock?
+    /// Additive on v3: Voluntary Edit Delay setting (off by default). Decoded defensively so
+    /// corrupt Edit Delay bytes never compromise active sessions, passes, or rules.
+    public var editDelay: FlintEditDelayConfig?
+    /// Persisted fail-closed flag set when `"editDelay"` JSON was present but corrupt/invalid.
+    /// Kept in CodingKeys so unrelated ledger transactions never erase corruption back to Off.
+    var editDelayCorrupt: Bool?
 
     public init(initializedAt: Date) {
         version = Self.currentVersion
@@ -205,7 +211,7 @@ public struct FlintLedgerState: Codable, Equatable, Sendable {
         case version, initializedAt, migrations, pass, harder, operations, openCredits
         case emergencyRecovery, passLimitThresholds, passSuppressedFocusOwners
         case sessionAuthority, sessionAuthorityVersion
-        case ordinaryGrants, instagram, usageCooldowns, delayedBlock
+        case ordinaryGrants, instagram, usageCooldowns, delayedBlock, editDelay, editDelayCorrupt
     }
 
     public init(from decoder: Decoder) throws {
@@ -230,6 +236,38 @@ public struct FlintLedgerState: Codable, Equatable, Sendable {
         instagram = try values.decodeIfPresent(InstagramCycle.self, forKey: .instagram)
         usageCooldowns = try values.decodeIfPresent(FlintUsageCooldownState.self, forKey: .usageCooldowns)
         delayedBlock = try values.decodeIfPresent(FlintDelayedBlock.self, forKey: .delayedBlock)
+        let persistedEditDelayCorrupt: Bool
+        if values.contains(.editDelayCorrupt) {
+            do {
+                persistedEditDelayCorrupt = (try values.decodeIfPresent(Bool.self, forKey: .editDelayCorrupt)) == true
+            } catch {
+                persistedEditDelayCorrupt = true
+            }
+        } else {
+            persistedEditDelayCorrupt = false
+        }
+        if values.contains(.editDelay) {
+            do {
+                if let decoded = try values.decodeIfPresent(FlintEditDelayConfig.self, forKey: .editDelay) {
+                    if decoded.isValid {
+                        editDelay = decoded
+                        editDelayCorrupt = persistedEditDelayCorrupt ? true : nil
+                    } else {
+                        editDelay = nil
+                        editDelayCorrupt = true
+                    }
+                } else {
+                    editDelay = nil
+                    editDelayCorrupt = persistedEditDelayCorrupt ? true : nil
+                }
+            } catch {
+                editDelay = nil
+                editDelayCorrupt = true
+            }
+        } else {
+            editDelay = nil
+            editDelayCorrupt = persistedEditDelayCorrupt ? true : nil
+        }
         sessionAuthorityVersion = values.contains(.sessionAuthorityVersion)
             ? try values.decode(Int.self, forKey: .sessionAuthorityVersion) : nil
         if oldVersion >= 3 || sessionAuthorityVersion != nil {

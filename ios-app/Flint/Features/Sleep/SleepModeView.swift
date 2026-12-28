@@ -412,8 +412,14 @@ struct SleepModeView: View {
                                 .foregroundStyle(FlintBrand.stone)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if let protection = rule.protection, protection.queuedChange != nil {
-                            QueuedRuleChangeView(protection: protection) {
+                        if let protection = rule.protection,
+                           protection.queuedChange != nil || protection.pendingEditDelay != nil {
+                            QueuedRuleChangeView(
+                                protection: protection,
+                                ruleName: rule.name,
+                                onCommitDelete: protection.pendingEditDelay?.status == .readyForHostDelete
+                                    ? { vm.commitPendingEditDelays() } : nil
+                            ) {
                                 vm.cancelQueued(rule, expected: protection)
                             }
                         }
@@ -586,7 +592,9 @@ final class SleepModeViewModel: ObservableObject {
         guard let saved = receipt.config, let current = snapshot(), current.config == saved else {
             return unconfirmed()
         }
-        let queued = current.rules.contains { $0.protection?.queuedChange != nil }
+        let queued = current.rules.contains {
+            $0.protection?.queuedChange != nil || $0.protection?.pendingEditDelay != nil
+        }
         if case .queued = receipt.result, !queued { return unconfirmed() }
         retry.clear()
         effectiveRules = current.rules
@@ -604,13 +612,19 @@ final class SleepModeViewModel: ObservableObject {
         return .invalid(FlintSleepRulesController.unconfirmedSave)
     }
 
-    func cancelQueued(_ rule: FlintScheduleRule, expected: FlintRuleProtection) {
+    @discardableResult
+    func cancelQueued(_ rule: FlintScheduleRule, expected: FlintRuleProtection) -> Bool {
         if !needsReopen { saveMessage = nil }
-        flow.run(scope: rule.name, operation: { _ in
+        return flow.run(scope: rule.name, operation: { _ in
             let result = FlintSchedulesController().cancelQueuedChange(rule.id, expected: expected)
             self.refresh()
             return result
         })
+    }
+
+    func commitPendingEditDelays() {
+        _ = FlintSchedulesController().commitPendingEditDelays()
+        refresh()
     }
 
     // MARK: Derived state for the view
@@ -664,7 +678,9 @@ final class SleepModeViewModel: ObservableObject {
             return
         }
         readFailed = false
-        if !needsReopen && (snapshot.config != config || snapshot.rules.map(\.protection?.queuedChange) != effectiveRules.map(\.protection?.queuedChange)) {
+        if !needsReopen && (snapshot.config != config
+            || snapshot.rules.map(\.protection?.queuedChange) != effectiveRules.map(\.protection?.queuedChange)
+            || snapshot.rules.map(\.protection?.pendingEditDelay) != effectiveRules.map(\.protection?.pendingEditDelay)) {
             saveMessage = nil
         }
         armingReport = health()

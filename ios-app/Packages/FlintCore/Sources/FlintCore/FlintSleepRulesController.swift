@@ -137,6 +137,32 @@ public final class FlintSleepRulesController {
                     context: context, origin: origin, sleepData: data)
             }
             guard outcome.didSave else { return outcome }
+            // When ANY Sleep Edit Delay (.edit, .turnOff, or .delete) is pending, flint.sleepConfig
+            // either stays unchanged (`previous`) or, when a sibling Sleep window was newly created
+            // in the same batch, advances by one revision to the reconciled config reflecting only
+            // that newly created window while preserving the pending Sleep rule's existing config.
+            if case .queued = outcome,
+               let latestSchedules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules,
+                   from: defaults, at: env.clock.now(), migrating: false, recoveryDirectory: env.recoveryDirectory),
+               latestSchedules.contains(where: {
+                   ($0.id == Self.nightID || $0.id == Self.morningID) && $0.protection?.pendingEditDelay?.deferredSleepData != nil
+               }) {
+                let createdSiblingSleep = ((oldNight == nil || oldNight?.enabled == false) && nightWindow != nil)
+                    || ((oldMorning == nil || oldMorning?.enabled == false) && morningWindow != nil)
+                if createdSiblingSleep {
+                    guard let persisted = try? FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults),
+                          persisted.revision == (previous?.revision ?? 0) + 1,
+                          FlintDesiredRules.matchesSleep(persisted, rules: latestSchedules),
+                          FlintSleepPair.verifiesPublished(persisted, in: defaults) else {
+                        return .invalid(Self.unconfirmedSave)
+                    }
+                    verified = persisted
+                } else if let previous {
+                    guard FlintSleepPair.verifiesPublished(previous, in: defaults) else { return .invalid(Self.unconfirmedSave) }
+                    verified = previous
+                }
+                return outcome
+            }
             // The rename already committed. Never roll back protection or
             // automatically retry when only the final observation failed.
             guard FlintSleepPair.verifiesPublished(saved, in: defaults) else { return .invalid(Self.unconfirmedSave) }
@@ -177,7 +203,7 @@ public final class FlintSleepRulesController {
                                             keepingPicksSince previous: TierAdoption? = nil)
         -> (config: FlintSleepConfig, adopted: TierAdoption) {
         func inForce(_ id: String) -> BreakLevel? {
-            rules.first { $0.id == id && $0.enabled && $0.protection?.queuedChange == nil }?.breakLevel
+            rules.first { $0.id == id && $0.enabled && $0.protection?.queuedChange == nil && $0.protection?.pendingEditDelay == nil }?.breakLevel
         }
         var draft = config
         var adopted = previous ?? .init(night: nil, morning: nil)

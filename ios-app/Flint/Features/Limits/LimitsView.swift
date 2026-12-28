@@ -67,6 +67,11 @@ final class LimitsViewModel: RuleReadSource {
         guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
+    func commitPendingEditDelays() {
+        guard !readFailed else { return }
+        _ = controller.commitPendingEditDelays()
+        refresh()
+    }
 }
 
 /// Daily time limits: per-selection daily minute budgets, distinct from recurring cooldowns and open caps.
@@ -267,8 +272,14 @@ struct LimitsView: View {
                     totalCount: total
                 )
             }
-            if let protection = limit.protection, protection.queuedChange != nil {
-                QueuedRuleChangeView(protection: protection) {
+            if let protection = limit.protection,
+               protection.queuedChange != nil || protection.pendingEditDelay != nil {
+                QueuedRuleChangeView(
+                    protection: protection,
+                    ruleName: limit.name,
+                    onCommitDelete: protection.pendingEditDelay?.status == .readyForHostDelete
+                        ? { vm.commitPendingEditDelays() } : nil
+                ) {
                     flow.run(scope: limit.name, operation: { _ in vm.cancelQueued(limit, expected: protection) })
                 }
             }

@@ -105,12 +105,24 @@ final class UsageCooldownsViewModel: RuleReadSource {
         }
     }
 
+    struct PendingEditDelayConfirmation: Identifiable {
+        let id = UUID()
+        let ruleName: String
+        let duration: TimeInterval
+        let action: FlintQueuedRuleChange.Action
+        let commit: () -> Bool
+    }
+
+    @Published var pendingEditDelayConfirmation: PendingEditDelayConfirmation?
+
     func save(
         existingID: String?,
         name: String,
         selection: FamilyActivitySelection,
         usageMinutes: Int,
-        cooldownMinutes: Int
+        cooldownMinutes: Int,
+        confirmedEditDelay: Bool = false,
+        presentConfirmationOnList: Bool = true
     ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
         guard !readFailed else { return .failure(.stateUnavailable) }
         let result: Result<FlintUsageCooldownRule, FlintUsageCooldownError>
@@ -120,7 +132,9 @@ final class UsageCooldownsViewModel: RuleReadSource {
                 name: name,
                 selection: selection,
                 usageMinutes: usageMinutes,
-                cooldownMinutes: cooldownMinutes
+                cooldownMinutes: cooldownMinutes,
+                origin: .interactive,
+                confirmed: confirmedEditDelay
             )
         } else {
             result = controller.addRule(
@@ -131,7 +145,30 @@ final class UsageCooldownsViewModel: RuleReadSource {
             )
         }
         refresh()
-        if case let .failure(err) = result {
+        if case let .failure(.editDelayRequired(duration, action)) = result, let existingID {
+            errorMessage = nil
+            if presentConfirmationOnList {
+                pendingEditDelayConfirmation = PendingEditDelayConfirmation(
+                    ruleName: FlintUsageCooldownRule.normalizedName(name),
+                    duration: duration,
+                    action: action
+                ) { [weak self] in
+                    guard let self else { return false }
+                    if case .success = self.save(
+                        existingID: existingID,
+                        name: name,
+                        selection: selection,
+                        usageMinutes: usageMinutes,
+                        cooldownMinutes: cooldownMinutes,
+                        confirmedEditDelay: true,
+                        presentConfirmationOnList: true
+                    ) {
+                        return true
+                    }
+                    return false
+                }
+            }
+        } else if case let .failure(err) = result {
             errorMessage = err.localizedDescription
         } else {
             errorMessage = nil
@@ -139,22 +176,60 @@ final class UsageCooldownsViewModel: RuleReadSource {
         return result
     }
 
-    func setEnabled(_ rule: FlintUsageCooldownRule, enabled: Bool) {
+    func setEnabled(_ rule: FlintUsageCooldownRule, enabled: Bool, confirmedEditDelay: Bool = false) {
         guard !readFailed else { return }
-        let result = controller.setEnabled(id: rule.id, enabled: enabled)
+        let result = controller.setEnabled(id: rule.id, enabled: enabled, origin: .interactive, confirmed: confirmedEditDelay)
         refresh()
-        if case let .failure(err) = result {
+        if case let .failure(.editDelayRequired(duration, action)) = result {
+            errorMessage = nil
+            pendingEditDelayConfirmation = PendingEditDelayConfirmation(
+                ruleName: rule.name,
+                duration: duration,
+                action: action
+            ) { [weak self] in
+                guard let self else { return false }
+                let confirmedResult = self.controller.setEnabled(
+                    id: rule.id, enabled: enabled, origin: .interactive, confirmed: true
+                )
+                self.refresh()
+                if case let .failure(err) = confirmedResult {
+                    self.errorMessage = err.localizedDescription
+                    return false
+                }
+                self.errorMessage = nil
+                return true
+            }
+        } else if case let .failure(err) = result {
             errorMessage = err.localizedDescription
         } else {
             errorMessage = nil
         }
     }
 
-    func delete(_ rule: FlintUsageCooldownRule) -> Result<Void, FlintUsageCooldownError> {
+    func delete(
+        _ rule: FlintUsageCooldownRule,
+        confirmedEditDelay: Bool = false,
+        presentConfirmationOnList: Bool = true
+    ) -> Result<Void, FlintUsageCooldownError> {
         guard !readFailed else { return .failure(.stateUnavailable) }
-        let result = controller.deleteRule(id: rule.id)
+        let result = controller.deleteRule(id: rule.id, origin: .interactive, confirmed: confirmedEditDelay)
         refresh()
-        if case let .failure(err) = result {
+        if case let .failure(.editDelayRequired(duration, action)) = result {
+            errorMessage = nil
+            if presentConfirmationOnList {
+                pendingEditDelayConfirmation = PendingEditDelayConfirmation(
+                    ruleName: rule.name,
+                    duration: duration,
+                    action: action
+                ) { [weak self] in
+                    guard let self else { return false }
+                    if case .success = self.delete(rule, confirmedEditDelay: true, presentConfirmationOnList: true) {
+                        return true
+                    }
+                    return false
+                }
+            }
+        } else if case let .failure(err) = result {
             errorMessage = err.localizedDescription
         } else {
             errorMessage = nil
@@ -162,15 +237,57 @@ final class UsageCooldownsViewModel: RuleReadSource {
         return result
     }
 
-    func queueRemovalAfterCooldown(_ rule: FlintUsageCooldownRule) {
-        guard !readFailed else { return }
-        let result = controller.queueRemovalAfterCooldown(id: rule.id)
+    @discardableResult
+    func queueRemovalAfterCooldown(
+        _ rule: FlintUsageCooldownRule,
+        confirmedEditDelay: Bool = false,
+        presentConfirmationOnList: Bool = true
+    ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
+        guard !readFailed else { return .failure(.stateUnavailable) }
+        let result = controller.queueRemovalAfterCooldown(id: rule.id, origin: .interactive, confirmed: confirmedEditDelay)
         refresh()
-        if case let .failure(err) = result {
+        if case let .failure(.editDelayRequired(duration, action)) = result {
+            errorMessage = nil
+            if presentConfirmationOnList {
+                pendingEditDelayConfirmation = PendingEditDelayConfirmation(
+                    ruleName: rule.name,
+                    duration: duration,
+                    action: action
+                ) { [weak self] in
+                    guard let self else { return false }
+                    if case .success = self.queueRemovalAfterCooldown(
+                        rule, confirmedEditDelay: true, presentConfirmationOnList: true
+                    ) {
+                        return true
+                    }
+                    return false
+                }
+            }
+        } else if case let .failure(err) = result {
             errorMessage = err.localizedDescription
         } else {
             errorMessage = nil
         }
+        return result
+    }
+
+    @discardableResult
+    func cancelPendingEditDelay(_ rule: FlintUsageCooldownRule) -> Bool {
+        guard !readFailed else { return false }
+        let result = controller.cancelPendingEditDelay(id: rule.id, origin: .interactive)
+        refresh()
+        if case let .failure(err) = result {
+            errorMessage = err.localizedDescription
+            return false
+        } else {
+            errorMessage = nil
+            return true
+        }
+    }
+
+    func commitMaturedHostDeletes() {
+        _ = controller.commitMaturedHostDeletes()
+        refresh()
     }
 }
 
@@ -306,9 +423,10 @@ struct UsageCooldownsView: View {
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showAdd) {
-            UsageCooldownEditor(rule: nil) { name, selection, useMins, cooldownMins in
+            UsageCooldownEditor(rule: nil) { name, selection, useMins, cooldownMins, confirmed in
                 vm.save(existingID: nil, name: name, selection: selection,
-                        usageMinutes: useMins, cooldownMinutes: cooldownMins)
+                        usageMinutes: useMins, cooldownMinutes: cooldownMins,
+                        confirmedEditDelay: confirmed, presentConfirmationOnList: false)
             }
             .modifier(RuleEditorReadGuard(vm: vm, list: .cooldowns, retry: refreshState))
         }
@@ -317,13 +435,35 @@ struct UsageCooldownsView: View {
                 rule: rule,
                 status: vm.statuses[rule.id],
                 liveGate: liveGate,
-                onQueueRemoval: { vm.queueRemovalAfterCooldown(rule) },
-                onDelete: { vm.delete(rule) }
-            ) { name, selection, useMins, cooldownMins in
+                onQueueRemoval: { confirmed in
+                    vm.queueRemovalAfterCooldown(rule, confirmedEditDelay: confirmed, presentConfirmationOnList: false)
+                },
+                onDelete: { confirmed in
+                    vm.delete(rule, confirmedEditDelay: confirmed, presentConfirmationOnList: false)
+                }
+            ) { name, selection, useMins, cooldownMins, confirmed in
                 vm.save(existingID: rule.id, name: name, selection: selection,
-                        usageMinutes: useMins, cooldownMinutes: cooldownMins)
+                        usageMinutes: useMins, cooldownMinutes: cooldownMins,
+                        confirmedEditDelay: confirmed, presentConfirmationOnList: false)
             }
             .modifier(RuleEditorReadGuard(vm: vm, list: .cooldowns, retry: refreshState))
+        }
+        .sheet(item: $vm.pendingEditDelayConfirmation) { confirmation in
+            UsageCooldownEditDelayConfirmSheet(
+                confirmation: confirmation,
+                onConfirm: {
+                    vm.pendingEditDelayConfirmation = nil
+                    if confirmation.commit() {
+                        UIAccessibility.post(
+                            notification: .announcement,
+                            argument: "Edit Delay started for \(confirmation.ruleName). Ready in \(FlintEditDelayFormatting.spokenRemaining(confirmation.duration))."
+                        )
+                    }
+                },
+                onCancel: {
+                    vm.pendingEditDelayConfirmation = nil
+                }
+            )
         }
         .onAppear {
             isVisible = true
@@ -511,6 +651,20 @@ struct UsageCooldownsView: View {
                 }
                 .buttonStyle(GhostButtonStyle(tint: FlintBrand.mist, height: 44))
             }
+
+            if let pendingDelay = rule.pendingEditDelay {
+                PendingEditDelayCard(
+                    ruleName: displayName,
+                    pending: pendingDelay,
+                    activeOccurrenceEnd: status?.cooldownEnd,
+                    onCommitDelete: pendingDelay.status == .readyForHostDelete ? {
+                        vm.commitMaturedHostDeletes()
+                    } : nil,
+                    onCancel: {
+                        vm.cancelPendingEditDelay(rule)
+                    }
+                )
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -522,15 +676,59 @@ struct UsageCooldownsView: View {
     }
 }
 
+private struct UsageCooldownEditDelayConfirmSheet: View {
+    let confirmation: UsageCooldownsViewModel.PendingEditDelayConfirmation
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        let durationLabel = FlintEditDelayDuration.label(for: confirmation.duration)
+        let adjective = FlintEditDelayDuration.adjectiveLabel(for: confirmation.duration)
+        let verb = confirmation.action == .delete ? "delete" : (confirmation.action == .turnOff ? "turn off" : "update")
+        ZStack {
+            FlintBrand.ground.ignoresSafeArea()
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    FlintSheetGrabber()
+                    Text("Wait \(durationLabel) to \(verb) “\(confirmation.ruleName)”?")
+                        .flintTitle(26)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Your rule stays intact until the \(adjective) delay finishes. If you change your mind, you can cancel anytime.")
+                        .flintSecondary(15)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 10) {
+                        Button("Start \(adjective) delay") {
+                            onConfirm()
+                        }
+                        .buttonStyle(BoneButtonStyle())
+                        .accessibilityIdentifier("editDelay.cooldownConfirm.start")
+
+                        Button("Keep rule as is") {
+                            onCancel()
+                        }
+                        .buttonStyle(QuietButtonStyle())
+                        .accessibilityIdentifier("editDelay.cooldownConfirm.cancel")
+                    }
+                    .padding(.top, 8)
+                }
+                .padding(20)
+            }
+        }
+        .presentationDragIndicator(.hidden)
+    }
+}
+
 struct UsageCooldownEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     private let existing: FlintUsageCooldownRule?
     private let status: FlintUsageCooldownRuleStatus?
     private let liveGate: FlintLiveProtectionGate
-    private let onQueueRemoval: (() -> Void)?
-    private let onDelete: (() -> Result<Void, FlintUsageCooldownError>)?
-    private let onSave: (String, FamilyActivitySelection, Int, Int) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>
+    private let onQueueRemoval: ((Bool) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>)?
+    private let onDelete: ((Bool) -> Result<Void, FlintUsageCooldownError>)?
+    private let onSave: (String, FamilyActivitySelection, Int, Int, Bool) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>
 
     @State private var name: String
     @State private var cycle: CooldownCycle
@@ -540,6 +738,8 @@ struct UsageCooldownEditor: View {
     @State private var isVisible = false
     @StateObject private var deletionGuard = RuleDeletionGuardMonitor()
     @State private var showDeletionGuardSheet = false
+    @State private var pendingDeletionGuardAfterConfirm = false
+    @State private var editDelayConfirmation: UsageCooldownsViewModel.PendingEditDelayConfirmation?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -547,9 +747,9 @@ struct UsageCooldownEditor: View {
         rule: FlintUsageCooldownRule?,
         status: FlintUsageCooldownRuleStatus? = nil,
         liveGate: FlintLiveProtectionGate = .enforcing,
-        onQueueRemoval: (() -> Void)? = nil,
-        onDelete: (() -> Result<Void, FlintUsageCooldownError>)? = nil,
-        onSave: @escaping (String, FamilyActivitySelection, Int, Int) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>
+        onQueueRemoval: ((Bool) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>)? = nil,
+        onDelete: ((Bool) -> Result<Void, FlintUsageCooldownError>)? = nil,
+        onSave: @escaping (String, FamilyActivitySelection, Int, Int, Bool) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>
     ) {
         self.existing = rule
         self.status = status
@@ -664,10 +864,37 @@ struct UsageCooldownEditor: View {
                                 )
                             ) {
                                 if deletionGuard.status == .allowed {
-                                    switch onDelete() {
+                                    switch onDelete(false) {
                                     case .success:
                                         errorState.clear()
                                         dismiss()
+                                    case let .failure(.editDelayRequired(duration, action)):
+                                        errorState.clear()
+                                        pendingDeletionGuardAfterConfirm = false
+                                        editDelayConfirmation = .init(
+                                            ruleName: displayName,
+                                            duration: duration,
+                                            action: action
+                                        ) {
+                                            switch onDelete(true) {
+                                            case .success:
+                                                errorState.clear()
+                                                dismiss()
+                                                return true
+                                            case let .failure(.deletionBlocked(blockers, nextOpportunity, hasOpenEnded)):
+                                                errorState.clear()
+                                                deletionGuard.applyBlocked(
+                                                    blockers: blockers,
+                                                    nextOpportunity: nextOpportunity,
+                                                    hasOpenEnded: hasOpenEnded
+                                                )
+                                                pendingDeletionGuardAfterConfirm = true
+                                                return false
+                                            case let .failure(err):
+                                                reportError(err.localizedDescription)
+                                                return false
+                                            }
+                                        }
                                     case let .failure(.deletionBlocked(blockers, nextOpportunity, hasOpenEnded)):
                                         errorState.clear()
                                         deletionGuard.applyBlocked(
@@ -708,6 +935,31 @@ struct UsageCooldownEditor: View {
                     onDismiss: { showDeletionGuardSheet = false }
                 )
             }
+        }
+        .sheet(
+            item: $editDelayConfirmation,
+            onDismiss: {
+                if pendingDeletionGuardAfterConfirm {
+                    pendingDeletionGuardAfterConfirm = false
+                    showDeletionGuardSheet = true
+                }
+            }
+        ) { confirmation in
+            UsageCooldownEditDelayConfirmSheet(
+                confirmation: confirmation,
+                onConfirm: {
+                    editDelayConfirmation = nil
+                    if confirmation.commit() {
+                        UIAccessibility.post(
+                            notification: .announcement,
+                            argument: "Edit Delay started for \(confirmation.ruleName). Ready in \(FlintEditDelayFormatting.spokenRemaining(confirmation.duration))."
+                        )
+                    }
+                },
+                onCancel: {
+                    editDelayConfirmation = nil
+                }
+            )
         }
         .onAppear {
             isVisible = true
@@ -790,10 +1042,32 @@ struct UsageCooldownEditor: View {
         Text(banner.message)
             .flintSecondary(13)
             .fixedSize(horizontal: false, vertical: true)
-        if let onQueueRemoval, banner.showsDisableAfterCooldown {
+        if let onQueueRemoval, let existing, banner.showsDisableAfterCooldown {
             Button("Disable after cooldown ends") {
-                onQueueRemoval()
-                dismiss()
+                switch onQueueRemoval(false) {
+                case .success:
+                    errorState.clear()
+                    dismiss()
+                case let .failure(.editDelayRequired(duration, action)):
+                    errorState.clear()
+                    editDelayConfirmation = .init(
+                        ruleName: existing.name,
+                        duration: duration,
+                        action: action
+                    ) {
+                        switch onQueueRemoval(true) {
+                        case .success:
+                            errorState.clear()
+                            dismiss()
+                            return true
+                        case let .failure(err):
+                            reportError(err.localizedDescription)
+                            return false
+                        }
+                    }
+                case let .failure(err):
+                    reportError(err.localizedDescription)
+                }
             }
             .buttonStyle(GhostButtonStyle(height: 44))
             .padding(.top, 4)
@@ -807,10 +1081,28 @@ struct UsageCooldownEditor: View {
 
     private func save() {
         guard canSave else { return }
-        switch onSave(name, selection, cycle.usage, cycle.block) {
+        switch onSave(name, selection, cycle.usage, cycle.block, false) {
         case .success:
             errorState.clear()
             dismiss()
+        case let .failure(.editDelayRequired(duration, action)):
+            errorState.clear()
+            let displayName = FlintUsageCooldownRule.normalizedName(name)
+            editDelayConfirmation = .init(
+                ruleName: displayName,
+                duration: duration,
+                action: action
+            ) {
+                switch onSave(name, selection, cycle.usage, cycle.block, true) {
+                case .success:
+                    errorState.clear()
+                    dismiss()
+                    return true
+                case let .failure(err):
+                    reportError(err.localizedDescription)
+                    return false
+                }
+            }
         case let .failure(err):
             reportError(err.localizedDescription)
         }

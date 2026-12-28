@@ -63,14 +63,16 @@ final class RuleMutationFlow: ObservableObject {
     private(set) var canRetrySave = false
     @Published private(set) var retry = RetryFeedback()
 
+    @discardableResult
     func run(scope: String, canRetrySave: Bool = false,
              operation: @escaping (FlintRuleConfirmation?) -> FlintRuleMutationResult,
-             cancel: @escaping (FlintRuleConfirmation?) -> Void = { _ in }, onSaved: @escaping () -> Void = {}) {
+             cancel: @escaping (FlintRuleConfirmation?) -> Void = { _ in }, onSaved: @escaping () -> Void = {}) -> Bool {
         self.scope = scope; self.operation = operation; cancellation = cancel; saved = onSaved
         self.canRetrySave = canRetrySave
         retry = RetryFeedback()
         ticket = nil
         accept(operation(nil))
+        return result.didSave
     }
     func confirm(_ ticket: FlintRuleConfirmation) {
         guard let operation else { return }
@@ -116,7 +118,7 @@ final class RuleMutationFlow: ObservableObject {
         case .applied: retry.report("Changes saved.")
         case .queued: retry.report("Changes queued.")
         case .unavailable, .authorizedButNotSaved: retry.report("Still unable to save. Your draft was kept.")
-        case .confirmationRequired, .deferRequired, .nextOccurrenceRequired: retry.report("Review and confirm your changes.")
+        case .confirmationRequired, .deferRequired, .editDelayRequired, .nextOccurrenceRequired: retry.report("Review and confirm your changes.")
         default: retry.report("Changes weren’t saved. Review the details.")
         }
     }
@@ -125,6 +127,7 @@ final class RuleMutationFlow: ObservableObject {
         self.result = result; checkedAt = Date()
         switch result {
         case let .confirmationRequired(ticket, _), let .deferRequired(ticket, _),
+             let .editDelayRequired(ticket, _, _),
              let .nextOccurrenceRequired(ticket, _), let .authorizedButNotSaved(ticket, _),
              let .waiting(ticket, _, _): self.ticket = ticket
         default: break
@@ -144,14 +147,27 @@ extension View {
 /// Persisted future changes remain cancellable after their original sheet/ticket is gone.
 struct QueuedRuleChangeView: View {
     let protection: FlintRuleProtection
-    let cancel: () -> Void
+    var ruleName: String = "Rule"
+    var onCommitDelete: (() -> Void)? = nil
+    let cancel: () -> Bool
     var body: some View {
-        if let queued = protection.queuedChange {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(queued.summary) · after \(queued.window.end.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(FlintBrand.emberText)
-                if let reason = queued.failureReason { Text(reason).font(.caption) }
-                Button("Cancel queued change", action: cancel).font(.caption).frame(minHeight: 44)
+        VStack(alignment: .leading, spacing: 8) {
+            if let queued = protection.queuedChange {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(queued.summary) · after \(queued.window.end.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(FlintBrand.emberText)
+                    if let reason = queued.failureReason { Text(reason).font(.caption) }
+                    Button("Cancel queued change") { _ = cancel() }.font(.caption).frame(minHeight: 44)
+                }
+            }
+            if let pending = protection.pendingEditDelay {
+                PendingEditDelayCard(
+                    ruleName: ruleName,
+                    pending: pending,
+                    activeOccurrenceEnd: protection.occurrence?.end,
+                    onCommitDelete: onCommitDelete,
+                    onCancel: cancel
+                )
             }
         }
     }
@@ -211,7 +227,9 @@ private struct RuleMutationSheet: View {
                         Text(flow.scope).font(.title2).bold()
                         flow.retry.label
                         content
-                        Button("Go back", role: .cancel) { flow.cancel() }.frame(minHeight: 44)
+                        if case .editDelayRequired = flow.result {} else {
+                            Button("Go back", role: .cancel) { flow.cancel() }.frame(minHeight: 44)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
@@ -266,6 +284,46 @@ private struct RuleMutationSheet: View {
                  : "The current rule stays effective. Your queued change will appear separately.")
             if ticket.confirmsTierIncrease { tierDisclosure }
             Button("Save for after this occurrence") { flow.confirm(ticket) }.buttonStyle(.borderedProminent)
+        case let .editDelayRequired(ticket, duration, action):
+            let durationLabel = FlintEditDelayDuration.label(for: duration)
+            let adjective = FlintEditDelayDuration.adjectiveLabel(for: duration)
+            let verb: String = {
+                switch action {
+                case .edit: return "update"
+                case .turnOff: return "turn off"
+                case .delete: return "delete"
+                }
+            }()
+            let targetName = ticket.preview.first?.name ?? flow.scope
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Wait \(durationLabel) to \(verb) “\(targetName)”?")
+                    .flintTitle(24)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("editDelay.ruleConfirm.title")
+                Text("Your rule stays intact until the \(adjective) delay finishes. If you change your mind, you can cancel anytime.")
+                    .flintSecondary(15)
+                    .fixedSize(horizontal: false, vertical: true)
+                preview(ticket)
+                if ticket.confirmsTierIncrease { tierDisclosure }
+                Button("Start \(adjective) delay") {
+                    flow.confirm(ticket)
+                    if flow.result.didSave {
+                        UIAccessibility.post(
+                            notification: .announcement,
+                            argument: "Edit Delay started for \(targetName). Ready in \(FlintEditDelayFormatting.spokenRemaining(duration))."
+                        )
+                    }
+                }
+                .buttonStyle(BoneButtonStyle())
+                .accessibilityIdentifier("editDelay.ruleConfirm.start")
+
+                Button("Keep rule as is") {
+                    flow.cancel()
+                }
+                .buttonStyle(QuietButtonStyle())
+                .accessibilityIdentifier("editDelay.ruleConfirm.cancel")
+            }
         case let .nextOccurrenceRequired(ticket, end):
             Text("This change is unavailable for today's exhausted Time Limit. Today's rule stays effective until \(end.formatted(date: .abbreviated, time: .shortened)).")
             preview(ticket)

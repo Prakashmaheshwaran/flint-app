@@ -100,6 +100,8 @@ public enum FlintUsageCooldownError: Error, Equatable, LocalizedError, Sendable 
     case notAuthorized
     case recoverySuspended
     case cooldownActive(until: Date)
+    case editDelayRequired(duration: TimeInterval, action: FlintQueuedRuleChange.Action)
+    case pendingEditDelayExists
     case capacityExceeded(used: Int, limit: Int)
     case ruleNotFound
     case stateUnavailable
@@ -121,6 +123,10 @@ public enum FlintUsageCooldownError: Error, Equatable, LocalizedError, Sendable 
             return "Protection is suspended during Emergency Pass recovery. Resume protection first."
         case let .cooldownActive(until):
             return "Active cooldown can’t be bypassed early. It ends at \(until.formatted(date: .omitted, time: .shortened)), or use Emergency Pass in You."
+        case let .editDelayRequired(duration, action):
+            return "Edit Delay is on: \(action == .delete ? "deleting" : action == .turnOff ? "turning off" : "updating") this cooldown waits \(FlintEditDelayDuration.label(for: duration))."
+        case .pendingEditDelayExists:
+            return "This cooldown already has a pending Edit Delay change. Cancel it before making another change."
         case let .capacityExceeded(used, limit):
             return "iOS monitor capacity is full (\(used)/\(limit)). Disable or remove another rule first."
         case .ruleNotFound:
@@ -459,13 +465,63 @@ public final class FlintUsageCooldownController {
         }
     }
 
+    /// Edit impact classification for Usage Cooldowns (§2.3.2):
+    ///  - `.weaken` if usageMinutes increases, cooldownMinutes decreases, any app/domain token is
+    ///    removed, or categoryTokens / includeEntireCategory changes.
+    ///  - `.cosmetic` if only name changed (no selection or timing change).
+    ///  - `.strengthen` otherwise.
+    public static func editImpact(
+        existing: FlintUsageCooldownRule,
+        newSelection: FamilyActivitySelection,
+        newUsageMinutes: Int,
+        newCooldownMinutes: Int
+    ) -> FlintEditImpact {
+        guard let previous = try? JSONDecoder().decode(FamilyActivitySelection.self, from: existing.selectionData) else {
+            return .weaken
+        }
+        let selectionChanged = previous != newSelection
+        let timingChanged = existing.usageMinutes != newUsageMinutes || existing.cooldownMinutes != newCooldownMinutes
+        if !selectionChanged && !timingChanged {
+            return .cosmetic
+        }
+        if newUsageMinutes > existing.usageMinutes
+            || newCooldownMinutes < existing.cooldownMinutes
+            || !previous.applicationTokens.isSubset(of: newSelection.applicationTokens)
+            || !previous.webDomainTokens.isSubset(of: newSelection.webDomainTokens)
+            || previous.categoryTokens != newSelection.categoryTokens
+            || previous.includeEntireCategory != newSelection.includeEntireCategory {
+            return .weaken
+        }
+        return .strengthen
+    }
+
+    private func editDelaySeconds(for state: FlintLedgerState, rule: FlintUsageCooldownRule) -> TimeInterval? {
+        var configured = false
+        if let rulesEnv = env.rulesEnvironment {
+            guard let defaults = rulesEnv.defaults, defaults.ruleReadReady else {
+                return FlintEditDelayDuration.safetyFallback
+            }
+            configured = FlintEditDelayStore.hasConfiguredMarker(in: defaults)
+        }
+        if rule.pendingEditDelay?.isCorrupt == true {
+            return FlintEditDelayDuration.safetyFallback
+        }
+        return FlintEditDelayStore.stateFromLedger(
+            state,
+            clock: env.clock,
+            configuredMarkerPresent: configured
+        ).requiredDelaySeconds
+    }
+
     @discardableResult
     public func updateRule(
         id: String,
         name: String,
         selection: FamilyActivitySelection,
         usageMinutes: Int,
-        cooldownMinutes: Int
+        cooldownMinutes: Int,
+        origin: FlintRuleMutationOrigin = .background,
+        confirmed: Bool = false
     ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
         if let err = validateInputs(selection: selection, usageMinutes: usageMinutes, cooldownMinutes: cooldownMinutes) {
             return .failure(err)
@@ -494,10 +550,75 @@ public final class FlintUsageCooldownController {
             let monitoringChanged = selectionChanged
                 || rule.usageMinutes != usageMinutes
                 || rule.cooldownMinutes != cooldownMinutes
-            rule.name = FlintUsageCooldownRule.normalizedName(name)
+            let normalizedName = FlintUsageCooldownRule.normalizedName(name)
+            let impact = Self.editImpact(
+                existing: rule,
+                newSelection: selection,
+                newUsageMinutes: usageMinutes,
+                newCooldownMinutes: cooldownMinutes
+            )
+
+            // Cosmetic rename applies immediately and preserves/rebases any pendingEditDelay (§2.3.4).
+            if !monitoringChanged {
+                rule.name = normalizedName
+                if var pending = rule.pendingEditDelay, pending.isValid, pending.action == .edit,
+                   let data = pending.snapshot,
+                   var snap = try? JSONDecoder().decode(FlintUsageCooldownEditSnapshot.self, from: data) {
+                    snap.name = normalizedName
+                    if let updatedSnap = try? JSONEncoder().encode(snap) {
+                        pending.snapshot = updatedSnap
+                        rule.pendingEditDelay = pending
+                    }
+                }
+                cooldowns.rules[idx] = rule
+                state.usageCooldowns = cooldowns
+                return .success(rule)
+            }
+
+            // On an enabled metering cooldown, ANY monitoringChanged edit resets accrued OS usage
+            // (`resetMeter`), so Edit Delay gates it unconditionally. On a disabled cooldown,
+            // `.strengthen` applies immediately and clears any pendingEditDelay; `.weaken` is delayed.
+            let needsEditDelay: Bool
+            if let delaySeconds = self.editDelaySeconds(for: state, rule: rule) {
+                if rule.enabled {
+                    needsEditDelay = true
+                } else {
+                    needsEditDelay = impact == .weaken
+                }
+                if needsEditDelay {
+                    if let existingPending = rule.pendingEditDelay, !existingPending.isCorrupt {
+                        return .failure(.pendingEditDelayExists)
+                    }
+                    guard origin == .interactive, confirmed else {
+                        return .failure(.editDelayRequired(duration: delaySeconds, action: .edit))
+                    }
+                    let snap = FlintUsageCooldownEditSnapshot(
+                        name: normalizedName,
+                        selectionData: encoded,
+                        usageMinutes: usageMinutes,
+                        cooldownMinutes: cooldownMinutes
+                    )
+                    guard let snapData = try? JSONEncoder().encode(snap) else { return .failure(.stateUnavailable) }
+                    rule.pendingEditDelay = FlintPendingEditDelay(
+                        action: .edit,
+                        baseRevision: 1,
+                        snapshot: snapData,
+                        fingerprint: "cooldown-edit:\(rule.id):\(usageMinutes):\(cooldownMinutes)",
+                        anchor: FlintEditDelayAnchor(duration: delaySeconds, remainingSeconds: delaySeconds, instant: now),
+                        status: .countingDown
+                    )
+                    cooldowns.rules[idx] = rule
+                    state.usageCooldowns = cooldowns
+                    return .success(rule)
+                }
+            }
+
+            // Immediate apply (Edit Delay off, or disabled `.strengthen` which also clears pendingEditDelay).
+            rule.name = normalizedName
             if selectionChanged { rule.selectionData = encoded }
             rule.usageMinutes = usageMinutes
             rule.cooldownMinutes = cooldownMinutes
+            if impact == .strengthen { rule.pendingEditDelay = nil }
             if monitoringChanged && rule.enabled {
                 rule.resetMeter(at: now)
             }
@@ -515,7 +636,12 @@ public final class FlintUsageCooldownController {
     }
 
     @discardableResult
-    public func setEnabled(id: String, enabled: Bool) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
+    public func setEnabled(
+        id: String,
+        enabled: Bool,
+        origin: FlintRuleMutationOrigin = .background,
+        confirmed: Bool = false
+    ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
         if enabled && !env.isAuthorizedForSetup() { return .failure(.notAuthorized) }
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
         let inventory = env.registeredActivities()
@@ -538,6 +664,7 @@ public final class FlintUsageCooldownController {
                 guard rule.hasValidDurations else { return .failure(.stateUnavailable) }
                 rule.enabled = true
                 rule.removeAfterCooldown = false
+                rule.pendingEditDelay = nil
                 rule.resetMeter(at: now)
                 var candidate = cooldowns
                 candidate.rules[idx] = rule
@@ -548,6 +675,25 @@ public final class FlintUsageCooldownController {
                     return .failure(.capacityExceeded(used: max(cap.currentUnionCount, cap.unrelatedCount + cap.singleTransitionPeak), limit: cap.limit))
                 }
             } else if !enabled && rule.enabled {
+                if let delaySeconds = self.editDelaySeconds(for: state, rule: rule) {
+                    if let existingPending = rule.pendingEditDelay, !existingPending.isCorrupt {
+                        return .failure(.pendingEditDelayExists)
+                    }
+                    guard origin == .interactive, confirmed else {
+                        return .failure(.editDelayRequired(duration: delaySeconds, action: .turnOff))
+                    }
+                    rule.pendingEditDelay = FlintPendingEditDelay(
+                        action: .turnOff,
+                        baseRevision: 1,
+                        snapshot: Data("turnOff".utf8),
+                        fingerprint: "cooldown-turnOff:\(rule.id)",
+                        anchor: FlintEditDelayAnchor(duration: delaySeconds, remainingSeconds: delaySeconds, instant: now),
+                        status: .countingDown
+                    )
+                    cooldowns.rules[idx] = rule
+                    state.usageCooldowns = cooldowns
+                    return .success(rule)
+                }
                 rule.displaced.insert(rule.meterActivity)
                 rule.enabled = false
                 rule.removeAfterCooldown = false
@@ -570,25 +716,52 @@ public final class FlintUsageCooldownController {
     }
 
     @discardableResult
-    public func deleteRule(id: String) -> Result<Void, FlintUsageCooldownError> {
+    public func deleteRule(
+        id: String,
+        origin: FlintRuleMutationOrigin = .background,
+        confirmed: Bool = false
+    ) -> Result<Void, FlintUsageCooldownError> {
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
         typealias Outcome = Result<Void, FlintUsageCooldownError>
         func commit(_ snapshot: FlintRuleDeletionGuard.Snapshot) -> Outcome {
             return (try? ledger.transaction { state -> Outcome in
                 guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
-                guard var cooldowns = state.usageCooldowns,
-                      let idx = cooldowns.rules.firstIndex(where: { $0.id == id }) else { return .failure(.ruleNotFound) }
                 let calendar = env.clock.calendar()
                 let instant = FlintLedgerInstant(clock: env.clock)
+                guard FlintPassRecoveryGate.evaluate(state, at: instant).permitsApplication else {
+                    return .failure(.recoverySuspended)
+                }
+                guard var cooldowns = state.usageCooldowns,
+                      let idx = cooldowns.rules.firstIndex(where: { $0.id == id }) else { return .failure(.ruleNotFound) }
                 switch snapshot.project(state, at: instant, calendar: calendar) {
                 case .allowed: break
                 case .unavailable: return .failure(.stateUnavailable)
                 case let .blocked(items, end, open):
                     return .failure(.deletionBlocked(blockers: items, nextOpportunity: end, hasOpenEnded: open))
                 }
-                let rule = cooldowns.rules.remove(at: idx)
-                cooldowns.retiredActivities.formUnion(rule.ownedNames)
-                cooldowns.retiredStores.insert(rule.storeName)
+                var rule = cooldowns.rules[idx]
+                if let delaySeconds = self.editDelaySeconds(for: state, rule: rule) {
+                    if let existingPending = rule.pendingEditDelay, !existingPending.isCorrupt {
+                        return .failure(.pendingEditDelayExists)
+                    }
+                    guard origin == .interactive, confirmed else {
+                        return .failure(.editDelayRequired(duration: delaySeconds, action: .delete))
+                    }
+                    rule.pendingEditDelay = FlintPendingEditDelay(
+                        action: .delete,
+                        baseRevision: 1,
+                        snapshot: nil,
+                        fingerprint: "cooldown-delete:\(rule.id)",
+                        anchor: FlintEditDelayAnchor(duration: delaySeconds, remainingSeconds: delaySeconds, instant: instant),
+                        status: .countingDown
+                    )
+                    cooldowns.rules[idx] = rule
+                    state.usageCooldowns = cooldowns
+                    return .success(())
+                }
+                let removed = cooldowns.rules.remove(at: idx)
+                cooldowns.retiredActivities.formUnion(removed.ownedNames)
+                cooldowns.retiredStores.insert(removed.storeName)
                 state.usageCooldowns = cooldowns
                 return .success(())
             }.get()) ?? .failure(.stateUnavailable)
@@ -608,8 +781,14 @@ public final class FlintUsageCooldownController {
     }
 
     /// Allows scheduling disablement for the end of an active cooldown without EVER bypassing it early.
+    /// When Voluntary Edit Delay is armed or unavailable, gates both non-cooling calls and short active
+    /// cooldown calls so turn-off never occurs before BOTH any active cooldown AND the full Edit Delay elapse (§2.3.1).
     @discardableResult
-    public func queueRemovalAfterCooldown(id: String) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
+    public func queueRemovalAfterCooldown(
+        id: String,
+        origin: FlintRuleMutationOrigin = .background,
+        confirmed: Bool = false
+    ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
         let txResult = ledger.transaction { state -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> in
             guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
@@ -623,6 +802,26 @@ public final class FlintUsageCooldownController {
             }
             var rule = cooldowns.rules[idx]
             rule.advance(at: now, calendar: env.clock.calendar())
+            if let delaySeconds = self.editDelaySeconds(for: state, rule: rule) {
+                if let existingPending = rule.pendingEditDelay, !existingPending.isCorrupt {
+                    return .failure(.pendingEditDelayExists)
+                }
+                guard origin == .interactive, confirmed else {
+                    return .failure(.editDelayRequired(duration: delaySeconds, action: .turnOff))
+                }
+                rule.removeAfterCooldown = false
+                rule.pendingEditDelay = FlintPendingEditDelay(
+                    action: .turnOff,
+                    baseRevision: 1,
+                    snapshot: Data("turnOff".utf8),
+                    fingerprint: "cooldown-turnOff:\(rule.id)",
+                    anchor: FlintEditDelayAnchor(duration: delaySeconds, remainingSeconds: delaySeconds, instant: now),
+                    status: .countingDown
+                )
+                cooldowns.rules[idx] = rule
+                state.usageCooldowns = cooldowns
+                return .success(rule)
+            }
             if rule.isActiveCooldown(at: now) {
                 rule.removeAfterCooldown = true
             } else {
@@ -645,6 +844,110 @@ public final class FlintUsageCooldownController {
             _ = reconcile()
             return .success(rules().first(where: { $0.id == rule.id }) ?? rule)
         }
+    }
+
+    /// Immediately cancels a pending Edit Delay on a Usage Cooldown rule (ED-INV-7).
+    @discardableResult
+    public func cancelPendingEditDelay(
+        id: String,
+        origin: FlintRuleMutationOrigin = .interactive
+    ) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
+        guard origin == .interactive else {
+            return .failure(.editDelayRequired(duration: 0, action: .edit))
+        }
+        guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
+        let txResult = ledger.transaction { state -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> in
+            guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
+            guard var cooldowns = state.usageCooldowns,
+                  let idx = cooldowns.rules.firstIndex(where: { $0.id == id }) else {
+                return .failure(.ruleNotFound)
+            }
+            cooldowns.rules[idx].pendingEditDelay = nil
+            cooldowns.bumpRevision()
+            state.usageCooldowns = cooldowns
+            return .success(cooldowns.rules[idx])
+        }
+        switch txResult {
+        case .failure: return .failure(.stateUnavailable)
+        case let .success(.failure(err)): return .failure(err)
+        case let .success(.success(rule)): return .success(rule)
+        }
+    }
+
+    /// Host-only commit path for matured Usage Cooldown `.delete` delays (§2.3.5, ED-U15).
+    /// Acquires `FlintRuleStoreLock -> FlintSleepPair -> Snapshot.load -> ledger.transaction`
+    /// in strict lock order (NEVER called from `reconcile()`). Returns `true` even on veto
+    /// (retaining the rule with `.deleteVetoed` so sibling rules remain healthy).
+    @discardableResult
+    public func commitMaturedHostDeletes(reconcileAfterDelete: Bool = true) -> Bool {
+        guard Bundle.main.bundleURL.pathExtension != "appex" else { return true }
+        guard let ledger = env.ledger() else { return false }
+        let now = FlintLedgerInstant(clock: env.clock)
+        guard case let .success(peeked) = ledger.peek(),
+              let peekedCooldowns = peeked.usageCooldowns,
+              peekedCooldowns.rules.contains(where: { rule in
+                  guard let pending = rule.pendingEditDelay, pending.isValid, pending.action == .delete else { return false }
+                  return pending.anchor.isMatured(at: now) || pending.status == .readyForHostDelete || pending.status == .deleteVetoed
+              }) else {
+            return true
+        }
+
+        func commitWithSnapshot(_ snapshot: FlintRuleDeletionGuard.Snapshot) -> (ok: Bool, deletedAny: Bool) {
+            let calendar = env.clock.calendar()
+            let instant = FlintLedgerInstant(clock: env.clock)
+            var deletedAny = false
+            let tx = ledger.transaction { state -> Bool in
+                guard var cooldowns = state.usageCooldowns, cooldowns.hasValidStructure else { return false }
+                let maturedIndices = cooldowns.rules.indices.filter { idx in
+                    let rule = cooldowns.rules[idx]
+                    guard let pending = rule.pendingEditDelay, pending.isValid, pending.action == .delete else { return false }
+                    return pending.anchor.isMatured(at: instant) || pending.status == .readyForHostDelete || pending.status == .deleteVetoed
+                }
+                guard !maturedIndices.isEmpty else { return true }
+                let guardState = snapshot.project(state, at: instant, calendar: calendar)
+                if guardState == .allowed {
+                    for idx in maturedIndices.reversed() {
+                        let rule = cooldowns.rules[idx]
+                        guard !rule.isActiveCooldown(at: instant) else {
+                            cooldowns.rules[idx].pendingEditDelay?.status = .deferredToActiveOccurrence
+                            continue
+                        }
+                        let removed = cooldowns.rules.remove(at: idx)
+                        cooldowns.retiredActivities.formUnion(removed.ownedNames)
+                        cooldowns.retiredStores.insert(removed.storeName)
+                        deletedAny = true
+                    }
+                    cooldowns.bumpRevision()
+                    state.usageCooldowns = cooldowns
+                    return true
+                }
+                // Vetoed or unavailable: retain rule, set .deleteVetoed, return true so siblings stay healthy.
+                for idx in maturedIndices {
+                    cooldowns.rules[idx].pendingEditDelay?.status = .deleteVetoed
+                }
+                cooldowns.bumpRevision()
+                state.usageCooldowns = cooldowns
+                return true
+            }
+            return ((try? tx.get()) ?? false, deletedAny)
+        }
+
+        let outcome: (ok: Bool, deletedAny: Bool)
+        if let rules = env.rulesEnvironment {
+            outcome = FlintRuleStoreLock.withLock(environment: rules) { () -> (ok: Bool, deletedAny: Bool) in
+                guard let defaults = rules.defaults else { return (false, false) }
+                return FlintSleepPair.access(defaults) { () -> (ok: Bool, deletedAny: Bool) in
+                    guard let snapshot = FlintRuleDeletionGuard.Snapshot.load(rules) else { return (false, false) }
+                    return commitWithSnapshot(snapshot)
+                } ?? (false, false)
+            } ?? (false, false)
+        } else {
+            outcome = commitWithSnapshot(.init())
+        }
+        if outcome.deletedAny && reconcileAfterDelete {
+            _ = reconcile()
+        }
+        return outcome.ok
     }
 
     /// Reconcile all recurring cumulative-use cooldown rules: advance state, verify/heal lost OS
@@ -813,6 +1116,54 @@ public final class FlintUsageCooldownController {
                             cooldowns.rules[index].allFiniteGuard = consent.finite
                             cooldowns.rules[index].removalGuard = consent.hardcore
                             cooldowns.rules[index].hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
+                        }
+                        // Reconcile pendingEditDelay without FlintRuleDeletionGuard (no silent background deletes, §2.3.5).
+                        if var pending = cooldowns.rules[index].pendingEditDelay, pending.isValid {
+                            _ = pending.anchor.checkpoint(at: now)
+                            if pending.anchor.isMatured(at: now) {
+                                if cooldowns.rules[index].isActiveCooldown(at: now) {
+                                    pending.status = .deferredToActiveOccurrence
+                                    cooldowns.rules[index].pendingEditDelay = pending
+                                } else {
+                                    switch pending.action {
+                                    case .turnOff:
+                                        if cooldowns.rules[index].enabled {
+                                            cooldowns.rules[index].displaced.insert(cooldowns.rules[index].meterActivity)
+                                        }
+                                        cooldowns.rules[index].enabled = false
+                                        cooldowns.rules[index].removeAfterCooldown = false
+                                        cooldowns.rules[index].meterWindowStart = nil
+                                        cooldowns.rules[index].meterWindowEnd = nil
+                                        cooldowns.rules[index].usageRegistered = false
+                                        cooldowns.rules[index].pending = true
+                                        cooldowns.rules[index].pendingEditDelay = nil
+                                    case .edit:
+                                        if let data = pending.snapshot,
+                                           let snap = try? JSONDecoder().decode(FlintUsageCooldownEditSnapshot.self, from: data) {
+                                            cooldowns.rules[index].name = FlintUsageCooldownRule.normalizedName(snap.name)
+                                            cooldowns.rules[index].selectionData = snap.selectionData
+                                            cooldowns.rules[index].usageMinutes = snap.usageMinutes
+                                            cooldowns.rules[index].cooldownMinutes = snap.cooldownMinutes
+                                            if cooldowns.rules[index].enabled {
+                                                cooldowns.rules[index].resetMeter(at: now)
+                                            }
+                                            cooldowns.rules[index].pendingEditDelay = nil
+                                        } else {
+                                            cooldowns.rules[index].pendingEditDelay = pending
+                                        }
+                                    case .delete:
+                                        // NEVER silently delete inside reconcile(); mark ready for host commit only.
+                                        pending.status = .readyForHostDelete
+                                        cooldowns.rules[index].pendingEditDelay = pending
+                                    }
+                                }
+                            } else {
+                                if !cooldowns.rules[index].isActiveCooldown(at: now),
+                                   pending.status == .deferredToActiveOccurrence {
+                                    pending.status = .countingDown
+                                }
+                                cooldowns.rules[index].pendingEditDelay = pending
+                            }
                         }
                     }
                     if cooldowns != beforeAdvance {

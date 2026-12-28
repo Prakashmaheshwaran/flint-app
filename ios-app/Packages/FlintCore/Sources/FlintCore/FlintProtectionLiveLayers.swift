@@ -70,24 +70,30 @@ extension FlintProtectionReconciler {
         },
         FlintLiveProtectionLayer(domain: "schedules") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            FlintSchedulesController(environment: liveRulesDeferringGuard).reload()
+            FlintSchedulesController(environment: liveRulesDeferringGuard).reload(allowHostDeletes: true)
             return group.loadArmingHealth().domains["schedules"] ?? missingReport("schedules")
         },
         FlintLiveProtectionLayer(domain: "limits") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            FlintLimitsController(environment: liveRulesDeferringGuard).reload()
+            FlintLimitsController(environment: liveRulesDeferringGuard).reload(allowHostDeletes: true)
             return group.loadArmingHealth().domains["limits"] ?? missingReport("limits")
         },
         FlintOpenLimitProtectionLayer { reapplyShields in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
             // Preserve launch re-shielding. Foreground/time/config reconciliation must not
             // revoke a released grant by blindly applying the full selection (B5 owns grants).
-            FlintOpenLimitsController(environment: liveRulesDeferringGuard).reload(reapplyShields: reapplyShields)
+            FlintOpenLimitsController(environment: liveRulesDeferringGuard).reload(
+                reapplyShields: reapplyShields,
+                allowHostDeletes: true
+            )
             return group.loadArmingHealth().domains["openLimits"] ?? missingReport("openLimits")
         },
         FlintWebProtectionLayer(),
         FlintLiveProtectionLayer(domain: "usageCooldowns") { _ in
-            FlintUsageCooldownController(environment: liveUsageDeferringGuard).reconcile(reconcileRemovalGuard: false)
+            _ = FlintEditDelayStore().reconcileSetting()
+            let controller = FlintUsageCooldownController(environment: liveUsageDeferringGuard)
+            _ = controller.commitMaturedHostDeletes(reconcileAfterDelete: false)
+            return controller.reconcile(reconcileRemovalGuard: false)
         },
         FlintLiveProtectionLayer(domain: "delayedBlock") { _ in
             FlintDelayedBlockController(environment: liveUsageDeferringGuard).reconcile(reconcileRemovalGuard: false)

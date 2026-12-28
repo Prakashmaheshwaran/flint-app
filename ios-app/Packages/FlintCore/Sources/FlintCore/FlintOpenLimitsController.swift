@@ -98,6 +98,11 @@ public final class FlintOpenLimitsController {
         FlintRuleArbiter(environment: environment).cancelQueued(FlintOpenLimitRule.self, id: id, expected: expected)
     }
 
+    @discardableResult
+    public func commitPendingEditDelays() -> Bool {
+        FlintRuleArbiter(environment: environment).applyQueued(FlintOpenLimitRule.self, allowHostDeletes: true)
+    }
+
     public func deleteBatch(_ rules: [FlintOpenLimitRule], confirmation: FlintRuleConfirmation? = nil,
                             origin: FlintRuleMutationOrigin = .background) -> FlintRuleMutationResult {
         FlintRuleArbiter(environment: environment).mutate(rules.map {
@@ -107,17 +112,19 @@ public final class FlintOpenLimitsController {
 
     /// Re-arm every enabled rule: shield its selection and (re)register its day-boundary
     /// activity. Idempotent; call on launch and after edits.
-    public func reload(reapplyShields: Bool = true) {
-        if case .none = FlintRuleStoreLock.withLock(environment: environment, { reloadLocked(reapplyShields: reapplyShields) }) {
+    public func reload(reapplyShields: Bool = true, allowHostDeletes: Bool = false) {
+        if case .none = FlintRuleStoreLock.withLock(environment: environment, {
+            reloadLocked(reapplyShields: reapplyShields, allowHostDeletes: allowHostDeletes)
+        }) {
             environment.recordState("openLimits", FlintDesiredRules.unavailable("openLimits", previous: environment.loadHealth()))
         }
     }
 
-    private func reloadLocked(reapplyShields: Bool) {
+    private func reloadLocked(reapplyShields: Bool, allowHostDeletes: Bool) {
         // Credit recovery precedes every rule read, including queued revision recovery.
         // Applying shields later preserves only verifiable live grants.
         environment.reconcileOpenCredits()
-        guard FlintRuleArbiter(environment: environment).applyQueued(FlintOpenLimitRule.self) else {
+        guard FlintRuleArbiter(environment: environment).applyQueued(FlintOpenLimitRule.self, allowHostDeletes: allowHostDeletes) else {
             environment.recordState("openLimits", FlintDesiredRules.unavailable("openLimits", previous: environment.loadHealth()))
             return
         }

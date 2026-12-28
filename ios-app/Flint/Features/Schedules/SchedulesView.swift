@@ -84,6 +84,11 @@ final class SchedulesViewModel: RuleReadSource {
         guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
+    func commitPendingEditDelays() {
+        guard !readFailed else { return }
+        _ = controller.commitPendingEditDelays()
+        refresh()
+    }
 }
 
 /// The Rules tab: resting rail, full-width adaptive schedules, timing-grouped usage cooldowns,
@@ -681,8 +686,14 @@ struct RulesView: View {
                     .font(FlintFont.text(12))
                     .foregroundStyle(FlintBrand.danger)
             }
-            if let protection = rule.protection, protection.queuedChange != nil {
-                QueuedRuleChangeView(protection: protection) {
+            if let protection = rule.protection,
+               protection.queuedChange != nil || protection.pendingEditDelay != nil {
+                QueuedRuleChangeView(
+                    protection: protection,
+                    ruleName: rule.name,
+                    onCommitDelete: protection.pendingEditDelay?.status == .readyForHostDelete
+                        ? { vm.commitPendingEditDelays() } : nil
+                ) {
                     flow.run(scope: rule.name, operation: { _ in vm.cancelQueued(rule, expected: protection) })
                 }
             }
@@ -749,7 +760,7 @@ struct RulesView: View {
         if current, let end = vm.timeline[rule]?.current?.end {
             return "Active until \(FlintDisplayText.clockTime(end))"
         }
-        if rule.protection?.queuedChange != nil { return "Change pending" }
+        if rule.protection?.queuedChange != nil || rule.protection?.pendingEditDelay != nil { return "Change pending" }
         guard let next = vm.timeline[rule]?.next?.start else { return "Check schedule" }
         let time = FlintDisplayText.clockTime(next)
         if Calendar.current.isDate(next, inSameDayAs: vm.timeline.now) { return "Next today · \(time)" }

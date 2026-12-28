@@ -172,6 +172,92 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
     public var displaced: Set<String>
     /// Verified post-commit names awaiting `stopMonitoring` completion.
     public var cleanup: Set<String>
+    /// Dedicated Voluntary Edit Delay payload, isolated from `hasValidTiming`, `anchor`,
+    /// `carried`, and `generation` rollover so corrupt Edit Delay data never removes an active cooldown.
+    public var pendingEditDelay: FlintPendingEditDelay?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, selectionData, usageMinutes, cooldownMinutes, enabled
+        case generation, anchor, carried, allFiniteGuard, removalGuard, hardcoreGeneration
+        case cooling, cooldownEnd, cooldownOffset, meterWindowStart, meterWindowEnd
+        case usageRegistered, needsRepair, wakeUnavailable, pending, retired
+        case removeAfterCooldown, displaced, cleanup, pendingEditDelay
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        selectionData = try c.decode(Data.self, forKey: .selectionData)
+        usageMinutes = try c.decode(Int.self, forKey: .usageMinutes)
+        cooldownMinutes = try c.decode(Int.self, forKey: .cooldownMinutes)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        generation = try c.decode(UUID.self, forKey: .generation)
+        anchor = try c.decode(FlintLedgerInstant.self, forKey: .anchor)
+        carried = try c.decode(TimeInterval.self, forKey: .carried)
+        allFiniteGuard = try c.decodeIfPresent(UUID.self, forKey: .allFiniteGuard)
+        removalGuard = try c.decodeIfPresent(Bool.self, forKey: .removalGuard)
+        hardcoreGeneration = try c.decodeIfPresent(UUID.self, forKey: .hardcoreGeneration)
+        cooling = try c.decode(Bool.self, forKey: .cooling)
+        cooldownEnd = try c.decodeIfPresent(Date.self, forKey: .cooldownEnd)
+        cooldownOffset = try c.decodeIfPresent(Int.self, forKey: .cooldownOffset)
+        meterWindowStart = try c.decodeIfPresent(Date.self, forKey: .meterWindowStart)
+        meterWindowEnd = try c.decodeIfPresent(Date.self, forKey: .meterWindowEnd)
+        usageRegistered = try c.decode(Bool.self, forKey: .usageRegistered)
+        needsRepair = try c.decode(Bool.self, forKey: .needsRepair)
+        wakeUnavailable = try c.decode(Bool.self, forKey: .wakeUnavailable)
+        pending = try c.decode(Bool.self, forKey: .pending)
+        retired = try c.decode(Bool.self, forKey: .retired)
+        removeAfterCooldown = try c.decode(Bool.self, forKey: .removeAfterCooldown)
+        displaced = try c.decode(Set<String>.self, forKey: .displaced)
+        cleanup = try c.decode(Set<String>.self, forKey: .cleanup)
+        // Decode pendingEditDelay defensively so corrupt bytes never fail decoding or hasValidTiming.
+        if c.contains(.pendingEditDelay) {
+            do {
+                if let decoded = try c.decodeIfPresent(FlintPendingEditDelay.self, forKey: .pendingEditDelay) {
+                    pendingEditDelay = decoded.isValid ? decoded : .corruptSentinel
+                } else {
+                    pendingEditDelay = nil
+                }
+            } catch {
+                pendingEditDelay = .corruptSentinel
+            }
+        } else {
+            pendingEditDelay = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(selectionData, forKey: .selectionData)
+        try c.encode(usageMinutes, forKey: .usageMinutes)
+        try c.encode(cooldownMinutes, forKey: .cooldownMinutes)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(generation, forKey: .generation)
+        try c.encode(anchor, forKey: .anchor)
+        try c.encode(carried, forKey: .carried)
+        try c.encodeIfPresent(allFiniteGuard, forKey: .allFiniteGuard)
+        try c.encodeIfPresent(removalGuard, forKey: .removalGuard)
+        try c.encodeIfPresent(hardcoreGeneration, forKey: .hardcoreGeneration)
+        try c.encode(cooling, forKey: .cooling)
+        try c.encodeIfPresent(cooldownEnd, forKey: .cooldownEnd)
+        try c.encodeIfPresent(cooldownOffset, forKey: .cooldownOffset)
+        try c.encodeIfPresent(meterWindowStart, forKey: .meterWindowStart)
+        try c.encodeIfPresent(meterWindowEnd, forKey: .meterWindowEnd)
+        try c.encode(usageRegistered, forKey: .usageRegistered)
+        try c.encode(needsRepair, forKey: .needsRepair)
+        try c.encode(wakeUnavailable, forKey: .wakeUnavailable)
+        try c.encode(pending, forKey: .pending)
+        try c.encode(retired, forKey: .retired)
+        try c.encode(removeAfterCooldown, forKey: .removeAfterCooldown)
+        try c.encode(displaced, forKey: .displaced)
+        try c.encode(cleanup, forKey: .cleanup)
+        // Encode pendingEditDelay even when `.corruptSentinel` (baseRevision == 0) so corruption
+        // stays fail-closed across unrelated writes/renames until cleared by .strengthen or replaced.
+        try c.encodeIfPresent(pendingEditDelay, forKey: .pendingEditDelay)
+    }
 
     public init(
         id: String = Self.makeID(),
@@ -210,6 +296,7 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         self.removeAfterCooldown = false
         self.displaced = []
         self.cleanup = []
+        self.pendingEditDelay = nil
     }
 
     public static func makeID() -> String {
@@ -354,7 +441,7 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
             cooldownOffset = nil
             wakeUnavailable = false
 
-            if removeAfterCooldown {
+            if removeAfterCooldown && pendingEditDelay?.action != .turnOff {
                 enabled = false
                 removeAfterCooldown = false
                 meterWindowStart = nil
@@ -363,6 +450,9 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
                 anchor = now
                 usageRegistered = false
                 return true
+            }
+            if removeAfterCooldown && pendingEditDelay?.action == .turnOff {
+                removeAfterCooldown = false
             }
 
             // If the post-cooldown dated window also already passed (e.g., phone off > 24h),
@@ -499,6 +589,7 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         meterWindowStart = nil
         meterWindowEnd = nil
         removeAfterCooldown = false
+        pendingEditDelay = nil
         usageRegistered = false
         wakeUnavailable = false
         carried = 0

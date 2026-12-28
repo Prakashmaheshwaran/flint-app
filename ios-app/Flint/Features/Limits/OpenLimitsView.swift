@@ -67,6 +67,11 @@ final class OpenLimitsViewModel: RuleReadSource {
         guard !readFailed else { return .unavailable }
         let result = controller.cancelQueuedChange(rule.id, expected: expected); refresh(); return result
     }
+    func commitPendingEditDelays() {
+        guard !readFailed else { return }
+        _ = controller.commitPendingEditDelays()
+        refresh()
+    }
     func delete(_ rules: [FlintOpenLimitRule], confirmation: FlintRuleConfirmation?) -> FlintRuleMutationResult {
         guard !readFailed else { return .unavailable }
         let result = controller.deleteBatch(rules, confirmation: confirmation, origin: .interactive); refresh(); return result
@@ -223,8 +228,14 @@ struct OpenLimitsView: View {
                 )
             }
 
-            if let protection = rule.protection, protection.queuedChange != nil {
-                QueuedRuleChangeView(protection: protection) {
+            if let protection = rule.protection,
+               protection.queuedChange != nil || protection.pendingEditDelay != nil {
+                QueuedRuleChangeView(
+                    protection: protection,
+                    ruleName: rule.name,
+                    onCommitDelete: protection.pendingEditDelay?.status == .readyForHostDelete
+                        ? { vm.commitPendingEditDelays() } : nil
+                ) {
                     flow.run(scope: rule.name, operation: { _ in vm.cancelQueued(rule, expected: protection) })
                 }
             }

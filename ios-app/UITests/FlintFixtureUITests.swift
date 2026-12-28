@@ -45,6 +45,8 @@ final class FlintFixtureUITests: XCTestCase {
     func testAddOnlyTighteningExcludesSleepAllowGroup() throws { try tightenSleepAllowGroupExcluded() }
     func testEasyBreakBudgetStatesAtDefaultSize() throws { try easyBreakBudgetFixtures(accessibility: false) }
     func testEasyBreakBudgetStatesAtAccessibilitySize() throws { try easyBreakBudgetFixtures(accessibility: true) }
+    func testEditDelaySettingsAndPendingStatesAtDefaultSize() throws { try editDelayFixtures(accessibility: false) }
+    func testEditDelaySettingsAndPendingStatesAtAccessibilitySize() throws { try editDelayFixtures(accessibility: true) }
 
     private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true, extraArgs: [String] = []) {
         app = XCUIApplication()
@@ -514,6 +516,101 @@ final class FlintFixtureUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["session.break.status"].exists)
         XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
         capture(accessibility ? "ebb-s04-pomodoro-long-rest-ax5" : "ebb-s04-pomodoro-long-rest-default")
+    }
+
+    /// Simulator fixture verification for Voluntary Edit Delay (`ED-S01..ED-S04`) at Default & AX5.
+    /// Proves Settings navigation, confirmation sheet, inline pending/reboot/pending-reduction/
+    /// overlap/delete-ready/delete-vetoed cards, and writable/unwritable `.unavailable` 24-hour
+    /// safety reset states without claiming OS enforcement.
+    private func editDelayFixtures(accessibility: Bool) throws {
+        func openEditDelay(scenario: String) throws {
+            launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewEditDelay", scenario])
+            try tap(app.buttons["You"])
+            let row = app.buttons["settings.editDelay.row"]
+            try revealAboveTabBar(row)
+            try tap(row)
+            XCTAssertTrue(app.staticTexts["Edit Delay"].waitForExistence(timeout: 5))
+        }
+
+        let suffix = accessibility ? "ax5" : "default"
+
+        // ED-S01(a): Settings -> Edit Delay -> Off -> Arm 1 hour -> Confirmation sheet.
+        try openEditDelay(scenario: "off")
+        let hourRow = app.buttons["editDelay.option.3600"]
+        try reveal(hourRow)
+        try tap(hourRow)
+        let confirm = app.buttons["editDelay.confirm.primary"]
+        try reveal(confirm)
+        capture("ed-s01-confirm-\(suffix)")
+        try tap(confirm)
+        XCTAssertTrue(app.staticTexts["Edit Delay"].waitForExistence(timeout: 5))
+
+        // ED-S01(b): Pending setting reduction (`6 hours -> Off`).
+        app.terminate()
+        try openEditDelay(scenario: "pendingReduction")
+        let cancelSetting = app.buttons["editDelay.setting.pending.cancel"]
+        try reveal(cancelSetting)
+        capture("ed-s01-pending-reduction-\(suffix)")
+
+        // ED-S01(c): Reboot re-anchored pending rule card.
+        app.terminate()
+        try openEditDelay(scenario: "reboot")
+        let rebootCancel = app.buttons["editDelay.pending.cancel"]
+        try reveal(rebootCancel)
+        let rebootSummary = app.descendants(matching: .any)["editDelay.pending.summary"].firstMatch
+        XCTAssertTrue(rebootSummary.exists)
+        XCTAssertTrue(rebootSummary.label.contains("restarted"))
+        capture("ed-s01-reboot-\(suffix)")
+
+        // ED-S02: Pending card & immediate cancel.
+        app.terminate()
+        try openEditDelay(scenario: "pending")
+        let cancelPending = app.buttons["editDelay.pending.cancel"]
+        try reveal(cancelPending)
+        capture("ed-s02-pending-\(suffix)")
+        try tap(cancelPending)
+
+        // ED-S04(a): Overlapping active occurrence (`.deferredToActiveOccurrence`).
+        app.terminate()
+        try openEditDelay(scenario: "overlap")
+        let overlapCancel = app.buttons["editDelay.pending.cancel"]
+        try reveal(overlapCancel)
+        let overlapSummary = app.descendants(matching: .any)["editDelay.pending.summary"].firstMatch
+        XCTAssertTrue(overlapSummary.exists)
+        XCTAssertTrue(overlapSummary.label.contains("Waiting for active block"))
+        capture("ed-s04-overlap-\(suffix)")
+
+        // ED-S04(b): Ready for host delete (`.readyForHostDelete`).
+        app.terminate()
+        try openEditDelay(scenario: "readyForHostDelete")
+        let deleteNow = app.buttons["editDelay.pending.deleteNow"]
+        try reveal(deleteNow)
+        capture("ed-s04-ready-delete-\(suffix)")
+
+        // ED-S04(c): Delete vetoed by active block (`.deleteVetoed`).
+        app.terminate()
+        try openEditDelay(scenario: "deleteVetoed")
+        let vetoCancel = app.buttons["editDelay.pending.cancel"]
+        try reveal(vetoCancel)
+        let vetoSummary = app.descendants(matching: .any)["editDelay.pending.summary"].firstMatch
+        XCTAssertTrue(vetoSummary.exists)
+        XCTAssertTrue(vetoSummary.label.contains("paused"))
+        capture("ed-s04-delete-vetoed-\(suffix)")
+
+        // ED-S04(d): Unavailable fail-closed 24h reset (writable).
+        app.terminate()
+        try openEditDelay(scenario: "unavailableWritable")
+        let resetBtn = app.buttons["editDelay.reset24h.button"]
+        try reveal(resetBtn)
+        capture("ed-s04-unavailable-writable-\(suffix)")
+
+        // ED-S04(e): Unavailable fail-closed when storage is unwritable (no false reset CTA).
+        app.terminate()
+        try openEditDelay(scenario: "unavailableUnwritable")
+        let unwritableMsg = app.staticTexts["editDelay.storageUnavailable"]
+        try reveal(unwritableMsg)
+        XCTAssertFalse(app.buttons["editDelay.reset24h.button"].exists)
+        capture("ed-s04-unavailable-unwritable-\(suffix)")
     }
 
     /// The floating tab bar overlays the bottom of the scroll view, so a row can report

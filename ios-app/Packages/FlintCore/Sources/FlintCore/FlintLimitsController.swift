@@ -79,17 +79,24 @@ public final class FlintLimitsController {
         FlintRuleArbiter(environment: environment).cancelQueued(FlintLimitRule.self, id: id, expected: expected)
     }
 
+    @discardableResult
+    public func commitPendingEditDelays() -> Bool {
+        FlintRuleArbiter(environment: environment).applyQueued(FlintLimitRule.self, allowHostDeletes: true)
+    }
+
     /// Re-register all enabled limits. Idempotent; call on launch and after edits. Outcomes
     /// are recorded in `FlintArmingHealth` — each limit holds an OS activity slot, and a
     /// rejected registration is a budget that never trips.
-    public func reload() {
-        if case .none = FlintRuleStoreLock.withLock(environment: environment, { reloadLocked() }) {
+    public func reload(allowHostDeletes: Bool = false) {
+        if case .none = FlintRuleStoreLock.withLock(environment: environment, {
+            reloadLocked(allowHostDeletes: allowHostDeletes)
+        }) {
             environment.recordState("limits", FlintDesiredRules.unavailable("limits", previous: environment.loadHealth()))
         }
     }
 
-    private func reloadLocked() {
-        guard FlintRuleArbiter(environment: environment).applyQueued(FlintLimitRule.self) else {
+    private func reloadLocked(allowHostDeletes: Bool) {
+        guard FlintRuleArbiter(environment: environment).applyQueued(FlintLimitRule.self, allowHostDeletes: allowHostDeletes) else {
             environment.recordState("limits", FlintDesiredRules.unavailable("limits", previous: environment.loadHealth()))
             return
         }

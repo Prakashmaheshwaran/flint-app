@@ -52,7 +52,12 @@ struct SettingsView: View {
 
                         appearanceSection
 
-                        VStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Rule protection")
+                                .flintEyebrow(FlintBrand.mist)
+                                .padding(.horizontal, 4)
+                                .accessibilityAddTraits(.isHeader)
+                            EditDelaySettingsRow()
                             FlintLiveActivitySetting()
                             FlintRemovalGuardSetting()
                         }

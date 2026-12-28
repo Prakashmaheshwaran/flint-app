@@ -85,14 +85,24 @@ final class FlintRuleArbiter {
                 }
             }
             let now = self.env.clock.now()
+            var cachedRecoveryYields: Bool?
+            func recoveryYieldsEditDelay() -> Bool {
+                if let cachedRecoveryYields { return cachedRecoveryYields }
+                let yields: Bool
+                if case .suspended = self.env.recoveryGate() { yields = true } else { yields = false }
+                cachedRecoveryYields = yields
+                return yields
+            }
             var decisions: [FlintProtectionDecision] = []
             var causes: [FlintCauseState] = []
             var scopes: [String] = [context]
             var waitScopes: [String] = [context]
             var previews: [FlintRuleChangePreview] = []
             var nextOccurrenceEnds: [String: Date] = [:]
+            var editDelayIndices: [Int] = []
+            var hasCorruptPendingEditDelay = false
             var raisesTier = false
-            for mutation in mutations {
+            for (mutationIndex, mutation) in mutations.enumerated() {
                 let old = all.first { $0.id == mutation.id }
                 if let old {
                     guard !mutation.creating, old.revision == mutation.expectedRevision else { return .staleRevision }
@@ -102,6 +112,18 @@ final class FlintRuleArbiter {
                               let impact = try? proposed.impact(comparedTo: old, at: now, clock: self.env.clock),
                               impact == .strengthen || (impact == .cosmetic && proposed.name != old.name) else {
                             return .invalid("This rule already has a queued change. Cancel it before saving another change.")
+                        }
+                    }
+                    if let pending = old.protection?.pendingEditDelay {
+                        if pending.isCorrupt || !pending.isValid {
+                            hasCorruptPendingEditDelay = true
+                        } else if !recoveryYieldsEditDelay() {
+                            guard mutation.action == .edit, let proposed = mutation.proposed,
+                                  let impact = try? proposed.impact(comparedTo: old, at: now, clock: self.env.clock),
+                                  impact == .strengthen
+                                    || (impact == .cosmetic && (proposed.name != old.name || (!old.enabled && proposed.enabled))) else {
+                                return .invalid("This rule already has a pending Edit Delay change. Cancel it before saving another change.")
+                            }
                         }
                     }
                 } else if mutation.action == .delete || (mutation.expectedRevision > 1 && !mutation.creating) {
@@ -155,9 +177,13 @@ final class FlintRuleArbiter {
                         FlintRuleOccurrenceClock.display($0, for: source, clock: self.env.clock)
                     }))
                 let decision: FlintProtectionDecision
-                if mutation.action == .delete { decision = FlintProtectionPolicy.decide(.delete, for: cause) }
-                else if mutation.action == .turnOff || (old?.enabled == true && mutation.proposed?.enabled == false) {
+                var requiresEditDelay = false
+                if mutation.action == .delete {
+                    decision = FlintProtectionPolicy.decide(.delete, for: cause)
+                    if old != nil && occurrence == nil { requiresEditDelay = true }
+                } else if mutation.action == .turnOff || (old?.enabled == true && mutation.proposed?.enabled == false) {
                     decision = FlintProtectionPolicy.decide(.toggleOff, for: cause)
+                    if old != nil && occurrence == nil { requiresEditDelay = true }
                 } else if old?.enabled == false, mutation.proposed?.enabled == true,
                           mutation.proposed?.breakLevel == .hardcore {
                     // Enabling a saved Hardcore template begins a new commitment and must
@@ -167,6 +193,9 @@ final class FlintRuleArbiter {
                     guard let impact = try? proposed.impact(comparedTo: old, at: now, clock: self.env.clock) else { return .unavailable }
                     let action: FlintProtectionAction = impact == .cosmetic ? .editCosmetic : (impact == .strengthen ? .editStrengthen : .editWeaken)
                     decision = FlintProtectionPolicy.decide(action, for: cause)
+                    if occurrence == nil && impact == .weaken && !(!old.enabled && proposed.enabled) {
+                        requiresEditDelay = true
+                    }
                     if impact == .weaken, proposed.enabled, occurrence != nil,
                        let before = old as? FlintLimitRule, let after = proposed as? FlintLimitRule,
                        before.thresholdMinutes != after.thresholdMinutes || before.selection != after.selection
@@ -178,6 +207,9 @@ final class FlintRuleArbiter {
                         if case .deferUntil = decision {} else { nextOccurrenceEnds[mutation.id] = displayEnd }
                     }
                 } else { decision = .allow(confirm: mutation.proposed?.breakLevel == .hardcore) }
+                if requiresEditDelay {
+                    editDelayIndices.append(mutationIndex)
+                }
                 decisions.append(decision)
                 guard let fingerprint = try? sourceFingerprint(mutation) else { return .unavailable }
                 let activation = occurrence == nil ? mutation.proposed?.previewWindow(at: now, clock: self.env.clock) : nil
@@ -192,9 +224,16 @@ final class FlintRuleArbiter {
                 // persisted wait for the same exact protection change (ADR-012 §2/4).
                 waitScopes.append("\(cause.causeID):\(old?.activityName ?? "new"):\(occurrence?.end.timeIntervalSince1970 ?? 0):\(before):\(after)")
             }
+            let needsEditDelayCheck = !editDelayIndices.isEmpty || hasCorruptPendingEditDelay
+            let editDelayState = needsEditDelayCheck ? self.readEditDelayState() : .absent
+            let requiredEditDelay: TimeInterval? = (!needsEditDelayCheck || recoveryYieldsEditDelay()) ? nil : (
+                hasCorruptPendingEditDelay ? FlintEditDelayDuration.safetyFallback : editDelayState.requiredDelaySeconds
+            )
+            let hasActiveEditDelay = requiredEditDelay != nil && !editDelayIndices.isEmpty
+
             let policyDeferrals = decisions.compactMap { if case let .deferUntil(end) = $0 { return end }; return nil }
             var deferredEnds = nextOccurrenceEnds
-            if !policyDeferrals.isEmpty || !nextOccurrenceEnds.isEmpty {
+            if !policyDeferrals.isEmpty || !nextOccurrenceEnds.isEmpty || hasActiveEditDelay {
                 for index in decisions.indices {
                     switch decisions[index] {
                     case let .deferUntil(end): deferredEnds[mutations[index].id] = end
@@ -211,6 +250,14 @@ final class FlintRuleArbiter {
                 .map { String(format: "%02x", $0) }.joined()
             let ticket = FlintRuleConfirmation(revision: causes.map(\.revision).max() ?? 0,
                 fingerprint: digest, confirmsTierIncrease: raisesTier, preview: previews)
+            // Unconditional origin == .interactive gate when Voluntary Edit Delay is armed or
+            // unavailable (even when confirmation == nil) — ED-INV-9.
+            if let delaySeconds = requiredEditDelay, !editDelayIndices.isEmpty {
+                let primaryAction = mutations[editDelayIndices[0]].action
+                guard origin == .interactive else {
+                    return .editDelayRequired(ticket, duration: delaySeconds, action: primaryAction)
+                }
+            }
             if let confirmation {
                 guard confirmation.revision == ticket.revision, confirmation.fingerprint == ticket.fingerprint else { return .staleRevision }
                 guard origin == .interactive else { return .confirmationRequired(ticket, raisesTier: raisesTier) }
@@ -227,6 +274,26 @@ final class FlintRuleArbiter {
                 guard let ledger = self.env.ledger(), case .success = ledger.read() else { return .unavailable }
             }
             let deferredUntil = deferredEnds.values.max()
+            if let delaySeconds = requiredEditDelay, !editDelayIndices.isEmpty {
+                let hasDeferredDelete = mutations.contains {
+                    ($0.action == .delete || $0.proposed == nil) && deferredEnds[$0.id] != nil
+                }
+                guard !hasDeferredDelete else { return .unavailable }
+                let primaryAction = mutations[editDelayIndices[0]].action
+                guard confirmation != nil, !raisesTier || confirmation?.confirmsTierIncrease == true else {
+                    return .editDelayRequired(ticket, duration: delaySeconds, action: primaryAction)
+                }
+                return self.acceptEditDelayBatch(
+                    mutations,
+                    all: all,
+                    decisions: decisions,
+                    editDelayIndices: Set(editDelayIndices),
+                    deferredEnds: deferredEnds,
+                    delaySeconds: delaySeconds,
+                    at: now,
+                    sleepData: sleepData
+                )
+            }
             if let end = deferredUntil {
                 guard !deleting else { return .unavailable }
                 guard confirmation != nil, !raisesTier || confirmation?.confirmsTierIncrease == true else {
@@ -417,10 +484,13 @@ final class FlintRuleArbiter {
 
     /// Called before native reconciliation AND by monitor start/end callbacks. A queued batch
     /// crosses its old logical end before today's adjacent occurrence can be materialized.
+    /// `allowHostDeletes` defaults to `false` so background `FlintMonitor` / `FlintRuleMonitor`
+    /// callbacks NEVER silently commit matured Edit Delay `.delete`s (ED-INV-9).
     @discardableResult
     func applyQueued<Rule: FlintGatedRule>(
         _ type: Rule.Type,
-        preservingLimitActivity: (activity: String, event: String)? = nil
+        preservingLimitActivity: (activity: String, event: String)? = nil,
+        allowHostDeletes: Bool = false
     ) -> Bool {
         FlintRuleStoreLock.withLock(environment: env) {
             guard let loaded = self.load(type), var all = self.discardDeletes(loaded) else { return false }
@@ -428,7 +498,9 @@ final class FlintRuleArbiter {
             let due = all.filter { rule in
                 rule.protection?.queuedChange.map { FlintRuleOccurrenceClock.isOver($0.window, for: rule, clock: self.env.clock) } ?? false
             }
-            guard !due.isEmpty else { return true }
+            if due.isEmpty {
+                return self.reconcilePendingEditDelays(type, allowHostDeletes: allowHostDeletes)
+            }
             let original = all
             var prepared: [Rule] = []
             func failed() -> Bool {
@@ -578,14 +650,330 @@ final class FlintRuleArbiter {
             self.finish(prepared, replacing: due, resetTimeBudget: true)
             self.recordLateQueues(due, remaining: all)
             self.notify()
-            return true
+            return self.reconcilePendingEditDelays(type, allowHostDeletes: allowHostDeletes)
         } ?? false
+    }
+
+    /// Reconciles dedicated `pendingEditDelay` records without touching `FlintQueuedRuleChange`.
+    /// - Throttled monotonic checkpoints and reboot re-anchors under `FlintRuleStoreLock`.
+    /// - Active occurrences (Hardcore, Harder, or pre-start boundary) defer commit until occurrence end (ED-INV-5).
+    /// - Background calls (`allowHostDeletes == false`) transition matured `.delete` to `.readyForHostDelete` only.
+    /// - Host calls (`allowHostDeletes == true`) publish matured `.delete` atomically via `FlintRuleDeletionGuard.locked(env, publishing:)`;
+    ///   a veto retains the rule with `.deleteVetoed` and returns `true` so sibling rules stay healthy.
+    private func reconcilePendingEditDelays<Rule: FlintGatedRule>(
+        _ type: Rule.Type,
+        allowHostDeletes: Bool
+    ) -> Bool {
+        guard var all = self.load(type) else { return false }
+        let pendingIndices = all.indices.filter { all[$0].protection?.pendingEditDelay != nil }
+        guard !pendingIndices.isEmpty else { return true }
+
+        let canCommitHostDeletes = allowHostDeletes && Bundle.main.bundleURL.pathExtension != "appex"
+        let nowInstant = FlintLedgerInstant(clock: env.clock)
+        let now = nowInstant.wall
+        var checkpointMutated = false
+        var maturedEdits: [(index: Int, old: Rule, next: Rule)] = []
+        var maturedEditSleepData: Data?
+        var maturedEditSleepIDs: Set<String> = []
+        var maturedDeleteIndices: [Int] = []
+        var deferredSleepData: Data?
+
+        for index in pendingIndices {
+            let rule = all[index]
+            guard var meta = rule.protection, var pending = meta.pendingEditDelay else { continue }
+            guard pending.isValid else { continue }
+
+            let didCheckpoint = pending.anchor.checkpoint(at: nowInstant)
+            if !pending.anchor.isMatured(at: nowInstant) {
+                if didCheckpoint {
+                    meta.pendingEditDelay = pending
+                    all[index].protection = meta
+                    checkpointMutated = true
+                }
+                continue
+            }
+
+            // ED-INV-5: Never weaken or delete while an occurrence is active (including pre-start
+            // boundary where the first reconcile happens at intervalDidStart).
+            let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: env.clock)
+            let isActiveNow = rule.enabled && (
+                rule.occurrence(at: now, clock: env.clock) != nil
+                || rule.templateOccurrence(at: timeline) != nil
+            )
+            if isActiveNow {
+                if didCheckpoint || pending.status != .deferredToActiveOccurrence {
+                    pending.status = .deferredToActiveOccurrence
+                    meta.pendingEditDelay = pending
+                    all[index].protection = meta
+                    checkpointMutated = true
+                }
+                continue
+            }
+
+            switch pending.action {
+            case .edit, .turnOff:
+                guard let data = pending.snapshot,
+                      var next = try? JSONDecoder().decode(Rule.self, from: data),
+                      next.id == rule.id,
+                      next.protection?.incarnation == meta.incarnation,
+                      next.validationIssue == nil,
+                      (try? next.fingerprint(action: pending.action.rawValue)) == pending.fingerprint else {
+                    if didCheckpoint {
+                        meta.pendingEditDelay = pending
+                        all[index].protection = meta
+                        checkpointMutated = true
+                    }
+                    continue
+                }
+                next.protection?.revision = rule.revision + 1
+                next.protection?.activityRevision = rule.revision + 1
+                next.protection?.pendingEditDelay = nil
+                next.protection?.queuedChange = nil
+                next.protection?.timeAnchor = meta.timeAnchor
+                let nextOccurrence = next.templateOccurrence(at: FlintRuleOccurrenceClock.date(for: rule, clock: env.clock))
+                if let nextOccurrence {
+                    let capture = next.breakLevel == .hardcore && env.captureRemovalGuard(env.defaults)
+                    next.protection?.removalGuard = capture
+                    next.protection?.hardcoreGeneration = capture ? FlintRemovalGuardSettings.hardcoreGeneration(env.defaults) : nil
+                    next.protection?.allFiniteGuard = FlintRemovalGuardSettings.captureFinite(defaults: env.defaults, start: nextOccurrence.start)
+                } else {
+                    next.protection?.removalGuard = nil
+                    next.protection?.hardcoreGeneration = nil
+                    next.protection?.allFiniteGuard = nil
+                }
+                next.protection?.occurrence = nextOccurrence
+                maturedEdits.append((index: index, old: rule, next: next))
+                if Rule.domain == .schedules,
+                   (rule.id == FlintSleepRulesController.nightID || rule.id == FlintSleepRulesController.morningID),
+                   let sleepPayload = pending.deferredSleepData {
+                    maturedEditSleepData = sleepPayload
+                    maturedEditSleepIDs.insert(rule.id)
+                }
+
+            case .delete:
+                if !canCommitHostDeletes {
+                    if didCheckpoint || pending.status != .readyForHostDelete {
+                        pending.status = .readyForHostDelete
+                        meta.pendingEditDelay = pending
+                        all[index].protection = meta
+                        checkpointMutated = true
+                    }
+                } else {
+                    maturedDeleteIndices.append(index)
+                    if let sleepPayload = pending.deferredSleepData {
+                        deferredSleepData = sleepPayload
+                    }
+                }
+            }
+        }
+
+        // Apply matured non-delete edits/turn-offs + checkpoints first.
+        if !maturedEdits.isEmpty {
+            var prepared: [Rule] = []
+            var previous: [Rule] = []
+            for item in maturedEdits {
+                guard self.prepare(item.next, replacing: item.old) else {
+                    self.rollback(prepared, previous: previous)
+                    return true
+                }
+                prepared.append(item.next)
+                previous.append(item.old)
+                all[item.index] = item.next
+            }
+            var editSleepDataToPublish: Data?
+            if Rule.domain == .schedules, !maturedEditSleepIDs.isEmpty {
+                guard let schedules = all as? [FlintScheduleRule],
+                      let reconciled = self.reconciledSleepConfigData(
+                          for: schedules,
+                          candidateData: maturedEditSleepData,
+                          maturedEditIDs: maturedEditSleepIDs
+                      ) else {
+                    self.rollback(prepared, previous: previous)
+                    return true
+                }
+                editSleepDataToPublish = reconciled
+            }
+            let retiring = self.retiringActivities(prepared, replacing: previous, at: now)
+            FlintPendingRuleCleanup.record(retiring, in: env.defaults)
+            guard self.save(all, sleepData: editSleepDataToPublish) else {
+                FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
+                self.rollback(prepared, previous: previous)
+                return true
+            }
+            self.finish(prepared, replacing: previous)
+            self.notify()
+            checkpointMutated = false
+        } else if checkpointMutated && maturedDeleteIndices.isEmpty {
+            if self.save(all) {
+                self.notify()
+            }
+            return true
+        }
+
+        // Host-only matured deletes published atomically through FlintRuleDeletionGuard.locked(env, publishing:).
+        if !maturedDeleteIndices.isEmpty {
+            let deleteIDs = Set(maturedDeleteIndices.map { all[$0].id })
+            let deletedRules = maturedDeleteIndices.map { all[$0] }
+            let remaining = all.filter { !deleteIDs.contains($0.id) }
+            let retiring = deletedRules.map(\.activityName)
+            FlintPendingRuleCleanup.record(retiring, in: env.defaults)
+
+            let write: FlintRuleDeletionGuard.Publication?
+            switch Rule.domain {
+            case .schedules:
+                let touchesSleep = deletedRules.contains {
+                    $0.id == FlintSleepRulesController.nightID || $0.id == FlintSleepRulesController.morningID
+                }
+                if let remainingSchedules = remaining as? [FlintScheduleRule] {
+                    if touchesSleep {
+                        if let reconciled = self.reconciledSleepConfigData(
+                            for: remainingSchedules,
+                            candidateData: deferredSleepData,
+                            maturedEditIDs: []
+                        ) {
+                            write = .schedules(remainingSchedules, reconciled)
+                        } else {
+                            write = nil
+                        }
+                    } else {
+                        write = .schedules(remainingSchedules, nil)
+                    }
+                } else {
+                    write = nil
+                }
+            case .limits:
+                write = (remaining as? [FlintLimitRule]).map { .limits($0) }
+            case .openLimits:
+                write = (remaining as? [FlintOpenLimitRule]).map { .opens($0) }
+            }
+
+            if let write, self.deletionVeto(publishing: write) == nil {
+                self.finish([], replacing: deletedRules)
+                self.notify()
+                return true
+            }
+
+            // Vetoed (or unavailable): retain the rule(s), mark .deleteVetoed, and return true
+            // so sibling rules are never bricked into .unavailable.
+            FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
+            for idx in maturedDeleteIndices {
+                all[idx].protection?.pendingEditDelay?.status = .deleteVetoed
+            }
+            _ = self.save(all)
+            self.notify()
+            return true
+        }
+
+        return true
+    }
+
+    /// Reconciles `flint.sleepConfig` against the actual post-commit Sleep schedule array inside
+    /// `FlintSleepPair.access`, verifying `FlintDesiredRules.matchesSleep` before returning encoded
+    /// bytes. Handles partial-cancel paired Sleep deletes and matured Sleep edits without ever
+    /// letting `flint.sleepConfig` disagree with the surviving Sleep rules.
+    private func reconciledSleepConfigData(
+        for proposedRules: [FlintScheduleRule],
+        candidateData: Data?,
+        maturedEditIDs: Set<String>
+    ) -> Data? {
+        guard let defaults = env.defaults else { return nil }
+        return FlintSleepPair.access(defaults) { () -> Data? in
+            let current: FlintSleepConfig?
+            do { current = try FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults) }
+            catch { return nil }
+            guard let current else { return nil }
+            let candidate = candidateData.flatMap { try? JSONDecoder().decode(FlintSleepConfig.self, from: $0) }
+            let nightRule = proposedRules.first { $0.id == FlintSleepRulesController.nightID && $0.enabled }
+            let morningRule = proposedRules.first { $0.id == FlintSleepRulesController.morningID && $0.enabled }
+            let hasNight = nightRule != nil
+            let hasMorning = morningRule != nil
+
+            var config: FlintSleepConfig
+            if !hasNight && !hasMorning {
+                config = candidate ?? current
+                config.enabled = false
+            } else if hasNight && !hasMorning {
+                config = current
+                if let candidate, maturedEditIDs.contains(FlintSleepRulesController.nightID) {
+                    config.schedule = nightRule?.schedule ?? candidate.schedule
+                    config.allowGroupID = candidate.allowGroupID
+                    if candidate.sleepAssist != .off { config.sleepAssist = candidate.sleepAssist }
+                    config.nightBreakLevel = nightRule?.breakLevel ?? candidate.nightBreakLevel
+                } else {
+                    config.nightBreakLevel = nightRule?.breakLevel ?? config.nightBreakLevel
+                }
+                config.enabled = true
+                if config.sleepAssist == .off {
+                    config.sleepAssist = current.sleepAssist != .off ? current.sleepAssist : .windDown
+                }
+                config.morningAssist = (candidate?.morningAssist == .slowUplift) ? .slowUplift : .off
+            } else if !hasNight && hasMorning {
+                config = current
+                if let candidate, maturedEditIDs.contains(FlintSleepRulesController.morningID) {
+                    config.schedule = candidate.schedule
+                    config.allowGroupID = candidate.allowGroupID
+                    config.morningAssistMinutes = candidate.morningAssistMinutes
+                    config.morningBreakLevel = morningRule?.breakLevel ?? candidate.morningBreakLevel
+                } else {
+                    config.morningBreakLevel = morningRule?.breakLevel ?? config.morningBreakLevel
+                }
+                config.enabled = true
+                config.sleepAssist = .off
+                config.morningAssist = .fullAssist
+            } else {
+                config = current
+                if let candidate {
+                    if maturedEditIDs.contains(FlintSleepRulesController.nightID) {
+                        config.schedule = nightRule?.schedule ?? candidate.schedule
+                        config.allowGroupID = candidate.allowGroupID
+                        if candidate.sleepAssist != .off { config.sleepAssist = candidate.sleepAssist }
+                        config.nightBreakLevel = nightRule?.breakLevel ?? candidate.nightBreakLevel
+                    }
+                    if maturedEditIDs.contains(FlintSleepRulesController.morningID) {
+                        config.morningAssistMinutes = candidate.morningAssistMinutes
+                        config.allowGroupID = candidate.allowGroupID
+                        config.morningBreakLevel = morningRule?.breakLevel ?? candidate.morningBreakLevel
+                    }
+                }
+                config.enabled = true
+                if config.sleepAssist == .off {
+                    config.sleepAssist = current.sleepAssist != .off ? current.sleepAssist : .windDown
+                }
+                config.morningAssist = .fullAssist
+                config.nightBreakLevel = nightRule?.breakLevel ?? config.nightBreakLevel
+                config.morningBreakLevel = morningRule?.breakLevel ?? config.morningBreakLevel
+            }
+
+            let nextRevision = (current.revision ?? 0) + 1
+            guard nextRevision < Int.max / 2 else { return nil }
+            config.prepareForPublication(revision: nextRevision)
+            guard FlintDesiredRules.matchesSleep(config, rules: proposedRules),
+                  let encoded = try? JSONEncoder().encode(config) else {
+                return nil
+            }
+            return encoded
+        } ?? nil
     }
 
     @discardableResult
     func cancelQueued<Rule: FlintGatedRule>(_ type: Rule.Type, id: String,
                                            expected: FlintRuleProtection) -> FlintRuleMutationResult {
         withLock {
+            if let expectedDelay = expected.pendingEditDelay {
+                guard var all = FlintDesiredRules.load(type, key: Rule.domain, from: self.env.defaults,
+                    migrating: false, recoveryDirectory: self.env.recoveryDirectory) else { return .unavailable }
+                guard let index = all.firstIndex(where: { $0.id == id }),
+                      var current = all[index].protection,
+                      current.incarnation == expected.incarnation, current.revision == expected.revision,
+                      current.pendingEditDelay == expectedDelay else { return .staleRevision }
+                // Clear pendingEditDelay directly without touching discardDeletes or flint.sleepConfig.
+                current.pendingEditDelay = nil
+                current.revision += 1
+                all[index].protection = current
+                guard self.save(all) else { return .unavailable }
+                self.notify()
+                return .applied
+            }
             let deleting = expected.queuedChange?.action == .delete
             // Cancellation must not migrate or persist a clock observation
             // ahead of the paired commit, even if staging subsequently fails.
@@ -660,6 +1048,179 @@ final class FlintRuleArbiter {
     private func sourceFingerprint<Rule: FlintGatedRule>(_ mutation: Mutation<Rule>) throws -> String {
         if let proposed = mutation.proposed { return try proposed.fingerprint(action: mutation.action.rawValue) }
         return "delete:\(mutation.id)"
+    }
+
+    private func acceptEditDelayBatch<Rule: FlintGatedRule>(
+        _ mutations: [Mutation<Rule>],
+        all original: [Rule],
+        decisions: [FlintProtectionDecision],
+        editDelayIndices: Set<Int>,
+        deferredEnds: [String: Date],
+        delaySeconds: TimeInterval,
+        at now: Date,
+        sleepData: Data?
+    ) -> FlintRuleMutationResult {
+        var all = original
+        let batchID = UUID()
+        let anchor = FlintEditDelayAnchor(
+            duration: delaySeconds,
+            remainingSeconds: delaySeconds,
+            instant: FlintLedgerInstant(clock: env.clock),
+            reanchoredAfterReboot: false
+        )
+        var preflight: [Rule] = []
+        var prepared: [Rule] = []
+        var previous: [Rule] = []
+        var accepted = false
+        var hasDeferredSleepMutation = false
+        var createdSleepIDs: Set<String> = []
+        defer {
+            rollback(preflight, previous: original)
+            if !accepted { rollback(prepared, previous: original) }
+        }
+
+        for (index, mutation) in mutations.enumerated() {
+            let old = all.first { $0.id == mutation.id }
+            if editDelayIndices.contains(index) {
+                guard var current = old, var metadata = current.protection else { return .unavailable }
+                metadata.revision += 1
+                let snapshot: Data?
+                let fingerprint: String
+                if mutation.action == .delete {
+                    snapshot = nil
+                    fingerprint = "delete:\(mutation.id)"
+                } else {
+                    guard var future = mutation.proposed else { return .unavailable }
+                    var next = metadata
+                    next.revision += 1
+                    next.activityRevision = next.revision
+                    next.usesLegacyActivityName = false
+                    next.legacyRightsUntil = nil
+                    next.queuedChange = nil
+                    next.pendingEditDelay = nil
+                    next.occurrence = nil
+                    next.timeZoneID = future.protection?.timeZoneID ?? metadata.timeZoneID
+                    future.protection = next
+                    guard future.validationIssue == nil else { return .unavailable }
+                    guard let encoded = try? JSONEncoder().encode(future),
+                          let fp = try? future.fingerprint(action: mutation.action.rawValue) else { return .unavailable }
+                    snapshot = encoded
+                    fingerprint = fp
+                }
+                let isSleepRule = Rule.domain == .schedules
+                    && (mutation.id == FlintSleepRulesController.nightID || mutation.id == FlintSleepRulesController.morningID)
+                if isSleepRule { hasDeferredSleepMutation = true }
+                metadata.pendingEditDelay = FlintPendingEditDelay(
+                    action: mutation.action,
+                    baseRevision: metadata.revision,
+                    snapshot: snapshot,
+                    fingerprint: fingerprint,
+                    batchID: batchID,
+                    deferredSleepData: isSleepRule ? sleepData : nil,
+                    anchor: anchor,
+                    status: .countingDown
+                )
+                current.protection = metadata
+                guard current.validationIssue == nil,
+                      let pos = all.firstIndex(where: { $0.id == current.id }) else { return .unavailable }
+                all[pos] = current
+            } else if let end = deferredEnds[mutation.id] {
+                guard var current = old, var metadata = current.protection,
+                      let window = current.occurrence(at: now, clock: env.clock),
+                      abs(FlintRuleOccurrenceClock.display(window, for: current, clock: env.clock).end.timeIntervalSince(end)) < 1 else {
+                    return .unavailable
+                }
+                metadata.occurrence = window
+                metadata.revision += 1
+                guard var future = mutation.proposed else { return .unavailable }
+                var next = metadata
+                next.revision += 1
+                next.activityRevision = next.revision
+                next.usesLegacyActivityName = false
+                next.legacyRightsUntil = nil
+                next.queuedChange = nil
+                next.pendingEditDelay = nil
+                next.occurrence = nil
+                next.timeZoneID = future.protection?.timeZoneID ?? metadata.timeZoneID
+                future.protection = next
+                guard future.validationIssue == nil, prepare(future, replacing: nil) else { return .unavailable }
+                preflight.append(future)
+                guard let encoded = try? JSONEncoder().encode(future),
+                      let fp = try? sourceFingerprint(mutation) else { return .unavailable }
+                metadata.queuedChange = .init(
+                    action: mutation.action,
+                    baseRevision: metadata.revision,
+                    window: window,
+                    snapshot: encoded,
+                    fingerprint: fp,
+                    batchID: batchID.uuidString
+                )
+                current.protection = metadata
+                guard current.validationIssue == nil,
+                      let pos = all.firstIndex(where: { $0.id == current.id }) else { return .unavailable }
+                all[pos] = current
+            } else {
+                // Defense-in-depth: never let .wait, .deferUntil, or .deny commit immediately.
+                switch decisions[index] {
+                case .wait, .deferUntil, .deny: return .unavailable
+                case .allow, .notApplicable: break
+                }
+                if let old { previous.append(old) }
+                guard let proposed = mutation.proposed else {
+                    all.removeAll { $0.id == mutation.id }
+                    continue
+                }
+                guard let next = successor(proposed, replacing: old, at: now),
+                      prepare(next, replacing: old) else { return .unavailable }
+                if Rule.domain == .schedules,
+                   (mutation.id == FlintSleepRulesController.nightID || mutation.id == FlintSleepRulesController.morningID),
+                   (old == nil || old?.enabled == false), next.enabled {
+                    createdSleepIDs.insert(mutation.id)
+                }
+                prepared.append(next)
+                if let pos = all.firstIndex(where: { $0.id == next.id }) { all[pos] = next }
+                else { all.append(next) }
+            }
+        }
+
+        guard occurrencesUnchanged(mutations, original: original, since: now) else { return .staleRevision }
+        let retiring = retiringActivities(prepared, replacing: previous, at: now)
+        FlintPendingRuleCleanup.record(retiring, in: env.defaults)
+        // Keep flint.sleepConfig unchanged while ANY Sleep Edit Delay (.edit, .turnOff, or .delete) is pending,
+        // unless a sibling Sleep window was newly created in the same batch: reconcile only the new window so
+        // flint.sleepConfig satisfies matchesSleep without leaking any pending weakened Sleep draft.
+        let effectiveSleepData: Data?
+        if hasDeferredSleepMutation {
+            if !createdSleepIDs.isEmpty {
+                guard let schedules = all as? [FlintScheduleRule],
+                      let reconciled = reconciledSleepConfigData(
+                          for: schedules,
+                          candidateData: sleepData,
+                          maturedEditIDs: createdSleepIDs
+                      ) else {
+                    FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
+                    return .unavailable
+                }
+                effectiveSleepData = reconciled
+            } else {
+                effectiveSleepData = nil
+            }
+        } else {
+            effectiveSleepData = sleepData
+        }
+        guard save(all, sleepData: effectiveSleepData) else {
+            FlintPendingRuleCleanup.clear(retiring, in: env.defaults)
+            return .unavailable
+        }
+        accepted = true
+        finish(prepared, replacing: previous)
+        notify()
+        let estimatedEnd = max(now.addingTimeInterval(delaySeconds), deferredEnds.values.max() ?? now)
+        return .queued(until: estimatedEnd)
+    }
+
+    private func readEditDelayState() -> FlintEditDelayReadState {
+        FlintEditDelayStore.readState(defaults: env.defaults, ledger: env.ledger(), clock: env.clock)
     }
 
     private func acceptDeferredBatch<Rule: FlintGatedRule>(_ mutations: [Mutation<Rule>], all original: [Rule],
@@ -752,6 +1313,7 @@ final class FlintRuleArbiter {
         metadata.contractVersion = 12
         metadata.timeZoneID = next.protection?.timeZoneID ?? metadata.timeZoneID
         metadata.queuedChange = nil
+        metadata.pendingEditDelay = nil
         metadata.legacyRightsUntil = next.enabled && old?.enabled == true ? old?.protection?.legacyRightsUntil : nil
         if let window = old?.occurrence(at: now, clock: env.clock), next.enabled {
             if impact == .weaken {
@@ -765,6 +1327,19 @@ final class FlintRuleArbiter {
             guard let preserved = rebase(queued, type: Rule.self, revision: metadata.revision,
                 end: max(queued.window.end, metadata.occurrence?.end ?? queued.window.end)) else { return nil }
             metadata.queuedChange = preserved
+        }
+        // Cosmetic rename (enabled unchanged) preserves pendingEditDelay — rebasing valid payloads
+        // and retaining `.corruptSentinel` so fail-closed corruption cannot be wiped by renaming.
+        // `.strengthen` and `setEnabled(true)` clear pendingEditDelay.
+        if impact == .cosmetic, old?.enabled == next.enabled, let pending = old?.protection?.pendingEditDelay {
+            if pending.isValid {
+                guard let preserved = rebaseEditDelay(pending, type: Rule.self, newName: next.name, revision: metadata.revision) else {
+                    return nil
+                }
+                metadata.pendingEditDelay = preserved
+            } else {
+                metadata.pendingEditDelay = .corruptSentinel
+            }
         }
         if metadata.occurrence?.identity != old?.protection?.occurrence?.identity {
             metadata.allFiniteGuard = metadata.occurrence.flatMap { _ in FlintRemovalGuardSettings.captureFinite(defaults: env.defaults) }
@@ -780,6 +1355,46 @@ final class FlintRuleArbiter {
         next.protection = metadata
         FlintRuleOccurrenceClock.observe(&next, clock: env.clock)
         return next.validationIssue == nil ? next : nil
+    }
+
+    private func rebaseEditDelay<Rule: FlintGatedRule>(
+        _ pending: FlintPendingEditDelay,
+        type: Rule.Type,
+        newName: String,
+        revision: Int
+    ) -> FlintPendingEditDelay? {
+        var payload = pending.snapshot
+        var fingerprint = pending.fingerprint
+        if pending.action != .delete {
+            guard let bytes = pending.snapshot,
+                  var future = try? JSONDecoder().decode(type, from: bytes) else { return nil }
+            future.protection?.revision = revision + 1
+            future.protection?.activityRevision = revision + 1
+            if var schedule = future as? FlintScheduleRule {
+                schedule.name = newName
+                future = schedule as! Rule
+            } else if var limit = future as? FlintLimitRule {
+                limit.name = newName
+                future = limit as! Rule
+            } else if var open = future as? FlintOpenLimitRule {
+                open.name = newName
+                future = open as! Rule
+            }
+            guard let encoded = try? JSONEncoder().encode(future),
+                  let nextFP = try? future.fingerprint(action: pending.action.rawValue) else { return nil }
+            payload = encoded
+            fingerprint = nextFP
+        }
+        return FlintPendingEditDelay(
+            action: pending.action,
+            baseRevision: revision,
+            snapshot: payload,
+            fingerprint: fingerprint,
+            batchID: pending.batchID,
+            deferredSleepData: pending.deferredSleepData,
+            anchor: pending.anchor,
+            status: pending.status
+        )
     }
 
     private func rebase<Rule: FlintGatedRule>(_ queue: FlintQueuedRuleChange, type: Rule.Type,

@@ -93,6 +93,11 @@ public final class FlintSchedulesController {
     }
 
     @discardableResult
+    public func commitPendingEditDelays() -> Bool {
+        FlintRuleArbiter(environment: environment).applyQueued(FlintScheduleRule.self, allowHostDeletes: true)
+    }
+
+    @discardableResult
     public func applyBatch(_ rules: [FlintScheduleRule], deleting: [FlintScheduleRule] = [],
                            confirmation: FlintRuleConfirmation? = nil, origin: FlintRuleMutationOrigin = .background) -> FlintRuleMutationResult {
         let edits = rules.map { FlintRuleArbiter.Mutation(id: $0.id, proposed: $0, action: .edit, expectedRevision: $0.revision) }
@@ -164,16 +169,18 @@ public final class FlintSchedulesController {
     /// say so: a window `DeviceActivityCenter` would reject is skipped rather than pushed through a
     /// `try?` that hides the refusal and leaves the rule's toggle lying about it.
     @discardableResult
-    public func reload() -> [FlintScheduleArmFailure] {
-        guard let failures = FlintRuleStoreLock.withLock(environment: environment, { reloadLocked() }) else {
+    public func reload(allowHostDeletes: Bool = false) -> [FlintScheduleArmFailure] {
+        guard let failures = FlintRuleStoreLock.withLock(environment: environment, {
+            reloadLocked(allowHostDeletes: allowHostDeletes)
+        }) else {
             environment.recordState("schedules", FlintDesiredRules.unavailable("schedules", previous: environment.loadHealth()))
             return []
         }
         return failures
     }
 
-    private func reloadLocked() -> [FlintScheduleArmFailure] {
-        guard FlintRuleArbiter(environment: environment).applyQueued(FlintScheduleRule.self) else {
+    private func reloadLocked(allowHostDeletes: Bool) -> [FlintScheduleArmFailure] {
+        guard FlintRuleArbiter(environment: environment).applyQueued(FlintScheduleRule.self, allowHostDeletes: allowHostDeletes) else {
             environment.recordState("schedules", FlintDesiredRules.unavailable("schedules", previous: environment.loadHealth()))
             return []
         }
