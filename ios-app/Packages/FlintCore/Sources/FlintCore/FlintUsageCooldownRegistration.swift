@@ -51,6 +51,7 @@ public enum FlintUsageCooldownRegistration {
 
     /// Desired monitor specs for all enabled cooldown rules (1 slot/rule + 1 shared repeating heartbeat).
     public static func cooldownSpecs(for state: FlintUsageCooldownState) -> [MonitorSpec] {
+        guard state.hasValidStructure else { return [] }
         let enabled = state.enabledRules
         guard !enabled.isEmpty else { return [] }
         var specs: [MonitorSpec] = enabled.map { rule in
@@ -140,6 +141,7 @@ public enum FlintUsageCooldownRegistration {
         state: FlintUsageCooldownState,
         observed: Set<String>
     ) -> Set<String> {
+        guard state.hasValidStructure else { return [] }
         let desired = Set(cooldownSpecs(for: state).map(\.name))
         var retire = Set<String>()
         // Retired activities from deleted rules can always be stopped.

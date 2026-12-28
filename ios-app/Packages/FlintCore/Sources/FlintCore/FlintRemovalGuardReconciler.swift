@@ -326,8 +326,7 @@ enum FlintRemovalGuardInventory {
                 && actual.warningTime == expected.warningTime && !expected.repeats
         }
         if let cooldowns = state.usageCooldowns {
-            guard Set(cooldowns.rules.map(\.id)).count == cooldowns.rules.count,
-                  cooldowns.rules.allSatisfy({ (1...720).contains($0.usageMinutes) && (1...1440).contains($0.cooldownMinutes) }) else { return nil }
+            guard cooldowns.hasValidStructure else { return nil }
             let specs = FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns)
             for rule in cooldowns.enabledRules where rule.cooling && rule.allFiniteGuard != nil {
                 let seconds = rule.remainingCooldown(at: now)

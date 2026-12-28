@@ -194,6 +194,163 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: ledger().fileURL), saved)
     }
 
+    func testRenamePreservesMeterWhenTheSameSelectionWasEncodedDifferently() throws {
+        let ctrl = controller()
+        let targets = try selection("feed")
+        let rule = try ctrl.addRule(name: "Before", selection: targets, usageMinutes: 5, cooldownMinutes: 25).get()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let saved = try encoder.encode(targets)
+        XCTAssertNotEqual(rule.selectionData, saved)
+        try ledger().transaction { $0.usageCooldowns?.rules[0].selectionData = saved }.get()
+        advance(seconds: 216)
+        let renamed = try ctrl.updateRule(id: rule.id, name: "After", selection: targets,
+                                          usageMinutes: 5, cooldownMinutes: 25).get()
+        XCTAssertEqual(renamed.name, "After")
+        XCTAssertEqual(renamed.generation, rule.generation)
+        XCTAssertEqual(renamed.anchor, rule.anchor)
+        XCTAssertEqual(renamed.selectionData, saved)
+        XCTAssertTrue(registered.keys.contains(rule.meterActivity))
+        advance(seconds: 84)
+        _ = ctrl.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertTrue(try XCTUnwrap(ctrl.status(for: rule.id)).cooling)
+    }
+
+    func testRepeatedRuleIDsDoNotAuthorizeActionsOrCountAsTwoRules() throws {
+        let ctrl = controller()
+        let rule = try ctrl.addRule(name: "Feed", selection: selection("feed"), usageMinutes: 5, cooldownMinutes: 25).get()
+        try ledger().transaction { $0.usageCooldowns?.rules.append(rule) }.get()
+        let bytes = try Data(contentsOf: ledger().fileURL)
+        let before = allInventory()
+        XCTAssertNil(ctrl.rulesIfAvailable())
+        XCTAssertEqual(ctrl.reconcile().recordUnreadable, true)
+        XCTAssertThrowsError(try ctrl.setEnabled(id: rule.id, enabled: false).get())
+        XCTAssertEqual(try Data(contentsOf: ledger().fileURL), bytes)
+        XCTAssertEqual(allInventory(), before)
+    }
+
+    func testRegistrationThatDisappearsBeforeShieldWriteDoesNotStrandAnApp() throws {
+        var env = makeEnv()
+        let original = env.ensureMonitor
+        var dropWake = false
+        env.ensureMonitor = { spec, calendar in
+            let success = original(spec, calendar)
+            if dropWake && spec.ruleID != nil {
+                self.registered.removeValue(forKey: spec.name)
+            }
+            return success
+        }
+        let ctrl = FlintUsageCooldownController(environment: env)
+        let rule = try ctrl.addRule(name: "Feed", selection: selection("feed"), usageMinutes: 5, cooldownMinutes: 25).get()
+        advance(seconds: 301)
+        dropWake = true
+        let report = ctrl.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertNil(shields[rule.storeName])
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(ctrl.status(for: rule.id)).wakeUnavailable)
+        let end = try XCTUnwrap(ctrl.status(for: rule.id)?.cooldownEnd)
+        advance(seconds: 15)
+        dropWake = false
+        XCTAssertTrue(ctrl.reconcile().failures.isEmpty)
+        XCTAssertEqual(ctrl.status(for: rule.id)?.cooldownEnd, end)
+        XCTAssertNotNil(shields[rule.storeName])
+    }
+
+    func testChangingTargetsStartsAFreshCounterAndIgnoresTheOldCallback() throws {
+        let ctrl = controller()
+        let first = try ctrl.addRule(name: "Read", selection: selection("one"), usageMinutes: 5, cooldownMinutes: 25).get()
+        advance(seconds: 250)
+        let new = try ctrl.updateRule(id: first.id, name: first.name, selection: selection("two"),
+                                      usageMinutes: 5, cooldownMinutes: 25).get()
+        XCTAssertNotEqual(new.generation, first.generation)
+        XCTAssertNil(registered[first.meterActivity])
+        advance(seconds: 51)
+        _ = ctrl.reconcile(activity: first.meterActivity, event: first.thresholdEvent)
+        XCTAssertNil(shields[first.storeName])
+        advance(seconds: 250)
+        _ = ctrl.reconcile(activity: new.meterActivity, event: new.thresholdEvent)
+        XCTAssertEqual(shields[new.storeName], new.selectionData)
+    }
+
+    func testLostWakeDuringShieldWriteClearsOnlyThatRuleAndPreservesItsDeadline() throws {
+        var env = makeEnv()
+        let apply = env.applyShield
+        var dropDuringWrite = true
+        let unrelated = "flint.session"
+        shields[unrelated] = Data("other".utf8)
+        env.applyShield = { name, data in
+            if dropDuringWrite, data != nil {
+                self.registered = self.registered.filter { $0.value.ruleID == nil }
+            }
+            return apply(name, data)
+        }
+        let ctrl = FlintUsageCooldownController(environment: env)
+        let rule = try ctrl.addRule(name: "Feed", selection: selection("feed"), usageMinutes: 5, cooldownMinutes: 25).get()
+        advance(seconds: 301)
+        let report = ctrl.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertTrue(try XCTUnwrap(ctrl.status(for: rule.id)).wakeUnavailable)
+        XCTAssertNil(shields[rule.storeName])
+        let end = try XCTUnwrap(ctrl.status(for: rule.id)?.cooldownEnd)
+        dropDuringWrite = false
+        advance(seconds: 30)
+        XCTAssertEqual(ctrl.reconcile().armed, 1)
+        XCTAssertEqual(ctrl.status(for: rule.id)?.cooldownEnd, end)
+        XCTAssertEqual(shields[rule.storeName], rule.selectionData)
+        XCTAssertEqual(shields[unrelated], Data("other".utf8))
+    }
+
+    func testInvalidCooldownMetadataCannotClearAnotherProtectionOrCreateTraffic() throws {
+        let ctrl = controller()
+        let rule = try ctrl.addRule(name: "Read", selection: selection("news"), usageMinutes: 5, cooldownMinutes: 25).get()
+        let other = "flint.session"
+        let otherActivity = try XCTUnwrap(unrelatedActivities.first)
+        shields[other] = Data("keep".utf8)
+        let badInputs: [(inout FlintUsageCooldownState) -> Void] = [
+            { $0.retiredStores.insert(other) },
+            { $0.retiredStores.insert(rule.storeName) },
+            { $0.retiredActivities.insert(otherActivity) },
+            { $0.rules[0].cleanup.insert(otherActivity) },
+            { $0.rules[0].displaced.insert("flint.cooldown.m.other.\(UUID().uuidString)") },
+            { $0.rules[0].cooldownMinutes = 0 },
+            { $0.rules[0].usageMinutes = .max },
+            { $0.rules[0].carried = -1 }
+        ]
+        let original = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        for invalid in badInputs {
+            var state = original
+            invalid(&state)
+            try ledger().transaction { $0.usageCooldowns = state }.get()
+            XCTAssertNil(ctrl.rulesIfAvailable())
+            XCTAssertEqual(ctrl.reconcile().recordUnreadable, true)
+            XCTAssertTrue(FlintUsageCooldownRegistration.cooldownSpecs(for: state).isEmpty)
+            XCTAssertThrowsError(try ctrl.addRule(name: "New", selection: selection("x"), usageMinutes: 5, cooldownMinutes: 25).get())
+            XCTAssertThrowsError(try ctrl.queueRemovalAfterCooldown(id: rule.id).get())
+            XCTAssertThrowsError(try ctrl.deleteRule(id: rule.id).get())
+            XCTAssertEqual(try ledger().peek().get().usageCooldowns, state)
+            XCTAssertEqual(shields[other], Data("keep".utf8))
+            XCTAssertTrue(stoppedHistory.isEmpty)
+        }
+    }
+
+    func testPendingRegistrationNeverShowsAsReady() throws {
+        let rule = FlintUsageCooldownRule(name: "Read", selectionData: Data(), usageMinutes: 5, cooldownMinutes: 25, now: instant())
+        XCTAssertTrue(try XCTUnwrap(controller().statuses(for: [rule]).first).needsRepair)
+    }
+
+    func testFailedRetiredStoreClearIsReportedAndRetried() throws {
+        let ctrl = controller()
+        let rule = try ctrl.addRule(name: "Feed", selection: selection("feed"), usageMinutes: 5, cooldownMinutes: 25).get()
+        var env = makeEnv()
+        env.applyShield = { _, _ in false }
+        let blocked = FlintUsageCooldownController(environment: env)
+        try blocked.deleteRule(id: rule.id).get()
+        XCTAssertFalse(blocked.reconcile().failures.isEmpty)
+        XCTAssertEqual(try ledger().peek().get().usageCooldowns?.retiredStores, [rule.storeName])
+        XCTAssertTrue(ctrl.reconcile().failures.isEmpty)
+        XCTAssertEqual(try ledger().peek().get().usageCooldowns?.retiredStores, [])
+    }
+
     func testCooldownListWithoutAppGroupIsUnavailable() {
         var env = makeEnv()
         env.ledger = { nil }

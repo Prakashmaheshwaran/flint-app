@@ -355,7 +355,8 @@ public final class FlintUsageCooldownController {
 
     /// A missing or unreadable ledger cannot establish that the list is empty.
     public func rulesIfAvailable() -> [FlintUsageCooldownRule]? {
-        guard let ledger = env.ledger(), case .success(let state) = ledger.peek() else { return nil }
+        guard let ledger = env.ledger(), case .success(let state) = ledger.peek(),
+              state.usageCooldowns?.hasValidStructure != false else { return nil }
         return state.usageCooldowns?.rules ?? []
     }
 
@@ -412,6 +413,7 @@ public final class FlintUsageCooldownController {
 
         let inventory = env.registeredActivities()
         let txResult = ledger.transaction { state -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> in
+            guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
             let now = FlintLedgerInstant(clock: env.clock)
             guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication else {
                 return .failure(.recoverySuspended)
@@ -427,6 +429,7 @@ public final class FlintUsageCooldownController {
             )
             var candidateState = cooldowns
             candidateState.rules.append(rule)
+            guard candidateState.hasValidStructure else { return .failure(.stateUnavailable) }
             let cap = FlintUsageCooldownRegistration.capacity(
                 cooldowns: candidateState,
                 delayedBlock: state.delayedBlock,
@@ -465,6 +468,7 @@ public final class FlintUsageCooldownController {
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
 
         let txResult = ledger.transaction { state -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> in
+            guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
             let now = FlintLedgerInstant(clock: env.clock)
             guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication else {
                 return .failure(.recoverySuspended)
@@ -478,11 +482,14 @@ public final class FlintUsageCooldownController {
                 return .failure(.cooldownActive(until: until))
             }
             rule.advance(at: now, calendar: env.clock.calendar())
-            let monitoringChanged = rule.selectionData != encoded
+            // Token sets do not have a stable JSON order. A label edit must not restart usage.
+            let previous = try? JSONDecoder().decode(FamilyActivitySelection.self, from: rule.selectionData)
+            let selectionChanged = previous != selection
+            let monitoringChanged = selectionChanged
                 || rule.usageMinutes != usageMinutes
                 || rule.cooldownMinutes != cooldownMinutes
             rule.name = FlintUsageCooldownRule.normalizedName(name)
-            rule.selectionData = encoded
+            if selectionChanged { rule.selectionData = encoded }
             rule.usageMinutes = usageMinutes
             rule.cooldownMinutes = cooldownMinutes
             if monitoringChanged && rule.enabled {
@@ -507,6 +514,7 @@ public final class FlintUsageCooldownController {
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
         let inventory = env.registeredActivities()
         let txResult = ledger.transaction { state -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> in
+            guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
             let now = FlintLedgerInstant(clock: env.clock)
             guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication else {
                 return .failure(.recoverySuspended)
@@ -560,6 +568,7 @@ public final class FlintUsageCooldownController {
         typealias Outcome = Result<Void, FlintUsageCooldownError>
         func commit(_ snapshot: FlintRuleDeletionGuard.Snapshot) -> Outcome {
             return (try? ledger.transaction { state -> Outcome in
+                guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
                 guard var cooldowns = state.usageCooldowns,
                       let idx = cooldowns.rules.firstIndex(where: { $0.id == id }) else { return .failure(.ruleNotFound) }
                 let calendar = env.clock.calendar()
@@ -596,6 +605,7 @@ public final class FlintUsageCooldownController {
     public func queueRemovalAfterCooldown(id: String) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> {
         guard let ledger = env.ledger() else { return .failure(.stateUnavailable) }
         let txResult = ledger.transaction { state -> Result<FlintUsageCooldownRule, FlintUsageCooldownError> in
+            guard state.usageCooldowns?.hasValidStructure != false else { return .failure(.stateUnavailable) }
             let now = FlintLedgerInstant(clock: env.clock)
             guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication else {
                 return .failure(.recoverySuspended)
@@ -636,7 +646,8 @@ public final class FlintUsageCooldownController {
     @discardableResult
     public func reconcile(activity: String? = nil, event: String? = nil) -> FlintArmingHealth.DomainReport {
         defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
-        guard let ledger = env.ledger(), case .success(let initial) = ledger.peek() else {
+        guard let ledger = env.ledger(), case .success(let initial) = ledger.peek(),
+              initial.usageCooldowns?.hasValidStructure != false else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                 .init(activityName: "usageCooldowns", reason: "Protection ledger is unavailable.")
             ], recordUnreadable: true)
@@ -667,7 +678,7 @@ public final class FlintUsageCooldownController {
             let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: env.rulesEnvironment?.defaults) { capture, _ in
                 return ledger.transaction { state -> FlintLedgerState in
                     let now = FlintLedgerInstant(clock: env.clock)
-                    guard var cooldowns = state.usageCooldowns else { return state }
+                    guard var cooldowns = state.usageCooldowns, cooldowns.hasValidStructure else { return state }
                     for index in cooldowns.rules.indices {
                         let wasCooling = cooldowns.rules[index].cooling
                         cooldowns.rules[index].advance(
@@ -682,10 +693,10 @@ public final class FlintUsageCooldownController {
                     return state
                 }
             }
-            guard let snapshot = try? advanced.get() else {
+            guard let snapshot = try? advanced.get(), snapshot.usageCooldowns?.hasValidStructure != false else {
                 let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
-                    .init(activityName: "usageCooldowns", reason: "Couldn't save cooldown state.")
-                ])
+                    .init(activityName: "usageCooldowns", reason: "Couldn’t verify cooldown state.")
+                ], recordUnreadable: true)
                 env.recordHealth("usageCooldowns", report)
                 return report
             }
@@ -702,9 +713,11 @@ public final class FlintUsageCooldownController {
             }
 
             // Clear any retired stores from deleted rules first.
+            var failures: [FlintArmingHealth.Failure] = []
             var clearedStores = Set<String>()
             for storeName in cooldowns.retiredStores {
                 if env.applyShield(storeName, nil) { clearedStores.insert(storeName) }
+                else { failures.append(.init(activityName: "usageCooldowns", reason: "Couldn’t clear a removed cooldown.")) }
             }
 
             // Detect revoked authorization truthfully: clear shields and flag enabled rules as needing repair.
@@ -712,7 +725,7 @@ public final class FlintUsageCooldownController {
             if !authorizedForEnforcement {
                 for rule in cooldowns.rules { _ = env.applyShield(rule.storeName, nil) }
                 _ = ledger.transaction { state in
-                    guard var current = state.usageCooldowns else { return }
+                    guard var current = state.usageCooldowns, current.hasValidStructure else { return }
                     for idx in current.rules.indices where current.rules[idx].enabled && !current.rules[idx].retired {
                         current.rules[idx].needsRepair = true
                         current.rules[idx].usageRegistered = false
@@ -723,7 +736,7 @@ public final class FlintUsageCooldownController {
                     enabled: cooldowns.enabledRules.count,
                     attempted: cooldowns.enabledRules.count,
                     armed: 0,
-                    failures: cooldowns.enabledRules.map {
+                    failures: failures + cooldowns.enabledRules.map {
                         .init(activityName: $0.meterActivity, reason: "Screen Time access was revoked.")
                     }
                 )
@@ -744,7 +757,7 @@ public final class FlintUsageCooldownController {
                 }
                 if !lostGenerations.isEmpty {
                     _ = ledger.transaction { state in
-                        guard var cd = state.usageCooldowns else { return }
+                        guard var cd = state.usageCooldowns, cd.hasValidStructure else { return }
                         let resetNow = FlintLedgerInstant(clock: env.clock)
                         for idx in cd.rules.indices {
                             let current = cd.rules[idx]
@@ -771,7 +784,6 @@ public final class FlintUsageCooldownController {
             // 2. Ensure desired monitors (1 per enabled rule + 1 shared heartbeat).
             let specs = FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns)
             var observedBySpec: Set<String> = []
-            var failures: [FlintArmingHealth.Failure] = []
 
             for spec in specs {
                 if env.ensureMonitor(spec, calendar) {
@@ -781,6 +793,16 @@ public final class FlintUsageCooldownController {
                                           reason: "Couldn’t register cooldown monitor with iOS."))
                 }
             }
+
+            // A successful start can disappear while the other rules register. A timed
+            // shield is safe only while its own wake remains in the final inventory.
+            func confirmMonitors(in inventory: Set<String>) {
+                for name in observedBySpec.subtracting(inventory).sorted() {
+                    failures.append(.init(activityName: name, reason: "iOS lost a cooldown monitor. Check again to retry."))
+                }
+                observedBySpec.formIntersection(inventory)
+            }
+            confirmMonitors(in: env.registeredActivities())
 
             // 3. Re-read fresh ledger state before applying shields so a racing Emergency Pass wins.
             guard let fresh = try? ledger.peek().get(), fresh.usageCooldowns == cooldowns else { continue }
@@ -802,14 +824,27 @@ public final class FlintUsageCooldownController {
                 )
                 let shieldOK = env.applyShield(rule.storeName, shouldBlock ? rule.selectionData : nil)
                 ruleReady[rule.id] = (!rule.enabled || rule.retired) ? shieldOK : (monitorReady && shieldOK)
-                if rule.enabled && !rule.retired && !shieldOK {
+                if !shieldOK {
                     failures.append(.init(activityName: rule.meterActivity,
-                                          reason: "Couldn’t verify shield update for \(rule.name)."))
+                                          reason: "Couldn’t verify the cooldown shield update."))
                 }
             }
 
             // 5. Commit verified state & move exact retired names into `cleanup`.
             let afterInventory = env.registeredActivities()
+            let lostDuringWrite = observedBySpec.subtracting(afterInventory)
+            if !lostDuringWrite.isEmpty {
+                confirmMonitors(in: afterInventory)
+                guard let current = try? ledger.peek().get(), current.usageCooldowns == cooldowns else { continue }
+                for rule in cooldowns.enabledRules where rule.cooling && lostDuringWrite.contains(rule.meterActivity) {
+                    ruleWakeUnavailable[rule.id] = true
+                    ruleReady[rule.id] = false
+                    if !env.applyShield(rule.storeName, nil) {
+                        failures.append(.init(activityName: rule.meterActivity,
+                                              reason: "Couldn’t clear a cooldown after its wake was lost."))
+                    }
+                }
+            }
             var committedState: FlintUsageCooldownState?
             let commitResult = ledger.transaction { state -> FlintUsageCooldownState? in
                 guard var current = state.usageCooldowns, current == cooldowns else { return nil }
@@ -848,7 +883,7 @@ public final class FlintUsageCooldownController {
                     env.stopMonitors(toStop)
                     let finalInventory = env.registeredActivities()
                     _ = ledger.transaction { state in
-                        guard var current = state.usageCooldowns else { return }
+                        guard var current = state.usageCooldowns, current.hasValidStructure else { return }
                         for idx in current.rules.indices {
                             current.rules[idx].cleanup.formIntersection(finalInventory)
                             current.rules[idx].displaced.formIntersection(finalInventory)
@@ -913,7 +948,7 @@ public final class FlintUsageCooldownController {
     private static func makeStatus(for rule: FlintUsageCooldownRule, at now: FlintLedgerInstant, authorized: Bool = true) -> FlintUsageCooldownRuleStatus {
         let end = rule.projectedCooldownEnd(at: now)
         let activeCooling = authorized && rule.isActiveCooldown(at: now)
-        let needsRepair = rule.needsRepair || (rule.enabled && !authorized)
+        let needsRepair = rule.needsRepair || (rule.enabled && (!authorized || rule.pending || rule.wakeUnavailable))
         let message: String
         if !rule.enabled {
             message = "Paused"

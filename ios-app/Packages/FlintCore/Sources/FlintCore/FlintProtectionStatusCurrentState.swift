@@ -182,7 +182,8 @@ extension FlintProtectionStatus {
         // session mutation. Pass scope deliberately still projects it (the pass must stay
         // reachable while a retained predecessor blocks the installation, §7).
         let installing = state?.sessionAuthority.map { !$0.provesIdle && $0.latest?.phase == .installing } ?? false
-        let unreadable = authorityUnavailable || installing
+        let cooldownsValid = state?.usageCooldowns?.hasValidStructure != false
+        let unreadable = authorityUnavailable || installing || !cooldownsValid
             || FlintSessionAuthority.recordIsUnavailable(rawSession,
                 recordPresent: environment.hasActiveSessionRecord(), authority: state?.sessionAuthority,
                 authorityVersion: state?.sessionAuthorityVersion, clock: clock)
@@ -237,7 +238,7 @@ extension FlintProtectionStatus {
                 currentWindow: .init(start: window.start, end: end ?? window.end),
                 active: true, thresholdReached: end != nil, nextBoundary: end))
         }
-        if let cooldowns = state?.usageCooldowns {
+        if cooldownsValid, let cooldowns = state?.usageCooldowns {
             for rule in cooldowns.enabledRules {
                 let cooling = rule.isActiveCooldown(at: instant)
                 let end = rule.projectedCooldownEnd(at: instant)
@@ -328,7 +329,7 @@ extension FlintProtectionStatus {
         if let data = state?.instagram?.token, let token = try? JSONDecoder().decode(ApplicationToken.self, from: data) {
             result.instagramTarget = targetKey(for: token)
         }
-        if let cooldowns = state?.usageCooldowns {
+        if cooldownsValid, let cooldowns = state?.usageCooldowns {
             for rule in cooldowns.enabledRules {
                 result.usageCooldownSelections[rule.commitmentID] = rule.selectionData
             }

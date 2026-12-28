@@ -190,8 +190,8 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
             && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) }
     }
 
-    public var usageDuration: TimeInterval { TimeInterval(usageMinutes * 60) }
-    public var cooldownDuration: TimeInterval { TimeInterval(cooldownMinutes * 60) }
+    public var usageDuration: TimeInterval { TimeInterval(usageMinutes) * 60 }
+    public var cooldownDuration: TimeInterval { TimeInterval(cooldownMinutes) * 60 }
     public var storeName: String { Self.storePrefix + id }
     public var commitmentID: String { "usageCooldown:\(id)" }
     public var meterActivity: String { Self.activityPrefix + "m." + id + "." + generation.uuidString }
@@ -432,6 +432,38 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
 
     public var enabledRules: [FlintUsageCooldownRule] {
         rules.filter { $0.enabled && !$0.retired }
+    }
+
+    /// Decoding alone cannot establish unique identity or ownership of a store to be cleared.
+    /// Validate this domain separately so unrelated protections and recovery remain readable.
+    var hasValidStructure: Bool {
+        typealias Rule = FlintUsageCooldownRule
+        func meterOwner(_ name: String) -> String? {
+            let prefix = Rule.activityPrefix + "m."
+            guard name.hasPrefix(prefix) else { return nil }
+            let parts = name.dropFirst(prefix.count).split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 2, Rule.isValidID(String(parts[0])),
+                  UUID(uuidString: String(parts[1])) != nil else { return nil }
+            return String(parts[0])
+        }
+        var ids = Set<String>()
+        for rule in rules {
+            guard Rule.isValidID(rule.id), ids.insert(rule.id).inserted,
+                  (Rule.minUsageMinutes...Rule.maxUsageMinutes).contains(rule.usageMinutes),
+                  (Rule.minCooldownMinutes...Rule.maxCooldownMinutes).contains(rule.cooldownMinutes),
+                  rule.carried.isFinite, rule.carried >= 0,
+                  rule.displaced.allSatisfy({ meterOwner($0) == rule.id }),
+                  rule.cleanup.allSatisfy({ meterOwner($0) == rule.id }) else { return false }
+        }
+        for name in retiredActivities {
+            guard let owner = meterOwner(name), !ids.contains(owner) else { return false }
+        }
+        for store in retiredStores {
+            guard store.hasPrefix(Rule.storePrefix) else { return false }
+            let id = String(store.dropFirst(Rule.storePrefix.count))
+            guard Rule.isValidID(id), !ids.contains(id) else { return false }
+        }
+        return true
     }
 
     public var ownedActivities: Set<String> {

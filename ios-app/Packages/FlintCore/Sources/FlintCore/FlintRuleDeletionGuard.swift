@@ -114,8 +114,8 @@ public enum FlintRuleDeletionGuard {
             }
             guard append(schedules, phase: "Active schedule"), append(limits, phase: "Daily time limit"),
                   append(opens, phase: "Daily open limit") else { return .unavailable }
+            guard state.usageCooldowns?.hasValidStructure != false else { return .unavailable }
             let rules = state.usageCooldowns?.rules ?? []
-            guard Set(rules.map(\.id)).count == rules.count else { return .unavailable }
             for rule in rules where rule.enabled && !rule.retired && rule.cooling {
                 guard usageTimeKnown(rule.anchor), rule.carried >= 0, (1...1440).contains(rule.cooldownMinutes),
                       FlintUsageCooldownRule.isValidID(rule.id) else { return .unavailable }
