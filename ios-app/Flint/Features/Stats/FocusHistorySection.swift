@@ -1,12 +1,25 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import FlintCore
 
 /// App-owned focus sessions: period total, labelled comparison chart with spoken values,
-/// week strip, and dated duration rows. Unavailable data stays distinct from zero.
+/// week strip with calm 7-day consistency, dated duration rows, and optional local-only CSV export.
+/// Unavailable data stays distinct from zero.
 struct FocusHistorySection: View {
     @ObservedObject var history: FocusHistoryModel
     var range: InsightsRange = .week
+    var isAppLocked: Bool = false
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var isExportingCSV = false
+    @State private var exportDocument: FocusHistoryCSVDocument?
+    @State private var exportFilename = FlintHistoryCSVExporter.defaultFilename()
+    @State private var isPreparingExport = false
+    @State private var exportRequestID: Int = 0
+    @State private var exportFeedback: String?
+    @State private var exportIsError = false
+    @State private var exportDegradedNotice = false
 
     private var allDays: [FlintHistoryDay] { history.summary?.days ?? [] }
     private var days: [FlintHistoryDay] {
@@ -50,6 +63,35 @@ struct FocusHistorySection: View {
             if hasValues {
                 datedRowsSection
             }
+            exportFooterSection
+        }
+        .fileExporter(
+            isPresented: $isExportingCSV,
+            document: exportDocument,
+            contentType: .commaSeparatedText,
+            defaultFilename: exportFilename
+        ) { result in
+            handleExportCompletion(result)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                dismissExportAndClearDocument()
+            }
+        }
+        .onChange(of: isAppLocked) { locked in
+            if locked {
+                dismissExportAndClearDocument()
+            }
+        }
+        .onChange(of: isExportingCSV) { presented in
+            if !presented {
+                exportDocument = nil
+            }
+        }
+        .onChange(of: history.refreshRevision) { _ in
+            exportFeedback = nil
+            exportIsError = false
+            exportDegradedNotice = false
         }
     }
 
@@ -74,6 +116,29 @@ struct FocusHistorySection: View {
     static func dayAccessibilityLabel(dateText: String, seconds: TimeInterval?) -> String {
         guard let seconds else { return "\(dateText), no data" }
         return "\(dateText), \(FocusHistoryText.spokenDuration(seconds))"
+    }
+
+    static func activeFocusDaysAccessibilityLabel(_ consistency: FlintFocusConsistency) -> String {
+        let base: String
+        if consistency.isPartialWindow, let first = consistency.firstObservedDay {
+            let spokenDate = first.formatted(date: .abbreviated, time: .omitted)
+            let dayWord = consistency.observedDays == 1 ? "day" : "days"
+            base = "Active focus days in the last 7 days: \(consistency.activeDays) of \(consistency.observedDays) tracked \(dayWord), since \(spokenDate)."
+        } else {
+            base = "Active focus days in the last 7 days: \(consistency.activeDays) of \(consistency.windowDays)."
+        }
+        if let unconfirmed = FocusHistoryText.unconfirmed(count: consistency.unconfirmedCount) {
+            return "\(base) \(unconfirmed)"
+        }
+        return base
+    }
+
+    static func isExportCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError { return true }
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return true }
+        return false
     }
 
     // MARK: Total & sentence
@@ -308,6 +373,12 @@ struct FocusHistorySection: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                if hasValues, let summary = history.summary {
+                    let consistency = FlintFocusConsistency(summary: summary)
+                    if consistency.isAvailable, consistency.observedDays > 0 {
+                        activeFocusDaysRow(consistency)
+                    }
+                }
                 HStack(alignment: .bottom, spacing: 8) {
                     ForEach(week) { day in
                         let isToday = Calendar.current.isDateInToday(day.start)
@@ -404,5 +475,184 @@ struct FocusHistorySection: View {
     private func dayAccessibilityLabel(_ day: FlintHistoryDay) -> String {
         let date = day.start.formatted(date: .abbreviated, time: .omitted)
         return Self.dayAccessibilityLabel(dateText: date, seconds: day.focusedSeconds)
+    }
+
+    // MARK: Calm 7-day consistency
+
+    private func activeFocusDaysRow(_ consistency: FlintFocusConsistency) -> some View {
+        let valueText = FocusHistoryText.activeFocusDaysValue(consistency)
+        let valueColor = consistency.activeDays > 0 ? FlintBrand.emberText : FlintBrand.mist
+        let caption = FocusHistoryText.activeFocusDaysCaption(consistency)
+        let unconfirmedText = FocusHistoryText.unconfirmed(count: consistency.unconfirmedCount)
+
+        let labelView = Text(FocusHistoryText.activeFocusDaysTitle)
+            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+            .foregroundStyle(FlintBrand.mist)
+        let amountView = Text(valueText)
+            .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+            .monospacedDigit()
+            .foregroundStyle(valueColor)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    labelView.fixedSize(horizontal: false, vertical: true)
+                    amountView.fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        labelView.fixedSize()
+                        Spacer(minLength: 8)
+                        amountView.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        labelView.fixedSize(horizontal: false, vertical: true)
+                        amountView.fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if let caption {
+                Text(caption)
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let unconfirmedText {
+                Text(unconfirmedText)
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.activeFocusDaysAccessibilityLabel(consistency))
+        .accessibilityIdentifier("history.activeFocusDays")
+    }
+
+    // MARK: Local-only CSV export
+
+    private var exportFooterSection: some View {
+        let canExport = FocusHistoryText.canExport(history.summary) && !isPreparingExport && !isAppLocked
+        let isUnavailable = history.summary?.availability == .unavailable
+        let isDegraded = history.summary?.availability == .degraded || exportDegradedNotice
+
+        return FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    startExport()
+                } label: {
+                    Label {
+                        Text(FocusHistoryText.exportButtonTitle)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                .frame(minHeight: 44)
+                .disabled(!canExport)
+                .accessibilityIdentifier("history.exportCSV")
+                .accessibilityLabel("Export focus history as CSV")
+                .accessibilityHint(FocusHistoryText.exportAccessibilityHint(summary: history.summary))
+
+                Text(FocusHistoryText.exportCaption)
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isUnavailable, exportFeedback == nil {
+                    Text(FocusHistoryText.exportUnavailableNote)
+                        .font(FlintFont.text(12, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.mist)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if isDegraded {
+                    Text(FocusHistoryText.exportDegradedNote)
+                        .font(FlintFont.text(12, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.mist)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if let exportFeedback {
+                    Text(exportFeedback)
+                        .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
+                        .foregroundStyle(exportIsError ? FlintBrand.danger : FlintBrand.mist)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("history.exportFeedback")
+                }
+            }
+        }
+    }
+
+    private func startExport() {
+        guard !isPreparingExport, !isAppLocked else { return }
+        exportRequestID &+= 1
+        let requestID = exportRequestID
+        exportFeedback = nil
+        exportIsError = false
+        exportDegradedNotice = false
+        isPreparingExport = true
+        history.exportCSV { result in
+            guard requestID == exportRequestID, scenePhase == .active, !isAppLocked else {
+                if requestID == exportRequestID {
+                    dismissExportAndClearDocument()
+                }
+                return
+            }
+            isPreparingExport = false
+            switch result {
+            case .unavailable:
+                exportDocument = nil
+                isExportingCSV = false
+                setExportFeedback(FocusHistoryText.exportUnavailableMessage, isError: true)
+            case .empty:
+                exportDocument = nil
+                isExportingCSV = false
+                setExportFeedback(FocusHistoryText.exportEmptyMessage, isError: false)
+            case let .ready(csv, isDegraded):
+                exportDegradedNotice = isDegraded
+                exportFilename = history.exportDefaultFilename()
+                exportDocument = FocusHistoryCSVDocument(csv: csv)
+                isExportingCSV = true
+            }
+        }
+    }
+
+    private func handleExportCompletion(_ result: Result<URL, Error>) {
+        exportDocument = nil
+        isExportingCSV = false
+        switch result {
+        case .success:
+            setExportFeedback(FocusHistoryText.exportSuccessMessage, isError: false)
+        case let .failure(error):
+            if Self.isExportCancellation(error) {
+                exportFeedback = nil
+                exportIsError = false
+            } else {
+                setExportFeedback(FocusHistoryText.exportFailureMessage, isError: true)
+            }
+        }
+    }
+
+    private func dismissExportAndClearDocument() {
+        exportRequestID &+= 1
+        isPreparingExport = false
+        isExportingCSV = false
+        exportDocument = nil
+    }
+
+    private func setExportFeedback(_ message: String, isError: Bool) {
+        exportFeedback = message
+        exportIsError = isError
+        UIAccessibility.post(notification: .announcement, argument: message)
     }
 }

@@ -12,6 +12,7 @@ final class FocusHistoryModel: ObservableObject {
     }()
 
     @Published private(set) var summary: FlintHistorySummary?
+    @Published private(set) var refreshRevision: Int = 0
     let isPreview: Bool
     let presentsCompletions: Bool
     let acknowledgementKey: String
@@ -46,6 +47,7 @@ final class FocusHistoryModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.summary = summary
+                self.refreshRevision &+= 1
                 completion?(summary)
             }
         }
@@ -58,6 +60,28 @@ final class FocusHistoryModel: ObservableObject {
             let success = store.clear(keepingRunningSession: keep)
             DispatchQueue.main.async { self?.refresh(); completion(success, success && keep != nil) }
         }
+    }
+
+    /// Reads a fresh non-mutating snapshot on the history worker queue and projects it
+    /// into an in-memory RFC 4180 CSV payload. Never mutates `FlintHistoryStore` on disk.
+    func exportCSV(completion: @escaping (FlintHistoryCSVExportResult) -> Void) {
+        let now = clock(), timeZone = calendar.timeZone, active = activeSession()
+        sink.perform { store in
+            let snapshot = store.readOnlySnapshot()
+            let result = FlintHistoryCSVExporter.export(
+                snapshot,
+                activeSessionID: active?.id,
+                now: now,
+                timeZone: timeZone
+            )
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    func exportDefaultFilename() -> String {
+        FlintHistoryCSVExporter.defaultFilename(for: clock(), timeZone: calendar.timeZone)
     }
 
     func completionToPresent(in summary: FlintHistorySummary, defaults: UserDefaults = .standard) -> FlintHistorySessionSummary? {
@@ -84,13 +108,54 @@ final class FocusHistoryModel: ObservableObject {
 enum FocusHistoryText {
     static let definition = "Counts focus sessions you start. Schedules and limits aren’t counted."
     static let degraded = "Some history couldn’t be read."
+    static let activeFocusDaysTitle = "Active focus days (last 7 days)"
+    static let exportButtonTitle = "Export focus history (CSV)"
+    static let exportCaption = "Durations and breaks only. No app names or custom titles. Stays on this phone."
+    static let exportUnavailableMessage = "Focus history is unavailable right now. Nothing was exported."
+    static let exportUnavailableNote = "Focus history is unavailable right now."
+    static let exportEmptyMessage = "No focus sessions to export yet."
+    static let exportDegradedNote = "Some history couldn’t be read. Only readable sessions are exported."
+    static let exportSuccessMessage = "Focus history exported."
+    static let exportFailureMessage = "Couldn’t export focus history. Try again."
 
-    static func unconfirmed(_ days: [FlintHistoryDay]) -> String? {
-        let count = days.reduce(0) { $0 + $1.unconfirmed }
+    static func unconfirmed(count: Int) -> String? {
         guard count > 0 else { return nil }
         if count == 1 { return NSLocalizedString("1 session couldn’t be confirmed.", comment: "Unconfirmed focus history") }
         return String.localizedStringWithFormat(NSLocalizedString("%ld sessions couldn’t be confirmed.",
             comment: "Unconfirmed focus history count"), count)
+    }
+
+    static func unconfirmed(_ days: [FlintHistoryDay]) -> String? {
+        unconfirmed(count: days.reduce(0) { $0 + $1.unconfirmed })
+    }
+
+    static func activeFocusDaysValue(_ consistency: FlintFocusConsistency) -> String {
+        let denominator = consistency.isPartialWindow ? consistency.observedDays : consistency.windowDays
+        return "\(consistency.activeDays) of \(denominator)"
+    }
+
+    static func activeFocusDaysCaption(_ consistency: FlintFocusConsistency) -> String? {
+        if consistency.isPartialWindow, let first = consistency.firstObservedDay {
+            return "Tracked since \(first.formatted(.dateTime.month(.abbreviated).day()))"
+        }
+        if consistency.activeDays == 0 && consistency.observedDays == consistency.windowDays && consistency.windowDays > 0 {
+            return "No focus sessions in the last 7 days."
+        }
+        return nil
+    }
+
+    static func canExport(_ summary: FlintHistorySummary?) -> Bool {
+        guard let summary else { return false }
+        return (summary.availability == .value || summary.availability == .degraded) && !summary.sessions.isEmpty
+    }
+
+    static func exportAccessibilityHint(summary: FlintHistorySummary?) -> String {
+        guard let summary else { return "Available once focus history finishes loading." }
+        if summary.availability == .unavailable { return exportUnavailableNote }
+        if summary.availability == .empty || summary.sessions.isEmpty {
+            return "Start a focus session before exporting."
+        }
+        return "Saves a local CSV of focus durations and breaks without app names or custom titles."
     }
 
     static func duration(_ seconds: TimeInterval?) -> String {

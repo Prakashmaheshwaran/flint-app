@@ -6,6 +6,7 @@ import FlintCore
 /// DeviceActivityReport; only the extension can decide whether returned usage is empty.
 struct StatsView: View {
     @ObservedObject var auth: AuthorizationModel
+    @EnvironmentObject private var appLock: FlintAppLock
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var range: InsightsRange = .week
@@ -38,7 +39,11 @@ struct StatsView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        FocusHistorySection(history: history, range: range)
+                        FocusHistorySection(
+                            history: history,
+                            range: range,
+                            isAppLocked: appLock.state.isLocked || appLock.state.isProtected
+                        )
                         screenTimeCard
                     }
                     .padding(.horizontal, gutter)
