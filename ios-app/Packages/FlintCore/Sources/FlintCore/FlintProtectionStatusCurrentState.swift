@@ -24,27 +24,14 @@ extension FlintProtectionStatusBuilder.RuleInput {
                 schedule: rule.schedule, enabled: rule.enabled, armed: armed, observed: observed, now: now, calendar: calendar)
         }
         var resolved = clock ?? .system; resolved.now = { now }
-        let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: resolved)
+        let projection = rule.displaySchedule(at: now, clock: resolved)
         // A finished one-shot is history, not a cause: it is deliberately unregistered, so it must
         // not publish registration_unobserved/failed or degrade every other surface's status.
-        let finishedOneShot = rule.oneShot.map { timeline >= $0.end && rule.occurrence(at: now, clock: resolved) == nil } ?? false
-        func displayed(_ window: FlintRuleWindow) -> DateInterval {
-            let display = FlintRuleOccurrenceClock.display(window, for: rule, clock: resolved)
-            return .init(start: display.start, end: display.end)
-        }
-        let current = rule.occurrence(at: now, clock: resolved).map(displayed)
-        let next: DateInterval?
-        if let oneShot = rule.oneShot {
-            next = oneShot.start > timeline ? displayed(oneShot) : nil
-        } else {
-            next = FlintScheduleWindow.resolve(rule.schedule, at: timeline, calendar: rule.ruleCalendar)?.next.map {
-                displayed(.init(start: $0.start, end: $0.end))
-            }
-        }
         return .init(id: rule.id, kind: rule.oneShot == nil ? kind : .oneShotSchedule,
-            displayName: rule.name, tier: rule.breakLevel, enabled: rule.enabled && !finishedOneShot,
+            displayName: rule.name, tier: rule.breakLevel, enabled: rule.enabled && !projection.finished,
             armed: armed, observed: observed, available: rule.validationIssue == nil,
-            currentWindow: current, nextWindow: next)
+            currentWindow: projection.current, nextWindow: projection.next,
+            nextBoundary: projection.nextBoundary)
     }
 }
 

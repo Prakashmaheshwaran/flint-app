@@ -31,6 +31,7 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
         endHour: Int = 17,
         endMinute: Int = 0,
         tier: BreakLevel = .hardcore,
+        selection: FamilyActivitySelection = FamilyActivitySelection(),
         enabled: Bool = true,
         timeZoneID: String = "UTC",
         oneShot: FlintRuleWindow? = nil,
@@ -47,6 +48,7 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
                 endMinute: endMinute
             ),
             breakLevel: tier,
+            selection: selection,
             allowListMode: false,
             enabled: enabled,
             protection: FlintRuleProtection(timeZoneID: timeZoneID),
@@ -196,7 +198,9 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
     func testSKIPU04SuppressionAutomaticResumptionAndAutoExpiryCleanup() throws {
         let h = try RuleHarness(); defer { h.clean() }
         h.now = try date("2026-10-26T08:00:00Z")
-        let installed = installRules([makeRecurringRule()], in: h)[0]
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [try fictionalRuleToken("synth-app")]
+        let installed = installRules([makeRecurringRule(selection: selection)], in: h)[0]
         let controller = FlintSchedulesController(environment: h.environment)
         XCTAssertEqual(controller.skipNextOccurrence(installed.id, revision: installed.revision, origin: .interactive), .applied)
 
@@ -216,9 +220,11 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
         XCTAssertTrue(FlintRuleMonitor(environment: h.environment).handle(.start, activity: skippedRule.activityName))
         XCTAssertTrue(h.appliedSchedules.isEmpty, "Monitor must not shield during skipped window")
 
-        // After Mon 17:00, reload() auto-clears skippedOccurrence = nil.
+        let activitiesBeforeReload = h.center.activities
+        // After Mon 17:00, reload() auto-clears skippedOccurrence = nil while keeping the armed monitor registered.
         h.advance(8 * 3_600 + 60) // Mon 17:01
-        _ = controller.reload()
+        XCTAssertTrue(controller.reload().isEmpty)
+        XCTAssertEqual(h.center.activities, activitiesBeforeReload)
         let cleaned = try XCTUnwrap(h.load(FlintScheduleRule.self).first(where: { $0.id == installed.id }))
         XCTAssertNil(cleaned.skippedOccurrence, "Expired skip must auto-clear after skipped.end")
 
@@ -609,17 +615,27 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
         XCTAssertTrue(tuesday.hasOverlap)
 
         // Back-to-back handover exclusion: focus-1 (09:00–17:00, skipped Mon) + evening-1 (17:00–21:00)
-        // produces 0 handovers on Monday, and resumes the 17:00 handover on Tuesday.
+        // produces 0 handovers on Monday, and resumes the 17:00 handover on Tuesday (24h en_GB & 12h en_US_POSIX).
         let handoverTimeline = ScheduleTimeline(rules: [focusRule, handoverSibling], at: monMorning, calendar: utcCal, clock: clock)
-        let handoverWeek = ScheduleWeek(
+        let handoverWeekGB = ScheduleWeek(
+            rules: [focusRule, handoverSibling],
+            timeline: handoverTimeline,
+            locale: Locale(identifier: "en_GB"),
+            isOccurrenceSkipped: { rule, window in handoverTimeline[rule]?.skipped == window }
+        )
+        XCTAssertFalse(handoverWeekGB.days[0].hasHandover, "Skipped occurrence must not claim Back-to-back handover")
+        XCTAssertTrue(handoverWeekGB.days[1].hasHandover, "Resuming occurrence restores Back-to-back handover")
+        XCTAssertEqual(handoverWeekGB.days[1].handoverTimes, ["17:00"])
+
+        let handoverWeekUS = ScheduleWeek(
             rules: [focusRule, handoverSibling],
             timeline: handoverTimeline,
             locale: enUS,
             isOccurrenceSkipped: { rule, window in handoverTimeline[rule]?.skipped == window }
         )
-        XCTAssertFalse(handoverWeek.days[0].hasHandover, "Skipped occurrence must not claim Back-to-back handover")
-        XCTAssertTrue(handoverWeek.days[1].hasHandover, "Resuming occurrence restores Back-to-back handover")
-        XCTAssertEqual(handoverWeek.days[1].handoverTimes, ["17:00"])
+        XCTAssertFalse(handoverWeekUS.days[0].hasHandover)
+        XCTAssertTrue(handoverWeekUS.days[1].hasHandover)
+        XCTAssertEqual(handoverWeekUS.days[1].handoverTimes, ["5:00 PM"])
 
         // ScheduleDuplication clears skippedOccurrence = nil on cloned drafts.
         var selection = FamilyActivitySelection()
@@ -635,6 +651,84 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
             return XCTFail("Expected duplication to succeed, got \(dupResult)")
         }
         XCTAssertNil(draft.skippedOccurrence, "Duplicated schedule draft must never inherit skippedOccurrence")
+    }
+
+    // MARK: - SKIP-F2: ProtectionStatus RuleInput.schedule excludes skipped occurrence
+
+    func testProtectionStatusRuleInputExcludesSkippedOccurrenceAndPublishesResumptionWindow() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        // Monday 2026-10-26 08:00 UTC (before Mon 09:00–17:00 skipped occurrence).
+        h.now = try date("2026-10-26T08:00:00Z")
+        let utcCal = try makeCalendar(timeZoneID: "UTC")
+        let installed = installRules([makeRecurringRule()], in: h)[0]
+        let controller = FlintSchedulesController(environment: h.environment)
+        XCTAssertEqual(controller.skipNextOccurrence(installed.id, revision: installed.revision, origin: .interactive), .applied)
+        let skipped = try XCTUnwrap(h.load(FlintScheduleRule.self).first(where: { $0.id == installed.id }))
+
+        let expectedTuesday = DateInterval(
+            start: try date("2026-10-27T09:00:00Z"),
+            end: try date("2026-10-27T17:00:00Z")
+        )
+        let expectedSkipEnd = try date("2026-10-26T17:00:00Z")
+
+        let beforeSkip = FlintProtectionStatusBuilder.RuleInput.schedule(
+            skipped,
+            armed: true,
+            observed: true,
+            now: h.now,
+            calendar: utcCal,
+            clock: h.clock
+        )
+        XCTAssertNil(beforeSkip.currentWindow)
+        XCTAssertEqual(beforeSkip.nextWindow, expectedTuesday)
+        XCTAssertEqual(beforeSkip.nextBoundary, expectedSkipEnd)
+
+        let snapshot = FlintProtectionStatusBuilder.make(.init(
+            now: h.now,
+            quotaCalendar: utcCal,
+            rules: [beforeSkip],
+            authorized: true,
+            pass: .init(eligibility: .available),
+            timeIntegrity: nil,
+            timeIntegrityApplies: false
+        ))
+        XCTAssertEqual(snapshot.nextOccurrence?.start, expectedTuesday.start)
+        XCTAssertEqual(snapshot.nextOccurrence?.end, expectedTuesday.end)
+        XCTAssertEqual(snapshot.validUntil, expectedSkipEnd)
+
+        // During the skipped window (Mon 10:00 UTC), currentWindow stays nil and nextWindow stays Tuesday.
+        h.advance(2 * 3_600)
+        let duringSkip = FlintProtectionStatusBuilder.RuleInput.schedule(
+            skipped,
+            armed: true,
+            observed: true,
+            now: h.now,
+            calendar: utcCal,
+            clock: h.clock
+        )
+        XCTAssertNil(duringSkip.currentWindow)
+        XCTAssertEqual(duringSkip.nextWindow, expectedTuesday)
+        XCTAssertEqual(duringSkip.nextBoundary, expectedSkipEnd)
+
+        // Weekly rule (Mondays only) with Monday skipped falls back to next Monday (not nil or skipped Monday).
+        h.now = try date("2026-10-26T08:00:00Z")
+        let weekly = installRules([makeRecurringRule(id: "weekly-mon", name: "Weekly", days: [2])], in: h)[0]
+        XCTAssertEqual(controller.skipNextOccurrence(weekly.id, revision: weekly.revision, origin: .interactive), .applied)
+        let skippedWeekly = try XCTUnwrap(h.load(FlintScheduleRule.self).first(where: { $0.id == weekly.id }))
+        let weeklyInput = FlintProtectionStatusBuilder.RuleInput.schedule(
+            skippedWeekly,
+            armed: true,
+            observed: true,
+            now: h.now,
+            calendar: utcCal,
+            clock: h.clock
+        )
+        XCTAssertNil(weeklyInput.currentWindow)
+        XCTAssertEqual(
+            weeklyInput.nextWindow,
+            DateInterval(start: try date("2026-11-02T09:00:00Z"), end: try date("2026-11-02T17:00:00Z"))
+        )
+        XCTAssertEqual(weeklyInput.nextBoundary, expectedSkipEnd)
     }
 
     // MARK: - SKIP-U10: 375pt Light/Dark Default & AX5 Layout Checks

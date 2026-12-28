@@ -260,24 +260,22 @@ struct RulesView: View {
             }
             .alert(
                 ScheduleSkipPresentation.confirmationTitle,
-                isPresented: Binding(get: { confirmingSkipRule != nil }, set: { if !$0 { confirmingSkipRule = nil } })
-            ) {
+                isPresented: Binding(get: { confirmingSkipRule != nil }, set: { if !$0 { confirmingSkipRule = nil } }),
+                presenting: confirmingSkipRule
+            ) { target in
                 Button(ScheduleSkipPresentation.cancelButtonTitle, role: .cancel) {
                     confirmingSkipRule = nil
                 }
                 Button(ScheduleSkipPresentation.confirmButtonTitle) {
-                    if let target = confirmingSkipRule {
-                        confirmingSkipRule = nil
-                        executeSkip(target)
-                    }
+                    confirmingSkipRule = nil
+                    executeSkip(target)
                 }
-            } message: {
-                if let target = confirmingSkipRule,
-                   case let .eligible(next, resumes) = ScheduleSkipPresentation.eligibility(
-                       for: target,
-                       projection: vm.timeline[target],
-                       now: now
-                   ) {
+            } message: { target in
+                if case let .eligible(next, resumes) = ScheduleSkipPresentation.eligibility(
+                    for: target,
+                    projection: vm.timeline[target],
+                    now: now
+                ) {
                     Text(ScheduleSkipPresentation.confirmationMessage(
                         ruleName: target.name,
                         next: next,
