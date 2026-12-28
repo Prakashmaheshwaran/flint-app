@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `ef6b735` passed 1,972 simulator tests with zero failures (1,973 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `07a6664` passed 1,977 simulator tests with zero failures (1,978 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -50,7 +50,9 @@ Five mixed-status, stale-snapshot and tier-labeling tests reproduced 37 assertio
 
 Two more delayed-block tests reproduced 9 assertion failures on `8b71214` before the exit-repair adjustment, and the focused simulator pass caught a regression on persistent shield-write failures before restricting `taintedHealthyBlockID` to confirmed unhealthy clears. At `ef6b735`, all 100 tests in `FlintDelayedBlockTests` passed and the full iOS gate passed 1,972 tests (1,973 executed) with one signed-host skip, zero failures and zero runtime UI warnings. The checks cover transient monitor or Screen Time authorization loss during exit cleanup and flagging a replaced active block for repair when exit restore fails under a busy ledger lock.
 
-Independent review remains open for cooldown cleanup when the last automatic retry could be lost, interrupted preset recovery and the delayed-block exit repair at `ef6b735`. Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
+Four new usage-cooldown regression tests reproduced 24 assertion failures on `a6e1f48` before the capacity clear-commit, state-revision ABA and unavailable-pass preservation repair, and a fifth test verifies legacy cooldown JSON decoding without the new revision field. After independent static review and the fix at `07a6664`, all 105 tests in `FlintDelayedBlockTests` and all 40 tests in `FlintUsageCooldownPolicyTests` passed, and the full iOS gate passed 1,977 tests (1,978 executed) with one signed-host skip, zero failures and zero runtime UI warnings.
+
+Independent review remains open for the delayed-block exit repair at `ef6b735` and interrupted preset recovery; two Xcode simulator failures remain to resolve on the Instagram retry-cleanup draft before integration. Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
