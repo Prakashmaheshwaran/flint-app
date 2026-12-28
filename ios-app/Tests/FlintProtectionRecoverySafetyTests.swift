@@ -1,5 +1,6 @@
 import XCTest
 import DeviceActivity
+import ManagedSettings
 @testable import FlintCore
 
 final class FlintProtectionRecoverySafetyTests: XCTestCase {
@@ -149,27 +150,193 @@ final class FlintProtectionRecoverySafetyTests: XCTestCase {
         try withDefaults { defaults in
             let center = FakeActivityCenter()
             let name = "flint.limit.normalized"
+            let app: ApplicationToken = try fictionalRuleToken("norm-app")
             var request = activity(name)
-            request.events = [.init("budget"): .init(threshold: .init(minute: 60))]
-            var components = DateComponents(hour: 9, minute: 0, second: 0)
-            components.calendar = Calendar(identifier: .gregorian)
-            components.timeZone = TimeZone(secondsFromGMT: 0)
+            request.events = [.init("budget"): limitEvent(apps: [app], threshold: .init(minute: 60), includesPastActivity: true)]
+            var startComponents = DateComponents(hour: 9, minute: 0, second: 0)
+            startComponents.calendar = Calendar(identifier: .gregorian)
+            startComponents.timeZone = TimeZone(secondsFromGMT: 0)
+            var thresholdComponents = DateComponents(hour: 1, minute: 0, second: 0, nanosecond: 0)
+            thresholdComponents.calendar = Calendar(identifier: .gregorian)
+            thresholdComponents.timeZone = TimeZone(secondsFromGMT: 0)
+            let normalizedEvents: [DeviceActivityEvent.Name: DeviceActivityEvent] = [
+                .init("budget"): limitEvent(apps: [app], threshold: thresholdComponents, includesPastActivity: true),
+            ]
             center.held[.init(name)] = .init(name: name,
-                schedule: .init(intervalStart: components, intervalEnd: .init(hour: 17, minute: 0, second: 0), repeats: true),
-                events: [.init("budget"): .init(threshold: .init(hour: 1, minute: 0, second: 0))])
+                schedule: .init(intervalStart: startComponents, intervalEnd: .init(hour: 17, minute: 0, second: 0), repeats: true),
+                events: normalizedEvents)
             let reconcile = {
                 FlintActivityRegistration.reconcile([request], prefix: "flint.limit.", enabled: 1,
                     validationFailures: [], center: center, defaults: defaults)
             }
             XCTAssertEqual(reconcile().observed, 1)
             XCTAssertTrue(center.starts.isEmpty)
-            // A further OS representation difference uses name presence + the last observed,
-            // unchanged desired definition, not opaque framework equality or another start.
-            center.held[.init(name)] = activity(name, hour: 8)
+            // A further OS schedule representation difference still avoids restart churn when
+            // the live usage event identity remains intact (including 1h vs 60m normalization).
+            var shiftedSchedule = activity(name, hour: 8)
+            shiftedSchedule.events = normalizedEvents
+            center.held[.init(name)] = shiftedSchedule
             XCTAssertEqual(reconcile().observed, 1)
             XCTAssertTrue(center.starts.isEmpty)
-            request.events = [.init("budget"): .init(threshold: .init(minute: 90))]
+            request.events = [.init("budget"): limitEvent(apps: [app], threshold: .init(minute: 90), includesPastActivity: true)]
             XCTAssertEqual(reconcile().attempted, 1, "a real desired edit still registers")
+        }
+    }
+
+    func testPersistedLimitDefinitionStillVerifiesLiveEventAndPerformsOneBoundedRepair() throws {
+        let appA: ApplicationToken = try fictionalRuleToken("persisted-app-a")
+        let appB: ApplicationToken = try fictionalRuleToken("persisted-app-b")
+        let catA: ActivityCategoryToken = try fictionalRuleToken("persisted-cat-a")
+        let webA: WebDomainToken = try fictionalRuleToken("persisted-web-a")
+        let name = "flint.limit.persisted"
+        let eventName = DeviceActivityEvent.Name("flint.limitEvent.persisted")
+        let expectedEvent = limitEvent(apps: [appA], categories: [catA], webDomains: [webA],
+                                       threshold: .init(minute: 60), includesPastActivity: true)
+
+        var driftedCases: [(String, [DeviceActivityEvent.Name: DeviceActivityEvent])] = [
+            ("absent-event", [:]),
+            ("substituted-event", [.init("flint.limitEvent.wrong"): expectedEvent]),
+            ("wrong-budget", [eventName: limitEvent(apps: [appA], categories: [catA], webDomains: [webA],
+                                                    threshold: .init(minute: 45), includesPastActivity: true)]),
+            ("wrong-selection", [eventName: limitEvent(apps: [appB], categories: [catA], webDomains: [webA],
+                                                       threshold: .init(minute: 60), includesPastActivity: true)]),
+        ]
+        if #available(iOS 17.4, *) {
+            driftedCases.append(("includesPastActivity-false", [
+                eventName: DeviceActivityEvent(applications: [appA], categories: [catA], webDomains: [webA],
+                                               threshold: .init(minute: 60), includesPastActivity: false),
+            ]))
+        }
+
+        for (label, driftedEvents) in driftedCases {
+            try withDefaults { defaults in
+                let center = FakeActivityCenter()
+                var request = activity(name)
+                request.events = [eventName: expectedEvent]
+                center.held[.init(name)] = request
+
+                // Pass 1: seed persisted definition with a healthy live registration.
+                let seeded = FlintActivityRegistration.reconcile(
+                    [request], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults
+                )
+                XCTAssertEqual(seeded.observed, 1, label)
+                XCTAssertTrue(center.starts.isEmpty, label)
+                XCTAssertEqual(FlintActivityDefinition.load(from: defaults)[name], request.definition, label)
+
+                // Drift live events while keeping activity name, schedule, and persisted definition intact.
+                center.held[.init(name)]?.events = driftedEvents
+
+                // Pass 2: persisted-definition hit must NOT hide live event drift; perform one bounded repair.
+                let repaired = FlintActivityRegistration.reconcile(
+                    [request], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults
+                )
+                XCTAssertEqual(repaired.attempted, 1, "one bounded repair for \(label)")
+                XCTAssertEqual(repaired.observed, 1, label)
+                XCTAssertTrue(repaired.failures.isEmpty, label)
+                XCTAssertEqual(center.starts, [name], label)
+
+                // Pass 3: no churn once repaired.
+                let steady = FlintActivityRegistration.reconcile(
+                    [request], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults
+                )
+                XCTAssertEqual(steady.attempted, 0, "no restart churn after repair (\(label))")
+                XCTAssertEqual(steady.observed, 1, label)
+                XCTAssertEqual(center.starts, [name], label)
+            }
+        }
+    }
+
+    func testFailedLimitEventRepairPreservesFinitePredecessorWithoutEarlyClearOrStop() throws {
+        let app: ApplicationToken = try fictionalRuleToken("predecessor-app")
+        let end = Date(timeIntervalSinceReferenceDate: 50_000)
+        let oldEvent = DeviceActivityEvent.Name("flint.limitEvent.rule1.i00000000000000000000000000000001.r1")
+        let newEvent = DeviceActivityEvent.Name("flint.limitEvent.rule1.i00000000000000000000000000000001.r2")
+        let oldName = "flint.limit.rule1.i00000000000000000000000000000001.r1"
+        let newName = "flint.limit.rule1.i00000000000000000000000000000001.r2"
+
+        // Case A: Different-name replacement fails because startMonitoring drops the live event or throws.
+        for throwOnStart in [false, true] {
+            try withDefaults { defaults in
+                let center = FakeActivityCenter()
+                var predecessor = activity(oldName)
+                predecessor.events = [oldEvent: limitEvent(apps: [app], threshold: .init(minute: 30), includesPastActivity: true)]
+                center.held[.init(oldName)] = predecessor
+
+                var successor = activity(newName)
+                successor.events = [newEvent: limitEvent(apps: [app], threshold: .init(minute: 45), includesPastActivity: true)]
+                successor.retainedUntil = end
+
+                if throwOnStart {
+                    center.refused = [newName]
+                } else {
+                    center.onStartEvents = { _, _ in [:] }
+                }
+
+                var cleared: [String] = []
+                let report = FlintActivityRegistration.reconcile(
+                    [successor], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults, now: end.addingTimeInterval(-60),
+                    onRemove: { cleared.append($0) }
+                )
+                XCTAssertEqual(report.attempted, 1)
+                XCTAssertEqual(report.observed, 0)
+                XCTAssertEqual(report.failures.count, 1)
+                XCTAssertTrue(center.stops.isEmpty, "failed replacement must not stop finite predecessor")
+                XCTAssertTrue(cleared.isEmpty, "failed replacement must not clear finite predecessor early")
+                XCTAssertNotNil(center.held[.init(oldName)], "predecessor must remain active in iOS")
+            }
+        }
+
+        // Case B: Same-name persisted-definition hit with missing live event and failed repair (throw or hideAccepted).
+        for useHideAccepted in [false, true] {
+            try withDefaults { defaults in
+                let center = FakeActivityCenter()
+                let sameName = "flint.limit.samePredecessor"
+                let eventKey = DeviceActivityEvent.Name("flint.limitEvent.samePredecessor")
+                var request = activity(sameName)
+                request.events = [eventKey: limitEvent(apps: [app], threshold: .init(minute: 30), includesPastActivity: true)]
+                request.retainedUntil = end
+                center.held[.init(sameName)] = request
+
+                XCTAssertEqual(FlintActivityRegistration.reconcile(
+                    [request], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults, now: end.addingTimeInterval(-120)
+                ).observed, 1)
+
+                // Live event disappears while the finite schedule still exists in iOS.
+                center.held[.init(sameName)]?.events = [:]
+                if useHideAccepted {
+                    center.hideAccepted = true
+                } else {
+                    center.refused = [sameName]
+                }
+
+                var cleared: [String] = []
+                let failed = FlintActivityRegistration.reconcile(
+                    [request], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults, now: end.addingTimeInterval(-60),
+                    onRemove: { cleared.append($0) }
+                )
+                XCTAssertEqual(failed.attempted, 1, "one bounded repair attempt")
+                XCTAssertEqual(failed.observed, 0)
+                XCTAssertEqual(failed.failures.count, 1)
+                XCTAssertTrue(center.stops.isEmpty)
+                XCTAssertTrue(cleared.isEmpty, "surviving finite schedule keeps its shield until end")
+
+                // Subsequent reconcile still refuses to trust the persisted definition while live events stay missing.
+                let retry = FlintActivityRegistration.reconcile(
+                    [request], prefix: "flint.limit.", enabled: 1, validationFailures: [],
+                    center: center, defaults: defaults, now: end.addingTimeInterval(-30),
+                    onRemove: { cleared.append($0) }
+                )
+                XCTAssertEqual(retry.attempted, 1)
+                XCTAssertEqual(retry.observed, 0)
+                XCTAssertEqual(retry.failures.count, 1)
+                XCTAssertTrue(cleared.isEmpty)
+            }
         }
     }
 
@@ -258,6 +425,24 @@ final class FlintProtectionRecoverySafetyTests: XCTestCase {
 
     private func activity(_ name: String, hour: Int = 9) -> FlintActivityRegistration {
         .init(name: name, schedule: .init(intervalStart: .init(hour: hour), intervalEnd: .init(hour: 17), repeats: true))
+    }
+
+    private func limitEvent(
+        apps: Set<ApplicationToken> = [],
+        categories: Set<ActivityCategoryToken> = [],
+        webDomains: Set<WebDomainToken> = [],
+        threshold: DateComponents,
+        includesPastActivity: Bool
+    ) -> DeviceActivityEvent {
+        if #available(iOS 17.4, *) {
+            return DeviceActivityEvent(
+                applications: apps, categories: categories, webDomains: webDomains,
+                threshold: threshold, includesPastActivity: includesPastActivity
+            )
+        }
+        return DeviceActivityEvent(
+            applications: apps, categories: categories, webDomains: webDomains, threshold: threshold
+        )
     }
 
     private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {

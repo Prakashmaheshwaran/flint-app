@@ -60,16 +60,21 @@ struct FlintActivityRegistration {
         var failures = validationFailures
         var accepted: Set<String> = []
         for request in desired {
+            let expected = request.definition
             let name = DeviceActivityName(request.name)
-            let matchesNative = center.schedule(for: name).map {
-                FlintActivityDefinition(schedule: $0, events: center.events(for: name)) == request.definition
+            let liveSchedule = before.contains(name) ? center.schedule(for: name) : nil
+            let liveEvents = liveSchedule != nil ? center.events(for: name) : [:]
+            let eventsMatch = liveSchedule != nil && expected.matchesLiveEvents(liveEvents)
+            let matchesNative = liveSchedule.map {
+                FlintActivityDefinition(schedule: $0, events: liveEvents) == expected
             } ?? false
-            if before.contains(name), center.schedule(for: name) != nil, !request.configurationChanged,
-               matchesNative || definitions[request.name] == request.definition {
-                // Already held by iOS, with the requested definition. No restart/callback churn.
+            if before.contains(name), liveSchedule != nil, !request.configurationChanged, eventsMatch,
+               matchesNative || definitions[request.name] == expected {
+                // Already held by iOS, with matching live events and requested definition.
+                // No restart/callback churn.
                 armed += 1
                 accepted.insert(request.name)
-                definitions[request.name] = request.definition
+                definitions[request.name] = expected
                 continue
             }
             attempted += 1
@@ -77,7 +82,7 @@ struct FlintActivityRegistration {
                 try center.startMonitoring(name, during: request.schedule, events: request.events)
                 armed += 1
                 accepted.insert(request.name)
-                definitions[request.name] = request.definition
+                definitions[request.name] = expected
             } catch {
                 // A refused replacement is not authority to erase a last-good registration or
                 // shield (including a spent Time Limit or non-expiring Open-Limit shield).
@@ -87,17 +92,31 @@ struct FlintActivityRegistration {
         }
         // Observe after writes as well. Acceptance and observation are separate facts.
         let after = Set(center.activities)
-        let observed = desired.filter {
-            let name = DeviceActivityName($0.name)
-            // Real name observation + accepted/persisted definition also tolerates OS
-            // normalization beyond the fields above. This is registration evidence only.
-            return accepted.contains($0.name) && after.contains(name) && center.schedule(for: name) != nil
-                && definitions[$0.name] == $0.definition
+        var eventMismatches: Set<String> = []
+        let observed = desired.filter { request in
+            let name = DeviceActivityName(request.name)
+            let expected = request.definition
+            guard accepted.contains(request.name),
+                  after.contains(name),
+                  center.schedule(for: name) != nil,
+                  definitions[request.name] == expected else {
+                return false
+            }
+            // Real name observation + accepted/persisted definition tolerates OS schedule
+            // normalization beyond the fields above, but live usage events must still match
+            // (including on persisted-definition hits and after a successful startMonitoring).
+            guard expected.matchesLiveEvents(center.events(for: name)) else {
+                eventMismatches.insert(request.name)
+                return false
+            }
+            return true
         }.map(\.name).sorted()
         for request in desired where !observed.contains(request.name)
             && !failures.contains(where: { $0.activityName == request.name }) {
-            failures.append(.init(activityName: request.name,
-                                  reason: "The requested registration was not observed in iOS after reconciliation."))
+            let reason = eventMismatches.contains(request.name)
+                ? "The requested usage event was missing or did not match in iOS after reconciliation."
+                : "The requested registration was not observed in iOS after reconciliation."
+            failures.append(.init(activityName: request.name, reason: reason))
         }
         // Retire only AFTER replacement registration/observation. A refused successor never
         // authorizes removal of its predecessor's end callback or last-good shield (PC-12).
@@ -129,11 +148,19 @@ struct FlintActivityRegistration {
         }
         // Acceptance can be unobserved without throwing. Evaluate every finite cause only
         // after the native read, including whether an older registration still has an end.
+        let survivingPredecessors = Set(removed.map(\.rawValue)).subtracting(retired)
         for request in desired {
             guard let end = request.retainedUntil else { continue } // Open Limits have no finite expiry.
             let isObserved = observedNames.contains(request.name)
             let name = DeviceActivityName(request.name)
-            let hasEnd = after.contains(name) && center.schedule(for: name) != nil
+            let hasSurvivingPredecessorEnd = FlintRuleActivity.ruleID(request.name, prefix: prefix).map { id in
+                survivingPredecessors.contains { old in
+                    FlintRuleActivity.ruleID(old, prefix: prefix) == id
+                        && after.contains(.init(old))
+                        && center.schedule(for: .init(old)) != nil
+                }
+            } ?? false
+            let hasEnd = (after.contains(name) && center.schedule(for: name) != nil) || hasSurvivingPredecessorEnd
             if isObserved {
                 // Outside an active window, clear the abandoned store BEFORE dropping its
                 // expired bound. A repaired current window has its own observed native end;
