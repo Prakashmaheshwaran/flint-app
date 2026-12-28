@@ -403,7 +403,10 @@ final class FlintRuleArbiter {
     /// Called before native reconciliation AND by monitor start/end callbacks. A queued batch
     /// crosses its old logical end before today's adjacent occurrence can be materialized.
     @discardableResult
-    func applyQueued<Rule: FlintGatedRule>(_ type: Rule.Type) -> Bool {
+    func applyQueued<Rule: FlintGatedRule>(
+        _ type: Rule.Type,
+        preservingLimitActivity: (activity: String, event: String)? = nil
+    ) -> Bool {
         FlintRuleStoreLock.withLock(environment: env) {
             guard let loaded = self.load(type), var all = self.discardDeletes(loaded) else { return false }
             let now = self.env.clock.now()
@@ -417,6 +420,7 @@ final class FlintRuleArbiter {
                 self.rollback(prepared, previous: due)
                 var recovery = original
                 let reason = "The queued change couldn't be applied. The saved rule remains scheduled; Flint will retry at a safe boundary."
+                var rolledLimits: Set<String> = []
                 for old in due {
                     guard let index = recovery.firstIndex(where: { $0.id == old.id }),
                           let queue = old.protection?.queuedChange else { continue }
@@ -434,12 +438,16 @@ final class FlintRuleArbiter {
                             window: next, snapshot: queue.snapshot, fingerprint: queue.fingerprint, batchID: queue.batchID)
                         retry.failureReason = reason
                         retained.protection?.queuedChange = retry
+                        if retained is FlintLimitRule {
+                            rolledLimits.insert(retained.id)
+                        }
                     } else { retained.protection?.queuedChange?.failureReason = reason }
                     recovery[index] = retained
                 }
                 let saved = self.save(recovery)
                 if saved {
-                    for rule in recovery where due.contains(where: { $0.id == rule.id }) {
+                    for old in due {
+                        guard let rule = recovery.first(where: { $0.id == old.id }) else { continue }
                         let endedOneShot = rule.absoluteWindow.map { FlintRuleOccurrenceClock.isOver($0, for: rule, clock: self.env.clock) } ?? false
                         if rule.enabled && !endedOneShot {
                             let observed = self.env.center.activities.contains(.init(rule.activityName))
@@ -449,8 +457,26 @@ final class FlintRuleArbiter {
                                     existingWebStores: self.env.existingWebStores)
                             }
                             let armed = observed || self.prepare(rule, replacing: nil)
-                            if armed && rule.occurrence(at: now, clock: self.env.clock) != nil {
-                                self.finish([rule], replacing: [rule], resetTimeBudget: false)
+                            if let limit = rule as? FlintLimitRule, rolledLimits.contains(limit.id) {
+                                let hasOccurrence = limit.occurrence(at: now, clock: self.env.clock) != nil
+                                let preserving = preservingLimitActivity.map {
+                                    limit.activityName == $0.activity && limit.eventName == $0.event
+                                } == true
+                                let activeZero = limit.thresholdMinutes == 0 && hasOccurrence
+                                let reachedToday = FlintLimitThresholds.hasReached(limit, at: now, in: self.env.defaults, clock: self.env.clock)
+                                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: self.env.ledger(), clock: self.env.clock)
+                                if armed && hasOccurrence {
+                                    if activeZero || reachedToday || preserving {
+                                        self.finish([rule], replacing: [rule], resetTimeBudget: false)
+                                    } else {
+                                        self.finish([rule], replacing: [old], resetTimeBudget: true)
+                                    }
+                                } else if !hasOccurrence || (!activeZero && !reachedToday && !preserving) {
+                                    self.env.clearStore(limit.storeName)
+                                    self.env.clearLimitThreshold(limit.id)
+                                }
+                            } else if armed && rule.occurrence(at: now, clock: self.env.clock) != nil {
+                                self.finish([rule], replacing: [old], resetTimeBudget: false)
                             } else if rule.occurrence(at: now, clock: self.env.clock) == nil { self.env.clearStore(rule.storeName) } // independent natural end
                         } else if endedOneShot {
                             self.env.clearStore(rule.storeName)

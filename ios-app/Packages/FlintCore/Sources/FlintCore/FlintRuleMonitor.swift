@@ -329,7 +329,13 @@ public final class FlintRuleMonitor {
 
     private func process<Rule: FlintGatedRule>(_ type: Rule.Type, callback: Callback, activity: String) {
         if Rule.domain == .openLimits { env.reconcileOpenCredits() }
-        guard FlintRuleArbiter(environment: env).applyQueued(type),
+        let preservingLimitActivity: (activity: String, event: String)?
+        if case let .threshold(event) = callback, Rule.domain == .limits {
+            preservingLimitActivity = (activity: activity, event: event)
+        } else {
+            preservingLimitActivity = nil
+        }
+        guard FlintRuleArbiter(environment: env).applyQueued(type, preservingLimitActivity: preservingLimitActivity),
               let all = env.observedRules(type) else {
             restorePositiveSnapshot(type, callback: callback, activity: activity, markThreshold: true)
             env.recordState(Rule.domain.domain, FlintDesiredRules.unavailable(Rule.domain.domain, previous: env.loadHealth()))

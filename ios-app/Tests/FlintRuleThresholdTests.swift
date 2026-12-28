@@ -503,3 +503,353 @@ private final class MidnightNoOpWebWriter: FlintWebRestrictionWriting {
     func apply(_ config: FlintWebRestrictions, toStore storeName: String) {}
     func clear(store storeName: String) {}
 }
+
+// MARK: - Failed Queued Limit Rollover Regressions (F3)
+
+extension FlintRuleThresholdTests {
+    private func queueWeakeningLimitEdit(
+        _ rule: FlintLimitRule,
+        toMinutes: Int,
+        in fixture: PerStoreLimitFixture
+    ) throws -> (queued: FlintLimitRule, refusedActivityName: String, windowEnd: Date) {
+        var proposed = rule
+        proposed.thresholdMinutes = toMinutes
+        let arbiter = FlintRuleArbiter(environment: fixture.environment)
+        guard case let .deferRequired(ticket, end) = arbiter.upsert(proposed) else {
+            XCTFail("Expected deferRequired when weakening an active Hardcore limit")
+            throw NSError(domain: "FlintRuleThresholdTests", code: 1)
+        }
+        XCTAssertEqual(arbiter.upsert(proposed, confirmation: ticket), .queued(until: end))
+        let saved = try XCTUnwrap(fixture.harness.load(FlintLimitRule.self).first { $0.id == rule.id })
+        let snapshotData = try XCTUnwrap(saved.protection?.queuedChange?.snapshot)
+        let queuedTarget = try JSONDecoder().decode(FlintLimitRule.self, from: snapshotData)
+        return (saved, queuedTarget.activityName, end)
+    }
+
+    func testFailedQueuedLimitEditAtTrustedMidnightClearsStaleShieldWithAndWithoutPreviousMark() throws {
+        for hasPreviousMark in [true, false] {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var limit = try f.makeLimit(id: "b", name: "Hardcore B", thresholdMinutes: 30, tokenTag: "f3-mark-\(hasPreviousMark)")
+            limit.breakLevel = .hardcore
+            let installed = f.installLimits([limit])[0]
+            _ = try f.harness.ledger.read().get()
+
+            // Day 1: B hits its limit, then user queues a weakening edit (30m -> 60m).
+            XCTAssertTrue(f.monitor().handle(.threshold(installed.eventName), activity: installed.activityName))
+            XCTAssertEqual(f.nativeStores, [installed.storeName])
+            if !hasPreviousMark {
+                // Simulate a same-day migrated legacy limit or missing/cleared ADR-012 mark.
+                FlintLimitThresholds.clear(installed.id, in: f.harness.defaults)
+                _ = try f.harness.ledger.transaction { state in
+                    state.passLimitThresholds?[installed.id] = nil
+                }.get()
+            }
+
+            let queuedInfo = try queueWeakeningLimitEdit(installed, toMinutes: 60, in: f)
+            let day1Window = try XCTUnwrap(queuedInfo.queued.protection?.occurrence)
+
+            // Trusted midnight crosses into Day 2 while iOS rejects the replacement monitor.
+            let day2 = day1Window.end.addingTimeInterval(300)
+            f.harness.advance(to: day2)
+            f.harness.center.refused = [queuedInfo.refusedActivityName]
+
+            XCTAssertFalse(
+                FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self),
+                "applyQueued must report failure when replacement registration is refused (hasPreviousMark=\(hasPreviousMark))"
+            )
+
+            // Stale Day-1 shield must be cleared and never stamped as false Day-2 exhaustion.
+            XCTAssertTrue(
+                f.nativeStores.isEmpty,
+                "yesterday's stale shield must not carry into Day 2 (hasPreviousMark=\(hasPreviousMark))"
+            )
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [:],
+                "failed rollover must not stamp false Day-2 exhaustion (hasPreviousMark=\(hasPreviousMark))"
+            )
+
+            // Original Hardcore restriction and queued 30m -> 60m intent remain intact for Day 2's end.
+            let retained = try XCTUnwrap(f.harness.load(FlintLimitRule.self).first { $0.id == installed.id })
+            let day2Window = try XCTUnwrap(retained.templateOccurrence(at: f.harness.now))
+            XCTAssertEqual(retained.thresholdMinutes, 30)
+            XCTAssertEqual(retained.breakLevel, .hardcore)
+            XCTAssertEqual(retained.protection?.occurrence, day2Window)
+            XCTAssertEqual(retained.protection?.queuedChange?.window, day2Window)
+            XCTAssertNotNil(retained.protection?.queuedChange?.failureReason)
+            let preservedTarget = try JSONDecoder().decode(
+                FlintLimitRule.self,
+                from: try XCTUnwrap(retained.protection?.queuedChange?.snapshot)
+            )
+            XCTAssertEqual(preservedTarget.thresholdMinutes, 60)
+
+            // After iOS recovers on Day 2, reload, monitor callbacks, and Emergency Pass keep B clear.
+            f.harness.center.refused = []
+            FlintLimitsController(environment: f.environment).reload()
+            XCTAssertTrue(f.monitor().handle(.start, activity: retained.activityName))
+            XCTAssertTrue(f.monitor().handle(.end, activity: retained.activityName))
+            XCTAssertTrue(f.nativeStores.isEmpty)
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [:]
+            )
+
+            let pass = f.passController()
+            let preview = try pass.preview().get()
+            XCTAssertEqual(preview.scope.rules.first { $0.id == "timeLimit:\(installed.id)" }?.wasEnforcing, false)
+            _ = try pass.use(previewRevision: preview.revision, operationID: "f3-day2-pass-\(hasPreviousMark)").get()
+            _ = try pass.resumeNow().get()
+            XCTAssertTrue(f.nativeStores.isEmpty)
+
+            // On trusted Day 3, the preserved queued 30m -> 60m edit applies cleanly.
+            f.harness.advance(to: day2Window.end.addingTimeInterval(60))
+            XCTAssertTrue(FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self))
+            let applied = try XCTUnwrap(f.harness.load(FlintLimitRule.self).first { $0.id == installed.id })
+            XCTAssertEqual(applied.thresholdMinutes, 60)
+            XCTAssertNil(applied.protection?.queuedChange)
+        }
+    }
+
+    func testFailedQueuedLimitEditPreservesCurrentDayExhaustionOnThresholdAndAlreadyReachedControls() throws {
+        // Control A: Day-2 threshold fires for A while both A and stale Day-1 exhausted peer B fail applyQueued.
+        do {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var limitA = try f.makeLimit(id: "a", name: "Limit A", thresholdMinutes: 30, tokenTag: "f3-curr-a")
+            limitA.breakLevel = .hardcore
+            var limitB = try f.makeLimit(id: "b", name: "Limit B", thresholdMinutes: 30, tokenTag: "f3-curr-b")
+            limitB.breakLevel = .hardcore
+            let installed = f.installLimits([limitA, limitB])
+            let a = installed[0], b = installed[1]
+            _ = try f.harness.ledger.read().get()
+
+            // Day 1: B hits its limit (mark stripped to exercise the no-mark path too); A is unspent.
+            XCTAssertTrue(f.monitor().handle(.threshold(b.eventName), activity: b.activityName))
+            FlintLimitThresholds.clear(b.id, in: f.harness.defaults)
+            _ = try f.harness.ledger.transaction { $0.passLimitThresholds?[b.id] = nil }.get()
+
+            let queuedA = try queueWeakeningLimitEdit(a, toMinutes: 60, in: f)
+            let queuedB = try queueWeakeningLimitEdit(b, toMinutes: 60, in: f)
+
+            // Day 2: both replacement activities are refused when A fires its Day-2 threshold.
+            let day2 = try XCTUnwrap(queuedA.queued.protection?.occurrence?.end).addingTimeInterval(9 * 3600)
+            f.harness.advance(to: day2)
+            f.harness.center.refused = [queuedA.refusedActivityName, queuedB.refusedActivityName]
+
+            XCTAssertTrue(f.monitor().handle(.threshold(queuedA.queued.eventName), activity: queuedA.queued.activityName))
+            XCTAssertEqual(f.nativeStores, [a.storeName], "Day-2 threshold for A must stay shielded while stale peer B is cleared")
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [a.id: true]
+            )
+
+            f.harness.center.refused = []
+            FlintLimitsController(environment: f.environment).reload()
+            XCTAssertEqual(f.nativeStores, [a.storeName])
+            let pass = f.passController()
+            let preview = try pass.preview().get()
+            XCTAssertEqual(preview.scope.rules.first { $0.id == "timeLimit:\(a.id)" }?.wasEnforcing, true)
+            XCTAssertEqual(preview.scope.rules.first { $0.id == "timeLimit:\(b.id)" }?.wasEnforcing, false)
+        }
+
+        // Control B: Day-2 exhaustion already persisted in the ledger before reload() hits failed applyQueued.
+        do {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var limitB = try f.makeLimit(id: "b", name: "Limit B", thresholdMinutes: 30, tokenTag: "f3-curr-ledger-b")
+            limitB.breakLevel = .hardcore
+            let installed = f.installLimits([limitB])[0]
+            _ = try f.harness.ledger.read().get()
+
+            let queued = try queueWeakeningLimitEdit(installed, toMinutes: 60, in: f)
+            let day1Window = try XCTUnwrap(queued.queued.protection?.occurrence)
+            let day2 = day1Window.end.addingTimeInterval(3_600)
+            f.harness.advance(to: day2)
+
+            // Seed a valid Day-2 exhaustion receipt for the retained Day-2 window alongside the shield.
+            var day2Rule = queued.queued
+            let day2Window = try XCTUnwrap(day2Rule.templateOccurrence(at: f.harness.now))
+            day2Rule.protection?.occurrence = day2Window
+            let q = try XCTUnwrap(day2Rule.protection?.queuedChange)
+            day2Rule.protection?.queuedChange = FlintQueuedRuleChange(
+                action: q.action, baseRevision: q.baseRevision, window: day2Window,
+                snapshot: q.snapshot, fingerprint: q.fingerprint, batchID: q.batchID
+            )
+            let receipt = try FlintEmergencyPassScope.thresholdRecord(
+                day2Rule,
+                window: .init(start: day2Window.start, end: day2Window.end)
+            )
+            _ = try f.harness.ledger.transaction { state in
+                state.passLimitThresholds = [day2Rule.id: receipt]
+            }.get()
+            f.nativeStores.insert(installed.storeName)
+            f.harness.center.refused = [queued.refusedActivityName]
+
+            XCTAssertFalse(FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self))
+            XCTAssertEqual(f.nativeStores, [installed.storeName], "already-proven Day-2 exhaustion must remain shielded")
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [installed.id: true]
+            )
+            let pass = f.passController()
+            let preview = try pass.preview().get()
+            XCTAssertEqual(preview.scope.rules.first { $0.id == "timeLimit:\(installed.id)" }?.wasEnforcing, true)
+            _ = try pass.use(previewRevision: preview.revision, operationID: "f3-current-day-pass").get()
+            _ = try pass.resumeNow().get()
+            XCTAssertEqual(f.nativeStores, [installed.storeName])
+        }
+    }
+
+    func testFailedQueuedLimitEditRespectsUncertainTimeZeroMinuteAndFailedCleanupControls() throws {
+        // Control 1: Uncertain time (corrupt anchor, reboot across midnight, wall-only +24h jump)
+        // never makes the queued edit due and never clears Day-1's shield.
+        enum UncertainMode { case corruptAnchor, reboot, wallJump }
+        for mode in [UncertainMode.corruptAnchor, .reboot, .wallJump] {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var limit = try f.makeLimit(id: "b", name: "Uncertain B", thresholdMinutes: 30, tokenTag: "f3-uncertain-\(mode)")
+            limit.breakLevel = .hardcore
+            let installed = f.installLimits([limit])[0]
+            _ = try f.harness.ledger.read().get()
+
+            XCTAssertTrue(f.monitor().handle(.threshold(installed.eventName), activity: installed.activityName))
+            let queued = try queueWeakeningLimitEdit(installed, toMinutes: 60, in: f)
+            let day1Window = try XCTUnwrap(queued.queued.protection?.occurrence)
+
+            switch mode {
+            case .corruptAnchor:
+                var corrupted = queued.queued
+                corrupted.protection?.timeAnchor = FlintRuleTimeAnchor(
+                    timeline: .distantPast, wall: .distantPast, monotonic: -1, bootID: nil, deviceZoneID: "unavailable"
+                )
+                XCTAssertTrue(FlintDesiredRules.save([corrupted], key: .limits, to: f.harness.defaults))
+                f.harness.advance(86_400)
+            case .reboot:
+                f.harness.boot = "new-boot"
+                f.harness.monotonic = 10
+                f.harness.now.addTimeInterval(86_400)
+            case .wallJump:
+                f.harness.now.addTimeInterval(86_400)
+            }
+            f.harness.center.refused = [queued.refusedActivityName]
+
+            XCTAssertTrue(
+                FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self),
+                "uncertain time must not treat Day-1 queue as due (\(mode))"
+            )
+            let stored = try XCTUnwrap(f.harness.load(FlintLimitRule.self).first { $0.id == installed.id })
+            XCTAssertEqual(stored.protection?.occurrence, day1Window, "occurrence stays on Day 1 (\(mode))")
+            XCTAssertEqual(stored.protection?.queuedChange?.window, day1Window, "queue stays bound to Day 1 (\(mode))")
+            XCTAssertEqual(f.nativeStores, [installed.storeName], "Day-1 shield stays up under uncertain time (\(mode))")
+
+            let scope = try FlintEmergencyPassScope.load(
+                state: f.harness.ledger.peek().get(),
+                at: .init(clock: f.harness.clock),
+                defaults: f.harness.defaults,
+                calendar: f.harness.clock.calendar(),
+                migrating: false,
+                hasThresholdShield: { f.nativeStores.contains($0) }
+            )
+            XCTAssertEqual(scope.rules.first { $0.id == "timeLimit:\(installed.id)" }?.wasEnforcing, true, "\(mode)")
+        }
+
+        // Control 2: Zero-minute Hardcore limit keeps its shield across failed Day-2 rollover and Emergency Pass.
+        do {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var zero = try f.makeLimit(id: "z", name: "Zero Z", thresholdMinutes: 0, tokenTag: "f3-zero")
+            zero.breakLevel = .hardcore
+            let installed = f.installLimits([zero])[0]
+            f.nativeStores.insert(installed.storeName)
+            _ = try f.harness.ledger.read().get()
+
+            let queued = try queueWeakeningLimitEdit(installed, toMinutes: 30, in: f)
+            let day2 = try XCTUnwrap(queued.queued.protection?.occurrence?.end).addingTimeInterval(300)
+            f.harness.advance(to: day2)
+            f.harness.center.refused = [queued.refusedActivityName]
+
+            XCTAssertFalse(FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self))
+            XCTAssertEqual(f.nativeStores, [installed.storeName], "zero-minute limit must remain shielded across failed rollover")
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [installed.id: true]
+            )
+            let retained = try XCTUnwrap(f.harness.load(FlintLimitRule.self).first { $0.id == installed.id })
+            XCTAssertEqual(retained.thresholdMinutes, 0)
+            XCTAssertEqual(retained.breakLevel, .hardcore)
+            XCTAssertNotNil(retained.protection?.queuedChange)
+
+            f.harness.center.refused = []
+            let pass = f.passController()
+            let preview = try pass.preview().get()
+            XCTAssertEqual(preview.scope.rules.first { $0.id == "timeLimit:\(installed.id)" }?.wasEnforcing, true)
+            _ = try pass.use(previewRevision: preview.revision, operationID: "f3-zero-pass").get()
+            _ = try pass.resumeNow().get()
+            XCTAssertEqual(f.nativeStores, [installed.storeName])
+        }
+
+        // Control 3a: Failed recovery save (`acceptSave == false`) fails closed without clearing Day-1 shield or mark.
+        do {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var limit = try f.makeLimit(id: "b", name: "SaveFail B", thresholdMinutes: 30, tokenTag: "f3-save-fail")
+            limit.breakLevel = .hardcore
+            let installed = f.installLimits([limit])[0]
+            _ = try f.harness.ledger.read().get()
+
+            XCTAssertTrue(f.monitor().handle(.threshold(installed.eventName), activity: installed.activityName))
+            let queued = try queueWeakeningLimitEdit(installed, toMinutes: 60, in: f)
+            let day1Window = try XCTUnwrap(queued.queued.protection?.occurrence)
+            let day2 = day1Window.end.addingTimeInterval(300)
+            f.harness.advance(to: day2)
+            f.harness.center.refused = [queued.refusedActivityName]
+            f.harness.saveAllowed = false
+
+            XCTAssertFalse(FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self))
+            XCTAssertEqual(f.nativeStores, [installed.storeName], "failed recovery save must not clear yesterday's shield")
+            XCTAssertTrue(f.harness.cleared.isEmpty)
+            let persisted = try XCTUnwrap(f.harness.load(FlintLimitRule.self).first { $0.id == installed.id })
+            XCTAssertEqual(persisted.protection?.occurrence, day1Window)
+            XCTAssertEqual(persisted.protection?.queuedChange?.window, day1Window)
+
+            // Once persistence recovers, retrying applyQueued commits Day 2 and clears the stale shield.
+            f.harness.saveAllowed = true
+            XCTAssertFalse(FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self))
+            XCTAssertTrue(f.nativeStores.isEmpty)
+        }
+
+        // Control 3b: Failed native re-arm (`armed == false` after recovery save commits Day 2) still clears
+        // yesterday's stale shield so later reload() cannot strand or false-exhaust Day 2.
+        do {
+            let f = try PerStoreLimitFixture(); defer { f.clean() }
+            var limit = try f.makeLimit(id: "b", name: "RearmFail B", thresholdMinutes: 30, tokenTag: "f3-rearm-fail")
+            limit.breakLevel = .hardcore
+            let installed = f.installLimits([limit])[0]
+            _ = try f.harness.ledger.read().get()
+
+            XCTAssertTrue(f.monitor().handle(.threshold(installed.eventName), activity: installed.activityName))
+            FlintLimitThresholds.clear(installed.id, in: f.harness.defaults)
+            _ = try f.harness.ledger.transaction { $0.passLimitThresholds?[installed.id] = nil }.get()
+
+            let queued = try queueWeakeningLimitEdit(installed, toMinutes: 60, in: f)
+            let day2 = try XCTUnwrap(queued.queued.protection?.occurrence?.end).addingTimeInterval(300)
+            f.harness.advance(to: day2)
+
+            // Remove old activity and refuse both replacement and retained re-arm (`armed == false`).
+            f.harness.center.held.removeValue(forKey: .init(queued.queued.activityName))
+            f.harness.center.refused = [queued.refusedActivityName, queued.queued.activityName]
+
+            XCTAssertFalse(FlintRuleArbiter(environment: f.environment).applyQueued(FlintLimitRule.self))
+            XCTAssertTrue(f.nativeStores.isEmpty, "committed Day-2 rollover must clear stale Day-1 shield even when re-arm fails")
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [:]
+            )
+
+            // When iOS recovers, reload re-arms the retained monitor without false-exhausting Day 2.
+            f.harness.center.refused = []
+            FlintLimitsController(environment: f.environment).reload()
+            XCTAssertTrue(f.harness.center.activities.contains(.init(queued.queued.activityName)))
+            XCTAssertTrue(f.nativeStores.isEmpty)
+            XCTAssertEqual(
+                FlintLimitThresholds.reachedToday(now: f.harness.now, in: f.harness.defaults, clock: f.harness.clock),
+                [:]
+            )
+        }
+    }
+}
