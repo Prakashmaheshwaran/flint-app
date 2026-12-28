@@ -81,9 +81,33 @@ public enum FlintRemovalGuard {
         guard let end = owner.logicalEnd else { return .unavailable }
         guard now.wall.timeIntervalSince1970.isFinite, now.monotonic.isFinite,
               now.monotonic >= 0 else { return .unavailable }
-        guard let boot = now.bootID, !boot.isEmpty, boot == end.bootID else { return .uncertain }
+        guard let boot = now.bootID, !boot.isEmpty,
+              Self.isSameBootDeadline(end, at: now, currentBoot: boot) else { return .uncertain }
         let seconds = max(0, end.monotonic - now.monotonic)
         guard seconds <= FlintProtectionConstants.maximumOccurrenceDuration else { return .unavailable }
         return .known(seconds)
+    }
+
+    /// Accepts exact boot matches and routine iOS 27 sub-1s `boottime:` NTP steps crossing a
+    /// whole-second boundary, while keeping genuine >1s wall jumps and reboots uncertain (R2).
+    private static func isSameBootDeadline(
+        _ end: FlintLedgerInstant,
+        at now: FlintLedgerInstant,
+        currentBoot: String
+    ) -> Bool {
+        guard let endBoot = end.bootID, !endBoot.isEmpty else { return false }
+        if endBoot == currentBoot { return true }
+        guard let oldSec = FlintLedgerInstant.fallbackBootTime(endBoot),
+              let newSec = FlintLedgerInstant.fallbackBootTime(currentBoot) else {
+            return false
+        }
+        let secDiff: UInt64 = newSec >= oldSec
+            ? UInt64(bitPattern: newSec &- oldSec)
+            : UInt64(bitPattern: oldSec &- newSec)
+        guard secDiff <= 2 else { return false }
+        let remainingMono = end.monotonic - now.monotonic
+        let remainingWall = end.wall.timeIntervalSince(now.wall)
+        guard remainingMono.isFinite, remainingWall.isFinite else { return false }
+        return abs(remainingWall - remainingMono) <= 1
     }
 }

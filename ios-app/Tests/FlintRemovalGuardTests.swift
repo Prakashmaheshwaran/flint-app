@@ -200,4 +200,51 @@ final class FlintRemovalGuardTests: XCTestCase {
                            .deferUntil(now.now().addingTimeInterval(100)))
         }
     }
+
+    /// R2: Routine iOS 27 sub-1s NTP steps crossing a `boottime:` whole-second boundary must
+    /// not strand `decide()` in `.keep` or fail `decidePreferenceChange` with `.stateUnavailable`,
+    /// while genuine >1s wall jumps or large `boottime:` shifts still stay `.keep`.
+    func testRemainingToleratesSubSecondBoottimeNTPJitterButKeepsOnLargeJump() {
+        let baseWall = Date(timeIntervalSince1970: 1_798_360_200)
+        let logicalEnd = FlintLedgerInstant(
+            wall: baseWall.addingTimeInterval(600),
+            monotonic: 1600,
+            bootID: "boottime:1798359200"
+        )
+        let activeOwner = Owner(
+            cause: .init(causeID: "session:ntp", occurrenceID: "session:ntp", revision: 1,
+                         kind: .session, tier: .hardcore, isActive: true,
+                         end: logicalEnd.wall, legacyRights: false),
+            registration: .observed,
+            removalGuard: true,
+            logicalEnd: logicalEnd,
+            timeKnown: true,
+            passRecovered: false
+        )
+
+        // +20ms NTP step crosses boottime tv_sec boundary: mono +10s, wall +10.02s, boottime +1s
+        let ntpClock = FlintClock(
+            now: { baseWall.addingTimeInterval(10.02) },
+            monotonic: { 1010.0 },
+            bootSessionID: { "boottime:1798359201" },
+            calendar: { Calendar.current }
+        )
+        XCTAssertEqual(Guard.decide(owners: [activeOwner], clock: ntpClock), .deny)
+        guard case .deferUntil = Guard.decidePreferenceChange(to: false, owners: [activeOwner], clock: ntpClock) else {
+            return XCTFail("Expected deferred off rather than stateUnavailable across +20ms NTP step")
+        }
+
+        // Genuine +10s wall/boottime jump must still remain uncertain (.keep / .stateUnavailable)
+        let jumpClock = FlintClock(
+            now: { baseWall.addingTimeInterval(20.0) },
+            monotonic: { 1010.0 },
+            bootSessionID: { "boottime:1798359210" },
+            calendar: { Calendar.current }
+        )
+        XCTAssertEqual(Guard.decide(owners: [activeOwner], clock: jumpClock), .keep)
+        XCTAssertEqual(
+            Guard.decidePreferenceChange(to: false, owners: [activeOwner], clock: jumpClock),
+            .deny(.stateUnavailable)
+        )
+    }
 }

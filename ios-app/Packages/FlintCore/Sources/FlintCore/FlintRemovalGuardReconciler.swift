@@ -115,14 +115,6 @@ public struct FlintRemovalGuardReconciler {
                 let finiteOK = finishOff(env.allFinitePreference, scope: .allFiniteActiveBlocks, owners: owners)
                 return hardcoreOK && finiteOK
             }
-            func hasNoPendingOff(_ store: FlintRemovalGuardPreference.Store?) -> Bool {
-                guard let store else { return false }
-                switch store.load() {
-                case .absent: return true
-                case .unavailable: return false
-                case let .value(value, _): return value.deferredOffUntil == nil
-                }
-            }
             let owners: [FlintRemovalGuardOwner]?
             var passOffFinalized = false
             switch env.recoveryGate(clock) {
@@ -148,9 +140,10 @@ public struct FlintRemovalGuardReconciler {
                 return
             }
             report.decision = FlintRemovalGuard.decide(owners: owners, clock: clock)
+            // Keep never reconciles denyAppRemoval (applied == false); never report
+            // offFinalized == true here so Emergency Pass resume cannot acknowledge
+            // without reconciling the guard store (R3).
             guard report.decision != .keep else {
-                report.offFinalized = passOffFinalized
-                    || (hasNoPendingOff(env.preference) && hasNoPendingOff(env.allFinitePreference))
                 return
             }
             // Permission loss never authorizes arming. Clearing remains available, especially
@@ -566,14 +559,16 @@ enum FlintRemovalGuardInventory {
         let pass = FlintPassRecoveryGate.evaluate(state, at: .init(clock: clock))
         guard pass != .unavailable else { return nil }
         var owners: [FlintRemovalGuardOwner] = []
+        let now = FlintLedgerInstant(clock: clock)
         if let session = FlintSessionAuthority.observedProjection(session, authority: state.sessionAuthority, clock: clock) {
             guard session.remainingCheckpoint?.isValid != false else { return nil }
             let remaining = session.logicalRemaining(clock: clock)
             let end = remaining.map { deadline($0, clock: clock) }
-            let boot = clock.bootSessionID()
             let anchorBoot = session.remainingCheckpoint?.bootID ?? session.bootSessionID
             let anchorMono = session.remainingCheckpoint?.monotonic ?? session.monotonicStart
-            let known = boot != nil && boot == anchorBoot && anchorMono.map { clock.monotonic() >= $0 } == true
+            let anchorWall = session.remainingCheckpoint?.wall ?? session.startedAt
+            let known = sameBootTimeKnown(anchorWall: anchorWall, anchorMonotonic: anchorMono,
+                                          anchorBoot: anchorBoot, now: now)
             owners.append(.init(cause: .init(causeID: session.id, occurrenceID: session.id,
                 kind: .session, tier: session.breakLevel, isActive: remaining.map { $0 > 0 } ?? true,
                 end: end?.wall, legacyRights: session.contractVersion == nil),
@@ -603,9 +598,14 @@ enum FlintRemovalGuardInventory {
             // A reboot fallback is bounded, but a positive remaining interval must first
             // be checkpointed by the owner layer. Re-reading an unpersisted wall fallback
             // must not re-arm or repeatedly extend it after further wall-clock changes.
-            let known = anchor?.isValid == true && anchor?.bootID != nil
-                && anchor?.bootID == clock.bootSessionID()
-                && anchor.map { clock.monotonic() >= $0.monotonic } == true
+            // Accept sub-1s iOS 27 `boottime:` NTP steps via FlintUsageClockMath (R2).
+            let now = FlintLedgerInstant(clock: clock)
+            let known = anchor?.isValid == true && sameBootTimeKnown(
+                anchorWall: anchor?.wall,
+                anchorMonotonic: anchor?.monotonic,
+                anchorBoot: anchor?.bootID,
+                now: now
+            )
             owners.append(.init(cause: .init(causeID: Rule.domain.rawValue + ":" + rule.id,
                 occurrenceID: metadata.incarnation + ":" + window.identity, revision: metadata.activityRevision,
                 kind: rule.kind, tier: rule.breakLevel, isActive: rule.enabled && window.contains(timeline),
@@ -616,6 +616,24 @@ enum FlintRemovalGuardInventory {
                 hardcoreGeneration: metadata.hardcoreGeneration))
         }
         return true
+    }
+
+    private static func sameBootTimeKnown(
+        anchorWall: Date?,
+        anchorMonotonic: TimeInterval?,
+        anchorBoot: String?,
+        now: FlintLedgerInstant
+    ) -> Bool {
+        guard let anchorBoot, !anchorBoot.isEmpty,
+              let anchorMonotonic, anchorMonotonic.isFinite, anchorMonotonic >= 0,
+              now.monotonic.isFinite, now.monotonic >= anchorMonotonic,
+              let boot = now.bootID, !boot.isEmpty else {
+            return false
+        }
+        if boot == anchorBoot { return true }
+        guard let anchorWall, anchorWall.timeIntervalSince1970.isFinite else { return false }
+        let anchor = FlintLedgerInstant(wall: anchorWall, monotonic: anchorMonotonic, bootID: anchorBoot)
+        return FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: anchor, now: now)
     }
 
     private static func deadline(_ remaining: TimeInterval, clock: FlintClock) -> FlintLedgerInstant {

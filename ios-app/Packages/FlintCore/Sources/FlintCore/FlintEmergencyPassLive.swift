@@ -112,7 +112,13 @@ extension FlintEmergencyPassEnvironment {
                         if #available(iOS 17.4, *) { return FlintInstagram.reconcileAndVerify() }
                         return false
                     },
-                    finalize: { FlintRemovalGuardReconciler.reconcile().offFinalized }
+                    finalize: {
+                        let report = FlintRemovalGuardReconciler.reconcile()
+                        return report.offFinalized && report.decision != .keep
+                            && (report.applied
+                                || (report.decision == .deny
+                                    && !AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime))
+                    }
                 )
             }, disable: { try FlintEmergencyPassRuleEffects.disable($0) },
             emit: { recovery in

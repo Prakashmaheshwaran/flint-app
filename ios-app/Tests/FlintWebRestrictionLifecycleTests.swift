@@ -1065,11 +1065,23 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
         let h = WebEditorHarness()
         h.active = h.session(.hardcore)
         let recovery = h.directory.appendingPathComponent("Recovery")
-        let editor = FlintWebRestrictionEditor(load: { .loadForEnforcement(from: defaults, existingWebStores: { false }) },
+        // E2: Unreadable web intent fails closed as a potential domain deletion, so a missing
+        // ledger refuses repair (.unavailable) rather than skipping FlintRuleDeletionGuard.
+        let noLedgerEditor = FlintWebRestrictionEditor(load: { .loadForEnforcement(from: defaults, existingWebStores: { false }) },
             snapshot: { .init(session: h.active, rules: []) },
             persist: { $0.saveRecoveringUnavailableIntent(to: defaults, recoveryDirectory: recovery) },
             ledger: { nil }, clock: h.clock)
-        XCTAssertEqual(editor.save(.default, requestID: "repair"), .protected(until: h.active?.endsAt))
+        XCTAssertEqual(noLedgerEditor.save(.default, requestID: "repair-no-ledger"), .unavailable)
+        XCTAssertEqual(defaults.data(forKey: "flint.webRestrictions"), original)
+
+        // With a readable ledger, an active Hardcore session blocks overwriting unreadable intent.
+        let editor = FlintWebRestrictionEditor(load: { .loadForEnforcement(from: defaults, existingWebStores: { false }) },
+            snapshot: { .init(session: h.active, rules: []) },
+            persist: { $0.saveRecoveringUnavailableIntent(to: defaults, recoveryDirectory: recovery) },
+            ledger: { h.ledger() }, clock: h.clock)
+        guard case .deletionBlocked = editor.save(.default, requestID: "repair") else {
+            return XCTFail("E2: active commitment must veto overwriting unreadable web intent")
+        }
         XCTAssertEqual(defaults.data(forKey: "flint.webRestrictions"), original)
         h.active = nil
         XCTAssertEqual(editor.save(.default, requestID: "repair"), .saved)
@@ -1081,12 +1093,24 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
         XCTAssertEqual(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: { false }), .default)
     }
 
-    func testUnavailableIntentAllowsEasyOrNoOwnerButNotUnknownOwners() {
-        for active in [false, true] {
+    func testUnavailableIntentAllowsNoOwnerButFailsClosedDuringActiveOrUnknownOwners() {
+        // E2 fail-closed update: previously this legacy test asserted `.saved` for active `.easy`
+        // sessions because `read() == .unavailable` set `deleting = false`. Because unreadable
+        // `flint.webRestrictions` cannot prove `candidate` preserves previously blocked domains,
+        // `FlintRuleDeletionGuard` now vetoes repair whenever any commitment is active.
+        do {
             let h = WebEditorHarness(); h.readOverride = .unavailable
-            h.active = active ? h.session(.easy) : nil
-            XCTAssertEqual(h.editor().save(.default, requestID: "repair"), .saved)
+            h.active = nil
+            XCTAssertEqual(h.editor().save(.default, requestID: "repair-idle"), .saved)
             XCTAssertEqual(h.writes, 1)
+        }
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            h.active = h.session(.easy)
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "repair-active-easy") else {
+                return XCTFail("E2: active Easy session must veto overwriting unreadable web intent")
+            }
+            XCTAssertEqual(h.writes, 0)
         }
         let h = WebEditorHarness(); h.readOverride = .unavailable; h.snapshotAvailable = false
         XCTAssertEqual(h.editor().save(.default, requestID: "unknown"), .unavailable)
@@ -1131,27 +1155,44 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
     }
 
     func testUnavailableIntentHarderRepairWaitsAndFailedWriteRetrySpendsOnce() throws {
-        let h = WebEditorHarness(); h.readOverride = .unavailable
-        h.active = h.session(.harder); h.rules = [h.rule(.harder)]
-        XCTAssertEqual(h.editor().save(.default, requestID: "repair"), .waiting(seconds: 60))
+        // E2 fail-closed update: unreadable web intent during active Harder commitments cannot
+        // prove no blocked domains are being removed, so FlintRuleDeletionGuard vetoes it.
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            h.active = h.session(.harder); h.rules = [h.anchoredRule(.harder)]
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "repair-unavailable") else {
+                return XCTFail("E2: unavailable intent during active Harder commitment must be deletionBlocked")
+            }
+            XCTAssertEqual(h.writes, 0)
+        }
+
+        // Preserve coverage of Harder wait + failed-write single-spend retry for a known,
+        // non-deleting weakening (`denyExplicitMedia: true -> false` with blockedDomains intact).
+        let h = WebEditorHarness()
+        h.active = h.session(.harder); h.rules = [h.anchoredRule(.harder)]
+        var draft = h.config; draft.denyExplicitMedia = false
+        XCTAssertEqual(h.editor().save(draft, requestID: "repair"), .waiting(seconds: 60))
         h.advance(60)
-        XCTAssertEqual(h.editor().save(.default, requestID: "repair"), .confirmationRequired)
+        XCTAssertEqual(h.editor().save(draft, requestID: "repair"), .confirmationRequired)
         h.saveAllowed = false
-        guard case .invalid = h.editor().save(.default, requestID: "repair", confirmed: true) else {
+        guard case .invalid = h.editor().save(draft, requestID: "repair", confirmed: true) else {
             return XCTFail("An authorized failed repair must retain a retryable draft")
         }
         let spent = try h.ledger().read().get().harder.mapValues(\.committedCount)
         XCTAssertEqual(spent.count, 2)
         XCTAssertTrue(spent.values.allSatisfy { $0 == 1 })
         h.saveAllowed = true
-        XCTAssertEqual(h.editor().save(.default, requestID: "repair", confirmed: true), .saved)
+        XCTAssertEqual(h.editor().save(draft, requestID: "repair", confirmed: true), .saved)
         XCTAssertEqual(try h.ledger().read().get().harder.mapValues(\.committedCount), spent)
     }
 
     func testUnavailableIntentHardcoreRuleDefersEvenAnOptInDraft() {
-        let h = WebEditorHarness(); h.readOverride = .unavailable; h.rules = [h.rule(.hardcore)]
+        let h = WebEditorHarness(); h.readOverride = .unavailable; h.rules = [h.anchoredRule(.hardcore)]
         let end = h.rules[0].occurrence(at: h.now, clock: h.clock)?.end
-        XCTAssertEqual(h.editor().save(h.config, requestID: "repair"), .protected(until: end))
+        // E2: fail-closed deletion guard blocks overwriting unreadable intent while the rule is active.
+        guard case .deletionBlocked = h.editor().save(h.config, requestID: "repair") else {
+            return XCTFail("E2: active Hardcore rule must block overwriting unreadable web intent")
+        }
         XCTAssertEqual(h.writes, 0)
         h.now = end!; h.monotonic += 8 * 3600
         XCTAssertEqual(h.editor().save(h.config, requestID: "repair"), .saved)
@@ -1163,15 +1204,18 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
             let end: Date
             if sessionOwner {
                 let active = FlintActiveSession(name: "Legacy", startedAt: h.now.addingTimeInterval(-60),
-                    endsAt: h.now.addingTimeInterval(3600), breakLevel: .hardcore, monitorName: "flint.session.legacy")
+                    endsAt: h.now.addingTimeInterval(3600), breakLevel: .hardcore, monitorName: "flint.session.legacy",
+                    monotonicStart: h.monotonic - 60, bootSessionID: "web-boot")
                 h.active = active; end = active.endsAt!
             } else {
-                var rule = h.rule(.hardcore)
+                var rule = h.anchoredRule(.hardcore)
                 end = rule.occurrence(at: h.now, clock: h.clock)!.end
                 rule.protection?.legacyRightsUntil = end
                 h.rules = [rule]
             }
-            XCTAssertEqual(h.editor().save(.default, requestID: "legacy-repair"), .protected(until: end))
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "legacy-repair") else {
+                return XCTFail("E2: unknown web intent must be blocked by deletion guard regardless of legacy rights")
+            }
             XCTAssertEqual(h.writes, 0, "Unknown original web intent cannot import an easier exit")
             h.advance(end.timeIntervalSince(h.now))
             XCTAssertEqual(h.editor().save(.default, requestID: "legacy-repair"), .saved)
@@ -1244,6 +1288,225 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
         XCTAssertFalse(draft.save(to: defaults))
         XCTAssertEqual(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: { false }), previous)
     }
+
+    // MARK: - Batch 2A Hardening Regressions (E1, E2, W4, W5, W6)
+
+    /// E1: Post-reboot wall-clock jump must NOT let `snapshot()` repair a Schedule's prior-boot
+    /// `timeAnchor` on disk and authorize blocked-domain deletion on that very same read.
+    func testPostRebootScheduleAnchorIsNotRepairedBeforeDeletionGuardVetoE1() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        h.boot = "boot-A"
+        h.now = ISO8601DateFormatter().date(from: "2026-10-26T10:00:00Z")!
+        h.monotonic = 1_000
+        let initial = FlintWebRestrictions(enabled: true, applyDuringSchedules: true, blockedDomains: ["reddit.com"])
+        XCTAssertTrue(initial.save(to: h.defaults))
+        let schedule = h.install(FlintScheduleRule(
+            id: "work-e1",
+            name: "Work",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 17),
+            breakLevel: .hardcore,
+            protection: .init(timeZoneID: "UTC")
+        ))
+        XCTAssertEqual(schedule.protection?.timeAnchor?.bootID, "boot-A")
+
+        // Reboot to boot-B and advance wall clock past 17:00 without any prior observation pass.
+        h.boot = "boot-B"
+        h.monotonic = 15
+        h.now = ISO8601DateFormatter().date(from: "2026-10-26T18:00:00Z")!
+
+        var snapshotCalled = false
+        let children = FlintWebRestrictionChildren(defaults: h.defaults, recoveryDirectory: h.recoveryDirectory)
+        let editor = FlintWebRestrictionEditor(
+            read: {
+                FlintWebRestrictions.loadForEnforcement(from: h.defaults, existingWebStores: { false })
+                    .map(FlintWebRestrictionRead.available) ?? .unavailable
+            },
+            snapshot: {
+                snapshotCalled = true
+                guard FlintRuleArbiter(environment: h.environment).applyQueued(FlintScheduleRule.self),
+                      let rules = h.environment.observedRules(FlintScheduleRule.self) else { return nil }
+                return .init(session: nil, rules: rules)
+            },
+            persist: { $0.saveRecoveringUnavailableIntent(to: h.defaults, recoveryDirectory: h.recoveryDirectory) },
+            ledger: { h.ledger },
+            clock: h.clock,
+            children: children,
+            withTransitionBoundary: { body in
+                FlintRuleStoreLock.withLock(environment: h.environment) { body(); return true } ?? false
+            }
+        )
+
+        var draft = initial
+        draft.blockedDomains = []
+        XCTAssertEqual(editor.save(draft, requestID: "e1-del"), .unavailable)
+        XCTAssertFalse(snapshotCalled, "E1: raw-disk anchor check must fail closed before mutating snapshot()")
+        let persisted = try XCTUnwrap(FlintDesiredRules.load(
+            FlintScheduleRule.self, key: .schedules, from: h.defaults, at: h.now, migrating: false
+        )?.first)
+        XCTAssertEqual(persisted.protection?.timeAnchor?.bootID, "boot-A",
+                       "E1: Schedule anchor on disk must remain un-repaired on the rejected deletion read")
+        XCTAssertEqual(
+            FlintWebRestrictions.loadForEnforcement(from: h.defaults, existingWebStores: { false })?.blockedDomains,
+            ["reddit.com"]
+        )
+    }
+
+    /// E2: When `read() == .unavailable`, active Limits, Open Limits, Usage Cooldowns,
+    /// Delayed Blocks, and Instagram Preset must ALL veto overwriting web restrictions.
+    func testUnavailableIntentBlocksDeletionDuringAllNonWebCommitmentsE2() throws {
+        // 1. Active Daily Time Limit
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            var limit = FlintLimitRule(id: "lim-e2", name: "Limit", thresholdMinutes: 30,
+                                       breakLevel: .easy, protection: .init(timeZoneID: h.calendar.timeZone.identifier))
+            limit.protection?.timeAnchor = .init(timeline: h.now, wall: h.now, monotonic: h.monotonic,
+                                                 bootID: "web-boot", deviceZoneID: h.calendar.timeZone.identifier)
+            h.limits = [limit]
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "e2-limit") else {
+                return XCTFail("E2: active Limit must block unreadable web overwrite")
+            }
+            XCTAssertEqual(h.writes, 0)
+        }
+        // 2. Active Daily Open Limit
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            var open = FlintOpenLimitRule(id: "open-e2", name: "Opens", opensAllowed: 3,
+                                          breakLevel: .easy, protection: .init(timeZoneID: h.calendar.timeZone.identifier))
+            open.protection?.timeAnchor = .init(timeline: h.now, wall: h.now, monotonic: h.monotonic,
+                                                bootID: "web-boot", deviceZoneID: h.calendar.timeZone.identifier)
+            h.opens = [open]
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "e2-open") else {
+                return XCTFail("E2: active Open Limit must block unreadable web overwrite")
+            }
+            XCTAssertEqual(h.writes, 0)
+        }
+        // 3. Cooling Usage Cooldown
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            let instant = FlintLedgerInstant(clock: h.clock)
+            var rule = FlintUsageCooldownRule(id: "cd-e2", name: "Social", selectionData: Data([1]),
+                                              usageMinutes: 5, cooldownMinutes: 25, now: instant)
+            rule.cooling = true
+            rule.cooldownEnd = h.now.addingTimeInterval(25 * 60)
+            rule.cooldownOffset = h.calendar.timeZone.secondsFromGMT(for: rule.cooldownEnd!)
+            try h.ledger().transaction { $0.usageCooldowns = .init(rules: [rule]) }.get()
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "e2-cd") else {
+                return XCTFail("E2: cooling Usage Cooldown must block unreadable web overwrite")
+            }
+            XCTAssertEqual(h.writes, 0)
+        }
+        // 4. Active Delayed Block
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            let instant = FlintLedgerInstant(clock: h.clock)
+            let block = FlintDelayedBlock(scopeName: "Apps", selectionData: Data([1]),
+                                          graceMinutes: 3, blockMinutes: 20, now: instant, calendar: h.calendar)
+            try h.ledger().transaction { $0.delayedBlock = block }.get()
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "e2-db") else {
+                return XCTFail("E2: active Delayed Block must block unreadable web overwrite")
+            }
+            XCTAssertEqual(h.writes, 0)
+        }
+        // 5. Active Instagram Preset
+        do {
+            let h = WebEditorHarness(); h.readOverride = .unavailable
+            let instant = FlintLedgerInstant(clock: h.clock)
+            var cycle = InstagramCycle(token: Data([1]), now: instant, calendar: h.calendar)
+            cycle.installing = false; cycle.retired = false; cycle.pending = false
+            try h.ledger().transaction { $0.instagram = cycle }.get()
+            guard case .deletionBlocked = h.editor().save(.default, requestID: "e2-ig") else {
+                return XCTFail("E2: active Instagram Preset must block unreadable web overwrite")
+            }
+            XCTAssertEqual(h.writes, 0)
+        }
+    }
+
+    /// W4: In `.allowedOnly` mode, expanding `allowedDomains` or downgrading to `.limitAdult`
+    /// unblocks sites and must trigger `removesBlock` + `FlintRuleDeletionGuard`.
+    func testAllowedOnlyExpansionAndDowngradeTriggerDeletionGuardW4() {
+        let base = FlintWebRestrictions(enabled: true, filter: .allowedOnly,
+                                        blockedDomains: [], allowedDomains: ["wikipedia.org"])
+        var expanded = base; expanded.allowedDomains.append("reddit.com")
+        var downgraded = base; downgraded.filter = .limitAdult
+        var tightened = base; tightened.allowedDomains = []
+
+        XCTAssertTrue(FlintWebRestrictionEditor.removesBlock(from: base, to: expanded))
+        XCTAssertTrue(FlintWebRestrictionEditor.removesBlock(from: base, to: downgraded))
+        XCTAssertFalse(FlintWebRestrictionEditor.removesBlock(from: base, to: tightened))
+
+        let h = WebEditorHarness()
+        h.config = base
+        h.active = h.session(.easy)
+        guard case .deletionBlocked = h.editor().save(expanded, requestID: "w4-expand") else {
+            return XCTFail("W4: adding an allowed domain in .allowedOnly must be deletionBlocked")
+        }
+        guard case .deletionBlocked = h.editor().save(downgraded, requestID: "w4-downgrade") else {
+            return XCTFail("W4: downgrading .allowedOnly -> .limitAdult must be deletionBlocked")
+        }
+        XCTAssertEqual(h.writes, 0)
+        XCTAssertEqual(h.editor().save(tightened, requestID: "w4-tighten"), .saved)
+        XCTAssertEqual(h.writes, 1)
+    }
+
+    /// W5: Non-live `deletionVeto` must cover `limits` and `opens` in `Snapshot` and execute
+    /// publication atomically inside the ledger deletion-guard transaction.
+    func testNonLiveDeletionVetoCoversLimitsOpensAndAtomicPublishingW5() {
+        let h = WebEditorHarness()
+        var limit = FlintLimitRule(id: "w5-lim", name: "Limit", thresholdMinutes: 30,
+                                   breakLevel: .easy, protection: .init(timeZoneID: h.calendar.timeZone.identifier))
+        limit.protection?.timeAnchor = .init(timeline: h.now, wall: h.now, monotonic: h.monotonic,
+                                             bootID: "web-boot", deviceZoneID: h.calendar.timeZone.identifier)
+        h.limits = [limit]
+        var draft = h.config; draft.blockedDomains = []
+        guard case .deletionBlocked = h.editor().save(draft, requestID: "w5-limit") else {
+            return XCTFail("W5: non-live deletionVeto must check snapshot.limits")
+        }
+
+        h.limits = []
+        var open = FlintOpenLimitRule(id: "w5-open", name: "Open", opensAllowed: 3,
+                                      breakLevel: .easy, protection: .init(timeZoneID: h.calendar.timeZone.identifier))
+        open.protection?.timeAnchor = .init(timeline: h.now, wall: h.now, monotonic: h.monotonic,
+                                            bootID: "web-boot", deviceZoneID: h.calendar.timeZone.identifier)
+        h.opens = [open]
+        guard case .deletionBlocked = h.editor().save(draft, requestID: "w5-open") else {
+            return XCTFail("W5: non-live deletionVeto must check snapshot.opens")
+        }
+
+        // When allowed, non-live deletion publication runs inside the ledger transaction and
+        // fails closed (.unavailable) if persistence fails.
+        h.opens = []
+        h.saveAllowed = false
+        XCTAssertEqual(h.editor().save(draft, requestID: "w5-fail-pub"), .unavailable)
+        h.saveAllowed = true
+        XCTAssertEqual(h.editor().save(draft, requestID: "w5-ok-pub"), .saved)
+        XCTAssertEqual(h.writes, 1)
+    }
+
+    /// W6: Providing a non-mutating `recheckSnapshot` avoids invoking the primary mutating
+    /// `snapshot()` closure a second time during post-gate re-validation.
+    func testRecheckSnapshotAvoidsRedundantMutatingSnapshotCallW6() {
+        let h = WebEditorHarness()
+        var primaryCalls = 0
+        var recheckCalls = 0
+        let editor = FlintWebRestrictionEditor(
+            read: { .available(h.config) },
+            snapshot: {
+                primaryCalls += 1
+                return .init(session: nil, rules: [])
+            },
+            recheckSnapshot: {
+                recheckCalls += 1
+                return .init(session: nil, rules: [])
+            },
+            persist: { h.config = $0; h.writes += 1; return true },
+            ledger: { h.ledger() },
+            clock: h.clock
+        )
+        var draft = h.config; draft.blockedDomains = []
+        XCTAssertEqual(editor.save(draft, requestID: "w6-once"), .saved)
+        XCTAssertEqual(primaryCalls, 1, "W6: primary snapshot() must run only once")
+        XCTAssertEqual(recheckCalls, 1, "W6: read-only recheckSnapshot() must handle re-validation")
+    }
 }
 
 private final class WebEditorHarness {
@@ -1251,6 +1514,8 @@ private final class WebEditorHarness {
         blockedDomains: ["blocked.example"], allowedDomains: ["allowed.example"], denyExplicitMedia: true)
     var active: FlintActiveSession?
     var rules: [FlintScheduleRule] = []
+    var limits: [FlintLimitRule] = []
+    var opens: [FlintOpenLimitRule] = []
     var now = ISO8601DateFormatter().date(from: "2026-10-26T23:00:00-04:00")!
     var monotonic: TimeInterval = 1000
     var marker: Date?
@@ -1279,6 +1544,12 @@ private final class WebEditorHarness {
         .init(id: "sleep.night", name: "Sleep", schedule: .init(daysOfWeek: [2], startHour: 22, endHour: 7),
               breakLevel: tier, protection: .init(timeZoneID: calendar.timeZone.identifier))
     }
+    func anchoredRule(_ tier: BreakLevel) -> FlintScheduleRule {
+        var r = rule(tier)
+        r.protection?.timeAnchor = .init(timeline: now, wall: now, monotonic: monotonic,
+                                         bootID: "web-boot", deviceZoneID: calendar.timeZone.identifier)
+        return r
+    }
     func ledger() -> FlintProtectionLedger {
         .init(directory: directory, clock: clock, initializedMarker: { [self] in marker },
               setInitializedMarker: { [self] in marker = $0 }, migrate: { $0.importLegacyPass(.absent, at: $1) })
@@ -1288,7 +1559,7 @@ private final class WebEditorHarness {
             guard snapshotAvailable else { return nil }
             snapshotReads += 1
             if snapshotReads == changeSnapshotOnRead { active = session(.hardcore) }
-            return .init(session: active, rules: rules)
+            return .init(session: active, rules: rules, limits: limits, opens: opens)
         }, persist: { [self] in
             guard saveAllowed else { return false }
             config = $0; readOverride = nil; writes += 1; return true

@@ -350,4 +350,50 @@ final class FlintAppLockTests: XCTestCase {
             XCTAssertFalse(host.view.isUserInteractionEnabled)
         }
     }
+
+    // MARK: - Batch 2A Hardening Regressions (L2)
+
+    /// L2: A coalesced/late SwiftUI `.active` arriving after UIKit already deactivated or
+    /// backgrounded the scene must keep the privacy curtain up (and re-lock / expire PIN
+    /// change authorization when the live scene is `.background`).
+    @MainActor func testLateActiveReportCannotDropPrivacyCurtainWhenSceneIsInactiveOrBackgroundL2() async throws {
+        try withLock(pin: "2468") { lock, _ in
+            lock.transition(to: .active)
+            XCTAssertTrue(lock.unlock(with: "2468"))
+            XCTAssertTrue(lock.authorizePINChange(currentPIN: "2468"))
+            XCTAssertFalse(lock.state.isProtected)
+
+            // UIKit deactivated the scene; a late SwiftUI `.active` arrives while live scene is `.inactive`.
+            lock.transition(to: .inactive)
+            XCTAssertTrue(lock.state.isProtected)
+            lock.transition(to: .active, ifSceneIs: .inactive)
+            XCTAssertEqual(lock.state.phase, .inactive)
+            XCTAssertTrue(lock.state.isProtected)
+            XCTAssertFalse(lock.isLocked)
+
+            // UIKit backgrounded the scene; a late SwiftUI `.active` arrives while live scene is `.background`.
+            lock.transition(to: .active, ifSceneIs: .background)
+            XCTAssertEqual(lock.state.phase, .background)
+            XCTAssertTrue(lock.isLocked)
+            XCTAssertTrue(lock.state.isProtected)
+
+            // Return to foreground active: remains locked, and prior change authorization expired.
+            lock.transition(to: .active, ifSceneIs: .active)
+            XCTAssertEqual(lock.state.phase, .active)
+            XCTAssertTrue(lock.isLocked)
+            XCTAssertTrue(lock.unlock(with: "2468"))
+            XCTAssertFalse(lock.savePIN("1357"), "Backgrounding adopted via ifSceneIs must expire changeAuthorization")
+        }
+    }
+
+    /// L2: `AppLockSceneState.phase(for:)` must prioritize foreground scenes over arbitrary
+    /// `connectedScenes.first` ordering.
+    @MainActor func testAppLockSceneStatePrioritizesForegroundScenesOverFirstSceneL2() {
+        XCTAssertNil(AppLockSceneState.phase(for: []))
+        XCTAssertEqual(AppLockSceneState.phase(for: [.background, .foregroundActive]), .active)
+        XCTAssertEqual(AppLockSceneState.phase(for: [.background, .foregroundInactive]), .inactive)
+        XCTAssertEqual(AppLockSceneState.phase(for: [.unattached, .foregroundActive]), .active)
+        XCTAssertEqual(AppLockSceneState.phase(for: [.background, .background]), .background)
+        XCTAssertEqual(AppLockSceneState.phase(for: [.unattached]), .inactive)
+    }
 }

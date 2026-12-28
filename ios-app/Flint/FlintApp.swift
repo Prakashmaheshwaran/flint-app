@@ -92,9 +92,15 @@ struct RootView: View {
         // anchor attaches. Reconcile here as well as in the synchronous privacy hooks.
         switch phase {
         case .active:
-            appLock.transition(to: .active)
-            auth.refresh()
-            reconcile(.foreground)
+            // Cross-check SwiftUI `.active` against UIKit's authoritative scene state so
+            // a coalesced/late `.active` never drops the privacy curtain after deactivation
+            // or backgrounding (L2).
+            let observed = AppLockSceneState.phase ?? .inactive
+            appLock.transition(to: .active, ifSceneIs: observed)
+            if observed == .active {
+                auth.refresh()
+                reconcile(.foreground)
+            }
         case .inactive: appLock.transition(to: .inactive)
         case .background:
             // SwiftUI can deliver this late, after the scene has reactivated. The live
@@ -517,7 +523,7 @@ struct PINGateView: View {
             return
         }
         let wholeSeconds = FlintPINLockoutFormatting.wholeSeconds(remaining: lock.remainingLockout())
-        if wholeSeconds == 0 {
+        if wholeSeconds == 0, lock.state.lockoutCooldownSeconds > 0 {
             lock.reconcileLockout()
         }
         if let announcement = announcementTracker.onTick(

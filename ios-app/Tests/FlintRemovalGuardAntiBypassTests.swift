@@ -1490,6 +1490,277 @@ final class FlintRemovalGuardAntiBypassTests: XCTestCase {
             now: instant(wallOffset: 10, mono: 1010, bootID: "boottime:1798359201")
         ))
     }
+
+    // MARK: - Batch 2A Hardening Regressions (R1, R2, R3)
+
+    /// R1: After Emergency Pass recovery expires (`recoveryGate == .enforcing`) while
+    /// `releasePending == true` is still unacknowledged and `old.deferredOffUntil == nil`,
+    /// a brand-new `request(enabled: false)` must be refused (`.unavailable`) rather than
+    /// writing `deferredOffUntil` and letting `reconcile()` immediately finalize it off
+    /// against `owners: []` during active Hardcore/strict rules.
+    func testExpiredPassWithPendingReleaseRefusesNewDeferredOffAndNeverReleasesActiveHardcoreR1() throws {
+        for scope in [FlintRemovalGuardScope.hardcoreOnly, .allFiniteActiveBlocks] {
+            let rig = try GuardBatch2Rig(); defer { rig.clean() }
+            let settings = FlintRemovalGuardSettings(environment: rig.guardEnv)
+            XCTAssertEqual(settings.request(scope: scope, enabled: true, disclosureAccepted: true), .saved)
+
+            let arbiter = FlintRuleArbiter(environment: rig.ruleEnv)
+            let schedule = FlintScheduleRule(
+                id: "r1-work",
+                name: "Work",
+                schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 19),
+                breakLevel: .hardcore,
+                protection: .init(timeZoneID: "UTC")
+            )
+            guard case let .confirmationRequired(ticket, _) = arbiter.upsert(schedule, creating: true) else {
+                return XCTFail("Expected confirmation ticket for Hardcore schedule")
+            }
+            XCTAssertEqual(arbiter.upsert(schedule, confirmation: ticket, creating: true), .applied)
+            XCTAssertEqual(rig.reconcileGuard().decision, .deny)
+            XCTAssertEqual(rig.guardValue, true)
+
+            // Commit Emergency Pass whose release fails mid-flight (leaving releasePending == true).
+            let pass = FlintEmergencyPassController(environment: .init(
+                ledger: { rig.ledger },
+                clock: rig.clock,
+                scope: { state, now in
+                    try FlintEmergencyPassScope.load(
+                        state: state, at: now, defaults: rig.defaults, calendar: rig.calendar
+                    )
+                },
+                registerCarrier: { _, _, _ in },
+                stopCarrier: { _ in },
+                terminate: { _, _ in },
+                release: { _ in throw FlintEmergencyPassError.applying },
+                resume: { _, _ in },
+                emit: { _ in }
+            ))
+            let preview = try pass.preview().get()
+            XCTAssertThrowsError(try pass.use(previewRevision: preview.revision, operationID: "r1-\(scope)").get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+
+            // Recovery expires (T+61m) while releasePending is STILL true and deferredOffUntil is nil.
+            rig.advance(61 * 60)
+            let state = try rig.ledger.peek().get()
+            XCTAssertEqual(FlintPassRecoveryGate.evaluate(state, at: rig.instant), .enforcing)
+            XCTAssertEqual(state.emergencyRecovery?.releasePending, true)
+
+            // Brand-new toggle-off request must be refused and must NOT disarm denyAppRemoval.
+            XCTAssertEqual(
+                settings.request(scope: scope, enabled: false, disclosureAccepted: false),
+                .unavailable,
+                "R1: request(enabled: false) must fail closed while pass releasePending is true (\(scope))"
+            )
+            let store = scope == .hardcoreOnly ? rig.hardcorePref : rig.finitePref
+            guard case let .value(pref, _) = store.load() else { return XCTFail() }
+            XCTAssertTrue(pref.enabled)
+            XCTAssertNil(pref.deferredOffUntil)
+            XCTAssertEqual(rig.reconcileGuard().decision, .deny)
+            XCTAssertEqual(rig.guardValue, true)
+        }
+    }
+
+    /// R2: On iOS 27 `boottime:` fallback, a routine +20ms NTP step crossing a whole second
+    /// must NOT strand Focus Sessions (`project()`), Schedules, Daily Time Limits, or Daily
+    /// Open Limits (`append()`) in `.keep` / `"Protection state unavailable"`.
+    func testSubSecondBoottimeStepDoesNotStrandSessionScheduleLimitOrOpenLimitR2() throws {
+        // (a) Focus Session under iOS 27 boottime: fallback
+        do {
+            let rig = try GuardBatch2Rig(); defer { rig.clean() }
+            rig.boot = "boottime:1798359200"
+            try rig.optInHardcoreOnly()
+            let gen = FlintRemovalGuardSettings.hardcoreGeneration(rig.defaults)
+            let session = FlintActiveSession(
+                id: "session-r2",
+                name: "Deep Work",
+                startedAt: rig.now,
+                endsAt: rig.now.addingTimeInterval(3600),
+                breakLevel: .hardcore,
+                monitorName: "flint.session.r2",
+                monotonicStart: rig.monotonic,
+                bootSessionID: rig.boot,
+                contractVersion: FlintActiveSession.currentContractVersion,
+                plannedDuration: 3600,
+                removalGuard: true,
+                hardcoreGeneration: gen
+            )
+            rig.store.active = session
+            try rig.ledger.transaction { state in
+                var auth = FlintSessionAuthority(initializedAt: rig.now)
+                auth.adopt(session)
+                state.sessionAuthority = auth
+                state.sessionAuthorityVersion = 1
+            }.get()
+            try rig.center.startMonitoring(.init(session.monitorName), during: .init(
+                intervalStart: DateComponents(hour: 15, minute: 0),
+                intervalEnd: DateComponents(hour: 16, minute: 0),
+                repeats: false
+            ), events: [:])
+            XCTAssertEqual(rig.reconcileGuard().decision, .deny)
+
+            // +20ms NTP step crosses boottime tv_sec boundary
+            rig.monotonic += 10.0
+            rig.now = rig.now.addingTimeInterval(10.02)
+            rig.boot = "boottime:1798359201"
+
+            let report = rig.reconcileGuard()
+            XCTAssertEqual(report.decision, .deny)
+            XCTAssertEqual(rig.guardValue, true)
+            let settings = FlintRemovalGuardSettings(environment: rig.guardEnv)
+            XCTAssertFalse(settings.dualStatus().isUnavailable)
+            guard case .deferred = settings.request(scope: .hardcoreOnly, enabled: false, disclosureAccepted: false) else {
+                return XCTFail("Expected deferred off rather than unavailable for Focus Session across +20ms NTP step")
+            }
+
+            // Negative check: +10s manual wall/boottime jump stays .keep
+            rig.monotonic += 5.0
+            rig.now = rig.now.addingTimeInterval(15.0)
+            rig.boot = "boottime:1798359211"
+            XCTAssertEqual(rig.reconcileGuard().decision, .keep)
+        }
+
+        // (b) Schedule, Daily Time Limit, and Daily Open Limit under iOS 27 boottime: fallback
+        do {
+            let rig = try GuardBatch2Rig(); defer { rig.clean() }
+            rig.boot = "boottime:1798359200"
+            try rig.optInHardcoreOnly()
+            let arbiter = FlintRuleArbiter(environment: rig.ruleEnv)
+
+            let schedule = FlintScheduleRule(
+                id: "sched-r2", name: "Schedule",
+                schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 19),
+                breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")
+            )
+            guard case let .confirmationRequired(sTicket, _) = arbiter.upsert(schedule, creating: true) else {
+                return XCTFail("Expected schedule confirmation")
+            }
+            XCTAssertEqual(arbiter.upsert(schedule, confirmation: sTicket, creating: true), .applied)
+
+            var limit = FlintLimitRule(
+                id: "limit-r2", name: "Limit", thresholdMinutes: 30,
+                breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")
+            )
+            limit.selection = try rig.appSelection("limit-r2")
+            guard case let .confirmationRequired(lTicket, _) = arbiter.upsert(limit, creating: true) else {
+                return XCTFail("Expected limit confirmation")
+            }
+            XCTAssertEqual(arbiter.upsert(limit, confirmation: lTicket, creating: true), .applied)
+
+            var openLimit = FlintOpenLimitRule(
+                id: "open-r2", name: "Open", opensAllowed: 3,
+                breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")
+            )
+            openLimit.selection = try rig.appSelection("open-r2")
+            guard case let .confirmationRequired(oTicket, _) = arbiter.upsert(openLimit, creating: true) else {
+                return XCTFail("Expected open-limit confirmation")
+            }
+            XCTAssertEqual(arbiter.upsert(openLimit, confirmation: oTicket, creating: true), .applied)
+
+            XCTAssertEqual(rig.reconcileGuard().decision, .deny)
+
+            // +20ms NTP step crosses boottime tv_sec boundary
+            rig.monotonic += 10.0
+            rig.now = rig.now.addingTimeInterval(10.02)
+            rig.boot = "boottime:1798359201"
+
+            XCTAssertEqual(rig.reconcileGuard().decision, .deny)
+            let settings = FlintRemovalGuardSettings(environment: rig.guardEnv)
+            XCTAssertFalse(settings.dualStatus().isUnavailable)
+            guard case .deferred = settings.request(scope: .hardcoreOnly, enabled: false, disclosureAccepted: false) else {
+                return XCTFail("Expected deferred off for rules across +20ms NTP step")
+            }
+
+            // Negative check: +10s manual wall/boottime jump stays .keep
+            rig.monotonic += 5.0
+            rig.now = rig.now.addingTimeInterval(15.0)
+            rig.boot = "boottime:1798359211"
+            XCTAssertEqual(rig.reconcileGuard().decision, .keep)
+        }
+    }
+
+    /// R3: In `.enforcing` with `pendingPassRelease() == true`, a `.keep` decision
+    /// (`applied == false`, e.g., transient unreadable sibling domain) must NOT return
+    /// `offFinalized == true`, so Emergency Pass resume keeps `resumePending == true`
+    /// until `denyAppRemoval` is actually reconciled.
+    func testPendingPassReleaseKeepDecisionDoesNotReportOffFinalizedOrAcknowledgeResumeR3() throws {
+        let rig = try GuardBatch2Rig(); defer { rig.clean() }
+        let settings = FlintRemovalGuardSettings(environment: rig.guardEnv)
+        XCTAssertEqual(settings.request(scope: .hardcoreOnly, enabled: true, disclosureAccepted: true), .saved)
+
+        let arbiter = FlintRuleArbiter(environment: rig.ruleEnv)
+        let schedule = FlintScheduleRule(
+            id: "r3-work", name: "Work",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 9, endHour: 19),
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")
+        )
+        guard case let .confirmationRequired(ticket, _) = arbiter.upsert(schedule, creating: true) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(arbiter.upsert(schedule, confirmation: ticket, creating: true), .applied)
+        XCTAssertEqual(rig.reconcileGuard().decision, .deny)
+        XCTAssertEqual(rig.guardValue, true)
+
+        // Defer turning off hardcoreOnly before Emergency Pass.
+        guard case .deferred = settings.request(scope: .hardcoreOnly, enabled: false, disclosureAccepted: false) else {
+            return XCTFail()
+        }
+
+        // Inject transient unreadable inventory during resume after recovery expires.
+        var inventoryUnavailable = false
+        var env = rig.guardEnv
+        let baseInventory = env.inventory
+        env.inventory = { clock in
+            inventoryUnavailable ? nil : baseInventory(clock)
+        }
+
+        let pass = FlintEmergencyPassController(environment: .init(
+            ledger: { rig.ledger },
+            clock: rig.clock,
+            scope: { state, now in
+                try FlintEmergencyPassScope.load(
+                    state: state, at: now, defaults: rig.defaults, calendar: rig.calendar
+                )
+            },
+            registerCarrier: { _, _, _ in },
+            stopCarrier: { _ in },
+            terminate: { _, _ in },
+            release: { _ in throw FlintEmergencyPassError.applying },
+            resume: { _, _ in
+                let report = FlintRemovalGuardReconciler(environment: env).reconcile()
+                guard report.offFinalized && report.decision != .keep && report.applied else {
+                    throw FlintEmergencyPassError.applying
+                }
+            },
+            emit: { _ in }
+        ))
+        let preview = try pass.preview().get()
+        XCTAssertThrowsError(try pass.use(previewRevision: preview.revision, operationID: "r3-keep").get()) {
+            XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+        }
+
+        // Advance past recovery (recoveryGate == .enforcing, releasePending == true).
+        rig.advance(61 * 60)
+        inventoryUnavailable = true
+
+        // Reconcile returns .keep (applied == false) and MUST report offFinalized == false.
+        let keepReport = FlintRemovalGuardReconciler(environment: env).reconcile()
+        XCTAssertEqual(keepReport.decision, .keep)
+        XCTAssertFalse(keepReport.applied)
+        XCTAssertFalse(keepReport.offFinalized)
+
+        // Pass resume must fail and keep resumePending == true until denyAppRemoval reconciles.
+        XCTAssertEqual(pass.reconcile(), .failure(.applying))
+        XCTAssertEqual(try rig.ledger.peek().get().emergencyRecovery?.resumePending, true)
+        XCTAssertEqual(rig.guardValue, true)
+
+        // Once inventory recovers, resume reconciles denyAppRemoval (releasing it) and acknowledges.
+        inventoryUnavailable = false
+        _ = try pass.reconcile().get()
+        XCTAssertEqual(try rig.ledger.peek().get().emergencyRecovery?.resumePending, false)
+        XCTAssertEqual(try rig.ledger.peek().get().emergencyRecovery?.releasePending, false)
+        XCTAssertNil(rig.guardValue)
+    }
 }
 
 // MARK: - Private Test Harness

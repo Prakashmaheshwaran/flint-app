@@ -15,16 +15,29 @@ extension FlintAppLock.Phase {
     }
 }
 
-/// Live activation state of the scene hosting the app. SwiftUI can deliver a coalesced
-/// `.background` after the scene has already reactivated; this is the authority used to
-/// reject that stale report and keep the gate usable.
+/// Live activation state of the scene hosting the app. SwiftUI can deliver coalesced
+/// `.background` or `.active` reports out of order with UIKit; this is the authority used
+/// to reject stale reports and keep the privacy curtain and gate state accurate (L2).
 @MainActor
 enum AppLockSceneState {
+    weak static var attachedScene: UIWindowScene?
+
     static var phase: FlintAppLock.Phase? {
-        UIApplication.shared.connectedScenes
+        if let attachedScene {
+            return FlintAppLock.Phase(sceneActivationState: attachedScene.activationState)
+        }
+        let states = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first
-            .map { FlintAppLock.Phase(sceneActivationState: $0.activationState) }
+            .map(\.activationState)
+        return phase(for: states)
+    }
+
+    static func phase(for states: [UIScene.ActivationState]) -> FlintAppLock.Phase? {
+        guard !states.isEmpty else { return nil }
+        if states.contains(.foregroundActive) { return .active }
+        if states.contains(.foregroundInactive) { return .inactive }
+        if states.contains(.background) { return .background }
+        return .inactive
     }
 }
 
@@ -130,6 +143,7 @@ struct AppLockWindow: UIViewRepresentable {
             guard sourceWindow !== source, let scene = source.windowScene else { return }
             detach()
             sourceWindow = source
+            AppLockSceneState.attachedScene = scene
             let window = UIWindow(windowScene: scene)
             window.windowLevel = .alert + 1
             window.backgroundColor = FlintBrand.groundUI
@@ -152,7 +166,8 @@ struct AppLockWindow: UIViewRepresentable {
                 guard let self, let window, self.gateWindow === window, let scene = window.windowScene,
                       self.awaitingFirstPhase else { return }
                 self.awaitingFirstPhase = false
-                self.lock.transition(to: .init(sceneActivationState: scene.activationState))
+                let observed = FlintAppLock.Phase(sceneActivationState: scene.activationState)
+                self.lock.transition(to: observed, ifSceneIs: observed)
                 self.render(self.lock.state)
             }
             // @Published emits before storage changes. Window/key/keyboard operations can
@@ -205,6 +220,9 @@ struct AppLockWindow: UIViewRepresentable {
             observation = nil
             notifications.forEach(NotificationCenter.default.removeObserver)
             notifications.removeAll()
+            if let scene = sourceWindow?.windowScene, AppLockSceneState.attachedScene === scene {
+                AppLockSceneState.attachedScene = nil
+            }
             sourceWindow?.accessibilityElementsHidden = false
             sourceWindow?.isUserInteractionEnabled = true
             let wasKey = gateWindow?.isKeyWindow == true

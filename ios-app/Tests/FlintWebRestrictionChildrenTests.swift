@@ -283,7 +283,11 @@ final class FlintWebRestrictionChildrenTests: XCTestCase {
         XCTAssertTrue(children.needsRecovery)
         let editor = FlintWebRestrictionEditor(read: { .available(config) }, snapshot: { .init(session: active, rules: []) },
             persist: { _ in false }, ledger: { h.ledger }, clock: h.clock, children: children)
-        XCTAssertEqual(editor.save(config, requestID: "repair"), .protected(until: active.endsAt))
+        // W3 fail-closed update: corrupt child schema (`.unavailable`) cannot prove no blocked
+        // domains are being dropped, so FlintRuleDeletionGuard vetoes repair while active.
+        guard case .deletionBlocked = editor.save(config, requestID: "repair") else {
+            return XCTFail("W3: corrupt child schema must be vetoed by deletion guard while active")
+        }
         XCTAssertEqual(h.defaults.data(forKey: FlintWebRestrictions.storageKey), original)
         h.advance(60)
         XCTAssertEqual(editor.save(config, requestID: "repair"), .saved)
@@ -475,6 +479,89 @@ final class FlintWebRestrictionChildrenTests: XCTestCase {
             XCTAssertTrue(store.saveAuthorized(.default, snapshot: .init(session: session(h), rules: []), clock: h.clock))
             XCTAssertEqual(store.frozen(cause, fallback: config), .default)
             XCTAssertEqual(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: { false }), .default)
+        }
+    }
+
+    /// W3: Corrupt `_flintWebChildren`, damaged child entries (`config == nil` / `retainedUnavailable`),
+    /// and frozen children holding `blockedDomains` must trigger `FlintRuleDeletionGuard` even when
+    /// global `previous` is `.available` with empty `blockedDomains`.
+    func testCorruptOrFrozenChildBlockedDomainsTriggerDeletionGuardWhenGlobalBlocksEmptyW3() throws {
+        // (a) Corrupt child schema (_flintWebChildrenSchema = 999) + empty global blockedDomains + active Easy session
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            let global = FlintWebRestrictions(enabled: true, blockedDomains: [])
+            XCTAssertTrue(global.save(to: h.defaults))
+            let active = session(h, tier: .easy)
+            let children = FlintWebRestrictionChildren(defaults: h.defaults, recoveryDirectory: h.recoveryDirectory)
+            XCTAssertEqual(children.resolve(.session(active), global: global), global)
+            var object = try root(h); object[FlintWebRestrictionChildren.schemaKey] = 999
+            try saveRoot(object, h)
+            let original = try XCTUnwrap(h.defaults.data(forKey: FlintWebRestrictions.storageKey))
+            let editor = FlintWebRestrictionEditor(
+                read: { .available(global) },
+                snapshot: { .init(session: active, rules: []) },
+                persist: { _ in false },
+                ledger: { h.ledger },
+                clock: h.clock,
+                children: children
+            )
+            guard case .deletionBlocked = editor.save(.default, requestID: "w3-corrupt") else {
+                return XCTFail("W3: corrupt child schema with empty global blockedDomains must be deletionBlocked")
+            }
+            XCTAssertEqual(h.defaults.data(forKey: FlintWebRestrictions.storageKey), original)
+        }
+
+        // (b) Damaged child entry (config == nil + retainedUnavailable) + empty global + active Easy session
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            let global = FlintWebRestrictions(enabled: true, blockedDomains: [])
+            let active = session(h, tier: .easy)
+            let envelope = FlintWebRestrictionChildren.Envelope(
+                children: [.init(cause: .session(active), config: nil)],
+                retainedUnavailable: [Data("{\"damaged\":true}".utf8)]
+            )
+            XCTAssertTrue(FlintWebRestrictions.writeStorage(
+                to: h.defaults, config: global, children: try JSONEncoder().encode(envelope)
+            ))
+            let original = try XCTUnwrap(h.defaults.data(forKey: FlintWebRestrictions.storageKey))
+            let children = FlintWebRestrictionChildren(defaults: h.defaults, recoveryDirectory: h.recoveryDirectory)
+            let editor = FlintWebRestrictionEditor(
+                read: { .available(global) },
+                snapshot: { .init(session: active, rules: []) },
+                persist: { _ in false },
+                ledger: { h.ledger },
+                clock: h.clock,
+                children: children
+            )
+            guard case .deletionBlocked = editor.save(.default, requestID: "w3-damaged") else {
+                return XCTFail("W3: damaged child entry with empty global blockedDomains must be deletionBlocked")
+            }
+            XCTAssertEqual(h.defaults.data(forKey: FlintWebRestrictions.storageKey), original)
+        }
+
+        // (c) Frozen child holding blockedDomains: ["reddit.com"] while global has empty blockedDomains
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            let frozenConfig = FlintWebRestrictions(enabled: true, blockedDomains: ["reddit.com"])
+            let emptyGlobal = FlintWebRestrictions(enabled: true, blockedDomains: [])
+            XCTAssertTrue(frozenConfig.save(to: h.defaults))
+            let active = session(h, tier: .easy)
+            let children = FlintWebRestrictionChildren(defaults: h.defaults, recoveryDirectory: h.recoveryDirectory)
+            XCTAssertEqual(children.resolve(.session(active), global: frozenConfig), frozenConfig)
+            // Global weakened out-of-band to empty blockedDomains, leaving frozen child with reddit.com
+            XCTAssertTrue(emptyGlobal.save(to: h.defaults))
+            let editor = FlintWebRestrictionEditor(
+                read: { .available(emptyGlobal) },
+                snapshot: { .init(session: active, rules: []) },
+                persist: { _ in false },
+                ledger: { h.ledger },
+                clock: h.clock,
+                children: children
+            )
+            guard case .deletionBlocked = editor.save(emptyGlobal, requestID: "w3-frozen-child") else {
+                return XCTFail("W3: frozen child holding blockedDomains must trigger deletionBlocked")
+            }
+            XCTAssertEqual(children.frozen(.session(active), fallback: nil)?.blockedDomains, ["reddit.com"])
         }
     }
 

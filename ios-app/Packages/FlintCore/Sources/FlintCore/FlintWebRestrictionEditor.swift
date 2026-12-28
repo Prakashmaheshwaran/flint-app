@@ -19,13 +19,17 @@ public final class FlintWebRestrictionEditor {
     public struct Snapshot: Equatable {
         public var session: FlintActiveSession?
         public var rules: [FlintScheduleRule]
-        public init(session: FlintActiveSession?, rules: [FlintScheduleRule]) {
-            self.session = session; self.rules = rules
+        public var limits: [FlintLimitRule]
+        public var opens: [FlintOpenLimitRule]
+        public init(session: FlintActiveSession?, rules: [FlintScheduleRule],
+                    limits: [FlintLimitRule] = [], opens: [FlintOpenLimitRule] = []) {
+            self.session = session; self.rules = rules; self.limits = limits; self.opens = opens
         }
 
         /// The caller holds the session transition. A projection gap is not idle when a
         /// durable generation remains live; installing generations cannot authorize edits.
         static func observing(session: FlintActiveSession?, recordPresent: Bool, rules: [FlintScheduleRule]?,
+                              limits: [FlintLimitRule] = [], opens: [FlintOpenLimitRule] = [],
                               ledgerState: FlintLedgerState?, clock: FlintClock) -> Self? {
             guard let rules, let state = ledgerState,
                   !FlintSessionAuthority.recordIsUnavailable(session, recordPresent: recordPresent,
@@ -39,12 +43,13 @@ public final class FlintWebRestrictionEditor {
                       session.remainingCheckpoint?.isValid != false else { return nil }
             }
             return .init(session: FlintSessionAuthority.observedProjection(session,
-                authority: state.sessionAuthority, clock: clock), rules: rules)
+                authority: state.sessionAuthority, clock: clock), rules: rules, limits: limits, opens: opens)
         }
     }
 
     private let read: () -> FlintWebRestrictionRead
     private let snapshot: () -> Snapshot?
+    private let recheckSnapshot: (() -> Snapshot?)?
     private let persist: (FlintWebRestrictions) -> Bool
     private let ledger: () -> FlintProtectionLedger?
     private let clock: FlintClock
@@ -62,12 +67,13 @@ public final class FlintWebRestrictionEditor {
     }
 
     init(read: @escaping () -> FlintWebRestrictionRead, snapshot: @escaping () -> Snapshot?,
+         recheckSnapshot: (() -> Snapshot?)? = nil,
          persist: @escaping (FlintWebRestrictions) -> Bool,
          ledger: @escaping () -> FlintProtectionLedger?, clock: FlintClock,
          children: FlintWebRestrictionChildren? = nil,
          prepare: @escaping () -> Outcome? = { nil },
          withTransitionBoundary: @escaping (() -> Void) -> Bool = { body in body(); return true }) {
-        self.read = read; self.snapshot = snapshot; self.persist = persist
+        self.read = read; self.snapshot = snapshot; self.recheckSnapshot = recheckSnapshot; self.persist = persist
         self.ledger = ledger; self.clock = clock; self.withTransitionBoundary = withTransitionBoundary
         self.prepare = prepare
         self.children = children
@@ -78,6 +84,14 @@ public final class FlintWebRestrictionEditor {
             guard let group = FlintGroupStore(),
                   FlintRuleArbiter(environment: .live).applyQueued(FlintScheduleRule.self),
                   let rules = FlintRuleReloadEnvironment.live.observedRules(FlintScheduleRule.self) else { return nil }
+            return Snapshot.observing(session: group.loadActiveSession(), recordPresent: group.hasActiveSessionRecord(),
+                rules: rules, ledgerState: try? FlintProtectionLedger.appGroup()?.peek().get(), clock: .system)
+        }, recheckSnapshot: {
+            // Non-mutating re-validation read: avoids redundant applyQueued/observedRules
+            // mutations on the post-gate check (W6).
+            guard let group = FlintGroupStore(),
+                  let rules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules,
+                      from: .flintGroup, at: Date(), migrating: false) else { return nil }
             return Snapshot.observing(session: group.loadActiveSession(), recordPresent: group.hasActiveSessionRecord(),
                 rules: rules, ledgerState: try? FlintProtectionLedger.appGroup()?.peek().get(), clock: .system)
         }, persist: { $0.saveRecoveringUnavailableIntent() }, ledger: { FlintProtectionLedger.appGroup() }, clock: .system,
@@ -113,24 +127,51 @@ public final class FlintWebRestrictionEditor {
         case .unavailable: previous = nil
         case .busy: return .busy
         }
-        guard let snapshot = snapshot() else { return .unavailable }
         if let message = candidate.validationMessage { return .invalid(message) }
+        // Fail closed when prior intent is unavailable (E2) or child state is unavailable,
+        // damaged, or holds frozen blocks removed/exempted by `candidate` (W3).
+        var deleting = (previous.map { Self.removesBlock(from: $0, to: candidate) } ?? true)
+            || Self.childrenRequireDeletionCheck(children?.read(), candidate: candidate)
+        // Never let `snapshot()` repair a post-reboot or unknown Schedule time anchor on disk
+        // and authorize domain deletion on that very same read (E1, matching FlintRuleArbiter).
+        if deleting, let env = FlintRuleStoreLock.currentEnvironment {
+            guard Self.rawSchedulesHaveKnownBootAnchors(env) else { return .unavailable }
+        }
+        guard let snapshot = snapshot() else { return .unavailable }
         // An unknown saved zone/occurrence cannot authorize weakening an existing native child.
         guard snapshot.rules.allSatisfy(FlintWebRestrictionChildren.knows) else {
             return .unavailable
         }
-        let deleting = previous.map { Self.removesBlock(from: $0, to: candidate) } ?? false
-        func deletionVeto(publishing write: FlintRuleDeletionGuard.Publication? = nil) -> Outcome? {
+        // Check live children whose frozen entry is missing/unavailable or removes a block (W3).
+        if !deleting, let children {
+            let liveBeforeObserve = FlintWebRestrictionChildren.causes(snapshot, clock: clock)
+            if liveBeforeObserve.contains(where: { cause in
+                children.frozen(cause, fallback: previous).map { Self.removesBlock(from: $0, to: candidate) } ?? true
+            }) {
+                deleting = true
+            }
+        }
+        func deletionVeto(
+            publishing write: FlintRuleDeletionGuard.Publication? = nil,
+            publishNonLive: (() -> Bool)? = nil
+        ) -> Outcome? {
             guard deleting else { return nil }
             let gate: FlintDeletionGuardState
             if let env = FlintRuleStoreLock.currentEnvironment {
                 gate = FlintRuleDeletionGuard.locked(env, publishing: write)
             } else {
                 guard let ledger = ledger() else { return .unavailable }
-                let input = FlintRuleDeletionGuard.Snapshot(session: snapshot.session, present: snapshot.session != nil,
-                                                            schedules: snapshot.rules)
+                let input = FlintRuleDeletionGuard.Snapshot(
+                    session: snapshot.session,
+                    present: snapshot.session != nil,
+                    schedules: snapshot.rules,
+                    limits: snapshot.limits,
+                    opens: snapshot.opens
+                )
                 gate = (try? ledger.transaction { state in
-                    input.project(state, at: FlintLedgerInstant(clock: clock), calendar: clock.calendar())
+                    let result = input.project(state, at: FlintLedgerInstant(clock: clock), calendar: clock.calendar())
+                    if let publishNonLive, result.isAllowed, !publishNonLive() { return .unavailable }
+                    return result
                 }.get()) ?? .unavailable
             }
             switch gate {
@@ -221,15 +262,25 @@ public final class FlintWebRestrictionEditor {
             guard case let .success(outcome) = result else { return .unavailable }
             guard outcome == .saved else { return outcome }
         }
-        guard read() == previousRead, self.snapshot().map({ Self.samePolicy($0, snapshot) }) == true,
+        let recheck = self.recheckSnapshot ?? self.snapshot
+        guard read() == previousRead, recheck().map({ Self.samePolicy($0, snapshot) }) == true,
               children?.read() == childRead,
               affected.allSatisfy({ $0.end.map { self.clock.now() < $0 } ?? true }) else { return .unavailable }
-        if deleting, FlintRuleStoreLock.currentEnvironment != nil, let children {
-            guard let data = children.prepareDeletion(candidate, snapshot: snapshot, clock: clock),
-                  read() == previousRead, children.read() == childRead else { return .unavailable }
-            return deletionVeto(publishing: .web(candidate, data)) ?? .saved
+        if deleting {
+            if FlintRuleStoreLock.currentEnvironment != nil {
+                if let children {
+                    guard let data = children.prepareDeletion(candidate, snapshot: snapshot, clock: clock),
+                          read() == previousRead, children.read() == childRead else { return .unavailable }
+                    return deletionVeto(publishing: .web(candidate, data)) ?? .saved
+                }
+                return deletionVeto(publishing: .web(candidate, nil)) ?? .saved
+            }
+            // Non-live injected path: publish atomically inside the ledger deletion-guard
+            // transaction (W5) so deletion veto and write linearize together.
+            return deletionVeto(publishNonLive: {
+                self.children?.saveAuthorized(candidate, snapshot: snapshot, clock: self.clock) ?? self.persist(candidate)
+            }) ?? .saved
         }
-        if let veto = deletionVeto() { return veto }
         if children?.saveAuthorized(candidate, snapshot: snapshot, clock: clock) ?? persist(candidate) { return .saved }
         if !harder.isEmpty {
             let end = harder.compactMap(\.end).max().map { " Existing protection stays until \($0.formatted(date: .abbreviated, time: .shortened))." } ?? ""
@@ -241,7 +292,60 @@ public final class FlintWebRestrictionEditor {
     static func removesBlock(from old: FlintWebRestrictions, to new: FlintWebRestrictions) -> Bool {
         let blocked = Set(old.normalizedBlockedDomains)
         let exceptions = Set(new.normalizedAllowedDomains).subtracting(old.normalizedAllowedDomains)
-        return !blocked.isSubset(of: new.normalizedBlockedDomains) || !blocked.isDisjoint(with: exceptions)
+        if !blocked.isSubset(of: new.normalizedBlockedDomains) || !blocked.isDisjoint(with: exceptions) {
+            return true
+        }
+        // In `.allowedOnly` mode every unlisted domain is blocked, so expanding allowedDomains
+        // or downgrading to `.limitAdult` unblocks websites (W4).
+        if old.filter == .allowedOnly {
+            return new.filter != .allowedOnly || !exceptions.isEmpty
+        }
+        return false
+    }
+
+    private static func childrenRequireDeletionCheck(
+        _ childRead: FlintWebRestrictionChildren.Read?,
+        candidate: FlintWebRestrictions
+    ) -> Bool {
+        switch childRead {
+        case .none, .legacy:
+            return false
+        case .unavailable:
+            return true
+        case let .available(envelope):
+            return !envelope.retainedUnavailable.isEmpty
+                || envelope.children.contains { child in
+                    child.config.map { Self.removesBlock(from: $0, to: candidate) } ?? true
+                }
+        }
+    }
+
+    private static func rawSchedulesHaveKnownBootAnchors(_ env: FlintRuleReloadEnvironment) -> Bool {
+        let instant = FlintLedgerInstant(clock: env.clock)
+        guard let boot = instant.bootID, !boot.isEmpty,
+              instant.monotonic.isFinite, instant.monotonic >= 0,
+              instant.wall.timeIntervalSince1970.isFinite,
+              let raw = FlintDesiredRules.load(
+                  FlintScheduleRule.self,
+                  key: .schedules,
+                  from: env.defaults,
+                  at: instant.wall,
+                  migrating: false,
+                  recoveryDirectory: env.recoveryDirectory
+              ) else {
+            return false
+        }
+        return raw.allSatisfy { rule in
+            guard rule.enabled else { return true }
+            guard let anchor = rule.protection?.timeAnchor, anchor.isValid,
+                  let anchorBoot = anchor.bootID, !anchorBoot.isEmpty,
+                  anchor.monotonic <= instant.monotonic else {
+                return false
+            }
+            if anchorBoot == boot { return true }
+            let anchorInstant = FlintLedgerInstant(wall: anchor.wall, monotonic: anchor.monotonic, bootID: anchorBoot)
+            return FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: anchorInstant, now: instant)
+        }
     }
 
     public static func weakensContent(_ old: FlintWebRestrictions, _ new: FlintWebRestrictions) -> Bool {
@@ -295,6 +399,8 @@ public final class FlintWebRestrictionEditor {
         func policy(_ snapshot: Snapshot) -> Snapshot {
             var copy = snapshot
             for index in copy.rules.indices { copy.rules[index].protection?.timeAnchor = nil }
+            for index in copy.limits.indices { copy.limits[index].protection?.timeAnchor = nil }
+            for index in copy.opens.indices { copy.opens[index].protection?.timeAnchor = nil }
             return copy
         }
         return policy(lhs) == policy(rhs)

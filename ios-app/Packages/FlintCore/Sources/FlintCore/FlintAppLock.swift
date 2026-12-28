@@ -199,6 +199,13 @@ public final class FlintAppLock: ObservableObject {
     private var knownRecord: FlintPINRecord?
     private var changeAuthorization: FlintPINRecord?
     private var lockout: FlintPINLockoutState
+    /// Records the same-boot instant when a conservative 30m cap for unreadable
+    /// `flint.pin.lockout` storage finished elapsing in memory, preventing `refresh()`
+    /// from re-arming an infinite 30m loop before the user can submit their valid PIN (L1).
+    private var corruptLockoutServedAt: FlintLedgerInstant?
+    /// Tracks an unpersisted lockout reset after a valid unlock or PIN rotation so
+    /// `refresh()` retries clearing storage instead of resurrecting stale attempts (L3).
+    private var pendingLockoutClear = false
 
     public init(store: FlintGroupStore? = FlintGroupStore(), clock: FlintClock = .system) {
         self.store = store
@@ -215,7 +222,14 @@ public final class FlintAppLock: ObservableObject {
             state = State(pinStatus: .unavailable, isLocked: true)
         case let .set(record):
             knownRecord = record
-            let loaded = Self.loadAndReconcileLockout(from: store, current: .empty, at: FlintLedgerInstant(clock: clock))
+            var servedAt: FlintLedgerInstant? = nil
+            let loaded = Self.loadAndReconcileLockout(
+                from: store,
+                current: .empty,
+                at: FlintLedgerInstant(clock: clock),
+                corruptLockoutServedAt: &servedAt
+            )
+            corruptLockoutServedAt = servedAt
             lockout = loaded
             state = State(
                 pinStatus: .set,
@@ -241,25 +255,29 @@ public final class FlintAppLock: ObservableObject {
     }
 
     /// Applies a lifecycle report after cross-checking it against the scene's live
-    /// activation state. UIKit and SwiftUI delivery can coalesce or lag, so a
-    /// `.background` report may arrive after the scene has already reactivated.
-    /// Adopting it would set `isLocked` and leave the gate in `.background`, where it
-    /// renders only the ground and `unlock` refuses — a blank, non-interactive screen
-    /// on a foregrounded app. A genuine background always reports the scene as
-    /// `.background`, so only a demonstrably-active scene rejects the report.
+    /// activation state. UIKit and SwiftUI delivery can coalesce or lag in either
+    /// direction:
+    /// - A stale `.background` arriving after the scene reactivated must not strand the
+    ///   gate in `.background` (blank, non-interactive screen).
+    /// - A stale `.active` arriving after UIKit already deactivated or backgrounded the
+    ///   scene must not drop the privacy curtain or expose unlocked UI (L2).
     public func transition(to phase: Phase, ifSceneIs observed: Phase) {
-        guard phase == .background, observed == .active else {
-            transition(to: phase)
+        if phase == .background, observed == .active {
+            // Reconcile to the live foreground phase; an earlier stale report may already
+            // have stranded the gate. Lock state is preserved — the app is still the same
+            // protected instance — but it becomes unlockable again. Authorization is not
+            // expired because no backgrounding actually occurred.
+            refresh()
+            var next = state
+            next.phase = .active
+            if next != state { state = next }
             return
         }
-        // Reconcile to the live foreground phase; an earlier stale report may already
-        // have stranded the gate. Lock state is preserved — the app is still the same
-        // protected instance — but it becomes unlockable again. Authorization is not
-        // expired because no backgrounding actually occurred.
-        refresh()
-        var next = state
-        next.phase = .active
-        if next != state { state = next }
+        if phase == .active, observed != .active {
+            transition(to: observed)
+            return
+        }
+        transition(to: phase)
     }
 
     /// A changed, removed, or unreadable record cannot leave stale authentication or an open
@@ -271,19 +289,45 @@ public final class FlintAppLock: ObservableObject {
             knownRecord = nil
             changeAuthorization = nil
             lockout = .empty
+            corruptLockoutServedAt = nil
+            pendingLockoutClear = false
             let next = State(pinStatus: .unavailable, isLocked: true, phase: state.phase)
             if next != state { state = next }
         case .notSet:
             knownRecord = nil
             changeAuthorization = nil
             lockout = .empty
+            corruptLockoutServedAt = nil
+            pendingLockoutClear = false
             let next = State(pinStatus: .notSet, isLocked: false, phase: state.phase)
             if next != state { state = next }
         case let .set(record):
             let now = FlintLedgerInstant(clock: clock)
             let recordChanged = (record != knownRecord) || (state.pinStatus != .set)
-            let baseLockout = recordChanged ? .empty : lockout
-            let reconciled = Self.loadAndReconcileLockout(from: store, current: baseLockout, at: now)
+            if recordChanged {
+                corruptLockoutServedAt = nil
+                pendingLockoutClear = false
+            }
+            let reconciled: FlintPINLockoutState
+            if pendingLockoutClear {
+                // Retry clearing stale pre-unlock lockout state without resurrecting old
+                // failed attempts or corrupt caps onto an already-verified session/PIN (L3).
+                pendingLockoutClear = !persistClearedLockout()
+                reconciled = pendingLockoutClear ? .empty : Self.loadAndReconcileLockout(
+                    from: store,
+                    current: .empty,
+                    at: now,
+                    corruptLockoutServedAt: &corruptLockoutServedAt
+                )
+            } else {
+                let baseLockout = recordChanged ? .empty : lockout
+                reconciled = Self.loadAndReconcileLockout(
+                    from: store,
+                    current: baseLockout,
+                    at: now,
+                    corruptLockoutServedAt: &corruptLockoutServedAt
+                )
+            }
             lockout = reconciled
             let locked: Bool
             if recordChanged {
@@ -330,7 +374,13 @@ public final class FlintAppLock: ObservableObject {
     public func reconcileLockout() {
         guard state.pinStatus == .set else { return }
         let now = FlintLedgerInstant(clock: clock)
+        let wasConservativeCap = lockout.failedAttempts >= FlintPINLockoutPolicy.maxTierAttempt
+            && lockout.cooldownSeconds >= FlintPINLockoutPolicy.maxTierCooldown
+            && lockout.anchor?.elapsed(until: now) != nil
         let reconciled = Self.reconcile(lockout, at: now, store: store)
+        if wasConservativeCap && reconciled.cooldownSeconds == 0 {
+            corruptLockoutServedAt = now
+        }
         lockout = reconciled
         applyLockoutToState(reconciled)
     }
@@ -463,6 +513,8 @@ public final class FlintAppLock: ObservableObject {
         let cleared = FlintPIN.clear(store)
         if cleared {
             lockout = .empty
+            corruptLockoutServedAt = nil
+            pendingLockoutClear = false
         }
         refresh()
         if state.pinStatus == .notSet {
@@ -480,6 +532,8 @@ public final class FlintAppLock: ObservableObject {
 
     private func recordFailedAttempt(at now: FlintLedgerInstant) {
         changeAuthorization = nil
+        corruptLockoutServedAt = nil
+        pendingLockoutClear = false
         var next = lockout
         if next.failedAttempts < FlintPINLockoutState.maxFailedAttempts {
             next.failedAttempts += 1
@@ -501,9 +555,16 @@ public final class FlintAppLock: ObservableObject {
         applyLockoutToState(next)
     }
 
+    private func persistClearedLockout() -> Bool {
+        guard let store else { return false }
+        if store.clearPINLockoutState() { return true }
+        return store.savePINLockoutState(.empty)
+    }
+
     private func clearLockoutState() {
         lockout = .empty
-        _ = store?.clearPINLockoutState()
+        corruptLockoutServedAt = nil
+        pendingLockoutClear = !persistClearedLockout()
     }
 
     private func applyLockoutToState(_ lockout: FlintPINLockoutState) {
@@ -518,13 +579,16 @@ public final class FlintAppLock: ObservableObject {
     private static func loadAndReconcileLockout(
         from store: FlintGroupStore?,
         current: FlintPINLockoutState,
-        at now: FlintLedgerInstant
+        at now: FlintLedgerInstant,
+        corruptLockoutServedAt: inout FlintLedgerInstant?
     ) -> FlintPINLockoutState {
         let candidate: FlintPINLockoutState
         switch store?.pinLockoutStorageState() ?? .unavailable {
         case .absent:
+            corruptLockoutServedAt = nil
             candidate = current
         case let .loaded(stored):
+            corruptLockoutServedAt = nil
             // Never allow a stale or unpersisted store read to weaken a stricter in-memory lockout,
             // or a failed reboot re-anchor write to reset an active same-boot wait on every refresh.
             if stored.failedAttempts > current.failedAttempts {
@@ -549,14 +613,26 @@ public final class FlintAppLock: ObservableObject {
             }
         case .unavailable:
             // Corrupt lockout state fails conservatively to the maximum cap tier rather than resetting.
-            // Preserve an existing same-boot conservative cap anchor if overwriting storage failed so
-            // repeated refreshes do not extend the 30-minute wait indefinitely.
+            // Preserve an existing same-boot conservative cap anchor (and once elapsed, its served
+            // clearance) if overwriting storage failed so repeated refreshes or countdown ticks never
+            // trap the user in an infinite 30-minute lockout loop (L1).
             let cap = FlintPINLockoutPolicy.maxTierCooldown
             if current.failedAttempts >= FlintPINLockoutPolicy.maxTierAttempt,
                current.cooldownSeconds >= cap,
                current.anchor?.elapsed(until: now) != nil {
-                return reconcile(current, at: now, store: store)
+                let reconciled = reconcile(current, at: now, store: store)
+                if reconciled.cooldownSeconds == 0 {
+                    corruptLockoutServedAt = now
+                }
+                return reconciled
             }
+            if current.failedAttempts >= FlintPINLockoutPolicy.maxTierAttempt,
+               current.cooldownSeconds == 0,
+               let servedAt = corruptLockoutServedAt,
+               servedAt.elapsed(until: now) != nil {
+                return current
+            }
+            corruptLockoutServedAt = nil
             let conservative = FlintPINLockoutState(
                 failedAttempts: max(current.failedAttempts, FlintPINLockoutPolicy.maxTierAttempt),
                 cooldownSeconds: cap,

@@ -225,8 +225,14 @@ public struct FlintRemovalGuardSettings {
                 case let .value(value, _): old = value
                 case .unavailable: return
                 }
-                if old.deferredOffUntil != nil, environment.pendingPassRelease() != false { return }
+                // Refuse any preference mutation while a committed Emergency Pass release is
+                // pending or unreadable (R1). Otherwise, after recovery expires with
+                // releasePending still true, writing a brand-new deferredOffUntil would be
+                // immediately finalized off by reconcile() against owners: [] while strict
+                // rules remain active.
+                guard environment.pendingPassRelease() == false else { return }
                 let clock = FlintLedgerInstant(clock: environment.clock).clock
+                guard environment.recoveryGate(clock) != .unavailable else { return }
                 let decision = FlintRemovalGuard.decidePreferenceChange(to: enabled,
                     owners: environment.currentOwners(clock), clock: clock, scope: scope)
                 let next: FlintRemovalGuardPreference

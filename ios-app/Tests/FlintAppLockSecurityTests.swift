@@ -1012,4 +1012,154 @@ final class FlintAppLockSecurityTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Batch 2A Hardening Regressions (L1, L3)
+
+    /// L1: When `flint.pin.lockout` is corrupt and unwritable, waiting out the full 30-minute
+    /// conservative cap and calling `reconcileLockout()` (as `PINGateView`'s 1 Hz ticker does)
+    /// must allow a valid PIN to unlock instead of triggering an infinite 30-minute loop, while
+    /// a wrong PIN or reboot still re-arms a fresh 30-minute cap.
+    @MainActor
+    func testCorruptUnwritableLockoutAllowsValidPINAfterCapAndRearmsOnWrongPINOrRebootL1() throws {
+        // 1. Valid PIN unlocks after serving full 30m cap + reconcileLockout(), and refresh stays clear
+        do {
+            let (_, defaults, store) = try makeFaultInjectingSuite()
+            let clock = MutableLockClock(monotonic: 1_000, bootID: "boot-L1")
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            defaults.set(Data("corrupt".utf8), forKey: "flint.pin.lockout")
+            defaults.blockedWriteKeys = ["flint.pin.lockout"]
+            defaults.blockedRemoveKeys = ["flint.pin.lockout"]
+
+            let lock = FlintAppLock(store: store, clock: clock.clock)
+            lock.transition(to: .active)
+            XCTAssertEqual(lock.remainingLockout(), FlintPINLockoutPolicy.maxTierCooldown, accuracy: 0.001)
+
+            clock.advance(seconds: FlintPINLockoutPolicy.maxTierCooldown)
+            lock.reconcileLockout()
+            clock.advance(seconds: 1)
+            XCTAssertEqual(lock.remainingLockout(), 0, accuracy: 0.001)
+            XCTAssertEqual(lock.unlockResult(with: "2468"), .succeeded)
+            XCTAssertFalse(lock.isLocked)
+            XCTAssertEqual(lock.state.failedAttempts, 0)
+
+            // Subsequent refresh while still unwritable must not re-arm 30m cap over the valid unlock.
+            lock.refresh()
+            XCTAssertFalse(lock.isLocked)
+            XCTAssertEqual(lock.remainingLockout(), 0, accuracy: 0.001)
+
+            // Once storage becomes writable again, refresh finishes clearing the corrupt blob.
+            defaults.blockedWriteKeys = []
+            defaults.blockedRemoveKeys = []
+            lock.refresh()
+            XCTAssertEqual(store.pinLockoutStorageState(), .absent)
+        }
+
+        // 2. Wrong PIN after serving 30m cap on corrupt unwritable storage still re-arms 30m cap
+        do {
+            let (_, defaults, store) = try makeFaultInjectingSuite()
+            let clock = MutableLockClock(monotonic: 1_000, bootID: "boot-L1-wrong")
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            defaults.set(Data("corrupt".utf8), forKey: "flint.pin.lockout")
+            defaults.blockedWriteKeys = ["flint.pin.lockout"]
+            defaults.blockedRemoveKeys = ["flint.pin.lockout"]
+
+            let lock = FlintAppLock(store: store, clock: clock.clock)
+            lock.transition(to: .active)
+            clock.advance(seconds: FlintPINLockoutPolicy.maxTierCooldown)
+            lock.reconcileLockout()
+            clock.advance(seconds: 1)
+            XCTAssertEqual(lock.unlockResult(with: "0000"), .lockedOut)
+            XCTAssertEqual(lock.remainingLockout(), FlintPINLockoutPolicy.maxTierCooldown, accuracy: 0.001)
+        }
+
+        // 3. Reboot after serving 30m cap on corrupt unwritable storage still re-arms 30m cap
+        do {
+            let (_, defaults, store) = try makeFaultInjectingSuite()
+            let clock = MutableLockClock(monotonic: 1_000, bootID: "boot-L1-before")
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            defaults.set(Data("corrupt".utf8), forKey: "flint.pin.lockout")
+            defaults.blockedWriteKeys = ["flint.pin.lockout"]
+            defaults.blockedRemoveKeys = ["flint.pin.lockout"]
+
+            let lock = FlintAppLock(store: store, clock: clock.clock)
+            lock.transition(to: .active)
+            clock.advance(seconds: FlintPINLockoutPolicy.maxTierCooldown)
+            lock.reconcileLockout()
+            clock.bootID = "boot-L1-after"
+            clock.monotonic = 10
+            XCTAssertEqual(lock.unlockResult(with: "2468"), .lockedOut)
+            XCTAssertEqual(lock.remainingLockout(), FlintPINLockoutPolicy.maxTierCooldown, accuracy: 0.001)
+        }
+    }
+
+    /// L3: A failed `clearPINLockoutState()` on valid unlock or PIN rotation (`savePIN`) must
+    /// not resurrect stale `failedAttempts` on the next `refresh()`, and must retry clearing
+    /// once storage recovers.
+    @MainActor
+    func testFailedClearLockoutDoesNotResurrectFailedAttemptsAfterUnlockOrPINRotationL3() throws {
+        // 1. Valid unlock with remove/write blocked on flint.pin.lockout
+        do {
+            let (_, defaults, store) = try makeFaultInjectingSuite()
+            let clock = MutableLockClock()
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            let lock = FlintAppLock(store: store, clock: clock.clock)
+            lock.transition(to: .active)
+            for _ in 1...5 { XCTAssertFalse(lock.unlock(with: "0000")) }
+            XCTAssertEqual(lock.state.failedAttempts, 5)
+
+            clock.advance(seconds: 30)
+            defaults.blockedRemoveKeys = ["flint.pin.lockout"]
+            defaults.blockedWriteKeys = ["flint.pin.lockout"]
+            XCTAssertEqual(lock.unlockResult(with: "2468"), .succeeded)
+            XCTAssertEqual(lock.state.failedAttempts, 0)
+
+            lock.refresh()
+            XCTAssertEqual(lock.state.failedAttempts, 0, "L3: stale disk failedAttempts must not resurrect after valid unlock")
+
+            defaults.blockedRemoveKeys = []
+            defaults.blockedWriteKeys = []
+            lock.refresh()
+            XCTAssertEqual(store.pinLockoutStorageState(), .absent)
+        }
+
+        // 2. Fallback overwrite with `.empty` succeeds when only removeObject is blocked
+        do {
+            let (_, defaults, store) = try makeFaultInjectingSuite()
+            let clock = MutableLockClock()
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            let lock = FlintAppLock(store: store, clock: clock.clock)
+            lock.transition(to: .active)
+            for _ in 1...5 { XCTAssertFalse(lock.unlock(with: "0000")) }
+            clock.advance(seconds: 30)
+            defaults.blockedRemoveKeys = ["flint.pin.lockout"]
+            XCTAssertEqual(lock.unlockResult(with: "2468"), .succeeded)
+            XCTAssertEqual(store.pinLockoutStorageState(), .loaded(.empty))
+            lock.refresh()
+            XCTAssertEqual(lock.state.failedAttempts, 0)
+        }
+
+        // 3. PIN rotation (`savePIN`) with clear blocked does not resurrect stale failedAttempts
+        do {
+            let (_, defaults, store) = try makeFaultInjectingSuite()
+            let clock = MutableLockClock()
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            let lock = FlintAppLock(store: store, clock: clock.clock)
+            lock.transition(to: .active)
+            XCTAssertTrue(lock.unlock(with: "2468"))
+            XCTAssertTrue(lock.authorizePINChange(currentPIN: "2468"))
+            let stale = FlintPINLockoutState(failedAttempts: 4, cooldownSeconds: 0, anchor: nil)
+            XCTAssertTrue(store.savePINLockoutState(stale))
+            defaults.blockedRemoveKeys = ["flint.pin.lockout"]
+            defaults.blockedWriteKeys = ["flint.pin.lockout"]
+
+            XCTAssertTrue(lock.savePIN("1357"))
+            lock.refresh()
+            XCTAssertEqual(lock.state.failedAttempts, 0, "L3: stale disk failedAttempts must not resurrect onto rotated PIN")
+
+            defaults.blockedRemoveKeys = []
+            defaults.blockedWriteKeys = []
+            lock.refresh()
+            XCTAssertEqual(store.pinLockoutStorageState(), .absent)
+        }
+    }
 }
