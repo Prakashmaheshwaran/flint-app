@@ -76,7 +76,10 @@ public struct FlintRemovalGuardReconciler {
         let env = environment
         guard env.storageReady() else { return report }
         _ = env.withAuthority {
-            let clock = FlintLedgerInstant(clock: env.clock).clock
+            // Freeze time and the matching calendar together for registration comparisons.
+            var clock = FlintLedgerInstant(clock: env.clock).clock
+            let calendar = env.clock.calendar()
+            clock.calendar = { calendar }
             func finishOff(_ store: FlintRemovalGuardPreference.Store?, scope: FlintRemovalGuardScope,
                            owners: [FlintRemovalGuardOwner]?) -> Bool {
                 guard let store else { return false }
@@ -304,8 +307,38 @@ enum FlintRemovalGuardInventory {
             && schedule.warningTime == plan.warningTime && session.usesEndWarning == plan.usesEndWarning
     }
 
-    static func independentOwners(_ state: FlintLedgerState, schedules: [String: DeviceActivitySchedule],
-                                  clock: FlintClock) -> [FlintRemovalGuardOwner]? {
+    enum InstagramTokenRead: Equatable {
+        case valid
+        case malformed
+        case unavailable
+    }
+
+    /// Structural decode failures identify a damaged saved selection that cannot enforce
+    /// a shield; unexpected non-DecodingError failures remain unavailable so inventory keeps.
+    static func validateInstagramToken(
+        _ data: Data,
+        decode: (Data) throws -> ApplicationToken = {
+            try JSONDecoder().decode(ApplicationToken.self, from: $0)
+        }
+    ) -> InstagramTokenRead {
+        do {
+            _ = try decode(data)
+            return .valid
+        } catch is DecodingError {
+            return .malformed
+        } catch {
+            return .unavailable
+        }
+    }
+
+    static func independentOwners(
+        _ state: FlintLedgerState,
+        schedules: [String: DeviceActivitySchedule],
+        clock: FlintClock,
+        decodeInstagramToken: (Data) throws -> ApplicationToken = {
+            try JSONDecoder().decode(ApplicationToken.self, from: $0)
+        }
+    ) -> [FlintRemovalGuardOwner]? {
         let now = FlintLedgerInstant(clock: clock), calendar = clock.calendar()
         let gate = FlintPassRecoveryGate.evaluate(state, at: now)
         guard gate != .unavailable else { return nil }
@@ -346,27 +379,35 @@ enum FlintRemovalGuardInventory {
                    remaining: remaining, observed: valid)
         }
         if let cycle = state.instagram, !cycle.installing, !cycle.retired, cycle.disabled != true {
-            if let window = cycle.guardWindow, let anchor = cycle.guardAnchor, cycle.allFiniteGuard != nil {
-                let seconds = window.end.timeIntervalSince(anchor.wall) - (anchor.elapsed(until: now) ?? 0)
-                let night = schedules[cycle.night]
-                let valid = night?.repeats == true && night?.intervalStart == DateComponents(hour: 22, minute: 30)
-                    && night?.intervalEnd == DateComponents(hour: 11, minute: 0) && night?.warningTime == nil
-                    && InstagramCycle.occurrence(now.wall, calendar: calendar) == window
-                    && abs(window.end.timeIntervalSince(now.wall) - seconds) <= 1
-                append(cycle.night, capture: cycle.allFiniteGuard, anchor: anchor, remaining: seconds, observed: valid)
-            }
-            if cycle.cooling, cycle.cooldownGuard != nil {
-                let seconds = InstagramCycle.cooldown - cycle.elapsed(at: now)
-                let registration = InstagramRegistration(cycle, calendar: calendar)
-                let wakes = [registration.backup, registration.successorWakes ? registration.meters.first : nil]
-                let valid = !cycle.wakeUnavailable && wakes.compactMap { $0 }.contains { monitor in
-                    guard let actual = schedules[monitor.name], !actual.repeats, actual.warningTime == nil,
-                          let interval = monitor.interval, abs(interval.start.timeIntervalSince(now.wall) - seconds) <= 1 else { return false }
-                    let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-                    return actual.intervalStart == calendar.dateComponents(fields, from: interval.start)
-                        && actual.intervalEnd == calendar.dateComponents(fields, from: interval.end)
+            let needsNight = cycle.guardWindow != nil && cycle.guardAnchor != nil && cycle.allFiniteGuard != nil
+            let needsCooldown = cycle.cooling && cycle.cooldownGuard != nil
+            if needsNight || needsCooldown {
+                let tokenRead = validateInstagramToken(cycle.token, decode: decodeInstagramToken)
+                guard tokenRead != .unavailable else { return nil }
+                let tokenValid = tokenRead == .valid
+                if let window = cycle.guardWindow, let anchor = cycle.guardAnchor, cycle.allFiniteGuard != nil {
+                    let seconds = window.end.timeIntervalSince(anchor.wall) - (anchor.elapsed(until: now) ?? 0)
+                    let night = schedules[cycle.night]
+                    let valid = tokenValid && night?.repeats == true
+                        && night?.intervalStart == DateComponents(hour: 22, minute: 30)
+                        && night?.intervalEnd == DateComponents(hour: 11, minute: 0) && night?.warningTime == nil
+                        && InstagramCycle.occurrence(now.wall, calendar: calendar) == window
+                        && abs(window.end.timeIntervalSince(now.wall) - seconds) <= 1
+                    append(cycle.night, capture: cycle.allFiniteGuard, anchor: anchor, remaining: seconds, observed: valid)
                 }
-                append(cycle.backup, capture: cycle.cooldownGuard, anchor: cycle.anchor, remaining: seconds, observed: valid)
+                if cycle.cooling, cycle.cooldownGuard != nil {
+                    let seconds = InstagramCycle.cooldown - cycle.elapsed(at: now)
+                    let registration = InstagramRegistration(cycle, calendar: calendar)
+                    let wakes = [registration.backup, registration.successorWakes ? registration.meters.first : nil]
+                    let valid = tokenValid && !cycle.wakeUnavailable && wakes.compactMap { $0 }.contains { monitor in
+                        guard let actual = schedules[monitor.name], !actual.repeats, actual.warningTime == nil,
+                              let interval = monitor.interval, abs(interval.start.timeIntervalSince(now.wall) - seconds) <= 1 else { return false }
+                        let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+                        return actual.intervalStart == calendar.dateComponents(fields, from: interval.start)
+                            && actual.intervalEnd == calendar.dateComponents(fields, from: interval.end)
+                    }
+                    append(cycle.backup, capture: cycle.cooldownGuard, anchor: cycle.anchor, remaining: seconds, observed: valid)
+                }
             }
         }
         return owners
