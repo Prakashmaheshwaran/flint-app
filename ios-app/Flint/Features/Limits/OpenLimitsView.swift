@@ -8,15 +8,29 @@ final class OpenLimitsViewModel: RuleReadSource {
     @Published private(set) var rules: [FlintOpenLimitRule] = []
     @Published private(set) var health = FlintArmingHealth()
     @Published private(set) var observation: FlintProtectionObservation?
-    @Published private(set) var recovery = RuleRecoveryStatus.unavailable
+    @Published private(set) var recovery: RuleRecoveryStatus?
     private var statusRequest = UUID()
     private let injectedController: FlintOpenLimitsController?
+    private let loadPassStatus: @MainActor () async -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError>
+    private let now: () -> Date
     // Resolve live storage again on retry if the shared container was missing at launch.
     private var controller: FlintOpenLimitsController { injectedController ?? FlintOpenLimitsController() }
 
-    init(controller: FlintOpenLimitsController? = nil) {
+    init(
+        controller: FlintOpenLimitsController? = nil,
+        loadPassStatus: @escaping @MainActor () async -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> = {
+            await FlintEmergencyPassController.displayStatus()
+        },
+        now: @escaping () -> Date = Date.init
+    ) {
         injectedController = controller
+        self.loadPassStatus = loadPassStatus
+        self.now = now
         refresh()
+    }
+
+    var effectiveRecovery: RuleRecoveryStatus? {
+        RuleRecoveryStatus.resolved(recovery, at: now())
     }
 
     func refresh() {
@@ -27,11 +41,12 @@ final class OpenLimitsViewModel: RuleReadSource {
         observation = FlintProtectionObservation.load()
         let id = UUID()
         statusRequest = id
-        recovery = .unavailable
+        recovery = nil
         Task { [weak self] in
-            let result = await FlintEmergencyPassController.displayStatus()
-            guard let self, self.statusRequest == id else { return }
-            self.recovery = RuleRecoveryStatus(try? result.get())
+            guard let self else { return }
+            let result = await self.loadPassStatus()
+            guard self.statusRequest == id else { return }
+            self.recovery = RuleRecoveryStatus(try? result.get(), now: self.now())
         }
     }
     func save(_ rule: FlintOpenLimitRule, confirmation: FlintRuleConfirmation? = nil, creating: Bool = false) -> FlintRuleMutationResult {
@@ -74,7 +89,7 @@ struct OpenLimitsView: View {
                     showAdd = true
                 }
                 if !vm.readFailed {
-                    RuleRecoveryBanner(recovery: vm.recovery, retry: vm.refresh)
+                    RuleRecoveryBanner(recovery: vm.effectiveRecovery, retry: vm.refresh)
                 }
 
                 if vm.readFailed {
@@ -121,8 +136,8 @@ struct OpenLimitsView: View {
                 .modifier(RuleEditorReadGuard(vm: vm, list: .openLimits, retry: vm.refresh))
         }
         .ruleMutationFlow(flow)
-        .task(id: vm.recovery.deadline) {
-            guard let deadline = vm.recovery.deadline else { return }
+        .task(id: vm.effectiveRecovery?.deadline) {
+            guard let deadline = vm.effectiveRecovery?.deadline else { return }
             try? await Task.sleep(nanoseconds: UInt64(max(0.1, min(86_400, deadline.timeIntervalSinceNow)) * 1e9))
             if !Task.isCancelled { vm.refresh() }
         }
@@ -150,14 +165,14 @@ struct OpenLimitsView: View {
                         .foregroundStyle(FlintBrand.emberText)
                 }
                 if rule.enabled {
-                    Text(vm.recovery.caption(FlintRuleProtectionStatus.status(
+                    Text(RuleRecoveryStatus.caption(FlintRuleProtectionStatus.status(
                         enabled: rule.enabled,
                         activityName: rule.activityName,
                         domain: "openLimits",
                         health: vm.health,
                         observation: vm.observation,
                         authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
-                    )))
+                    ), during: vm.effectiveRecovery))
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.stone)
                 }

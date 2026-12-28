@@ -21,15 +21,13 @@ struct SettingsView: View {
     @State private var armingHealth = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
     @State private var authStatus = AuthorizationCenter.shared.authorizationStatus
     @Environment(\.scenePhase) private var settingsPhase
-    @State private var passStatus: FlintEmergencyPassStatus?
-    @State private var passRefreshID = UUID()
+    @State private var passRefresh = EmergencyPassRefreshState()
     @State private var showPass = false
     @State private var confirmClearHistory = false
     @State private var historyFeedback: String?
     @State private var observation = FlintProtectionObservation.load()
     @State private var sessionHealth = FlintSessionHealth.load()
     @State private var activeSession = FlintSessionController().activeSession
-    @State private var checkingHealth = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var appearance: FlintAppearancePreference {
@@ -84,8 +82,8 @@ struct SettingsView: View {
             }
             .onChange(of: settingsPhase) { if $0 == .active { refresh() } }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in refresh() }
-            .task(id: recovery.deadline) {
-                guard let deadline = recovery.deadline else { return }
+            .task(id: recovery?.deadline) {
+                guard let deadline = recovery?.deadline else { return }
                 try? await Task.sleep(nanoseconds: UInt64(max(0.1, min(86_400, deadline.timeIntervalSinceNow)) * 1e9))
                 if !Task.isCancelled { refresh() }
             }
@@ -340,29 +338,33 @@ struct SettingsView: View {
         openSetupAfterAuthentication = false
     }
 
-    private func refresh() {
+    private func refreshSyncState() {
         appLock.refresh()
         armingHealth = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         authStatus = AuthorizationCenter.shared.authorizationStatus
-        passStatus = nil
-        let request = UUID(); passRefreshID = request
-        Task {
-            let result = await FlintEmergencyPassController.displayStatus()
-            guard passRefreshID == request else { return }
-            passStatus = try? result.get()
-        }
         observation = FlintProtectionObservation.load()
         sessionHealth = FlintSessionHealth.load()
         activeSession = FlintSessionController().activeSession
     }
 
+    private func refresh() {
+        refreshSyncState()
+        let request = passRefresh.beginRefresh()
+        Task {
+            let result = await FlintEmergencyPassController.displayStatus()
+            passRefresh.finishRefresh(try? result.get(), id: request)
+        }
+    }
+
     private func recheckProtection() {
-        guard !checkingHealth else { return }
-        checkingHealth = true
+        guard passRefresh.beginRecheck() else { return }
         Task {
             await FlintProtectionReconciler.shared.reconcile(trigger: .foreground)
-            refresh()
-            checkingHealth = false
+            refreshSyncState()
+            let request = passRefresh.beginRefresh()
+            let result = await FlintEmergencyPassController.displayStatus()
+            passRefresh.finishRefresh(try? result.get(), id: request)
+            passRefresh.finishRecheck()
         }
     }
 
@@ -371,8 +373,12 @@ struct SettingsView: View {
     }
 
     private var stale: Bool { observation?.isStale() ?? true }
-    private var recovery: RuleRecoveryStatus { RuleRecoveryStatus(passStatus) }
+    private var recovery: RuleRecoveryStatus? { passRefresh.recovery() }
     private var healthy: Bool { evidenceHealthy && recovery == .enforcing }
+    private var showsWarningChrome: Bool {
+        RuleRecoveryStatus.showsWarningChrome(during: recovery, healthy: evidenceHealthy)
+    }
+    private var showsRepairActions: Bool { passRefresh.showsRecheckProgress || showsWarningChrome }
     private var evidenceHealthy: Bool {
         let currentFailures = health.domains.flatMap { domain, report in
             report.failures.filter {
@@ -462,7 +468,14 @@ struct SettingsView: View {
                 }
                 Text("Registration does not verify that a shield or background callback took effect.")
                     .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone)
-                check(passPresentation.checkOK, passPresentation.checkLabel)
+                if passPresentation.isChecking {
+                    Text(passPresentation.checkLabel)
+                        .font(FlintFont.text(13))
+                        .foregroundStyle(FlintBrand.stone)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    check(passPresentation.checkOK, passPresentation.checkLabel)
+                }
                 if health.isNearCap {
                     Text("Flint last armed \(health.armedTotal) protection activities. iOS does not publish a fixed "
                          + "limit; refusals have been observed around \(FlintArmingHealth.observedActivityThreshold). "
@@ -472,7 +485,7 @@ struct SettingsView: View {
                 }
             }
 
-            if !healthy {
+            if showsRepairActions {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
                         repairActions
@@ -488,16 +501,17 @@ struct SettingsView: View {
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(healthy ? FlintBrand.border : FlintBrand.danger.opacity(0.6), lineWidth: healthy ? 1 : 1.5)
+                .strokeBorder(showsWarningChrome ? FlintBrand.danger.opacity(0.6) : FlintBrand.border,
+                              lineWidth: showsWarningChrome ? 1.5 : 1)
         )
     }
 
     @ViewBuilder private var repairActions: some View {
-        Button(checkingHealth ? "Checking…" : "Check protection") {
+        Button(passRefresh.isCheckInProgress ? "Checking…" : "Check protection") {
             recheckProtection()
         }
         .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
-        .disabled(checkingHealth)
+        .disabled(passRefresh.isCheckInProgress)
 
         if !authStatus.flintAllowsScreenTime {
             Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
@@ -510,16 +524,18 @@ struct SettingsView: View {
     }
 
     private var healthStatus: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let dotOuter: Color = showsWarningChrome ? FlintBrand.danger : (healthy ? FlintBrand.ember : FlintBrand.mist)
+        let dotInner: Color = showsWarningChrome ? FlintBrand.danger : (healthy ? FlintBrand.emberText : FlintBrand.mist)
+        return HStack(alignment: .center, spacing: 12) {
             ZStack {
-                Circle().fill((healthy ? FlintBrand.ember : FlintBrand.danger).opacity(0.16))
+                Circle().fill(dotOuter.opacity(0.16))
                     .frame(width: 40, height: 40)
-                Circle().fill(healthy ? FlintBrand.emberText : FlintBrand.danger)
+                Circle().fill(dotInner)
                     .frame(width: 10, height: 10)
             }
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(recovery.headline(healthy: evidenceHealthy))
+                Text(RuleRecoveryStatus.headline(during: recovery, healthy: evidenceHealthy))
                     .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(FlintBrand.bone)
                     .fixedSize(horizontal: false, vertical: true)
@@ -574,11 +590,11 @@ struct SettingsView: View {
     }
 
     private var backgroundShort: String {
-        recovery.background(healthy: evidenceHealthy, checked: observation != nil, stale: stale)
+        RuleRecoveryStatus.background(during: recovery, healthy: evidenceHealthy, checked: observation != nil, stale: stale)
     }
 
     private var passPresentation: SettingsEmergencyPassPresentation {
-        SettingsEmergencyPassPresentation(status: passStatus)
+        SettingsEmergencyPassPresentation(status: passRefresh.status, checking: passRefresh.isCheckingPass)
     }
 
     private var sessionHasCurrentIssue: Bool {
@@ -695,11 +711,22 @@ struct SettingsDomainHealthPresentation: Equatable {
 struct SettingsEmergencyPassPresentation: Equatable {
     let shortValue: String
     let checkOK: Bool
+    let isChecking: Bool
     let checkLabel: String
     let actionDetail: String
     let actionTrailing: String
 
-    init(status: FlintEmergencyPassStatus?) {
+    init(status: FlintEmergencyPassStatus?, checking: Bool = false) {
+        if checking {
+            shortValue = "Checking…"
+            checkOK = false
+            isChecking = true
+            checkLabel = "Emergency Pass · Checking status…"
+            actionDetail = "Checking status…"
+            actionTrailing = "Details"
+            return
+        }
+        isChecking = false
         let label = status?.label ?? "Protection state unavailable"
         actionDetail = label
         checkLabel = "Emergency Pass · \(label)"

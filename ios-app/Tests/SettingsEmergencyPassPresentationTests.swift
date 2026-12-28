@@ -220,4 +220,154 @@ extension SettingsEmergencyPassPresentationTests {
         XCTAssertEqual(RuleRecoveryStatus.checkedLine(now.addingTimeInterval(-65), now: now), "Checked a minute ago")
         XCTAssertEqual(RuleRecoveryStatus.checkedLine(nil, now: now), "Never checked")
     }
+
+    func testCheckingStateIsNeutralWithoutAnnouncingStaleAvailabilityOrProtection() {
+        let staleAvailable = makeStatus(eligibility: .available)
+        let checkingPass = SettingsEmergencyPassPresentation(status: staleAvailable, checking: true)
+        XCTAssertEqual(checkingPass.shortValue, "Checking…")
+        XCTAssertFalse(checkingPass.checkOK)
+        XCTAssertTrue(checkingPass.isChecking)
+        XCTAssertEqual(checkingPass.checkLabel, "Emergency Pass · Checking status…")
+        XCTAssertEqual(checkingPass.actionDetail, "Checking status…")
+        XCTAssertEqual(checkingPass.actionTrailing, "Details")
+
+        XCTAssertEqual(RuleRecoveryStatus.message(for: nil), "Checking Emergency Pass status…")
+        XCTAssertEqual(RuleRecoveryStatus.caption(.registered, during: nil), "Checking recovery status")
+        XCTAssertEqual(RuleRecoveryStatus.caption(.unverified, during: nil), "Checking recovery status · Not verified")
+        XCTAssertEqual(RuleRecoveryStatus.caption(.off, during: nil), "Off")
+        XCTAssertEqual(RuleRecoveryStatus.headline(during: nil, healthy: true), "Checking protection status")
+        XCTAssertEqual(RuleRecoveryStatus.background(during: nil, healthy: true, checked: true, stale: false), "Checking…")
+        XCTAssertFalse(RuleRecoveryStatus.showsWarningChrome(during: nil, healthy: true))
+    }
+
+    func testCheckingStatePreservesIndependentRealFailures() {
+        XCTAssertEqual(RuleRecoveryStatus.caption(.needsAttention, during: nil), "Checking recovery status · Needs attention")
+        XCTAssertEqual(RuleRecoveryStatus.headline(during: nil, healthy: false), "Checking status · Needs attention")
+        XCTAssertEqual(RuleRecoveryStatus.background(during: nil, healthy: false, checked: true, stale: false), "Needs attention")
+        XCTAssertEqual(RuleRecoveryStatus.background(during: nil, healthy: false, checked: false, stale: true), "Not checked")
+        XCTAssertEqual(RuleRecoveryStatus.background(during: nil, healthy: false, checked: true, stale: true), "Check needed")
+        XCTAssertTrue(RuleRecoveryStatus.showsWarningChrome(during: nil, healthy: false))
+    }
+
+    func testRefreshStateRejectsStaleResponsesAndKeepsRecheckProgressUntilLatest() {
+        var state = EmergencyPassRefreshState()
+        XCTAssertTrue(state.isCheckingPass)
+        XCTAssertNil(state.recovery(at: now))
+        XCTAssertFalse(state.showsRecheckProgress)
+
+        XCTAssertTrue(state.beginRecheck())
+        XCTAssertFalse(state.beginRecheck())
+        XCTAssertTrue(state.isCheckInProgress)
+        XCTAssertTrue(state.showsRecheckProgress)
+
+        let first = state.beginRefresh()
+        let second = state.beginRefresh()
+        XCTAssertFalse(state.finishRefresh(makeStatus(eligibility: .unavailable), id: first))
+        XCTAssertTrue(state.isCheckingPass)
+        XCTAssertNil(state.status)
+
+        state.finishRecheck()
+        XCTAssertTrue(state.isCheckInProgress)
+        XCTAssertTrue(state.showsRecheckProgress)
+
+        let available = makeStatus(eligibility: .available)
+        XCTAssertTrue(state.finishRefresh(available, id: second))
+        XCTAssertFalse(state.isCheckingPass)
+        XCTAssertFalse(state.isCheckInProgress)
+        XCTAssertFalse(state.showsRecheckProgress)
+        XCTAssertEqual(state.recovery(at: now), .enforcing)
+
+        _ = state.beginRefresh()
+        XCTAssertTrue(state.isCheckingPass)
+        XCTAssertNil(state.status)
+        XCTAssertNil(state.recovery(at: now))
+    }
+
+    func testResolvedRecoveryExpiresPastDeadline() {
+        let until = now.addingTimeInterval(300)
+        XCTAssertEqual(RuleRecoveryStatus.paused(until).resolved(at: now), .paused(until))
+        XCTAssertEqual(RuleRecoveryStatus.paused(until).resolved(at: until), .unavailable)
+        XCTAssertEqual(RuleRecoveryStatus.paused(until).resolved(at: until.addingTimeInterval(1)), .unavailable)
+        XCTAssertNil(RuleRecoveryStatus.resolved(nil, at: now))
+    }
+
+    // Use main-actor completion signals instead of hoping a fixed number of
+    // scheduler yields is enough for a response to reach the view model.
+    @MainActor
+    private final class PassRequests {
+        typealias Response = Result<FlintEmergencyPassStatus, FlintEmergencyPassError>
+        let started = (0..<2).map { XCTestExpectation(description: "Pass request started \($0)") }
+        let returned = (0..<2).map { XCTestExpectation(description: "Pass request returned \($0)") }
+        var replies: [CheckedContinuation<Response, Never>?] = []
+        var closed = false
+
+        func load() async -> Response {
+            let index = replies.count
+            guard !closed, index < started.count else { return .failure(.unavailable) }
+            let response: Response = await withCheckedContinuation { continuation in
+                replies.append(continuation)
+                started[index].fulfill()
+            }
+            returned[index].fulfill()
+            return response
+        }
+
+        func reply(_ index: Int, with response: Response) {
+            guard replies.indices.contains(index) else { return }
+            replies[index]?.resume(returning: response)
+            replies[index] = nil
+        }
+
+        func close() {
+            closed = true
+            for index in replies.indices { reply(index, with: .failure(.unavailable)) }
+        }
+    }
+
+    @MainActor
+    private func checkLatestResponse(
+        _ requests: PassRequests, refresh: () -> Void, recovery: () -> RuleRecoveryStatus?
+    ) async {
+        defer { requests.close() }
+        XCTAssertNil(recovery())
+        await fulfillment(of: [requests.started[0]], timeout: 3)
+        guard requests.replies.count == 1 else { return }
+        refresh()
+        XCTAssertNil(recovery())
+        await fulfillment(of: [requests.started[1]], timeout: 3)
+        guard requests.replies.count == 2 else { return }
+
+        let until = now.addingTimeInterval(120)
+        let paused = makeStatus(
+            eligibility: .coolingDown(remaining: 3600),
+            recoveryRemaining: 120,
+            recoveryUntil: until
+        )
+        requests.reply(1, with: .success(paused))
+        await fulfillment(of: [requests.returned[1]], timeout: 3)
+        XCTAssertEqual(recovery(), .paused(until))
+        requests.reply(0, with: .failure(.unavailable))
+        await fulfillment(of: [requests.returned[0]], timeout: 3)
+        XCTAssertEqual(recovery(), .paused(until))
+    }
+
+    @MainActor
+    func testLimitsViewModelChecksNeutrallyIgnoresStaleResponsesAndExpiresPause() async {
+        var current = now
+        let requests = PassRequests()
+        let vm = LimitsViewModel(loadPassStatus: requests.load, now: { current })
+        await checkLatestResponse(requests, refresh: vm.refresh, recovery: { vm.effectiveRecovery })
+        current = now.addingTimeInterval(120)
+        XCTAssertEqual(vm.effectiveRecovery, .unavailable)
+    }
+
+    @MainActor
+    func testOpenLimitsViewModelChecksNeutrallyIgnoresStaleResponsesAndExpiresPause() async {
+        var current = now
+        let requests = PassRequests()
+        let vm = OpenLimitsViewModel(loadPassStatus: requests.load, now: { current })
+        await checkLatestResponse(requests, refresh: vm.refresh, recovery: { vm.effectiveRecovery })
+        current = now.addingTimeInterval(120)
+        XCTAssertEqual(vm.effectiveRecovery, .unavailable)
+    }
 }
