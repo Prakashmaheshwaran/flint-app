@@ -489,8 +489,8 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
 
     // Store and meter names encode the same exact rule ID. Releasing one
     // retired store must not stop another owner's last opportunity to retry.
-    func releasableActivities(afterClearing cleared: Set<String> = []) -> Set<String> {
-        let blocked = retiredStores.subtracting(cleared)
+    func releasableActivities(preservingStores preserved: Set<String> = []) -> Set<String> {
+        let blocked = retiredStores.union(preserved)
         return retiredActivities.filter { name in
             guard let id = meterOwner(name) else { return false }
             return !blocked.contains(FlintUsageCooldownRule.storePrefix + id)

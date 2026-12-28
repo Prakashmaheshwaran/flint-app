@@ -139,13 +139,14 @@ public enum FlintUsageCooldownRegistration {
     /// or its shield release has been verified.
     public static func cooldownRetirements(
         state: FlintUsageCooldownState,
-        observed: Set<String>
+        observed: Set<String>,
+        preservingStores: Set<String> = []
     ) -> Set<String> {
         guard state.hasValidStructure else { return [] }
         let desired = Set(cooldownSpecs(for: state).map(\.name))
         var retire = Set<String>()
-        retire.formUnion(observed.intersection(state.releasableActivities()).subtracting(desired))
-        var awaitingRelease = !state.retiredStores.isEmpty
+        retire.formUnion(observed.intersection(state.releasableActivities(preservingStores: preservingStores)).subtracting(desired))
+        var awaitingRelease = !state.retiredStores.isEmpty || !preservingStores.isEmpty
         for rule in state.rules {
             let candidates = observed.intersection(rule.ownedNames).subtracting(desired)
             if !rule.enabled || rule.retired {

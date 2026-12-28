@@ -692,6 +692,13 @@ public final class FlintUsageCooldownController {
 
         let calendar = env.clock.calendar()
         var lastShieldWrites: [String: (ruleID: String, data: Data?, verified: Bool)] = [:]
+        func unverifiedOrphanStores(in state: FlintUsageCooldownState) -> Set<String> {
+            let activeRuleIDs = Set(state.rules.map(\.id))
+            return Set(lastShieldWrites.compactMap { storeName, entry in
+                guard !activeRuleIDs.contains(entry.ruleID) else { return nil }
+                return (entry.verified && entry.data == nil) ? nil : storeName
+            })
+        }
         enum DesiredCooldownShield: Equatable {
             case preserve, clear, apply(Data)
         }
@@ -739,6 +746,7 @@ public final class FlintUsageCooldownController {
                     if entry.verified { entry.data = data }
                     target = desiredShield(for: entry.ruleID)
                 }
+                lastShieldWrites[storeName] = entry
                 let matches: Bool
                 switch target {
                 case .preserve: matches = true
@@ -837,6 +845,9 @@ public final class FlintUsageCooldownController {
                         lastShieldWrites[storeName] = (entry.ruleID, nil, true)
                     }
                 } else {
+                    if let entry = lastShieldWrites[storeName] {
+                        lastShieldWrites[storeName] = (entry.ruleID, nil, false)
+                    }
                     failures.append(.init(activityName: "usageCooldowns", reason: "Couldn’t clear a removed cooldown."))
                 }
             }
@@ -923,18 +934,37 @@ public final class FlintUsageCooldownController {
 
             // First retire any already-committed post-verification cleanup activities so slots are freed safely.
             let preInventory = env.registeredActivities()
-            // Keep every remaining wake for an unconfirmed release. Deleted rules
-            // retain names separately until their corresponding store is clear.
-            let clearedRetirements = cooldowns.releasableActivities(afterClearing: clearedStores)
-            let preCleanup = cooldowns.enabledRules.reduce(into: clearedRetirements) { $0.formUnion($1.cleanup) }
-                .intersection(preInventory)
-                .subtracting(Set(FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns).map(\.name)))
-            if !preCleanup.isEmpty {
-                env.stopMonitors(preCleanup)
+            let specs = FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns)
+            let desiredNames = Set(specs.map(\.name))
+            // A newly cleared store still owns its meter until the clear is committed.
+            // At capacity, commit first and rebuild from a fresh snapshot. Otherwise a
+            // healthy sibling could lose its shield before the slot becomes available.
+            if attempt < 2, !clearedStores.isEmpty,
+               preInventory.union(desiredNames).count > FlintUsageCooldownRegistration.osMonitorLimit,
+               !cooldowns.retiredActivities.isDisjoint(with: preInventory) {
+                _ = ledger.transaction { state in
+                    guard state.usageCooldowns == savedCooldowns else { return }
+                    state.usageCooldowns?.retiredStores.subtract(clearedStores)
+                }
+                continue
+            }
+            // Keep every remaining wake for an unconfirmed release or an unreconciled
+            // write from an earlier attempt. Recheck the ledger before stopping so a
+            // concurrently reinstated receipt is never stripped of its last meter.
+            if let latestPre = try? ledger.peek().get(),
+               let latestPreCooldowns = latestPre.usageCooldowns,
+               latestPreCooldowns == savedCooldowns {
+                let pendingOrphans = unverifiedOrphanStores(in: savedCooldowns)
+                let clearedRetirements = cooldowns.releasableActivities(preservingStores: pendingOrphans)
+                let preCleanup = cooldowns.enabledRules.reduce(into: clearedRetirements) { $0.formUnion($1.cleanup) }
+                    .intersection(preInventory)
+                    .subtracting(desiredNames)
+                if !preCleanup.isEmpty {
+                    env.stopMonitors(preCleanup)
+                }
             }
 
             // 2. Ensure desired monitors (1 per enabled rule + 1 shared heartbeat).
-            let specs = FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns)
             var observedBySpec: Set<String> = []
 
             for spec in specs {
@@ -1002,9 +1032,9 @@ public final class FlintUsageCooldownController {
                 for rule in cooldowns.enabledRules where rule.cooling && lostDuringWrite.contains(rule.meterActivity) {
                     ruleWakeUnavailable[rule.id] = true
                     ruleReady[rule.id] = false
-                    if env.applyShield(rule.storeName, nil) {
-                        lastShieldWrites[rule.storeName] = (rule.id, nil, true)
-                    } else {
+                    let cleared = env.applyShield(rule.storeName, nil)
+                    lastShieldWrites[rule.storeName] = (rule.id, nil, cleared)
+                    if !cleared {
                         failures.append(.init(activityName: rule.meterActivity,
                                               reason: "Couldn’t clear a cooldown after its wake was lost."))
                     }
@@ -1050,27 +1080,47 @@ public final class FlintUsageCooldownController {
             if let committedState {
                 var verifiedTimers = committedState
                 verifiedTimers.rules.removeAll { !$0.hasValidTiming }
-                var toStop = FlintUsageCooldownRegistration.cooldownRetirements(
-                    state: verifiedTimers,
-                    observed: afterInventory
-                )
                 let handled = Set(verifiedTimers.rules.map(\.storeName)).union(clearedStores)
                 let repaired = reconcileTouchedShieldsOnExit(excluding: handled)
                 if !repaired {
                     failures.append(.init(activityName: "usageCooldowns", reason: "Couldn’t verify a previous shield update."))
                 }
-                if isolated || !repaired { toStop.remove(FlintUsageCooldownRule.heartbeatActivity) }
-                if !toStop.isEmpty {
-                    env.stopMonitors(toStop)
-                    let finalInventory = env.registeredActivities()
-                    _ = ledger.transaction { state in
-                        guard var current = state.usageCooldowns, current == committedState else { return }
-                        for idx in current.rules.indices where current.rules[idx].hasValidTiming {
-                            current.rules[idx].cleanup.formIntersection(finalInventory)
-                            current.rules[idx].displaced.formIntersection(finalInventory)
+                // Re-read the ledger after exit shield reconciliation so neither our own
+                // failed-clear receipt nor a concurrent worker's reinstated receipt can
+                // lose its last surviving wake.
+                if let latest = try? ledger.peek().get(),
+                   let stopBaseline = latest.usageCooldowns,
+                   stopBaseline.ownsRetainedResources {
+                    var latestVerified = stopBaseline
+                    latestVerified.rules.removeAll { !$0.hasValidTiming }
+                    let latestIsolated = latestVerified.rules.count != stopBaseline.rules.count
+                    let preservedStores = unverifiedOrphanStores(in: stopBaseline)
+                    var toStop = FlintUsageCooldownRegistration.cooldownRetirements(
+                        state: verifiedTimers,
+                        observed: afterInventory,
+                        preservingStores: preservedStores
+                    ).intersection(
+                        FlintUsageCooldownRegistration.cooldownRetirements(
+                            state: latestVerified,
+                            observed: afterInventory,
+                            preservingStores: preservedStores
+                        )
+                    )
+                    if isolated || latestIsolated || !repaired || !preservedStores.isEmpty {
+                        toStop.remove(FlintUsageCooldownRule.heartbeatActivity)
+                    }
+                    if !toStop.isEmpty {
+                        env.stopMonitors(toStop)
+                        let finalInventory = env.registeredActivities()
+                        _ = ledger.transaction { state in
+                            guard var current = state.usageCooldowns, current == stopBaseline else { return }
+                            for idx in current.rules.indices where current.rules[idx].hasValidTiming {
+                                current.rules[idx].cleanup.formIntersection(finalInventory)
+                                current.rules[idx].displaced.formIntersection(finalInventory)
+                            }
+                            current.retiredActivities.formIntersection(finalInventory)
+                            state.usageCooldowns = current
                         }
-                        current.retiredActivities.formIntersection(finalInventory)
-                        state.usageCooldowns = current
                     }
                 }
                 let enabledCount = committedState.enabledRules.count
@@ -1098,9 +1148,33 @@ public final class FlintUsageCooldownController {
         }
 
         reconcileTouchedShieldsOnExit()
-        let fallback = FlintArmingHealth.DomainReport(enabled: rules().filter(\.enabled).count, attempted: 0, armed: 0, failures: [
-            .init(activityName: "usageCooldowns", reason: "Concurrent updates prevented cooldown reconciliation; retry.")
-        ])
+        let latestState = try? ledger.peek().get()
+        let latestCooldowns = latestState?.usageCooldowns
+        let fallbackEnabled: Int
+        let fallbackUnreadable: Bool?
+        if let latestCooldowns {
+            fallbackEnabled = latestCooldowns.enabledRules.count
+            fallbackUnreadable = latestCooldowns.hasValidStructure ? nil : true
+        } else if latestState == nil {
+            fallbackEnabled = 0
+            fallbackUnreadable = true
+        } else {
+            fallbackEnabled = 0
+            fallbackUnreadable = nil
+        }
+        var fallback = FlintArmingHealth.DomainReport(
+            enabled: fallbackEnabled,
+            attempted: 0,
+            armed: 0,
+            failures: [
+                .init(activityName: "usageCooldowns", reason: "Concurrent updates prevented cooldown reconciliation; retry.")
+            ],
+            recordUnreadable: fallbackUnreadable
+        )
+        if let latestState,
+           case let .suspended(until) = FlintPassRecoveryGate.evaluate(latestState, at: FlintLedgerInstant(clock: env.clock)) {
+            fallback.suspendedUntil = until
+        }
         env.recordHealth("usageCooldowns", fallback)
         env.publishStatus()
         return fallback
