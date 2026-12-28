@@ -261,6 +261,7 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
         let view = BlockedStatusContent(
             presentation: overlapping,
             onCheckAgain: {},
+            onCheckApp: {},
             onOpenRules: {},
             onEmergencyPass: {}
         )
@@ -599,8 +600,233 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
         ], unavailableSources: [], now: baseNow))
         XCTAssertTrue(status.showsEmergencyPass)
         XCTAssertEqual(Set(status.rows.map(\.timingDetail)).count, 2)
-        let content = BlockedStatusContent(presentation: status, onCheckAgain: {}, onOpenRules: {}, onEmergencyPass: {})
+        let content = BlockedStatusContent(presentation: status, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
         try capture(content, name: "BlockedStatus-Overlap", width: 402, scheme: .dark)
+    }
+
+    func testAX5FirstScreenOrderPrioritizesEmergencyPassAndKeepsHonestyCaveatAlwaysAvailable() {
+        let end = baseNow.addingTimeInterval(3_600)
+        let cooldownID = "usageCooldown:cool-order"
+
+        let partial = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .protected,
+                causes: [
+                    .init(id: "allow-order", kind: .recurringSchedule, displayName: "Workday essentials", tier: .harder, end: end, enforcing: true),
+                    .init(id: cooldownID, kind: .timeLimit, displayName: "Social cooldown", tier: .hardcore, end: end, enforcing: true),
+                ]
+            ),
+            selectionHints: [
+                "allow-order": .allowList(exceptions: 4),
+                cooldownID: .chosen(items: 2, includesCategories: true),
+            ],
+            unavailableSources: [.openLimits],
+            now: baseNow
+        ))
+        let partialContent = BlockedStatusContent(presentation: partial, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(partialContent.orderedSections, [.summary, .emergencyPass, .attention, .activeRules, .notes, .actions])
+        XCTAssertEqual(BlockedStatusRecoveryCard.elementOrder, [.button, .helperText])
+        XCTAssertEqual(partialContent.noteTexts.last, BlockedStatusPresentation.honestySentence)
+        XCTAssertTrue(partialContent.noteTexts.contains(BlockedStatusPresentation.overlapCallout))
+        XCTAssertTrue(partialContent.noteTexts.contains(BlockedStatusPresentation.allowListCallout))
+        XCTAssertTrue(partialContent.noteTexts.contains(BlockedStatusPresentation.categoryCallout))
+
+        // Regression wording checks for concise uncertainty, recovery helper, and caveats.
+        XCTAssertEqual(partial.headline, "Some rules can’t be read")
+        XCTAssertTrue(partial.bodyCopy.contains("Open limits"))
+        XCTAssertTrue(partial.bodyCopy.contains("Blocks may still apply"))
+        XCTAssertEqual(BlockedStatusPresentation.emergencyPassSubtitle, "One 60-minute pass every 7 days.")
+        XCTAssertTrue(BlockedStatusPresentation.honestySentence.contains("Flint checks your saved rules and timers on this iPhone"))
+        XCTAssertTrue(BlockedStatusPresentation.honestySentence.contains("Apple Screen Time doesn’t confirm"))
+
+        // Healthy overlap keeps summary -> emergencyPass -> activeRules -> notes -> actions.
+        let overlap = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(state: .protected, causes: [
+                .init(id: "sched-1", kind: .recurringSchedule, displayName: "Morning focus", tier: .easy, end: end, enforcing: true),
+                .init(id: cooldownID, kind: .timeLimit, displayName: "Social cooldown", tier: .hardcore, end: end, enforcing: true),
+            ]),
+            now: baseNow
+        ))
+        let overlapContent = BlockedStatusContent(presentation: overlap, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(overlapContent.orderedSections, [.summary, .emergencyPass, .activeRules, .notes, .actions])
+        XCTAssertEqual(overlapContent.noteTexts.last, BlockedStatusPresentation.honestySentence)
+
+        // States without active rows still keep the Screen Time caveat in notesSection and relevant recovery caveats in summary.
+        let activeRecovery = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .suspended,
+                causes: [],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: end)
+            ),
+            now: baseNow
+        ))
+        let recoveryContent = BlockedStatusContent(presentation: activeRecovery, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(recoveryContent.orderedSections, [.summary, .emergencyPass, .refresh, .notes, .actions])
+        XCTAssertEqual(recoveryContent.noteTexts, [BlockedStatusPresentation.honestySentence])
+        XCTAssertTrue(activeRecovery.bodyCopy.contains("Apple Screen Time"))
+        XCTAssertTrue(activeRecovery.bodyCopy.contains("Check again"))
+
+        let pendingRecovery = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .suspended,
+                causes: [],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: end),
+                degradedReasons: ["recovery_applying"]
+            ),
+            now: baseNow
+        ))
+        let pendingContent = BlockedStatusContent(presentation: pendingRecovery, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(pendingContent.orderedSections, [.summary, .emergencyPass, .attention, .notes, .actions])
+        XCTAssertEqual(pendingContent.noteTexts, [BlockedStatusPresentation.honestySentence])
+        XCTAssertEqual(pendingRecovery.headline, "Recovery needs to finish")
+        XCTAssertTrue(pendingRecovery.bodyCopy.contains("hasn’t confirmed all changes yet"))
+
+        let clear = BlockedStatusPresentation(.init(snapshot: makeSnapshot(state: .notProtected, causes: []), now: baseNow))
+        let clearContent = BlockedStatusContent(presentation: clear, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(clearContent.orderedSections, [.summary, .refresh, .notes, .actions])
+        XCTAssertEqual(clearContent.noteTexts, [BlockedStatusPresentation.honestySentence])
+
+        let unauthorized = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(state: .degraded, causes: [], degradedReasons: ["not_authorized"]),
+            now: baseNow
+        ))
+        let unauthorizedContent = BlockedStatusContent(presentation: unauthorized, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(unauthorizedContent.orderedSections, [.summary, .attention, .notes, .actions])
+        XCTAssertEqual(unauthorizedContent.noteTexts, [BlockedStatusPresentation.honestySentence])
+    }
+
+    func testAX5SummaryHeightAndEmergencyPassButtonReachFirstScreenful() {
+        let end = baseNow.addingTimeInterval(3_600)
+        let cooldownID = "usageCooldown:cool-ax5"
+        let partial = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .protected,
+                causes: [
+                    .init(id: "allow-ax5", kind: .recurringSchedule, displayName: "Workday essentials", tier: .harder, end: end, enforcing: true),
+                    .init(id: cooldownID, kind: .timeLimit, displayName: "Social cooldown", tier: .hardcore, end: end, enforcing: true),
+                    .init(id: "limit-ax5", kind: .timeLimit, displayName: "Evening video cap", tier: .easy, end: end, enforcing: false),
+                ]
+            ),
+            selectionHints: [
+                "allow-ax5": .allowList(exceptions: 4),
+                cooldownID: .chosen(items: 2, includesCategories: true),
+                "limit-ax5": .chosen(items: 3, includesCategories: false),
+            ],
+            unavailableSources: [.openLimits],
+            now: baseNow
+        ))
+        let content = BlockedStatusContent(presentation: partial, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+
+        let allUnavailable = BlockedStatusPresentation(.init(
+            snapshot: nil,
+            unavailableSources: [.session, .schedules, .timeLimits, .openLimits, .cooldowns, .delayedBlock, .protection],
+            now: baseNow
+        ))
+        XCTAssertEqual(allUnavailable.missingDomains.count, 7)
+        XCTAssertTrue(allUnavailable.bodyCopy.contains("Blocks may still apply"))
+        let missing = BlockedStatusContent(presentation: allUnavailable, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {})
+        XCTAssertEqual(missing.orderedSections, [.summary, .emergencyPass, .attention, .notes, .actions])
+        let targets: [(width: CGFloat, maxSummaryHeight: CGFloat, maxButtonTopY: CGFloat)] = [
+            (375, 500, 550),
+            (402, 500, 550),
+        ]
+
+        for target in targets {
+            let contentWidth = target.width - 2 * BlockedStatusContent.outerHorizontalMargin
+            let summarySize = measure(content.summaryCard, width: contentWidth, size: .accessibility5)
+            let recoverySize = measure(content.emergencyPassCard, width: contentWidth, size: .accessibility5)
+            let notesSize = measure(content.notesSection, width: contentWidth, size: .accessibility5)
+            let honestyOnlySize = measure(
+                BlockedStatusNotesSection(notes: [partial.honestyNote]),
+                width: contentWidth,
+                size: .accessibility5
+            )
+
+            let emergencyPassButtonTopY = BlockedStatusContent.topPadding
+                + summarySize.height
+                + BlockedStatusContent.sectionSpacing
+                + BlockedStatusContent.recoveryCardVerticalPadding
+
+            XCTAssertLessThanOrEqual(summarySize.width, contentWidth + 0.5, "width \(target.width)")
+            XCTAssertLessThan(summarySize.height, target.maxSummaryHeight, "summary too tall at \(target.width)pt AX5")
+            XCTAssertGreaterThan(honestyOnlySize.height, 250, "honesty caveat should be measured cleanly at AX5")
+            XCTAssertLessThan(emergencyPassButtonTopY, target.maxButtonTopY, "Emergency Pass button pushed below first screenful at \(target.width)pt AX5")
+            let button = BlockedStatusActionButton(title: "Emergency Pass",
+                accessibilityIdentifier: "today.blockedStatus.emergencyPass", action: {})
+            let buttonHeight = measure(button, width: contentWidth - 2 * BlockedStatusContent.summaryCardHorizontalPadding,
+                                       size: .accessibility5).height
+            let missingSize = measure(missing.summaryCard, width: contentWidth, size: .accessibility5)
+            let buttonBottom = emergencyPassButtonTopY + buttonHeight
+            XCTAssertLessThanOrEqual(buttonBottom, 600, "Keep the full recovery button in reach")
+            XCTAssertLessThanOrEqual(buttonBottom - summarySize.height + missingSize.height, 600, "Even when every read fails")
+            XCTAssertGreaterThan(recoverySize.height, 100, "width \(target.width)")
+            XCTAssertGreaterThan(notesSize.height, honestyOnlySize.height, "notes should include callouts and honesty note at \(target.width)pt AX5")
+            XCTAssertLessThanOrEqual(notesSize.width, contentWidth + 0.5, "width \(target.width)")
+        }
+
+        // Ordinary break caveat remains in the top summary card when active.
+        let withBreak = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(state: .protected, causes: [
+                .init(id: "sched-break", kind: .recurringSchedule, displayName: "Workday", tier: .easy, end: end, enforcing: true),
+            ]),
+            ordinaryBreakEnd: baseNow.addingTimeInterval(600),
+            now: baseNow
+        ))
+        let withoutBreak = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(state: .protected, causes: [
+                .init(id: "sched-break", kind: .recurringSchedule, displayName: "Workday", tier: .easy, end: end, enforcing: true),
+            ]),
+            ordinaryBreakEnd: nil,
+            now: baseNow
+        ))
+        let width375 = 375 - 2 * BlockedStatusContent.outerHorizontalMargin
+        let summaryWithBreak = measure(
+            BlockedStatusContent(presentation: withBreak, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {}).summaryCard,
+            width: width375,
+            size: .accessibility5
+        )
+        let summaryWithoutBreak = measure(
+            BlockedStatusContent(presentation: withoutBreak, onCheckAgain: {}, onCheckApp: {}, onOpenRules: {}, onEmergencyPass: {}).summaryCard,
+            width: width375,
+            size: .accessibility5
+        )
+        XCTAssertGreaterThan(summaryWithBreak.height, summaryWithoutBreak.height + 40)
+    }
+
+    func testActionButtonsExpandToFullCardWidthAtAX5AndStayCompactAtLarge() {
+        for width: CGFloat in [375, 402] {
+            let cardInnerWidth = width - 2 * (BlockedStatusContent.outerHorizontalMargin
+                + BlockedStatusContent.summaryCardHorizontalPadding)
+            for (title, id) in [
+                ("Emergency Pass", "today.blockedStatus.emergencyPass"),
+                ("Check again", "today.blockedStatus.checkAgain"),
+            ] {
+                let button = BlockedStatusActionButton(title: title, accessibilityIdentifier: id, action: {})
+                let largeSize = measure(button, width: cardInnerWidth, size: .large)
+                let ax5Size = measure(button, width: cardInnerWidth, size: .accessibility5)
+
+                XCTAssertGreaterThanOrEqual(largeSize.height, 44, "\(title) @ large \(width)")
+                XCTAssertLessThan(largeSize.width, cardInnerWidth - 20, "\(title) should stay compact at large \(width)")
+
+                XCTAssertGreaterThanOrEqual(ax5Size.height, 44, "\(title) @ AX5 \(width)")
+                XCTAssertGreaterThanOrEqual(ax5Size.width, cardInnerWidth - 2.0, "\(title) should expand to full card width at AX5 \(width)")
+                XCTAssertLessThanOrEqual(ax5Size.width, cardInnerWidth + 0.5, "\(title) should not overflow card width at AX5 \(width)")
+            }
+        }
+    }
+
+    func testCheckAppCallbackIsIndependentOfRetryAndRecovery() {
+        var didTapCheckApp = false
+        let clear = BlockedStatusPresentation(.init(snapshot: makeSnapshot(state: .notProtected, causes: []), now: baseNow))
+        let content = BlockedStatusContent(
+            presentation: clear,
+            onCheckAgain: { XCTFail("Unexpected refresh") },
+            onCheckApp: { didTapCheckApp = true },
+            onOpenRules: { XCTFail("Unexpected rule route") },
+            onEmergencyPass: { XCTFail("Unexpected recovery route") }
+        )
+        content.onCheckApp()
+        XCTAssertTrue(didTapCheckApp)
     }
 
     private func makeSnapshot(

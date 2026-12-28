@@ -62,7 +62,7 @@ struct BlockedStatusPresentation: Equatable {
         "Categories are managed by Apple. Flint can’t tell which individual apps are inside a category."
 
     static let emergencyPassSubtitle =
-        "Review your 60-minute recovery option. One pass every 7 days."
+        "One 60-minute pass every 7 days."
 
     let isApplyingRecovery: Bool
     let state: SummaryState
@@ -382,10 +382,14 @@ struct BlockedStatusPresentation: Equatable {
 
     private static func unavailableBody(domains: [String]) -> String {
         guard !domains.isEmpty else {
-            return "Flint can’t read every protection record right now. Active blocks may still apply, so Flint won’t say you’re clear."
+            return "Flint can’t read all your rules. Blocks may still apply."
+        }
+        // The attention card lists each source. Keep recovery in reach even if every read fails.
+        if domains.count > 2 {
+            return "Flint can’t read \(domains.count) sources. Blocks may still apply."
         }
         let joined = domains.joined(separator: ", ")
-        return "Flint can’t read \(joined) right now. Blocks from those rules may still be active, so Flint won’t say you’re clear."
+        return "Flint can’t read \(joined). Blocks may still apply."
     }
 }
 
@@ -399,6 +403,7 @@ struct BlockedStatusSheet: View {
     @State private var presentation: BlockedStatusPresentation?
     @State private var refreshAt: Date?
     @State private var showEmergencyPass = false
+    @State private var showAppsList = false
 
     var body: some View {
         NavigationStack {
@@ -408,6 +413,7 @@ struct BlockedStatusSheet: View {
                         BlockedStatusContent(
                             presentation: presentation,
                             onCheckAgain: load,
+                            onCheckApp: { showAppsList = true },
                             onOpenRules: {
                                 dismiss()
                                 onOpenRules()
@@ -437,6 +443,9 @@ struct BlockedStatusSheet: View {
             }
             .refreshable { load() }
             .modifier(AppProtectionRefresh(deadline: refreshAt, reload: load))
+            .navigationDestination(isPresented: $showAppsList) {
+                AppsListView()
+            }
             .sheet(isPresented: $showEmergencyPass) {
                 EmergencyPassSheet(
                     onKeep: { showEmergencyPass = false },
@@ -459,9 +468,22 @@ struct BlockedStatusSheet: View {
 
 /// Pure renderable body for `BlockedStatusSheet` so unit tests can inspect synthetic layouts offscreen.
 struct BlockedStatusContent: View {
+    enum Section: Hashable {
+        case summary
+        case emergencyPass
+        case attention
+        case refresh
+        case activeRules
+        case notes
+        case actions
+    }
+
     static let outerHorizontalMargin: CGFloat = 20
     static let sectionHeadingInset: CGFloat = 4
     static let summaryCardHorizontalPadding: CGFloat = 16
+    static let sectionSpacing: CGFloat = 18
+    static let topPadding: CGFloat = 12
+    static let recoveryCardVerticalPadding: CGFloat = 14
 
     static var summaryHeadlineFont: Font {
         FlintFont.text(17, weight: .bold, relativeTo: .headline)
@@ -473,77 +495,97 @@ struct BlockedStatusContent: View {
 
     let presentation: BlockedStatusPresentation
     let onCheckAgain: () -> Void
+    let onCheckApp: () -> Void
     let onOpenRules: () -> Void
     let onEmergencyPass: () -> Void
 
+    var orderedSections: [Section] {
+        var sections: [Section] = [.summary]
+        if presentation.showsEmergencyPass {
+            sections.append(.emergencyPass)
+        }
+        if !presentation.missingDomains.isEmpty || presentation.state == .unavailable || presentation.state == .degraded || presentation.state == .unauthorized {
+            sections.append(.attention)
+        } else if presentation.showsCheckAgain {
+            sections.append(.refresh)
+        }
+        if !presentation.rows.isEmpty {
+            sections.append(.activeRules)
+        }
+        sections.append(.notes)
+        sections.append(.actions)
+        return sections
+    }
+
+    var noteTexts: [String] {
+        var notes: [String] = []
+        if !presentation.rows.isEmpty {
+            if presentation.showsOverlapCallout && !presentation.missingDomains.isEmpty {
+                notes.append(BlockedStatusPresentation.overlapCallout)
+            }
+            if presentation.showsAllowListCallout {
+                notes.append(BlockedStatusPresentation.allowListCallout)
+            }
+            if presentation.showsCategoryCallout {
+                notes.append(BlockedStatusPresentation.categoryCallout)
+            }
+        }
+        notes.append(presentation.honestyNote)
+        return notes
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            summaryCard
-
-            if presentation.showsEmergencyPass {
-                FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                    Text(BlockedStatusPresentation.emergencyPassSubtitle)
-                        .flintSecondary(13)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Emergency Pass", action: onEmergencyPass)
-                        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
-                        .padding(.top, 8)
-                        .accessibilityIdentifier("today.blockedStatus.emergencyPass")
-                }
+        VStack(alignment: .leading, spacing: Self.sectionSpacing) {
+            ForEach(orderedSections, id: \.self) { section in
+                sectionView(for: section)
             }
-
-            if !presentation.missingDomains.isEmpty || presentation.state == .unavailable || presentation.state == .degraded {
-                attentionSection
-            }
-
-            if !presentation.rows.isEmpty { activeRulesSection }
-
-            actionsSection
         }
         .padding(.horizontal, Self.outerHorizontalMargin)
-        .padding(.top, 12)
+        .padding(.top, Self.topPadding)
         .padding(.bottom, 28)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var summaryCard: some View {
-        FlintCard(
-            radius: 20,
-            padding: EdgeInsets(
-                top: 16,
-                leading: Self.summaryCardHorizontalPadding,
-                bottom: 16,
-                trailing: Self.summaryCardHorizontalPadding
+    @ViewBuilder
+    private func sectionView(for section: Section) -> some View {
+        switch section {
+        case .summary:
+            summaryCard
+        case .emergencyPass:
+            emergencyPassCard
+        case .attention:
+            attentionSection
+        case .refresh:
+            BlockedStatusActionButton(
+                title: "Check again",
+                accessibilityIdentifier: "today.blockedStatus.checkAgain",
+                action: onCheckAgain
             )
-        ) {
-            BlockedStatusSummaryHeading(
-                headline: presentation.headline,
-                symbol: summarySymbol,
-                isIssue: isIssueState
-            )
-
-            Text(presentation.bodyCopy)
-                .flintSecondary(14)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
-
-            if let breakEnd = presentation.ordinaryBreakEnd {
-                Text("A break is running in Flint. It may cover only some apps. The next break ends at \(AppDetailPresentation.endText(breakEnd)).")
-                    .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
-                    .foregroundStyle(FlintBrand.emberText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 4)
-            }
-
-            FlintHairline()
-                .padding(.vertical, 6)
-
-            Text(presentation.honestyNote)
-                .font(FlintFont.text(12, relativeTo: .caption))
-                .foregroundStyle(FlintBrand.stone)
-                .fixedSize(horizontal: false, vertical: true)
+        case .activeRules:
+            activeRulesSection
+        case .notes:
+            notesSection
+        case .actions:
+            actionsSection
         }
-        .accessibilityIdentifier("today.blockedStatus.summary")
+    }
+
+    var summaryCard: BlockedStatusSummaryCard {
+        BlockedStatusSummaryCard(
+            headline: presentation.headline,
+            bodyCopy: presentation.bodyCopy,
+            ordinaryBreakEnd: presentation.ordinaryBreakEnd,
+            symbol: summarySymbol,
+            isIssue: isIssueState
+        )
+    }
+
+    var emergencyPassCard: BlockedStatusRecoveryCard {
+        BlockedStatusRecoveryCard(onEmergencyPass: onEmergencyPass)
+    }
+
+    var notesSection: BlockedStatusNotesSection {
+        BlockedStatusNotesSection(notes: noteTexts)
     }
 
     private var activeRulesSection: some View {
@@ -585,16 +627,6 @@ struct BlockedStatusContent: View {
                     }
                 }
             }
-
-            if presentation.showsOverlapCallout && !presentation.missingDomains.isEmpty {
-                calloutNote(BlockedStatusPresentation.overlapCallout)
-            }
-            if presentation.showsAllowListCallout {
-                calloutNote(BlockedStatusPresentation.allowListCallout)
-            }
-            if presentation.showsCategoryCallout {
-                calloutNote(BlockedStatusPresentation.categoryCallout)
-            }
         }
     }
 
@@ -611,9 +643,12 @@ struct BlockedStatusContent: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Button("Check again", action: onCheckAgain)
-                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
-                    .padding(.top, 8)
+                BlockedStatusActionButton(
+                    title: "Check again",
+                    accessibilityIdentifier: "today.blockedStatus.checkAgain",
+                    action: onCheckAgain
+                )
+                .padding(.top, 8)
             }
         }
     }
@@ -623,9 +658,7 @@ struct BlockedStatusContent: View {
             BlockedStatusSectionHeading(title: "What you can do next")
 
             VStack(spacing: 0) {
-                NavigationLink {
-                    AppsListView()
-                } label: {
+                Button(action: onCheckApp) {
                     FlintRow(
                         title: "Check a specific app",
                         subtitle: "See which saved rules cover an app or site",
@@ -634,6 +667,7 @@ struct BlockedStatusContent: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("today.blockedStatus.checkApp")
 
                 Button(action: onOpenRules) {
                     FlintRow(
@@ -641,36 +675,15 @@ struct BlockedStatusContent: View {
                         subtitle: "Review schedules, limits and cooldowns",
                         chevron: true,
                         minHeight: 54,
-                        showsDivider: presentation.showsCheckAgain && presentation.state != .unavailable && presentation.state != .degraded
+                        showsDivider: false
                     )
                 }
                 .buttonStyle(.plain)
-
-                if presentation.showsCheckAgain && presentation.state != .unavailable && presentation.state != .degraded {
-                    Button(action: onCheckAgain) {
-                        FlintRow(
-                            title: "Check again",
-                            subtitle: "Reload local Flint rules and status",
-                            chevron: false,
-                            minHeight: 54,
-                            showsDivider: false
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
             }
             .padding(.horizontal, 16)
             .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
             .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         }
-    }
-
-    private func calloutNote(_ text: String) -> some View {
-        Text(text)
-            .font(FlintFont.text(13, relativeTo: .subheadline))
-            .foregroundStyle(FlintBrand.mist)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 4)
     }
 
     private var summarySymbol: String {
@@ -766,5 +779,133 @@ struct BlockedStatusSectionHeading: View {
             }
         }
         .padding(.horizontal, BlockedStatusContent.sectionHeadingInset)
+    }
+}
+
+/// Concise top summary card keeping uncertainty and active-break caveats first while moving the
+/// long Screen Time caveat to `BlockedStatusNotesSection` so recovery stays near the top at AX5.
+struct BlockedStatusSummaryCard: View {
+    let headline: String
+    let bodyCopy: String
+    let ordinaryBreakEnd: Date?
+    let symbol: String
+    let isIssue: Bool
+
+    var body: some View {
+        FlintCard(
+            radius: 20,
+            padding: EdgeInsets(
+                top: 16,
+                leading: BlockedStatusContent.summaryCardHorizontalPadding,
+                bottom: 16,
+                trailing: BlockedStatusContent.summaryCardHorizontalPadding
+            )
+        ) {
+            BlockedStatusSummaryHeading(
+                headline: headline,
+                symbol: symbol,
+                isIssue: isIssue
+            )
+
+            Text(bodyCopy)
+                .flintSecondary(14)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+
+            if let breakEnd = ordinaryBreakEnd {
+                Text("A break is running in Flint. It may cover only some apps. The next break ends at \(AppDetailPresentation.endText(breakEnd)).")
+                    .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.emberText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
+        }
+        .accessibilityIdentifier("today.blockedStatus.summary")
+    }
+}
+
+/// Recovery card placing the `Emergency Pass` button directly above its helper text so the action
+/// stays within or immediately at the first screenful at accessibility text sizes.
+struct BlockedStatusRecoveryCard: View {
+    enum ElementOrder: Equatable {
+        case button
+        case helperText
+    }
+
+    static let elementOrder: [ElementOrder] = [.button, .helperText]
+
+    let onEmergencyPass: () -> Void
+
+    var body: some View {
+        FlintCard(
+            radius: 20,
+            padding: EdgeInsets(
+                top: BlockedStatusContent.recoveryCardVerticalPadding,
+                leading: BlockedStatusContent.summaryCardHorizontalPadding,
+                bottom: BlockedStatusContent.recoveryCardVerticalPadding,
+                trailing: BlockedStatusContent.summaryCardHorizontalPadding
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(Self.elementOrder.enumerated()), id: \.offset) { _, element in
+                    switch element {
+                    case .button:
+                        BlockedStatusActionButton(
+                            title: "Emergency Pass",
+                            accessibilityIdentifier: "today.blockedStatus.emergencyPass",
+                            action: onEmergencyPass
+                        )
+                    case .helperText:
+                        Text(BlockedStatusPresentation.emergencyPassSubtitle)
+                            .flintSecondary(13)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityIdentifier("today.blockedStatus.recovery")
+    }
+}
+
+/// Ghost action button used in `BlockedStatusContent` that stays compact at normal sizes and
+/// expands to full card width at accessibility text sizes for comfortable touch targets.
+struct BlockedStatusActionButton: View {
+    let title: String
+    let accessibilityIdentifier: String
+    let action: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
+        }
+        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+        .accessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
+/// Always-rendered explanatory caveats (overlap, allow-list, category, and Screen Time honesty).
+struct BlockedStatusNotesSection: View {
+    let notes: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(notes.enumerated()), id: \.offset) { index, text in
+                let isHonesty = index == notes.count - 1
+                Text(text)
+                    .font(isHonesty
+                          ? FlintFont.text(12, relativeTo: .caption)
+                          : FlintFont.text(13, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, BlockedStatusContent.sectionHeadingInset)
+                    .accessibilityIdentifier(isHonesty ? "today.blockedStatus.honestyNote" : "today.blockedStatus.callout.\(index)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("today.blockedStatus.notes")
     }
 }
