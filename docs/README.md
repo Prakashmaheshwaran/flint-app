@@ -19,6 +19,8 @@ that a capability works on hardware.
 - [Privacy policy draft](privacy-policy.md): local data and OS-surface inventory; a repository
   document is not a deployed public URL or completed store declaration.
 - [v1 build plan](roadmap/v1-build-plan.md): integration lanes and product boundaries.
+- [iPhone user requests](roadmap/ios-feedback.md) links individual reports to design decisions and acceptance checks.
+- [Current iOS branch checks](verification/ios-continuous.md) distinguishes local regression coverage from device evidence.
 - [UX audit](ux/v1-screen-audit.md): dated E01–E16 findings and ownership, preserved as history.
 - [Red-team verification](verification/adr-012-redteam-verification-2026-10-29.md): frozen
   R2 pass-1 source verdicts; [pass 2](verification/adr-012-redteam-verification-pass2-2026-10-30.md)

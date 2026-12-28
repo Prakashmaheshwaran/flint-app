@@ -1,0 +1,28 @@
+# iPhone development branch checks
+
+This page covers work on the iOS development branch. The [capability ledger](../acceptance/v1-capability-ledger.md) remains the record for merged work. The [feedback backlog](../roadmap/ios-feedback.md) explains the order of improvements.
+
+## Verified locally on 28 December 2026
+
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The run through commit 9840fa7 passed 1,720 tests. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+
+| Area | What the tests exercise | Useful test suites |
+| --- | --- | --- |
+| Cooldown integrity | Unavailable storage versus an empty list, independent timers, selection identity, lost wake-up before or after a shield change and retry at the existing deadline | FlintUsageCooldownPolicyTests |
+| Saved rules | Failure while editing, separate retry and creation paths, readable labels and room for large text | FlintRuleReviewTests, FlintUIComponentRegressionTests, FlintRuleLayoutTests |
+| Schedule timing | Saved time zones, device-local days, one-time expiry, overnight changes and independent countdowns for simultaneous rules | FlintScheduleDisplayTests, FlintScheduleWindowTests |
+| Delayed block | A lost timer, failed clear, damaged durations, a newer owner, emergency recovery during a write and a retry that cannot extend the cycle | FlintDelayedBlockTests, FlintDelayedBlockShortcutTests, FlintRuleDeletionGuardTests |
+| Privacy cover | A separate UIKit container keeps the opaque cover above the PIN content during resizing. Covered fields are excluded from input and accessibility. Duplicate lifecycle reports avoid extra redraws. | FlintAppLockTests, FlintPINTests |
+
+Six delayed-block regression cases failed before their fixes. After the changes the focused suite and the full run passed. The earlier launch warnings about attaching a subview directly to a SwiftUI host and publishing lock changes during a view update were absent on the next focused and full runs.
+
+## Repeating the checks
+
+1. Inspect checkout ownership, current edits, the approved simulator and available disk space. Run the checks in [the contribution guide](../../AGENTS.md).
+2. Use synthetic data in local tests. Inspect any failed or skipped cases, runtime UI warnings and the final result of a single complete run.
+3. Review the small light and large dark component renders at normal and accessibility text sizes. Check visible labels, input sizes, contrast and what VoiceOver should read. Component renders do not establish that a live screen or a picker works.
+4. Verify that only intended source, tests and documentation are staged. Keep raw logs, screenshots, signing data and selections private. Verify the pushed branch tip.
+
+## Device checks remain separate
+
+Use the [physical-device acceptance plan](../acceptance/device-acceptance-plan.md) when a dedicated test window is authorized. Verify the signed host, Screen Time authorization, repeated usage thresholds, a delayed Shortcut while the app is closed, release with overlapping restrictions, restart, emergency recovery and the PIN cover in the app switcher. Check the native picker, keyboard, VoiceOver, light and dark appearance on hardware. Never infer these results from a simulator run.
