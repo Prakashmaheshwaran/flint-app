@@ -519,6 +519,15 @@ final class FlintGlanceTests: XCTestCase {
             ]
             let legacyJSON = try JSONSerialization.data(withJSONObject: legacyPayload)
             let decodedLegacy = try JSONDecoder().decode(FlintFocusActivityAttributes.ContentState.self, from: legacyJSON)
+            XCTAssertEqual(decodedLegacy.cause, "Deep study")
+            XCTAssertEqual(decodedLegacy.tier, "Harder")
+            XCTAssertEqual(decodedLegacy.startedAt.timeIntervalSinceReferenceDate,
+                           now.addingTimeInterval(-300).timeIntervalSinceReferenceDate, accuracy: 0.001)
+            XCTAssertEqual(decodedLegacy.endsAt.timeIntervalSinceReferenceDate,
+                           chainEnd.timeIntervalSinceReferenceDate, accuracy: 0.001)
+            XCTAssertEqual(decodedLegacy.staleAt.timeIntervalSinceReferenceDate,
+                           chainEnd.timeIntervalSinceReferenceDate, accuracy: 0.001)
+            XCTAssertFalse(decodedLegacy.needsCheck)
             XCTAssertNil(decodedLegacy.phase)
             XCTAssertNil(decodedLegacy.phaseEndsAt)
             XCTAssertFalse(decodedLegacy.isPlannedRest)
@@ -526,7 +535,18 @@ final class FlintGlanceTests: XCTestCase {
     }
 
     @MainActor
-    func testGlanceViewsConstructForRestFocusStaleAndAccessoryFamilies() {
+    private func assertHostedViewLaysOut<V: View>(_ view: V, width: CGFloat, height: CGFloat, label: String) {
+        let host = UIHostingController(rootView: view)
+        host.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let fitted = host.sizeThatFits(in: CGSize(width: width, height: height))
+        XCTAssertGreaterThan(fitted.width, 0, "\(label) should measure non-zero width")
+        XCTAssertGreaterThan(fitted.height, 0, "\(label) should measure non-zero height")
+    }
+
+    @MainActor
+    func testGlanceViewsHostAndMeasureForRestFocusStaleAndAccessoryFamilies() {
         let restEnd = now.addingTimeInterval(300)
         let chainEnd = now.addingTimeInterval(3600)
         if #available(iOS 16.1, *) {
@@ -538,13 +558,21 @@ final class FlintGlanceTests: XCTestCase {
                 cause: "Deep study", tier: "Harder", startedAt: now.addingTimeInterval(-300),
                 endsAt: chainEnd, staleAt: chainEnd, needsCheck: false,
                 phase: .focus, phaseEndsAt: restEnd)
-            _ = FlintFocusActivityView(state: restState, needsCheck: false).body
-            _ = FlintFocusActivityView(state: restState, needsCheck: true).body
-            _ = FlintFocusActivityView(state: focusState, needsCheck: false).body
+            assertHostedViewLaysOut(FlintFocusActivityView(state: restState, needsCheck: false),
+                                    width: 340, height: 180, label: "Live Activity rest")
+            assertHostedViewLaysOut(FlintFocusActivityView(state: restState, needsCheck: true),
+                                    width: 340, height: 180, label: "Live Activity stale check")
+            assertHostedViewLaysOut(FlintFocusActivityView(state: focusState, needsCheck: false),
+                                    width: 340, height: 180, label: "Live Activity focus")
         }
         let entry = FlintGlanceEntry(date: now, input: input())
-        _ = FlintGlanceWidgetView(entry: entry, familyOverride: .accessoryRectangular)
-        _ = FlintGlanceWidgetView(entry: entry, familyOverride: .systemSmall)
-        _ = FlintGlanceWidgetView(entry: entry, familyOverride: .systemMedium)
+        XCTAssertEqual(entry.presentation.status, .enforcing)
+        XCTAssertEqual(entry.presentation.historyValue, "2m")
+        assertHostedViewLaysOut(FlintGlanceWidgetView(entry: entry, familyOverride: .accessoryRectangular),
+                                width: 170, height: 72, label: "Widget accessoryRectangular")
+        assertHostedViewLaysOut(FlintGlanceWidgetView(entry: entry, familyOverride: .systemSmall),
+                                width: 160, height: 160, label: "Widget systemSmall")
+        assertHostedViewLaysOut(FlintGlanceWidgetView(entry: entry, familyOverride: .systemMedium),
+                                width: 340, height: 160, label: "Widget systemMedium")
     }
 }

@@ -127,6 +127,20 @@ final class ShieldCopyTests: XCTestCase {
                        "Deep Work and another rule are active. Notice the reach, then let it pass.")
         XCTAssertFalse(harder.subtitle.contains("until you stop"))
         XCTAssertFalse(harder.subtitle.contains("12:00"))
+
+        let cooldownRule = Builder.RuleInput(
+            id: "cooldown-pro", kind: .timeLimit, displayName: "Social Cooldown", tier: .hardcore,
+            armed: true, observed: true,
+            currentWindow: DateInterval(start: now.addingTimeInterval(-60),
+                                        end: now.addingTimeInterval(1500)),
+            active: true,
+            thresholdReached: true,
+            enforcing: true)
+        let cooldown = copy(contributors([cooldownRule], ongoingTier: .easy))
+        XCTAssertEqual(cooldown.subtitle,
+                       "Social Cooldown and another rule are active. Notice the reach, then let it pass.")
+        XCTAssertFalse(cooldown.subtitle.contains("until you stop"))
+        XCTAssertFalse(cooldown.subtitle.contains("11:25"))
     }
 
     func testFiniteEasyOverlappingOngoingEasyStillSaysUntilYouStop() {
