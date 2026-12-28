@@ -92,15 +92,15 @@ struct InstagramRegistration {
         successorWakes = meters.first?.interval?.start == start
         backup = Monitor(cycle.backup, start: start, end: end)
         // During the day a fresh event retries failed registrations without Flint.
-        let anchor = cycle.retryAnchor ?? cycle.anchor.wall
-        guard cycle.cooling, let suffix = cycle.retrySuffix,
-              (Date.distantPast...Date.distantFuture).contains(anchor) else {
+        guard cycle.cooling, let suffix = cycle.retrySuffix, let anchor = cycle.effectiveRetryAnchor else {
             retry = nil
             retryReceipt = nil
             return
         }
         let receipt = InstagramCycle.RetryReceipt(owner: cycle.id, generation: cycle.generation, suffix: suffix)
-        let retryStart = min(start, Date(timeIntervalSince1970: ceil(anchor.timeIntervalSince1970) + 60))
+        let lowerBound = min(period.start, start.addingTimeInterval(-InstagramCycle.cooldown))
+        let candidateStart = Date(timeIntervalSince1970: ceil(anchor.timeIntervalSince1970) + 60)
+        let retryStart = min(start, max(lowerBound, candidateStart))
         retry = Monitor(receipt.name, event: receipt.name + ".event", start: retryStart, end: end)
         retryReceipt = receipt
     }

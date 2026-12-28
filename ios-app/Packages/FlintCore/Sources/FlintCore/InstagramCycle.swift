@@ -94,7 +94,17 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         Self.prefix + "retry." + generation.uuidString + "." + String(suffix)
     }
 
+    static func isPlausibleRetryDate(_ date: Date) -> Bool {
+        date.timeIntervalSince1970.isFinite && date > .distantPast && date < .distantFuture
+    }
+
+    var effectiveRetryAnchor: Date? {
+        let candidate = retryAnchor ?? anchor.wall
+        return Self.isPlausibleRetryDate(candidate) ? candidate : nil
+    }
+
     var retrySuffix: Int? {
+        guard effectiveRetryAnchor != nil else { return nil }
         let seconds = (retryAnchor?.timeIntervalSince1970 ?? 0).rounded(.towardZero)
         return Int(exactly: seconds)
     }

@@ -1005,4 +1005,226 @@ extension InstagramCycleTests {
         }
     }
     #endif
+
+    func testRetryEligibilityMatchesRegistrationAcrossOutOfRangeAndSentinelAnchors() throws {
+        let pool = Pool(free: 7)
+        pool.addForeignPrefix()
+        let foreignRetry = InstagramCycle.retryName(generation: UUID(), suffix: 0)
+        pool.names.remove("other.1")
+        pool.names.insert(foreignRetry)
+        let foreign = pool.foreign.union([foreignRetry])
+
+        var base = enabled(instant(3, 12))
+        XCTAssertTrue(InstagramRegistration(base, calendar: calendar).setup(inventory: { pool.names },
+            reserve: { true }, ensure: pool.ensure, prepare: { true }, finish: { $0 }, stop: pool.stop))
+        base.advance(instant(3, 12, 5), calendar: calendar, activity: base.meter, threshold: base.event)
+        let installedRetry = try XCTUnwrap(base.retry)
+        pool.denied = [base.meter, base.backup]
+        let installPlan = InstagramRegistration(base, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertTrue(installPlan.replace(inventory: pool.names, ensure: pool.ensure, project: { _ in true }, commit: { result in
+            base.commitRegistration(result, plan: installPlan, observed: pool.names)
+            return true
+        }, stop: pool.stop))
+        XCTAssertEqual(base.retryReceipt?.name, installedRetry)
+
+        let rejectedDates: [Date] = [
+            .distantPast,
+            Date.distantPast.addingTimeInterval(-60),
+            .distantFuture,
+            Date.distantFuture.addingTimeInterval(60),
+            Date(timeIntervalSince1970: 1e15),
+            Date(timeIntervalSince1970: -1e15),
+            Date(timeIntervalSince1970: 1e21),
+            Date(timeIntervalSince1970: -1e21),
+            Date(timeIntervalSince1970: Double(Int.max)),
+            Date(timeIntervalSince1970: Double(Int.min).nextDown),
+            Date(timeIntervalSince1970: .nan),
+            Date(timeIntervalSince1970: .infinity),
+            Date(timeIntervalSince1970: -.infinity)
+        ]
+
+        for badDate in rejectedDates {
+            for targetRetryAnchor in [true, false] {
+                var cycle = base
+                if targetRetryAnchor {
+                    cycle.retryAnchor = badDate
+                } else {
+                    cycle.retryAnchor = nil
+                    cycle.anchor = .init(wall: badDate, monotonic: cycle.anchor.monotonic, bootID: cycle.anchor.bootID)
+                }
+
+                XCTAssertNil(cycle.retrySuffix)
+                XCTAssertNil(cycle.retry)
+                XCTAssertFalse(cycle.names.contains { $0.hasPrefix(InstagramCycle.prefix + "retry.") })
+
+                let plan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 10).wall)
+                XCTAssertNil(plan.retry)
+                XCTAssertNil(plan.retryReceipt)
+                XCTAssertEqual(plan.backup?.interval?.start, instant(3, 12, 30).wall)
+
+                // Previously confirmed receipt remains exact-owned for cleanup/recovery; no bogus or foreign names.
+                XCTAssertEqual(cycle.validRetryReceipt?.name, installedRetry)
+                XCTAssertTrue(cycle.owned.contains(installedRetry))
+                XCTAssertTrue(cycle.owned.isDisjoint(with: foreign))
+
+                // Recovery retires only the exact installed retry and leaves foreign timers untouched.
+                let recoveryPool = Pool(free: 7)
+                recoveryPool.names = pool.names
+                var recovering = cycle
+                let recoveryPlan = InstagramRegistration(recovering, calendar: calendar, now: instant(3, 12, 12).wall)
+                XCTAssertTrue(recoveryPlan.replace(inventory: recoveryPool.names, ensure: recoveryPool.ensure, project: { $0.canRetire }, commit: { result in
+                    recovering.commitRegistration(result, plan: recoveryPlan, observed: recoveryPool.names)
+                    return true
+                }, stop: recoveryPool.stop))
+                recovering.pruneAbsent(from: recoveryPool.names)
+                XCTAssertFalse(recoveryPool.names.contains(installedRetry))
+                XCTAssertNil(recovering.retryReceipt)
+                XCTAssertTrue(foreign.isSubset(of: recoveryPool.names))
+            }
+        }
+
+        #if !INSTAGRAM_HOST
+        // Persisted finite out-of-range / sentinel retryAnchors survive ledger round-trip without mismatch or trap.
+        for finiteBad in [
+            Date.distantPast,
+            Date.distantPast.addingTimeInterval(-60),
+            Date.distantFuture,
+            Date.distantFuture.addingTimeInterval(60),
+            Date(timeIntervalSince1970: 1e15),
+            Date(timeIntervalSince1970: -1e15)
+        ] {
+            var damaged = base
+            damaged.retryAnchor = finiteBad
+            var state = FlintLedgerState(initializedAt: base.anchor.wall)
+            state.instagram = damaged
+            let data = try FlintProtectionLedger.makeEncoder().encode(state)
+            let saved = try XCTUnwrap(FlintProtectionLedger.makeDecoder().decode(FlintLedgerState.self, from: data).instagram)
+            XCTAssertNil(saved.retry)
+            XCTAssertNil(InstagramRegistration(saved, calendar: calendar, now: instant(3, 12, 10).wall).retry)
+            XCTAssertTrue(saved.owned.contains(installedRetry))
+            XCTAssertTrue(saved.owned.isDisjoint(with: foreign))
+        }
+        #endif
+    }
+
+    func testRetryIntervalBoundsOldAndFutureFiniteAnchorsAndPreservesHealthyAndShiftedTime() throws {
+        var base = enabled(instant(3, 12))
+        base.advance(instant(3, 12, 5), calendar: calendar, activity: base.meter, threshold: base.event)
+        let period = try XCTUnwrap(InstagramCycle.occurrence(try XCTUnwrap(base.wake), calendar: calendar))
+        let expectedStart = instant(3, 12, 30).wall
+        let expectedEnd = instant(3, 22, 30).wall
+        let maxBoundedDuration = 26 * 3600 + InstagramCycle.cooldown
+
+        // 1. Old finite anchors inside (.distantPast, .distantFuture) align names and clamp start to period.start.
+        let oldAnchors: [Date] = [
+            Date.distantPast.addingTimeInterval(1),
+            Date(timeIntervalSince1970: -102.75),
+            Date(timeIntervalSince1970: 102.75),
+            try XCTUnwrap(calendar.date(from: .init(year: 2020, month: 1, day: 1))),
+            instant(1, 12).wall
+        ]
+        for anchor in oldAnchors {
+            var cycle = base
+            cycle.retryAnchor = anchor
+            let retryName = try XCTUnwrap(cycle.retry)
+            let plan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 10).wall)
+            let retry = try XCTUnwrap(plan.retry)
+            XCTAssertEqual(retry.name, retryName)
+            XCTAssertEqual(plan.retryReceipt?.name, retryName)
+            let interval = try XCTUnwrap(retry.interval)
+            XCTAssertEqual(interval.start, period.start)
+            XCTAssertEqual(interval.end, expectedEnd)
+            XCTAssertLessThanOrEqual(interval.duration, maxBoundedDuration)
+            XCTAssertGreaterThanOrEqual(interval.duration, 900)
+        }
+
+        // 2. Future finite anchors inside (.distantPast, .distantFuture) align names and clamp start to wake start.
+        let futureAnchors: [Date] = [
+            instant(3, 12, 45).wall,
+            instant(10, 12).wall,
+            try XCTUnwrap(calendar.date(from: .init(year: 3000, month: 1, day: 1))),
+            Date.distantFuture.addingTimeInterval(-1)
+        ]
+        for anchor in futureAnchors {
+            var cycle = base
+            cycle.retryAnchor = anchor
+            let retryName = try XCTUnwrap(cycle.retry)
+            let plan = InstagramRegistration(cycle, calendar: calendar, now: instant(3, 12, 10).wall)
+            let retry = try XCTUnwrap(plan.retry)
+            XCTAssertEqual(retry.name, retryName)
+            XCTAssertEqual(plan.retryReceipt?.name, retryName)
+            let interval = try XCTUnwrap(retry.interval)
+            XCTAssertEqual(interval.start, expectedStart)
+            XCTAssertEqual(interval.end, expectedEnd)
+            XCTAssertLessThanOrEqual(interval.duration, maxBoundedDuration)
+            XCTAssertGreaterThanOrEqual(interval.duration, 900)
+        }
+
+        // 3. Healthy daytime retry (including late-evening 22:25 -> 22:50) and 11:00 boundary-crossing
+        // cooldown keep exact +60s start.
+        let healthyPlan = InstagramRegistration(base, calendar: calendar, now: instant(3, 12, 5).wall)
+        XCTAssertEqual(healthyPlan.retry?.name, base.retry)
+        XCTAssertEqual(healthyPlan.retry?.interval?.start, instant(3, 12, 6).wall)
+
+        var evening = enabled(instant(3, 22))
+        evening.advance(instant(3, 22, 25), calendar: calendar, activity: evening.meter, threshold: evening.event)
+        XCTAssertTrue(evening.cooling)
+        XCTAssertEqual(evening.wake, instant(3, 22, 50).wall)
+        let eveningPlan = InstagramRegistration(evening, calendar: calendar, now: instant(3, 22, 25).wall)
+        XCTAssertEqual(eveningPlan.retry?.name, evening.retry)
+        XCTAssertEqual(eveningPlan.retry?.interval?.start, instant(3, 22, 26).wall)
+        XCTAssertEqual(eveningPlan.retry?.interval?.end, instant(4, 11).wall)
+
+        var crossing = base
+        crossing.anchor = instant(3, 10, 50)
+        crossing.wake = instant(3, 11, 15).wall
+        let crossingPlan = InstagramRegistration(crossing, calendar: calendar, now: instant(3, 10, 50).wall)
+        XCTAssertEqual(crossingPlan.retry?.name, crossing.retry)
+        XCTAssertEqual(crossingPlan.retry?.interval?.start, instant(3, 10, 51).wall)
+
+        // 4. Shifted-time behavior: backward wall jump clamps cleanly to wake start; multi-day forward wall jump
+        // clamps cleanly to period.start without creating a multi-day retry interval.
+        var shiftedBack = base
+        var backNow = instant(3, 12, 6)
+        backNow.wall = instant(3, 10, 55).wall
+        shiftedBack.advance(backNow, calendar: calendar)
+        XCTAssertTrue(shiftedBack.cooling)
+        let backPlan = InstagramRegistration(shiftedBack, calendar: calendar, now: backNow.wall)
+        XCTAssertEqual(backPlan.retry?.name, shiftedBack.retry)
+        XCTAssertEqual(backPlan.retry?.interval?.start, instant(3, 11, 19).wall)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(backPlan.retry?.interval?.duration), maxBoundedDuration)
+
+        var shiftedForward = base
+        var forwardNow = instant(3, 12, 6)
+        forwardNow.wall = instant(7, 12, 6).wall
+        shiftedForward.advance(forwardNow, calendar: calendar)
+        XCTAssertTrue(shiftedForward.cooling)
+        let forwardPlan = InstagramRegistration(shiftedForward, calendar: calendar, now: forwardNow.wall)
+        let forwardInterval = try XCTUnwrap(forwardPlan.retry?.interval)
+        XCTAssertEqual(forwardPlan.retry?.name, shiftedForward.retry)
+        XCTAssertEqual(forwardInterval.start, instant(7, 11).wall)
+        XCTAssertEqual(forwardInterval.end, instant(7, 22, 30).wall)
+        XCTAssertLessThanOrEqual(forwardInterval.duration, maxBoundedDuration)
+    }
+}
+
+extension InstagramCycleTests {
+    func testOldRetryAnchorStaysInLocalDayAcrossDSTWithoutMovingConfirmedWake() throws {
+        // These evenings precede a 23-hour and a 25-hour local day in New York.
+        for (month, day, hours) in [(3, 7, 23), (10, 31, 25)] {
+            var cycle = enabled(instant(day, 22, month: month))
+            let now = instant(day, 22, 25, month: month)
+            cycle.advance(now, calendar: calendar, activity: cycle.meter, threshold: cycle.event)
+            let original = InstagramRegistration(cycle, calendar: calendar, now: now.wall)
+            let wake = try XCTUnwrap(original.backup?.interval?.start)
+            XCTAssertEqual(wake.timeIntervalSince(now.wall), InstagramCycle.cooldown)
+            cycle.retryAnchor = Date(timeIntervalSince1970: 0)
+            let repaired = InstagramRegistration(cycle, calendar: calendar, now: now.wall)
+            let retry = try XCTUnwrap(repaired.retry?.interval)
+            XCTAssertEqual(retry.start, instant(day, 11, month: month).wall)
+            XCTAssertEqual(retry.duration, TimeInterval(hours * 3600))
+            XCTAssertEqual(repaired.backup, original.backup)
+            XCTAssertEqual(repaired.meters, original.meters)
+        }
+    }
 }
