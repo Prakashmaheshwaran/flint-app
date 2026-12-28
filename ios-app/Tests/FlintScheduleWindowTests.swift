@@ -1,5 +1,5 @@
 import XCTest
-import FlintCore
+@testable import FlintCore
 
 final class FlintScheduleWindowTests: XCTestCase {
     private func date(_ text: String) -> Date { ISO8601DateFormatter().date(from: text)! }
@@ -38,14 +38,59 @@ final class FlintScheduleWindowTests: XCTestCase {
                                                 at: Date(), calendar: calendar()))
     }
 
-    func testMidnightDSTNeverMovesTheWindowToTheWrongDay() {
+    func testMidnightDSTNeverMovesTheWindowToTheWrongDay() throws {
         let zone = calendar("America/Santiago")
         let now = date("2026-09-06T04:30:00Z") // 01:30 after the missing local midnight
         let schedule = FlintSchedule(startHour: 0, endHour: 3)
-        guard let result = FlintScheduleWindow.resolve(schedule, at: now, calendar: zone) else {
-            return // Unrepresentable day is unavailable, never a claim for a different day.
-        }
+        let result = try XCTUnwrap(FlintScheduleWindow.resolve(schedule, at: now, calendar: zone))
         XCTAssertEqual(result.current?.start, date("2026-09-06T04:00:00Z"))
         XCTAssertEqual(result.current?.end, date("2026-09-06T06:00:00Z"))
+        XCTAssertEqual(result.next?.start, date("2026-09-07T03:00:00Z"))
+        XCTAssertEqual(result.next?.end, date("2026-09-07T06:00:00Z"))
+    }
+
+    func testSpringForwardCollapsedWindowDoesNotDisableOtherDaysInTenDaySpan() throws {
+        let zone = calendar("America/New_York")
+        for schedule in [
+            FlintSchedule(startHour: 2, startMinute: 0, endHour: 3, endMinute: 0),
+            FlintSchedule(startHour: 2, startMinute: 30, endHour: 3, endMinute: 15)
+        ] {
+            // Normal weekday 5 days before 2026-03-08 spring-forward must stay active.
+            let weekdayNow = date("2026-03-03T07:45:00Z") // 02:45 EST
+            let weekdayResult = try XCTUnwrap(
+                FlintScheduleWindow.resolve(schedule, at: weekdayNow, calendar: zone),
+                "collapsed spring-forward day must not return nil for normal weekdays"
+            )
+            XCTAssertNotNil(weekdayResult.current)
+            XCTAssertFalse(weekdayResult.upcoming.contains { zone.component(.day, from: $0.start) == 8 })
+            XCTAssertTrue(weekdayResult.upcoming.contains { zone.component(.day, from: $0.start) == 9 })
+
+            // On 2026-03-08 itself, the collapsed window is skipped cleanly and Monday still previews.
+            let dstDayNow = date("2026-03-08T07:10:00Z") // 03:10 EDT
+            let dstDayResult = try XCTUnwrap(FlintScheduleWindow.resolve(schedule, at: dstDayNow, calendar: zone))
+            XCTAssertNil(dstDayResult.current)
+            XCTAssertEqual(dstDayResult.next.map { zone.component(.day, from: $0.start) }, 9)
+        }
+    }
+
+    func testMidnightDSTOvernightScheduleAndDailyLimitEndAtNextMidnight() throws {
+        let zone = calendar("America/Santiago")
+        let overnight = FlintSchedule(startHour: 23, startMinute: 0, endHour: 0, endMinute: 30)
+        let duringOvernight = date("2026-09-07T02:30:00Z") // 23:30 CLST on 2026-09-06
+        let resolved = try XCTUnwrap(FlintScheduleWindow.resolve(overnight, at: duringOvernight, calendar: zone))
+        XCTAssertEqual(resolved.current?.start, date("2026-09-07T02:00:00Z"))
+        XCTAssertEqual(resolved.current?.end, date("2026-09-07T03:30:00Z"))
+
+        let limit = FlintLimitRule(id: "santiago-limit", name: "Limit", thresholdMinutes: 30,
+            protection: .init(timeZoneID: "America/Santiago"))
+        let open = FlintOpenLimitRule(id: "santiago-open", name: "Open", opensAllowed: 3,
+            protection: .init(timeZoneID: "America/Santiago"))
+        let dstDay = date("2026-09-06T04:30:00Z")
+        for window in [limit.templateOccurrence(at: dstDay), open.templateOccurrence(at: dstDay)] {
+            let occurrence = try XCTUnwrap(window)
+            XCTAssertEqual(occurrence.start, date("2026-09-06T04:00:00Z"))
+            XCTAssertEqual(occurrence.end, date("2026-09-07T03:00:00Z"),
+                "daily limits must end at next local midnight (00:00), not 01:00")
+        }
     }
 }

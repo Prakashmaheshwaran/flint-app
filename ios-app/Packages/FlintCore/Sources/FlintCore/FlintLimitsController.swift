@@ -101,9 +101,9 @@ public final class FlintLimitsController {
         let plan = Self.armPlan(for: all)
         let requests = plan.arm.map { limit in
             var request = limit.registration(clock: environment.clock)
-            request.retainedUntil = limit.occurrence(at: environment.clock.now(), clock: environment.clock).map {
-                FlintRuleOccurrenceClock.display($0, for: limit, clock: environment.clock).end
-            }
+            let timeline = FlintRuleOccurrenceClock.date(for: limit, clock: environment.clock)
+            request.retainedUntil = limit.occurrence(at: environment.clock.now(), clock: environment.clock)?.end ?? timeline
+            request.retainedNow = timeline
             return request
         }
         let report = FlintActivityRegistration.reconcile(

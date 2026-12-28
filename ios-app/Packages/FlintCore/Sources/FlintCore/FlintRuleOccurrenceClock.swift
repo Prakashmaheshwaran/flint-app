@@ -47,7 +47,20 @@ enum FlintRuleOccurrenceClock {
         }
         let checkpoint = FlintLedgerInstant(wall: anchor.wall, monotonic: anchor.monotonic, bootID: anchor.bootID)
         let instant = FlintLedgerInstant(clock: clock)
-        if let elapsed = checkpoint.elapsed(until: instant) {
+        let sameBootElapsed: TimeInterval?
+        if let oldBoot = anchor.bootID, !FlintClock.isValidBootID(oldBoot) {
+            sameBootElapsed = nil
+        } else if let newBoot = instant.bootID, !FlintClock.isValidBootID(newBoot) {
+            sameBootElapsed = nil
+        } else if let elapsed = checkpoint.elapsed(until: instant) {
+            sameBootElapsed = elapsed
+        } else if instant.monotonic.isFinite, instant.monotonic >= anchor.monotonic,
+                  FlintClock.isSameBootCandidate(anchor.bootID, instant.bootID) {
+            sameBootElapsed = instant.monotonic - anchor.monotonic
+        } else {
+            sameBootElapsed = nil
+        }
+        if let elapsed = sameBootElapsed {
             // With missing boot identity, an undetected reboot can only under-count elapsed.
             // Keep that conservative timeline for finite restrictions as well as counters.
             let projected = anchor.timeline.addingTimeInterval(elapsed)
@@ -56,14 +69,24 @@ enum FlintRuleOccurrenceClock {
         // Daily counts preserve the last checkpoint's remaining-to-reset across reboot. No
         // powered-off time or new wall date proves a refill (PC-60). Finite schedules instead
         // use the bounded wall fallback; an already-past saved end is over.
-        // Only a changed *real* boot id proves a reboot. The iOS 27 `boottime:` fallback is
-        // wall-clock derived, so a clock change moves it too; treating that as a reboot would
-        // let a forward jump expire the occurrence early. Keep the trusted timeline then,
-        // exactly as when the identity is missing.
-        guard Rule.domain == .schedules, let oldBoot = anchor.bootID,
-              let newBoot = instant.bootID, oldBoot != newBoot,
-              !oldBoot.hasPrefix(FlintClock.fallbackIDPrefix),
-              !newBoot.hasPrefix(FlintClock.fallbackIDPrefix) else { return anchor.timeline }
+        // A monotonic reset proves a reboot even under the iOS 27 `boottime:` fallback.
+        // Differing non-fallback (real) boot IDs also prove a reboot when uptime exceeded
+        // the previous anchor. A moved `boottime:` with non-decreasing monotonic time is a
+        // same-boot clock shift (handled above), never proof of a reboot.
+        let confirmedReboot: Bool
+        if let oldBoot = anchor.bootID, let newBoot = instant.bootID,
+           FlintClock.isValidBootID(oldBoot), FlintClock.isValidBootID(newBoot) {
+            let oldFallback = FlintClock.isFallbackBootID(oldBoot)
+            let newFallback = FlintClock.isFallbackBootID(newBoot)
+            let realBootChanged = !oldFallback && !newFallback && oldBoot != newBoot
+            let monotonicReset = instant.monotonic.isFinite && instant.monotonic >= 0
+                && instant.monotonic < anchor.monotonic
+                && !(oldBoot == newBoot && !oldFallback)
+            confirmedReboot = realBootChanged || monotonicReset
+        } else {
+            confirmedReboot = false
+        }
+        guard Rule.domain == .schedules, confirmedReboot else { return anchor.timeline }
         if let window = rule.protection?.occurrence, window.contains(anchor.timeline) {
             let remaining = min(window.end.timeIntervalSince(anchor.timeline),
                                 max(0, window.end.timeIntervalSince(clock.now())))

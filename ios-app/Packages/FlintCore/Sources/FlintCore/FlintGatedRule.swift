@@ -49,10 +49,9 @@ extension FlintGatedRule {
         guard enabled else { return nil }
         if let absoluteWindow { return absoluteWindow.contains(now) ? absoluteWindow : nil }
         let calendar = ruleCalendar
-        let today = calendar.startOfDay(for: now)
         guard let window else {
-            guard let end = calendar.date(byAdding: .day, value: 1, to: today) else { return nil }
-            return .init(start: today, end: end)
+            guard let day = calendar.dateInterval(of: .day, for: now) else { return nil }
+            return .init(start: day.start, end: day.end)
         }
         guard let interval = FlintScheduleWindow.resolve(window, at: now, calendar: calendar)?.current else { return nil }
         return .init(start: interval.start, end: interval.end)
@@ -94,16 +93,20 @@ extension FlintGatedRule {
             guard let before = old.absoluteWindow, let after = absoluteWindow,
                   before.start == after.start, after.end >= before.end else { return .weaken }
         }
+        var windowStrengthened = false
         if let a = old.window, let b = window, a != b {
             let oldDays = a.daysOfWeek.isEmpty ? Set(1...7) : a.daysOfWeek
             let newDays = b.daysOfWeek.isEmpty ? Set(1...7) : b.daysOfWeek
             guard newDays.isSuperset(of: oldDays), a.startMinuteOfDay == b.startMinuteOfDay,
                   b.windowMinutes >= a.windowMinutes else { return .weaken }
+            windowStrengthened = newDays != oldDays || b.windowMinutes > a.windowMinutes
         } else if (old.window == nil) != (window == nil) { return .weaken }
         var resolved = clock ?? .system; resolved.now = { now }
         let timeline = FlintRuleOccurrenceClock.date(for: old, clock: resolved)
-        return FlintProtectionPolicy.editImpact(from: try old.snapshot(end: old.occurrence(at: now, clock: resolved)?.end),
+        let impact = FlintProtectionPolicy.editImpact(from: try old.snapshot(end: old.occurrence(at: now, clock: resolved)?.end),
             to: try snapshot(end: templateOccurrence(at: timeline)?.end ?? old.occurrence(at: now, clock: resolved)?.end))
+        if impact == .cosmetic, windowStrengthened { return .strengthen }
+        return impact
     }
 
     func fingerprint(action: String, includeName: Bool = true) throws -> String {
@@ -391,9 +394,11 @@ enum FlintRuleCleanup {
     static func clearRemoved<Rule: FlintGatedRule>(_ name: String, rules: [Rule], environment: FlintRuleReloadEnvironment) {
         guard let id = FlintRuleActivity.ruleID(name, prefix: Rule.domain.prefix) else { return }
         // Old and new revisions share a named store. Retiring the old registration must not
-        // clear the successor's shield after arm-before-retire.
+        // clear the successor's shield after arm-before-retire. When `name` is the current
+        // revision itself, reconcile only calls `onRemove` to clear an expired/unbounded
+        // retained shield.
         if rules.contains(where: { rule in
-            rule.id == id && rule.enabled && (rule.absoluteWindow.map {
+            rule.id == id && rule.enabled && rule.activityName != name && (rule.absoluteWindow.map {
                 !FlintRuleOccurrenceClock.isOver($0, for: rule, clock: environment.clock)
             } ?? true)
         }) { return }

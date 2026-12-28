@@ -58,13 +58,15 @@ public enum FlintOneShotSchedule {
               (0..<FlintSchedule.minutesPerDay).contains(endMinute) else { return nil }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
-        guard let startDay = calendar.date(from: DateComponents(year: year, month: month, day: day)),
-              calendar.component(.year, from: startDay) == year,
-              calendar.component(.month, from: startDay) == month,
-              calendar.component(.day, from: startDay) == day else { return nil }
+        guard let rawStartDay = calendar.date(from: DateComponents(year: year, month: month, day: day)),
+              calendar.component(.year, from: rawStartDay) == year,
+              calendar.component(.month, from: rawStartDay) == month,
+              calendar.component(.day, from: rawStartDay) == day else { return nil }
+        let startDay = calendar.startOfDay(for: rawStartDay)
         let overnight = endMinute <= startMinute
-        guard let endDay = overnight ? calendar.date(byAdding: .day, value: 1, to: startDay) : startDay,
-              let start = FlintScheduleWindow.endpoint(hour: startMinute / 60, minute: startMinute % 60,
+        guard let rawEndDay = overnight ? calendar.date(byAdding: .day, value: 1, to: startDay) : startDay else { return nil }
+        let endDay = calendar.startOfDay(for: rawEndDay)
+        guard let start = FlintScheduleWindow.endpoint(hour: startMinute / 60, minute: startMinute % 60,
                                                        day: startDay, calendar: calendar, repeated: .first),
               let end = FlintScheduleWindow.endpoint(hour: endMinute / 60, minute: endMinute % 60,
                                                      day: endDay, calendar: calendar, repeated: .last),

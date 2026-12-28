@@ -169,6 +169,13 @@ final class FlintOneShotScheduleTests: XCTestCase {
         XCTAssertEqual(overnight.end, date("2026-11-01T02:00:00Z"))
         XCTAssertEqual(FlintOneShotSchedule.mirrorSchedule(for: overnight, zone: utc),
                        .init(daysOfWeek: [7], startHour: 22, startMinute: 0, endHour: 2, endMinute: 0))
+
+        // Midnight-DST overnight one-shot (America/Santiago 2026-09-06 23:00 -> 2026-09-07 00:30).
+        let santiago = try XCTUnwrap(TimeZone(identifier: "America/Santiago"))
+        let santiagoOvernight = try XCTUnwrap(FlintOneShotSchedule.window(year: 2026, month: 9, day: 6,
+            startMinute: 23 * 60, endMinute: 30, zone: santiago))
+        XCTAssertEqual(santiagoOvernight.start, date("2026-09-07T02:00:00Z"))
+        XCTAssertEqual(santiagoOvernight.end, date("2026-09-07T03:30:00Z"))
     }
 
     // MARK: - (d) Clock jumps and a device time-zone change

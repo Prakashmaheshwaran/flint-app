@@ -189,9 +189,9 @@ public final class FlintSchedulesController {
         let requests = plan.arm.map { rule in
             var request = rule.registration(clock: environment.clock)
             request.configurationChanged = FlintScheduleRegistrationState.changed(rule, previous: previous[rule.monitorName])
-            request.retainedUntil = rule.previewWindow(at: environment.clock.now(), clock: environment.clock).map {
-                FlintRuleOccurrenceClock.display($0, for: rule, clock: environment.clock).end
-            }
+            let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: environment.clock)
+            request.retainedUntil = rule.occurrence(at: environment.clock.now(), clock: environment.clock)?.end ?? timeline
+            request.retainedNow = timeline
             return request
         }
         let validationFailures = plan.failures.map {

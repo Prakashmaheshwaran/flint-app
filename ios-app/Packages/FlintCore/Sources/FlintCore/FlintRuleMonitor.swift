@@ -348,9 +348,26 @@ public final class FlintRuleMonitor {
         let rule = all[index]
         let now = env.clock.now()
         let current = rule.occurrence(at: now, clock: env.clock)
+        let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: env.clock)
+        let normalDailyEndHandoff: Bool
+        if case .end = callback, rule.window == nil, rule.absoluteWindow == nil,
+           let expected = rule.protection?.occurrence,
+           env.center.schedule(for: .init(rule.activityName))?.repeats == true,
+           abs(now.timeIntervalSince(timeline)) <= FlintTimeIntegrity.discontinuityThreshold,
+           !FlintRuleOccurrenceClock.isOver(expected, for: rule, clock: env.clock),
+           expected.end.timeIntervalSince(timeline) <= FlintTimeIntegrity.endSlack {
+            // Daily Time/Open Limits register 00:00:00 -> 23:59:59 while their logical day
+            // ends at 00:00:00. A non-discontinuous 23:59:59 callback within `endSlack` is
+            // the normal nightly handoff, not a premature end; keep protection until 00:00:00
+            // without repairing the carrier or logging a false failure.
+            normalDailyEndHandoff = true
+        } else {
+            normalDailyEndHandoff = false
+        }
         let prematureEnd: Bool
         if case .end = callback, let expected = rule.protection?.occurrence {
             prematureEnd = !FlintRuleOccurrenceClock.isOver(expected, for: rule, clock: env.clock)
+                && !normalDailyEndHandoff
         } else { prematureEnd = false }
         let prematureStart: Bool
         if case .start = callback {
@@ -395,8 +412,13 @@ public final class FlintRuleMonitor {
                 } else if let open = effective as? FlintOpenLimitRule { env.applyProtection(open) }
             }
             // A corrected wall carrier is finite. Register its successor at the trusted
-            // boundary so the first repair does not silently disable recurring protection.
-            if abs(now.timeIntervalSince(FlintRuleOccurrenceClock.date(for: effective, clock: env.clock))) > FlintTimeIntegrity.discontinuityThreshold {
+            // boundary so the first repair does not silently disable recurring protection,
+            // even when iOS prunes the completed finite carrier (`schedule(for:) == nil`)
+            // before `intervalDidEnd` executes.
+            let hasFiniteCarrier = effective.absoluteWindow == nil
+                && env.center.schedule(for: .init(effective.activityName))?.repeats != true
+            if hasFiniteCarrier
+                || abs(now.timeIntervalSince(FlintRuleOccurrenceClock.date(for: effective, clock: env.clock))) > FlintTimeIntegrity.discontinuityThreshold {
                 repairCarrier(effective, reason: "trustedBoundary")
             }
         case let .threshold(event):

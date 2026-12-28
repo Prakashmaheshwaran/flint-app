@@ -489,4 +489,101 @@ extension FlintRuleOccurrenceClockTests {
         XCTAssertEqual(rule.protection?.timeAnchor?.timeline, frozen.start)
         XCTAssertEqual(rule.protection?.occurrence, frozen)
     }
+
+    func testBoottimeRebootFallbackReleasesExpiredHardcoreScheduleWhileDailyLimitStaysConservative() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        h.boot = "boottime:10000"
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        h.monotonic = 50_000
+        let schedule = h.install(h.schedule(tier: .hardcore)) // 09:00-17:00 UTC
+        let limit = h.install(FlintLimitRule(id: "daily-reboot", name: "Daily", thresholdMinutes: 15,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        let limitAnchor = try XCTUnwrap(limit.protection?.timeAnchor)
+
+        // Real reboot on iOS 27: monotonic resets below anchor, wall moves past 17:00 end, boottime shifts.
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T18:00:00Z")!
+        h.monotonic = 30
+        h.boot = "boottime:71570"
+
+        // Hardcore schedule must take bounded reboot fallback and end cleanly (not trap user forever).
+        XCTAssertNil(schedule.occurrence(at: h.now, clock: h.clock),
+            "expired Hardcore schedule must release after a confirmed boottime: reboot (monotonic reset)")
+        XCTAssertEqual(FlintRuleOccurrenceClock.date(for: schedule, clock: h.clock), h.now)
+
+        // Daily limit must keep PC-60 conservative anchor across reboot (no powered-off refill).
+        XCTAssertEqual(FlintRuleOccurrenceClock.date(for: limit, clock: h.clock), limitAnchor.timeline)
+
+        // Bounded mid-window reboot with backward wall clock cannot extend remaining duration.
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T10:00:00Z")! // wall rolled back 2h from 12:00
+        h.monotonic = 20
+        h.boot = "boottime:42000"
+        XCTAssertEqual(FlintRuleOccurrenceClock.date(for: schedule, clock: h.clock),
+            ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z"),
+            "bounded reboot fallback must never extend remaining duration past saved anchor")
+    }
+
+    func testConfirmedRebootRejectsEmptyMalformedBootIDsNegativeMonotonicAndSameRealUUIDRegression() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        h.boot = "boot-real-1"
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        h.monotonic = 50_000
+        let installed = h.install(h.schedule(tier: .hardcore)) // 09:00-17:00 UTC
+        let baseAnchor = try XCTUnwrap(installed.protection?.timeAnchor)
+        let activeWindow = try XCTUnwrap(installed.protection?.occurrence)
+        let afterEnd = ISO8601DateFormatter().date(from: "2026-10-28T18:00:00Z")!
+
+        func withBoots(anchorBoot: String?, currentBoot: String?, monotonic: TimeInterval,
+                       file: StaticString = #filePath, line: UInt = #line) -> (Date, FlintRuleWindow?) {
+            var rule = installed
+            rule.protection?.timeAnchor = .init(timeline: baseAnchor.timeline, wall: baseAnchor.wall,
+                monotonic: baseAnchor.monotonic, bootID: anchorBoot, deviceZoneID: baseAnchor.deviceZoneID)
+            var clock = h.clock
+            clock.now = { afterEnd }
+            clock.monotonic = { monotonic }
+            clock.bootSessionID = { currentBoot }
+            return (FlintRuleOccurrenceClock.date(for: rule, clock: clock),
+                    FlintRuleOccurrenceClock.current(for: rule, clock: clock))
+        }
+
+        // 1. Empty boot ID on either side must never confirm reboot (with or without monotonic drop).
+        for (oldBoot, newBoot, mono) in [
+            ("", "boot-real-1", 50_010.0),
+            ("", "boot-real-1", 30.0),
+            ("boot-real-1", "", 50_010.0),
+            ("boot-real-1", "", 30.0),
+            (nil, "boot-real-1", 30.0),
+            ("boot-real-1", nil, 30.0)
+        ] as [(String?, String?, TimeInterval)] {
+            let (timeline, current) = withBoots(anchorBoot: oldBoot, currentBoot: newBoot, monotonic: mono)
+            XCTAssertEqual(timeline, baseAnchor.timeline, "empty/nil bootID must not confirm reboot: \(String(describing: oldBoot)) -> \(String(describing: newBoot))")
+            XCTAssertEqual(current, activeWindow)
+        }
+
+        // 2. Malformed boottime: values on either side must never confirm reboot even on monotonic drop.
+        for bad in ["boottime:", "boottime:bad", "boottime:0", "boottime:-5", "boottime:00100"] {
+            let (t1, c1) = withBoots(anchorBoot: bad, currentBoot: "boottime:71570", monotonic: 30)
+            XCTAssertEqual(t1, baseAnchor.timeline, "malformed anchor bootID must not confirm reboot: \(bad)")
+            XCTAssertEqual(c1, activeWindow)
+            let (t2, c2) = withBoots(anchorBoot: "boottime:10000", currentBoot: bad, monotonic: 30)
+            XCTAssertEqual(t2, baseAnchor.timeline, "malformed current bootID must not confirm reboot: \(bad)")
+            XCTAssertEqual(c2, activeWindow)
+        }
+
+        // 3. Negative or non-finite monotonic must never trigger monotonic-reset reboot confirmation.
+        for badMono in [-1.0, -.infinity, .nan] {
+            let (timeline, current) = withBoots(anchorBoot: "boottime:10000", currentBoot: "boottime:71570", monotonic: badMono)
+            XCTAssertEqual(timeline, baseAnchor.timeline, "invalid monotonic \(badMono) must not confirm reboot")
+            XCTAssertEqual(current, activeWindow)
+        }
+
+        // 4. Same non-fallback real UUID with monotonic regression must never confirm reboot.
+        let (sameUUIDTimeline, sameUUIDCurrent) = withBoots(anchorBoot: "boot-real-1", currentBoot: "boot-real-1", monotonic: 30)
+        XCTAssertEqual(sameUUIDTimeline, baseAnchor.timeline, "same real boot UUID cannot confirm reboot on monotonic regression")
+        XCTAssertEqual(sameUUIDCurrent, activeWindow)
+
+        // 5. Valid distinct real boot UUIDs still confirm reboot cleanly.
+        let (rebootTimeline, rebootCurrent) = withBoots(anchorBoot: "boot-real-1", currentBoot: "boot-real-2", monotonic: 60_000)
+        XCTAssertEqual(rebootTimeline, afterEnd)
+        XCTAssertNil(rebootCurrent)
+    }
 }

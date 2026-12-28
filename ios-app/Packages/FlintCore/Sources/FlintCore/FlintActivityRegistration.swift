@@ -23,6 +23,9 @@ struct FlintActivityRegistration {
     /// End of the current or most recently started window (never a future window's end).
     /// A future value therefore means that window contains now. nil for Open Limits.
     var retainedUntil: Date? = nil
+    /// Rule's trusted timeline instant for comparing `retainedUntil` and saved receipts.
+    /// Defaults to `reconcile`'s `now` parameter when nil.
+    var retainedNow: Date? = nil
     var definition: FlintActivityDefinition { .init(schedule: schedule, events: events) }
 
     static func reconcile(
@@ -151,6 +154,7 @@ struct FlintActivityRegistration {
         let survivingPredecessors = Set(removed.map(\.rawValue)).subtracting(retired)
         for request in desired {
             guard let end = request.retainedUntil else { continue } // Open Limits have no finite expiry.
+            let retainedNow = request.retainedNow ?? now
             let isObserved = observedNames.contains(request.name)
             let name = DeviceActivityName(request.name)
             let hasSurvivingPredecessorEnd = FlintRuleActivity.ruleID(request.name, prefix: prefix).map { id in
@@ -166,7 +170,7 @@ struct FlintActivityRegistration {
                 // expired bound. A repaired current window has its own observed native end;
                 // keep its shield even when an old window's receipt expired before this edit.
                 if let receipt = retained[request.name], !receipt.cleared,
-                   now >= receipt.endsAt, now >= end {
+                   retainedNow >= receipt.endsAt, retainedNow >= end {
                     clearRetained(request.name,
                         reason: "The previous protection window ended before registration recovered. Its retained shield was cleared.")
                 }
@@ -181,7 +185,7 @@ struct FlintActivityRegistration {
                     continue
                 }
                 var receipt = retained[request.name] ?? .init(endsAt: end, cleared: false)
-                if now >= receipt.endsAt, !receipt.cleared {
+                if retainedNow >= receipt.endsAt, !receipt.cleared {
                     clearRetained(request.name,
                         reason: "The previous protection window ended without a registered end. Its retained shield was cleared.")
                     receipt.cleared = true

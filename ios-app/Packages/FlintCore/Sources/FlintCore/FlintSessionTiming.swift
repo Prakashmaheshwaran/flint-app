@@ -142,17 +142,38 @@ public struct FlintClock {
     /// value as proof of a reboot.
     static let fallbackIDPrefix = "boottime:"
 
+    /// Whether `value` is a canonical positive `boottime:<tv_sec>` fallback identity (`tv_sec > 0`,
+    /// ASCII digits only, no leading zeros or trailing characters).
+    static func isFallbackBootID(_ value: String) -> Bool {
+        guard value.hasPrefix(fallbackIDPrefix) else { return false }
+        let suffix = value.dropFirst(fallbackIDPrefix.count)
+        guard !suffix.isEmpty,
+              suffix.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let seconds = Int64(suffix), seconds > 0,
+              String(seconds) == suffix else {
+            return false
+        }
+        return true
+    }
+
+    /// Rejects empty strings and malformed `boottime:` identities (`"boottime:"`, `"boottime:bad"`, `"boottime:0"`).
+    static func isValidBootID(_ value: String?) -> Bool {
+        guard let value, !value.isEmpty else { return false }
+        if value.hasPrefix(fallbackIDPrefix) { return isFallbackBootID(value) }
+        return true
+    }
+
     /// Whether two boot identities can belong to the same boot.
     ///
-    /// Exact non-empty matches prove the same boot. On iOS 27, `kern.bootsessionuuid` returns
+    /// Exact non-empty valid matches prove the same boot. On iOS 27, `kern.bootsessionuuid` returns
     /// EPERM so `readBootSessionID()` falls back to `boottime:<tv_sec>`, which shifts whenever
     /// Settings > Date & Time changes without a reboot. Callers pair this with `monotonicNow >=
     /// anchor` so same-boot wall jumps keep trusting monotonic elapsed time while a real reboot
     /// (where monotonic resets below the anchor) still falls back safely.
     static func isSameBootCandidate(_ saved: String?, _ current: String?) -> Bool {
-        guard let saved, !saved.isEmpty, let current, !current.isEmpty else { return false }
+        guard let saved, let current, isValidBootID(saved), isValidBootID(current) else { return false }
         if saved == current { return true }
-        return saved.hasPrefix(fallbackIDPrefix) && current.hasPrefix(fallbackIDPrefix)
+        return isFallbackBootID(saved) && isFallbackBootID(current)
     }
 
     static func readBootSessionID() -> String? {
@@ -249,11 +270,13 @@ public enum FlintTimeIntegrity {
         var sameBootKnown = false
         var fallbackMismatch = false
         if let bootSessionID, let currentBootSessionID {
-            let anchoredFallback = bootSessionID.hasPrefix(FlintClock.fallbackIDPrefix)
-            let currentFallback = currentBootSessionID.hasPrefix(FlintClock.fallbackIDPrefix)
+            let anchoredFallback = FlintClock.isFallbackBootID(bootSessionID)
+            let currentFallback = FlintClock.isFallbackBootID(currentBootSessionID)
             if bootSessionID == currentBootSessionID {
-                sameBootKnown = true
-            } else if !anchoredFallback, !currentFallback {
+                sameBootKnown = FlintClock.isValidBootID(bootSessionID)
+            } else if !anchoredFallback, !currentFallback,
+                      !bootSessionID.hasPrefix(FlintClock.fallbackIDPrefix),
+                      !currentBootSessionID.hasPrefix(FlintClock.fallbackIDPrefix) {
                 return .unverifiable // a real boot id changed: the anchored boot is gone
             } else if anchoredFallback, currentFallback {
                 fallbackMismatch = true

@@ -328,6 +328,135 @@ final class FlintRuleCallbackTests: XCTestCase {
         XCTAssertEqual(FlintOpenCredit.shieldAdditions(for: rule, grants: [target: grant], at: instant,
             registered: { _ in true }).selection.applicationTokens, [granted, blocked])
     }
+
+    func testDailyLimitEndAt235959IsNormalHandoffWithoutPrematureEndRepairChurn() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        let timeLimit = h.install(FlintLimitRule(id: "nightly-time", name: "Time", thresholdMinutes: 30,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        let openLimit = h.install(FlintOpenLimitRule(id: "nightly-open", name: "Open", opensAllowed: 3,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        let monitor = FlintRuleMonitor(environment: h.environment)
+
+        // Advance cleanly (no clock discontinuity) to 23:59:59 UTC (1s before 00:00:00 occurrence end).
+        h.advance(to: ISO8601DateFormatter().date(from: "2026-10-28T23:59:59Z")!)
+        _ = monitor.handle(.end, activity: timeLimit.activityName)
+        _ = monitor.handle(.end, activity: openLimit.activityName)
+
+        XCTAssertTrue(h.center.starts.isEmpty, "normal 23:59:59 daily handoff must not churn monitoring")
+        XCTAssertNil(h.reports["ruleTime.limits"], "normal 23:59:59 handoff must not log prematureEnd")
+        XCTAssertNil(h.reports["ruleTime.openLimits"], "normal 23:59:59 handoff must not log prematureEnd")
+        XCTAssertTrue(h.cleared.isEmpty, "must not release daily shield before 00:00:00")
+
+        // A genuinely early end (10s before midnight) still repairs the carrier.
+        let early = try RuleHarness(); defer { early.clean() }
+        early.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        let earlyLimit = early.install(FlintLimitRule(id: "early-time", name: "Time", thresholdMinutes: 30,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        early.advance(to: ISO8601DateFormatter().date(from: "2026-10-28T23:59:50Z")!)
+        _ = FlintRuleMonitor(environment: early.environment).handle(.end, activity: earlyLimit.activityName)
+        XCTAssertEqual(early.center.starts.count, 1)
+        XCTAssertTrue(early.reports["ruleTime.limits"]?.failures.contains { $0.reason.contains("prematureEnd") } == true)
+
+        // A forward wall-clock jump to 23:59:59 (discontinuity) still repairs the carrier.
+        let jumped = try RuleHarness(); defer { jumped.clean() }
+        jumped.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        let jumpedLimit = jumped.install(FlintLimitRule(id: "jump-time", name: "Time", thresholdMinutes: 30,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+        jumped.now = ISO8601DateFormatter().date(from: "2026-10-28T23:59:59Z")! // wall jump, no monotonic advance
+        _ = FlintRuleMonitor(environment: jumped.environment).handle(.end, activity: jumpedLimit.activityName)
+        XCTAssertEqual(jumped.center.starts.count, 1)
+        XCTAssertTrue(jumped.reports["ruleTime.limits"]?.failures.contains { $0.reason.contains("prematureEnd") } == true)
+    }
+
+    func testFiniteRepairedDailyCarrierEndReregistersRecurringScheduleAfterClockNudge() throws {
+        // Test both 1s before trusted midnight (23:59:54 / timeline 23:59:59, shift = -5s)
+        // and at trusted midnight (23:59:55 / timeline 00:00:00, shift = -5s).
+        for atTrustedMidnight in [false, true] {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+            let limit = h.install(FlintLimitRule(id: "repaired-daily-\(atTrustedMidnight)", name: "Daily",
+                thresholdMinutes: 30, breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+            XCTAssertEqual(h.center.schedule(for: .init(limit.activityName))?.repeats, true)
+            let monitor = FlintRuleMonitor(environment: h.environment)
+
+            // Step 1: -6s wall shift triggers repairCarrier -> finite one-shot carrier (repeats == false) ending at 23:59:54.
+            h.now.addTimeInterval(-6)
+            _ = monitor.handle(.end, activity: limit.activityName)
+            XCTAssertEqual(h.center.starts.count, 1)
+            XCTAssertEqual(h.center.schedule(for: .init(limit.activityName))?.repeats, false,
+                "discontinuous repair must register a finite one-shot carrier")
+
+            // Step 2: advance to 23:59:59 (or 00:00:00) on trusted timeline and nudge wall +1s so shift == -5s.
+            let advanceSeconds: TimeInterval = atTrustedMidnight ? 12 * 3600 : (12 * 3600 - 1)
+            h.advance(advanceSeconds)
+            h.now.addTimeInterval(1) // shift is now -5s (within discontinuityThreshold)
+
+            // Step 3: finite carrier's .end fires -> must re-register tomorrow's recurring (repeats == true) daily limit.
+            _ = monitor.handle(.end, activity: limit.activityName)
+            XCTAssertEqual(h.center.starts.count, 2,
+                "ending a finite one-shot daily carrier must re-register tomorrow's recurring carrier (midnight=\(atTrustedMidnight))")
+            XCTAssertEqual(h.center.schedule(for: .init(limit.activityName))?.repeats, true,
+                "re-registered daily carrier must be repeating (midnight=\(atTrustedMidnight))")
+        }
+
+        // Subcase: iOS prunes the completed non-repeating (repeats: false) repaired carrier from
+        // DeviceActivityCenter (`schedule(for:) == nil`) before `intervalDidEnd` executes at the
+        // trusted boundary. Both a recurring daily limit and a recurring schedule must re-register
+        // their recurring carrier instead of silently dropping OS monitoring.
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+            let limit = h.install(FlintLimitRule(id: "pruned-daily", name: "Daily",
+                thresholdMinutes: 30, breakLevel: .hardcore, protection: .init(timeZoneID: "UTC")))
+            let monitor = FlintRuleMonitor(environment: h.environment)
+
+            // Trigger finite one-shot repair via -6s shift, then advance to trusted midnight with -5s shift.
+            h.now.addTimeInterval(-6)
+            _ = monitor.handle(.end, activity: limit.activityName)
+            XCTAssertEqual(h.center.starts.count, 1)
+            XCTAssertEqual(h.center.schedule(for: .init(limit.activityName))?.repeats, false)
+
+            h.advance(12 * 3600)
+            h.now.addTimeInterval(1) // shift == -5s (within discontinuityThreshold)
+            // Simulate iOS pruning the completed finite carrier before intervalDidEnd runs.
+            h.center.held.removeValue(forKey: .init(limit.activityName))
+            XCTAssertNil(h.center.schedule(for: .init(limit.activityName)))
+
+            _ = monitor.handle(.end, activity: limit.activityName)
+            XCTAssertEqual(h.center.starts.count, 2,
+                "pruned finite daily carrier (`schedule(for:) == nil`) at trusted boundary must re-register recurring carrier")
+            XCTAssertEqual(h.center.schedule(for: .init(limit.activityName))?.repeats, true,
+                "re-registered daily carrier after pruning must be repeating")
+        }
+
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = ISO8601DateFormatter().date(from: "2026-10-28T10:00:00Z")!
+            let sched = h.install(FlintScheduleRule(id: "pruned-sched", name: "Work",
+                schedule: .init(startHour: 9, endHour: 11), breakLevel: .hardcore,
+                protection: .init(timeZoneID: "UTC")))
+            let monitor = FlintRuleMonitor(environment: h.environment)
+
+            // Trigger finite one-shot repair via -6s shift, then advance to trusted end (11:00) with -5s shift.
+            h.now.addTimeInterval(-6)
+            _ = monitor.handle(.end, activity: sched.activityName)
+            XCTAssertEqual(h.center.starts.count, 1)
+            XCTAssertEqual(h.center.schedule(for: .init(sched.activityName))?.repeats, false)
+
+            h.advance(3600)
+            h.now.addTimeInterval(1) // shift == -5s (within discontinuityThreshold)
+            // Simulate iOS pruning the completed finite carrier before intervalDidEnd runs.
+            h.center.held.removeValue(forKey: .init(sched.activityName))
+            XCTAssertNil(h.center.schedule(for: .init(sched.activityName)))
+
+            _ = monitor.handle(.end, activity: sched.activityName)
+            XCTAssertEqual(h.center.starts.count, 2,
+                "pruned finite recurring schedule carrier (`schedule(for:) == nil`) at trusted boundary must re-register")
+            XCTAssertEqual(h.center.schedule(for: .init(sched.activityName))?.repeats, true,
+                "re-registered recurring schedule carrier after pruning must be repeating")
+        }
+    }
 }
 
 private final class RuleWebWriter: FlintWebRestrictionWriting {

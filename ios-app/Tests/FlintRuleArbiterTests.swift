@@ -666,6 +666,72 @@ final class FlintRuleArbiterTests: XCTestCase {
         guard case .deferRequired = arbiter.upsert(opaque) else { return XCTFail("opaque category change needs weakening gate") }
     }
 
+    func testWideningDaysOfWeekOnActiveHardcoreScheduleClassifiesAsStrengthenNotCosmetic() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        // 2026-10-28 is Wednesday (weekday 4).
+        var weekdayRule = h.schedule(tier: .hardcore)
+        weekdayRule.schedule.daysOfWeek = [2, 3, 4, 5, 6]
+        let old = h.install(weekdayRule)
+
+        var widened = old
+        widened.schedule.daysOfWeek = [1, 2, 3, 4, 5, 6, 7]
+        XCTAssertEqual(try widened.impact(comparedTo: old, at: h.now, clock: h.clock), .strengthen)
+
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+        let ticket = try confirmation(arbiter.upsert(widened))
+        XCTAssertEqual(arbiter.upsert(widened, confirmation: ticket), .applied)
+
+        // Widening days while simultaneously lowering tier must still classify as .weaken (and defer).
+        let updated = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        var widenAndWeaken = updated
+        widenAndWeaken.schedule.daysOfWeek = []
+        widenAndWeaken.breakLevel = .easy
+        XCTAssertEqual(try widenAndWeaken.impact(comparedTo: updated, at: h.now, clock: h.clock), .weaken)
+        guard case .deferRequired = arbiter.upsert(widenAndWeaken) else {
+            return XCTFail("widening days while weakening tier must still defer on active Hardcore")
+        }
+    }
+
+    func testEquivalentEmptyAndAllDaysOfWeekRemainsCosmeticAndPreservesQueuedChange() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        var initial = h.schedule(tier: .hardcore)
+        initial.schedule.daysOfWeek = []
+        let installed = h.install(initial)
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+
+        // Queue a deferred turn-off on the active Hardcore schedule.
+        guard case let .deferRequired(offTicket, end) = arbiter.setEnabled(FlintScheduleRule.self,
+            id: installed.id, enabled: false, revision: installed.revision, confirmation: nil) else {
+            return XCTFail("expected active Hardcore turn-off to defer")
+        }
+        XCTAssertEqual(arbiter.setEnabled(FlintScheduleRule.self, id: installed.id, enabled: false,
+            revision: installed.revision, confirmation: offTicket), .queued(until: end))
+        let queued = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        XCTAssertNotNil(queued.protection?.queuedChange)
+
+        // Rename while changing daysOfWeek [] -> Set(1...7) must stay .cosmetic and keep activityRevision + queuedChange.
+        var toExplicitAll = queued
+        toExplicitAll.name = "Work Renamed"
+        toExplicitAll.schedule.daysOfWeek = Set(1...7)
+        XCTAssertEqual(try toExplicitAll.impact(comparedTo: queued, at: h.now, clock: h.clock), .cosmetic)
+        XCTAssertEqual(arbiter.upsert(toExplicitAll), .applied)
+        let afterExplicit = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        XCTAssertEqual(afterExplicit.activityName, queued.activityName)
+        XCTAssertEqual(afterExplicit.protection?.activityRevision, queued.protection?.activityRevision)
+        XCTAssertEqual(afterExplicit.protection?.queuedChange?.action, .turnOff)
+
+        // Rename back Set(1...7) -> [] must also stay .cosmetic and keep activityRevision + queuedChange.
+        var backToEmpty = afterExplicit
+        backToEmpty.name = "Work Renamed Again"
+        backToEmpty.schedule.daysOfWeek = []
+        XCTAssertEqual(try backToEmpty.impact(comparedTo: afterExplicit, at: h.now, clock: h.clock), .cosmetic)
+        XCTAssertEqual(arbiter.upsert(backToEmpty), .applied)
+        let afterEmpty = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        XCTAssertEqual(afterEmpty.activityName, queued.activityName)
+        XCTAssertEqual(afterEmpty.protection?.activityRevision, queued.protection?.activityRevision)
+        XCTAssertEqual(afterEmpty.protection?.queuedChange?.action, .turnOff)
+    }
+
     private func confirmation(_ result: FlintRuleMutationResult) throws -> FlintRuleConfirmation {
         switch result {
         case let .confirmationRequired(ticket, _), let .deferRequired(ticket, _), let .waiting(ticket, _, _): return ticket

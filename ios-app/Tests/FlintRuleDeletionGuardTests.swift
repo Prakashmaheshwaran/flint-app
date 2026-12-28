@@ -94,13 +94,24 @@ final class FlintRuleDeletionGuardTests: XCTestCase {
         func read() -> FlintDeletionGuardState {
             Snapshot().project(state, at: .init(clock: h.clock), calendar: h.clock.calendar())
         }
+        // Unsettled initial metering rule (pending == true) fails closed until reconciled.
+        XCTAssertTrue(read().isUnavailable)
+        rule.pending = false
+        state.usageCooldowns = .init(rules: [rule])
         XCTAssertTrue(read().isAllowed)
         h.advance(60)
         rule.advance(at: .init(clock: h.clock), calendar: h.clock.calendar(),
             activity: rule.meterActivity, event: rule.thresholdEvent)
         state.usageCooldowns = .init(rules: [rule])
         XCTAssertTrue(read().isBlocked)
+        // Elapsed cooldown without verified release (cooling still true) fails closed.
         h.advance(180)
+        XCTAssertTrue(read().isUnavailable)
+        rule.advance(at: .init(clock: h.clock), calendar: h.clock.calendar())
+        state.usageCooldowns = .init(rules: [rule])
+        XCTAssertTrue(read().isUnavailable)
+        rule.pending = false
+        state.usageCooldowns = .init(rules: [rule])
         XCTAssertTrue(read().isAllowed)
         var cycle = InstagramCycle(token: Data([1]), now: .init(clock: h.clock), calendar: h.clock.calendar())
         cycle.installing = false
@@ -113,6 +124,10 @@ final class FlintRuleDeletionGuardTests: XCTestCase {
         state.instagram = cycle
         XCTAssertEqual(cycle.disabled, true)
         XCTAssertFalse(cycle.retired)
+        // Unsettled disabled Instagram (pending == true) fails closed until shield clear commits.
+        XCTAssertTrue(read().isUnavailable)
+        cycle.pending = false
+        state.instagram = cycle
         XCTAssertTrue(read().isAllowed)
     }
 
@@ -314,10 +329,11 @@ final class FlintRuleDeletionGuardTests: XCTestCase {
 
         // 2. FlintUsageCooldownController.deleteRule must also sample time inside ledger.transaction.
         do {
-            let cooldownRule = FlintUsageCooldownRule(
+            var cooldownRule = FlintUsageCooldownRule(
                 name: "Idle Cooldown", selectionData: Data(), usageMinutes: 15,
                 cooldownMinutes: 10, now: .init(wall: t0, monotonic: m0, bootID: h.boot)
             )
+            cooldownRule.pending = false
             try h.ledger.transaction { state in
                 state.usageCooldowns = .init(rules: [cooldownRule])
             }.get()
@@ -362,5 +378,143 @@ final class FlintRuleDeletionGuardTests: XCTestCase {
             XCTAssertEqual(items.map(\.name), ["Upcoming Block"])
             XCTAssertEqual(try h.ledger.peek().get().usageCooldowns?.rules.map(\.id), [cooldownRule.id])
         }
+    }
+
+    func testUnsettledCooldownsInstagramExpiredSessionAndMalformedBoottimeFailClosed() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let baseState = try h.ledger.read().get()
+        func project(_ state: FlintLedgerState, snapshot: Snapshot = Snapshot()) -> FlintDeletionGuardState {
+            snapshot.project(state, at: .init(clock: h.clock), calendar: h.clock.calendar())
+        }
+
+        // 1. Unsettled Usage Cooldowns: needsRepair/pending/wakeUnavailable on disabled/retired/metering, and non-empty retiredStores.
+        var settledRule = FlintUsageCooldownRule(name: "Meter", selectionData: Data(), usageMinutes: 5,
+            cooldownMinutes: 10, now: .init(clock: h.clock))
+        settledRule.pending = false
+        var state = baseState
+        state.usageCooldowns = .init(rules: [settledRule])
+        XCTAssertTrue(project(state).isAllowed)
+
+        for mutate: (inout FlintUsageCooldownRule) -> Void in [
+            { $0.needsRepair = true },
+            { $0.pending = true },
+            { $0.wakeUnavailable = true },
+            { $0.enabled = false; $0.needsRepair = true },
+            { $0.enabled = false; $0.pending = true },
+            { $0.retired = true; $0.needsRepair = true },
+            { $0.retired = true; $0.wakeUnavailable = true }
+        ] {
+            var bad = settledRule
+            mutate(&bad)
+            state = baseState
+            state.usageCooldowns = .init(rules: [bad])
+            XCTAssertTrue(project(state).isUnavailable)
+        }
+
+        state = baseState
+        state.usageCooldowns = .init(rules: [], retiredStores: [FlintUsageCooldownRule.storePrefix + "deadbeef"])
+        XCTAssertTrue(project(state).isUnavailable)
+
+        // 2. Unsettled Instagram: retired or disabled with pending != false / needsRepair.
+        var cycle = InstagramCycle(token: Data([1]), now: .init(clock: h.clock), calendar: h.clock.calendar())
+        cycle.installing = false
+        cycle.retired = true
+        cycle.pending = false
+        state = baseState
+        state.instagram = cycle
+        XCTAssertTrue(project(state).isUnavailable)
+
+        cycle.retired = false
+        cycle.disabled = true
+        cycle.pending = nil
+        state.instagram = cycle
+        XCTAssertTrue(project(state).isUnavailable)
+
+        cycle.pending = false
+        cycle.needsRepair = true
+        state.instagram = cycle
+        XCTAssertTrue(project(state).isUnavailable)
+
+        cycle.needsRepair = false
+        state.instagram = cycle
+        XCTAssertTrue(project(state).isAllowed)
+
+        // 3. Expired-but-unretired session (no tombstone, shield still unverified) fails closed.
+        let expiredSession = FlintActiveSession(
+            id: "expired-unretired", name: "Focus",
+            startedAt: h.now.addingTimeInterval(-600), endsAt: h.now.addingTimeInterval(-60),
+            breakLevel: .hardcore, monitorName: "flint.session.expired",
+            monotonicStart: h.monotonic - 600, bootSessionID: h.boot, plannedDuration: 540
+        )
+        XCTAssertTrue(project(baseState, snapshot: Snapshot(session: expiredSession, present: true)).isUnavailable)
+
+        // 4. Malformed boottime: and non-finite anchor.wall fail closed.
+        h.boot = "boottime:5000"
+        var coolingRule = settledRule
+        coolingRule.cooling = true
+        coolingRule.cooldownEnd = h.now.addingTimeInterval(600)
+        for badBoot in ["boottime:", "boottime:bad", "boottime:0"] {
+            coolingRule.anchor = .init(wall: h.now, monotonic: h.monotonic, bootID: badBoot)
+            state = baseState
+            state.usageCooldowns = .init(rules: [coolingRule])
+            XCTAssertTrue(project(state).isUnavailable, badBoot)
+        }
+        coolingRule.anchor = .init(wall: Date(timeIntervalSince1970: .nan), monotonic: h.monotonic, bootID: "boottime:5000")
+        state = baseState
+        state.usageCooldowns = .init(rules: [coolingRule])
+        XCTAssertTrue(project(state).isUnavailable)
+    }
+
+    func testShiftedBoottimeAvoidsLockoutAndKeepsInstagramCooldownOnMonotonicTime() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        h.boot = "boottime:10000"
+        let baseState = try h.ledger.read().get()
+
+        // Idle enabled schedule under NTP/clock-shifted boottime: must remain allowed (not .unavailable).
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T18:00:00Z")! // outside 09:00-17:00
+        let idleRule = h.install(h.schedule(tier: .hardcore))
+        h.boot = "boottime:10005"
+        h.advance(5)
+        XCTAssertEqual(
+            Snapshot(schedules: [idleRule]).project(baseState, at: .init(clock: h.clock), calendar: h.clock.calendar()),
+            .allowed
+        )
+
+        // Active session under shifted boottime: remains .blocked, not .unavailable.
+        h.boot = "boottime:10000"
+        let session = FlintActiveSession(
+            id: "s-boottime", name: "Deep work", startedAt: h.now, endsAt: h.now.addingTimeInterval(1800),
+            breakLevel: .hardcore, monitorName: "flint.session.boottime",
+            monotonicStart: h.monotonic, bootSessionID: "boottime:10000", plannedDuration: 1800
+        )
+        h.boot = "boottime:13610"
+        h.now.addTimeInterval(3610)
+        h.monotonic += 10
+        guard case let .blocked(sessionBlockers, _, _) = Snapshot(session: session, present: true)
+            .project(baseState, at: .init(clock: h.clock), calendar: h.clock.calendar()) else {
+            return XCTFail("Expected .blocked for active session across shifted boottime:")
+        }
+        XCTAssertEqual(sessionBlockers.map(\.name), ["Deep work"])
+
+        // Cooling Instagram under forward wall jump + shifted boottime: stays in "Cooldown" via monotonic time.
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        h.boot = "boottime:20000"
+        var cycle = InstagramCycle(token: Data([1]), now: .init(clock: h.clock), calendar: h.clock.calendar())
+        cycle.installing = false
+        cycle.cooling = true
+        cycle.anchor = .init(clock: h.clock)
+        cycle.carried = 0
+        var igState = baseState
+        igState.instagram = cycle
+        // Jump wall +40 minutes (past 25m cooldown) and shift boottime:, with only +60s monotonic elapsed.
+        h.now.addTimeInterval(40 * 60)
+        h.monotonic += 60
+        h.boot = "boottime:22340"
+        guard case let .blocked(igBlockers, _, _) = Snapshot()
+            .project(igState, at: .init(clock: h.clock), calendar: h.clock.calendar()) else {
+            return XCTFail("Expected .blocked for cooling Instagram across shifted boottime:")
+        }
+        XCTAssertEqual(igBlockers.first?.phase, "Cooldown",
+            "shifted boottime: must use monotonic elapsed and never fall back to wall time")
     }
 }

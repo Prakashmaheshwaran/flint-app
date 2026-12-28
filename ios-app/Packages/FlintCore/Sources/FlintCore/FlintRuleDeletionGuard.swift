@@ -64,7 +64,7 @@ public enum FlintRuleDeletionGuard {
         func project(_ state: FlintLedgerState, at now: FlintLedgerInstant, calendar: Calendar) -> FlintDeletionGuardState {
             var clock = now.clock
             clock.calendar = { calendar }
-            guard let boot = now.bootID, !boot.isEmpty, now.monotonic.isFinite, now.monotonic >= 0,
+            guard let boot = now.bootID, FlintClock.isValidBootID(boot), now.monotonic.isFinite, now.monotonic >= 0,
                   now.wall.timeIntervalSince1970.isFinite,
                   FlintPassRecoveryGate.evaluate(state, at: now) == .enforcing,
                   !(state.version >= 3 && state.sessionAuthority == nil),
@@ -72,35 +72,38 @@ public enum FlintRuleDeletionGuard {
                     authority: state.sessionAuthority, authorityVersion: state.sessionAuthorityVersion, clock: clock),
                   state.sessionAuthority.map({ !$0.provesIdle && $0.latest?.phase == .installing }) != true else { return .unavailable }
             var blockers: [FlintDeletionBlocker] = []
-            func trusted(_ anchor: FlintLedgerInstant) -> Bool {
-                anchor.bootID == boot && anchor.monotonic >= 0 && anchor.monotonic <= now.monotonic
-            }
             func usageTimeKnown(_ anchor: FlintLedgerInstant) -> Bool {
-                guard let previous = anchor.bootID, !previous.isEmpty, anchor.monotonic >= 0,
+                guard anchor.wall.timeIntervalSince1970.isFinite,
+                      anchor.monotonic.isFinite, anchor.monotonic >= 0,
                       anchor.monotonic <= now.monotonic else { return false }
-                return previous == boot || (previous.hasPrefix(FlintClock.fallbackIDPrefix)
-                    && boot.hasPrefix(FlintClock.fallbackIDPrefix))
+                return FlintClock.isSameBootCandidate(anchor.bootID, boot)
             }
             if let s = FlintSessionAuthority.observedProjection(session, authority: state.sessionAuthority, clock: clock) {
                 guard !s.id.isEmpty, s.remainingCheckpoint?.isValid != false, s.remainingCheckpoint?.timeUncertain != true,
                       s.contractVersion == nil || s.contractVersion == FlintActiveSession.currentContractVersion,
                       s.endsAt.map({ $0 > s.startedAt }) ?? (s.plannedDuration == nil) else { return .unavailable }
                 if s.endsAt != nil {
-                    guard (s.remainingCheckpoint?.bootID ?? s.bootSessionID) == boot,
+                    let anchorBoot = s.remainingCheckpoint?.bootID ?? s.bootSessionID
+                    let anchorWall = s.remainingCheckpoint?.wall ?? s.startedAt
+                    guard anchorWall.timeIntervalSince1970.isFinite,
+                          FlintClock.isSameBootCandidate(anchorBoot, boot),
                           let start = s.remainingCheckpoint?.monotonic ?? s.monotonicStart,
-                          start >= 0, start <= now.monotonic else { return .unavailable }
+                          start.isFinite, start >= 0, start <= now.monotonic else { return .unavailable }
                 }
-                if s.isEnforcing(at: now.wall, clock: clock) {
-                    blockers.append(.init(id: "session:" + s.id, name: s.name,
-                        phase: s.isInPomodoroRest(clock: clock) ? "Planned rest" : "Focus session",
-                        endsAt: s.stableLogicalEnd(clock: clock)))
-                }
+                // An observed, unretired session whose logical deadline already passed still has
+                // an unverified shield release and cannot authorize deletion.
+                guard s.isEnforcing(at: now.wall, clock: clock) else { return .unavailable }
+                blockers.append(.init(id: "session:" + s.id, name: s.name,
+                    phase: s.isInPomodoroRest(clock: clock) ? "Planned rest" : "Focus session",
+                    endsAt: s.stableLogicalEnd(clock: clock)))
             }
             func append<R: FlintGatedRule>(_ rules: [R], phase: String) -> Bool {
                 guard Set(rules.map(\.id)).count == rules.count else { return false }
                 for rule in rules where rule.enabled {
                     guard rule.validationIssue == nil, let meta = rule.protection, meta.isValid,
-                          let anchor = meta.timeAnchor, anchor.isValid, anchor.bootID == boot,
+                          let anchor = meta.timeAnchor, anchor.isValid,
+                          anchor.wall.timeIntervalSince1970.isFinite,
+                          FlintClock.isSameBootCandidate(anchor.bootID, boot),
                           anchor.monotonic <= now.monotonic else { return false }
                     let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: clock)
                     if let queue = meta.queuedChange, queue.window.end <= timeline { return false }
@@ -114,15 +117,8 @@ public enum FlintRuleDeletionGuard {
             }
             guard append(schedules, phase: "Active schedule"), append(limits, phase: "Daily time limit"),
                   append(opens, phase: "Daily open limit") else { return .unavailable }
-            guard state.usageCooldowns?.hasValidStructure != false else { return .unavailable }
-            let rules = state.usageCooldowns?.rules ?? []
-            for rule in rules where rule.enabled && !rule.retired && rule.cooling {
-                guard usageTimeKnown(rule.anchor), rule.carried >= 0, (1...1440).contains(rule.cooldownMinutes),
-                      FlintUsageCooldownRule.isValidID(rule.id) else { return .unavailable }
-                if let end = rule.projectedCooldownEnd(at: now) {
-                    blockers.append(.init(id: rule.commitmentID, name: rule.name, phase: "Cooldown", endsAt: end))
-                }
-            }
+            guard Self.appendUsageCooldowns(state.usageCooldowns, at: now, usageTimeKnown: usageTimeKnown,
+                                            into: &blockers) else { return .unavailable }
             guard state.delayedBlock?.hasKnownReleaseState(at: now) != false else { return .unavailable }
             if let block = state.delayedBlock, !block.finished {
                 guard usageTimeKnown(block.anchor) else { return .unavailable }
@@ -133,19 +129,56 @@ public enum FlintRuleDeletionGuard {
                         endsAt: now.wall.addingTimeInterval(block.totalSeconds - block.effectiveElapsed(at: now).elapsed)))
                 }
             }
-            if let cycle = state.instagram, !cycle.retired, cycle.disabled != true {
-                guard !cycle.installing, let period = InstagramCycle.occurrence(now.wall, calendar: calendar),
-                      !cycle.cooling || trusted(cycle.anchor) else { return .unavailable }
-                let night = InstagramCycle.isNight(now.wall, calendar: calendar)
-                let cooling = cycle.cooling && cycle.elapsed(at: now) < InstagramCycle.cooldown
-                blockers.append(.init(id: InstagramCycle.ruleID, name: "Instagram",
-                    phase: night ? "Night block" : (cooling ? "Cooldown" : "Daily limit"),
-                    endsAt: max(period.end, cycle.shieldEnd(now, calendar: calendar) ?? period.end)))
+            if let cycle = state.instagram {
+                if cycle.installing || cycle.retired { return .unavailable }
+                if cycle.disabled == true {
+                    guard cycle.pending == false, !cycle.needsRepair else { return .unavailable }
+                } else {
+                    guard let period = InstagramCycle.occurrence(now.wall, calendar: calendar),
+                          !cycle.cooling || (usageTimeKnown(cycle.anchor) && cycle.carried.isFinite && cycle.carried >= 0) else {
+                        return .unavailable
+                    }
+                    let elapsed = cycle.cooling
+                        ? FlintUsageClockMath.elapsed(from: cycle.anchor, carried: cycle.carried, to: now).elapsed
+                        : 0
+                    let remaining = InstagramCycle.cooldown - elapsed
+                    let cooling = cycle.cooling && remaining > 0
+                    let restEnd = cooling ? now.wall.addingTimeInterval(remaining) : nil
+                    let touchesNight = calendar.date(bySettingHour: 22, minute: 30, second: 0, of: period.start)
+                        .map { (restEnd ?? now.wall) >= $0 } ?? false
+                    let night = InstagramCycle.isNight(now.wall, calendar: calendar)
+                    let shieldEnd = [night || touchesNight ? period.end : nil, restEnd].compactMap { $0 }.max()
+                    blockers.append(.init(id: InstagramCycle.ruleID, name: "Instagram",
+                        phase: night ? "Night block" : (cooling ? "Cooldown" : "Daily limit"),
+                        endsAt: max(period.end, shieldEnd ?? period.end)))
+                }
             }
             if blockers.isEmpty { return .allowed }
             let open = blockers.contains(where: \.isOpenEnded)
             return .blocked(blockers: blockers, nextOpportunity: open ? nil : blockers.compactMap(\.endsAt).max(),
                             hasOpenEnded: open)
+        }
+
+        private static func appendUsageCooldowns(
+            _ cooldowns: FlintUsageCooldownState?,
+            at now: FlintLedgerInstant,
+            usageTimeKnown: (FlintLedgerInstant) -> Bool,
+            into blockers: inout [FlintDeletionBlocker]
+        ) -> Bool {
+            guard let cooldowns else { return true }
+            guard cooldowns.hasValidStructure, cooldowns.retiredStores.isEmpty else { return false }
+            for rule in cooldowns.rules {
+                guard FlintUsageCooldownRule.isValidID(rule.id) else { return false }
+                if rule.enabled && !rule.retired && rule.cooling {
+                    guard usageTimeKnown(rule.anchor), rule.carried.isFinite, rule.carried >= 0,
+                          (1...1440).contains(rule.cooldownMinutes),
+                          let end = rule.projectedCooldownEnd(at: now) else { return false }
+                    blockers.append(.init(id: rule.commitmentID, name: rule.name, phase: "Cooldown", endsAt: end))
+                } else if rule.cooling || rule.needsRepair || rule.pending || rule.wakeUnavailable {
+                    return false
+                }
+            }
+            return true
         }
     }
 

@@ -21,15 +21,20 @@ public enum FlintScheduleWindow {
         var upcoming: [DateInterval] = []
         // Yesterday captures an overnight tail; eight days captures the next weekly start.
         for offset in -1...8 {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+            guard let rawDay = calendar.date(byAdding: .day, value: offset, to: today) else { return nil }
+            let day = calendar.startOfDay(for: rawDay)
             let weekday = calendar.component(.weekday, from: day)
             guard schedule.daysOfWeek.isEmpty || schedule.daysOfWeek.contains(weekday) else { continue }
+            guard let rawEndDay = calendar.date(byAdding: .day, value: schedule.isOvernight ? 1 : 0, to: day) else { return nil }
+            let endDay = calendar.startOfDay(for: rawEndDay)
             guard let start = endpoint(hour: schedule.startHour, minute: schedule.startMinute,
                                        day: day, calendar: calendar, repeated: .first),
-                  let endDay = calendar.date(byAdding: .day, value: schedule.isOvernight ? 1 : 0, to: day),
                   let end = endpoint(hour: schedule.endHour, minute: schedule.endMinute,
-                                     day: endDay, calendar: calendar, repeated: .last),
-                  end > start, end.timeIntervalSince(start) <= 26 * 3600 else { return nil }
+                                     day: endDay, calendar: calendar, repeated: .last) else { continue }
+            // A spring-forward gap can collapse a single day's window (end <= shifted start);
+            // skip that day without failing the entire 10-day resolution.
+            guard end > start else { continue }
+            guard end.timeIntervalSince(start) <= 26 * 3600 else { return nil }
             let interval = DateInterval(start: start, end: end)
             if start <= now && now < end { current = interval }
             if start > now { upcoming.append(interval) }
@@ -41,11 +46,12 @@ public enum FlintScheduleWindow {
     /// date-specific window resolves a missing/ambiguous local time exactly like a weekly one.
     static func endpoint(hour: Int, minute: Int, day: Date, calendar: Calendar,
                          repeated: Calendar.RepeatedTimePolicy) -> Date? {
-        guard let result = calendar.nextDate(after: day.addingTimeInterval(-1),
+        let dayStart = calendar.startOfDay(for: day)
+        guard let result = calendar.nextDate(after: dayStart.addingTimeInterval(-1),
             matching: DateComponents(hour: hour, minute: minute, second: 0),
             matchingPolicy: .nextTimePreservingSmallerComponents,
             repeatedTimePolicy: repeated, direction: .forward),
-            calendar.isDate(result, inSameDayAs: day) else { return nil }
+            calendar.isDate(result, inSameDayAs: dayStart) else { return nil }
         return result
     }
 }

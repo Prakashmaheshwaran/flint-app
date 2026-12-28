@@ -30,21 +30,42 @@ struct FlintAppGroupEntity: AppEntity, Identifiable {
 /// creates presets in Block Now; here they only choose among them.
 enum FlintAppGroupQueryError: LocalizedError, Equatable {
     case unavailable
+    case missingGroup
 
     var errorDescription: String? {
-        "Flint couldn’t read your saved app groups right now. Open Flint to check."
+        switch self {
+        case .unavailable:
+            return "Flint couldn’t read your saved app groups right now. Open Flint to check."
+        case .missingGroup:
+            return "The chosen app group is no longer available. Pick another group in Flint or update this shortcut."
+        }
     }
 }
 
 /// Feeds the preset picker from the saved app groups in the shared App Group. Read-only — the user
 /// creates presets in Start focus; here they only choose among them.
 struct FlintAppGroupQuery: EntityQuery {
-    init() {}
+    private let loadGroups: @Sendable () -> [FlintAppGroup]?
+
+    init() {
+        self.loadGroups = { FlintSavedGroupReader.loadIfAvailable() }
+    }
+
+    init(loadGroups: @escaping @Sendable () -> [FlintAppGroup]?) {
+        self.loadGroups = loadGroups
+    }
 
     func entities(for identifiers: [String]) async throws -> [FlintAppGroupEntity] {
         let groups = try savedGroups()
-        let wanted = Set(identifiers)
-        return groups.filter { wanted.contains($0.id) }.map(FlintAppGroupEntity.init)
+        var resolved: [FlintAppGroupEntity] = []
+        resolved.reserveCapacity(identifiers.count)
+        for id in identifiers {
+            guard let group = groups.first(where: { $0.id == id }) else {
+                throw FlintAppGroupQueryError.missingGroup
+            }
+            resolved.append(FlintAppGroupEntity(group))
+        }
+        return resolved
     }
 
     func suggestedEntities() async throws -> [FlintAppGroupEntity] {
@@ -52,7 +73,7 @@ struct FlintAppGroupQuery: EntityQuery {
     }
 
     private func savedGroups() throws -> [FlintAppGroup] {
-        guard let groups = FlintSavedGroupReader.loadIfAvailable() else {
+        guard let groups = loadGroups() else {
             throw FlintAppGroupQueryError.unavailable
         }
         return groups

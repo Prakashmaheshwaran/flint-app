@@ -201,6 +201,133 @@ final class FlintRetainedProtectionTests: XCTestCase {
         }
     }
 
+    func testSchedulesControllerReloadUsesCurrentOccurrenceOrNowAsRetainedUntilNeverFuturePreview() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        // Install an enabled 09:00-17:00 schedule outside its active window (18:00 UTC).
+        // `previewWindow` would be tomorrow 17:00, which must never be used as `retainedUntil`.
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T18:00:00Z")!
+        let rule = h.install(h.schedule(tier: .hardcore))
+        XCTAssertNil(rule.protection?.occurrence)
+        h.center.held.removeAll()
+        let controller = FlintSchedulesController(environment: h.environment)
+
+        // 1. Late recovery with a pre-existing expired receipt (17:00) outside any active window:
+        //    must clear the stranded shield before dropping the receipt.
+        let expiredEnd = ISO8601DateFormatter().date(from: "2026-10-28T17:00:00Z")!
+        XCTAssertTrue(FlintRetainedProtection.save([rule.monitorName: .init(endsAt: expiredEnd, cleared: false)],
+            prefix: "flint.rule.", to: h.defaults))
+        h.cleared.removeAll()
+        _ = controller.reload()
+        XCTAssertTrue(h.cleared.contains(rule.storeName),
+            "late reload outside an active window must clear the expired retained shield, not strand it until tomorrow's previewWindow")
+        XCTAssertTrue(h.reports["schedules"]?.failures.contains { $0.reason.contains("before registration recovered") } == true)
+
+        // 2. Refused reload outside any active window with no prior receipt:
+        //    must pin `now` (and clear immediately) rather than tomorrow's 17:00 previewWindow.
+        h.center.held.removeAll()
+        h.center.refused = [rule.monitorName]
+        h.cleared.removeAll()
+        _ = controller.reload()
+        XCTAssertEqual(receipts(h.defaults)[rule.monitorName]?.endsAt, h.now)
+        XCTAssertEqual(receipts(h.defaults)[rule.monitorName]?.cleared, true)
+        XCTAssertTrue(h.cleared.contains(rule.storeName))
+    }
+
+    func testRetainedScheduleShieldResistsSameBootWallJumpAndClearsAtTrustedEnd() throws {
+        // Repro A: recurring and one-shot active Hardcore schedules with refused reload + forward wall jump.
+        for isOneShot in [false, true] {
+            let h = try RuleHarness(); defer { h.clean() }
+            h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+            var seed = h.schedule(tier: .hardcore) // 09:00-17:00 UTC
+            if isOneShot {
+                seed.id = "oneshot"
+                seed.oneShot = .init(
+                    start: ISO8601DateFormatter().date(from: "2026-10-28T09:00:00Z")!,
+                    end: ISO8601DateFormatter().date(from: "2026-10-28T17:00:00Z")!
+                )
+            }
+            let rule = h.install(seed)
+            let expectedEnd = ISO8601DateFormatter().date(from: "2026-10-28T17:00:00Z")!
+            let controller = FlintSchedulesController(environment: h.environment)
+
+            // Refused reload pins trusted occurrence end without clearing active shield.
+            h.center.held.removeAll()
+            h.center.refused = [rule.monitorName]
+            h.cleared.removeAll()
+            _ = controller.reload()
+            XCTAssertTrue(h.cleared.isEmpty, "active schedule must not clear at 12:00 (oneShot=\(isOneShot))")
+            XCTAssertEqual(receipts(h.defaults)[rule.monitorName], .init(endsAt: expectedEnd, cleared: false))
+
+            // Same-boot forward wall jump past 17:00 (no monotonic advance) must not clear retained shield.
+            h.now = ISO8601DateFormatter().date(from: "2026-10-28T18:00:00Z")!
+            _ = controller.reload()
+            XCTAssertTrue(h.cleared.isEmpty, "same-boot wall jump must not wipe active schedule shield (oneShot=\(isOneShot))")
+            XCTAssertEqual(receipts(h.defaults)[rule.monitorName], .init(endsAt: expectedEnd, cleared: false))
+
+            // Recovering registration while wall clock is still jumped must also keep the shield.
+            h.center.refused = []
+            _ = controller.reload()
+            XCTAssertTrue(h.cleared.isEmpty, "recovering registration during wall jump must not wipe active shield (oneShot=\(isOneShot))")
+            XCTAssertNil(receipts(h.defaults)[rule.monitorName])
+
+            // Refusing again while wall clock is already jumped must pin trusted end (17:00), not display end (23:00).
+            h.center.held.removeAll()
+            h.center.refused = [rule.monitorName]
+            _ = controller.reload()
+            XCTAssertTrue(h.cleared.isEmpty)
+            XCTAssertEqual(receipts(h.defaults)[rule.monitorName], .init(endsAt: expectedEnd, cleared: false))
+
+            // Genuine 5h monotonic advance reaches trusted 17:00 end and clears cleanly.
+            h.advance(5 * 3600)
+            _ = controller.reload()
+            XCTAssertTrue(h.cleared.contains(rule.storeName), "genuine trusted end must clear retained shield (oneShot=\(isOneShot))")
+            if !isOneShot {
+                XCTAssertEqual(receipts(h.defaults)[rule.monitorName], .init(endsAt: expectedEnd, cleared: true))
+            }
+        }
+    }
+
+    func testRetainedDailyTimeLimitResistsSameBootWallJumpAndClearsAtTrustedMidnight() throws {
+        // Repro B: exhausted Hardcore Daily Time Limit + refused reload + same-boot +13h wall jump.
+        let h = try RuleHarness(); defer { h.clean() }
+        h.now = ISO8601DateFormatter().date(from: "2026-10-28T12:00:00Z")!
+        var seed = FlintLimitRule(id: "daily-hardcore", name: "Daily", thresholdMinutes: 10,
+            breakLevel: .hardcore, protection: .init(timeZoneID: "UTC"))
+        seed.selection.applicationTokens = [try fictionalRuleToken("daily-app")]
+        let limit = h.install(seed)
+        let trustedMidnight = ISO8601DateFormatter().date(from: "2026-10-29T00:00:00Z")!
+        var env = h.environment
+        env.markLimitThreshold = { FlintLimitThresholds.markReached($0, at: $1, in: h.defaults, clock: h.clock) }
+        env.clearLimitThreshold = { FlintLimitThresholds.clear($0, in: h.defaults) }
+        env.timeLimitIsShielded = { FlintLimitThresholds.hasReached($0, at: $1, in: h.defaults, clock: h.clock) }
+        FlintLimitThresholds.markReached(limit, at: h.now, in: h.defaults, clock: h.clock)
+        XCTAssertTrue(FlintLimitThresholds.hasReached(limit, at: h.now, in: h.defaults, clock: h.clock))
+
+        let controller = FlintLimitsController(environment: env)
+        h.center.held.removeAll()
+        h.center.refused = [limit.activityName]
+        h.cleared.removeAll()
+        controller.reload()
+        XCTAssertTrue(h.cleared.isEmpty)
+        XCTAssertTrue(FlintLimitThresholds.hasReached(limit, at: h.now, in: h.defaults, clock: h.clock))
+        XCTAssertEqual(receipts(h.defaults)[limit.activityName], .init(endsAt: trustedMidnight, cleared: false))
+
+        // Same-boot +13h wall jump past midnight (no monotonic advance) must keep both shield and threshold.
+        h.now.addTimeInterval(13 * 3600)
+        controller.reload()
+        XCTAssertTrue(h.cleared.isEmpty, "same-boot +13h wall jump must not clear exhausted Daily Time Limit shield")
+        XCTAssertTrue(FlintLimitThresholds.hasReached(limit, at: h.now, in: h.defaults, clock: h.clock),
+            "same-boot +13h wall jump must not clear exhausted Daily Time Limit threshold")
+        XCTAssertEqual(receipts(h.defaults)[limit.activityName], .init(endsAt: trustedMidnight, cleared: false))
+
+        // Genuine 12h monotonic advance reaches trusted midnight and clears both shield and threshold.
+        h.advance(12 * 3600)
+        controller.reload()
+        XCTAssertTrue(h.cleared.contains(limit.storeName))
+        XCTAssertFalse(FlintLimitThresholds.hasReached(limit, at: h.now, in: h.defaults, clock: h.clock))
+        XCTAssertEqual(receipts(h.defaults)[limit.activityName], .init(endsAt: trustedMidnight, cleared: true))
+    }
+
     private func activity(_ name: String) -> FlintActivityRegistration {
         .init(name: name, schedule: .init(intervalStart: .init(hour: 9), intervalEnd: .init(hour: 17), repeats: true),
               retainedUntil: end)

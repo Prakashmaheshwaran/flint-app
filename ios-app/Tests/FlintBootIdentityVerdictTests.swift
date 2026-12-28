@@ -130,11 +130,27 @@ final class FlintBootIdentityVerdictTests: XCTestCase {
         }
 
         // Backward wall jump (-1h) shifts boottime: down, reports .wallBehind, and keeps monotonic elapsed.
+        let backCheckpoint = FlintSessionRemainingCheckpoint(remaining: 600, wall: wall,
+            monotonic: monotonicStart, bootID: "boottime:5000")
         XCTAssertEqual(verdict(secondsElapsed: 20, wallDelta: -3_580,
-            anchoredBoot: "boottime:1000", currentBoot: "boottime:0"), .wallBehind(seconds: 3_600))
+            anchoredBoot: "boottime:5000", currentBoot: "boottime:1400"), .wallBehind(seconds: 3_600))
         let backClock = FlintClock(now: { self.wall.addingTimeInterval(-3_580) },
             monotonic: { self.monotonicStart + 20 },
-            bootSessionID: { "boottime:0" }, calendar: { Calendar(identifier: .gregorian) })
-        XCTAssertEqual(checkpoint.elapsed(clock: backClock), 20)
+            bootSessionID: { "boottime:1400" }, calendar: { Calendar(identifier: .gregorian) })
+        XCTAssertEqual(backCheckpoint.elapsed(clock: backClock), 20)
+    }
+
+    func testSameBootCandidateRequiresCanonicalPositiveBoottimeIdentity() {
+        XCTAssertTrue(FlintClock.isSameBootCandidate("boottime:1000", "boottime:4600"))
+        XCTAssertTrue(FlintClock.isSameBootCandidate("boottime:1", "boottime:9223372036854775807"))
+        XCTAssertTrue(FlintClock.isSameBootCandidate("boot-uuid-1", "boot-uuid-1"))
+        XCTAssertFalse(FlintClock.isSameBootCandidate("boot-uuid-1", "boot-uuid-2"))
+        XCTAssertFalse(FlintClock.isSameBootCandidate("boot-uuid-1", "boottime:1000"))
+
+        for malformed in ["boottime:", "boottime:bad", "boottime:0", "boottime:-5", "boottime:0100", "boottime:10.5", "boottime:+10"] {
+            XCTAssertFalse(FlintClock.isSameBootCandidate(malformed, "boottime:1000"), malformed)
+            XCTAssertFalse(FlintClock.isSameBootCandidate("boottime:1000", malformed), malformed)
+            XCTAssertFalse(FlintClock.isSameBootCandidate(malformed, malformed), malformed)
+        }
     }
 }
