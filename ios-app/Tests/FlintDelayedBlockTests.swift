@@ -2005,6 +2005,514 @@ extension FlintDelayedBlockTests {
         XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
     }
 
+    private func assertLedgerUnlockedForMonitorWork(file: StaticString = #filePath, line: UInt = #line) {
+        let path = directory.appendingPathComponent("ledger.lock").path
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let acquired = flock(fd, LOCK_EX | LOCK_NB) == 0
+        if acquired { flock(fd, LOCK_UN) }
+        XCTAssertTrue(acquired, "Monitor work must never run while ledger.lock is held", file: file, line: line)
+    }
+
+    func testTriggerPreservesConcurrentArmAcrossTransientRecheckFailureAndRetiresOnPersistentMonitorLoss() throws {
+        // Subcase A (RB-2a transient monitor flicker when report.armed == 0):
+        // Caller A exhausts retries while Worker B arms `created` and Caller B observes `.alreadyActive`.
+        // One transient monitor flicker during Caller A's recheck must still preserve Caller B's live block.
+        var envA = makeEnv()
+        let applyA = envA.applyShield
+        let inventoryA = envA.registeredActivities
+        var racedWritesA = 0
+        var flickerPending = false
+        var flickered = false
+        let callerBSelection = try nineAppsSelection()
+        var callerBObservedA: FlintDelayedBlockStatus?
+        envA.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data != nil, racedWritesA < 3 {
+                racedWritesA += 1
+                if racedWritesA == 1 {
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                    if case let .success(.alreadyActive(active)) = self.controller()
+                        .trigger(scopeName: "CallerB", selection: callerBSelection, graceMinutes: 3, blockMinutes: 15) {
+                        callerBObservedA = active
+                    } else {
+                        XCTFail("Expected Caller B to observe .alreadyActive")
+                    }
+                }
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ArmedFlicker \(racedWritesA)" }
+            }
+            return applyA(name, data)
+        }
+        envA.publishStatus = {
+            if racedWritesA == 3 && !flickered {
+                flickerPending = true
+            }
+        }
+        envA.registeredActivities = {
+            self.assertLedgerUnlockedForMonitorWork()
+            if flickerPending {
+                flickerPending = false
+                flickered = true
+                return self.unrelatedActivities
+            }
+            return inventoryA()
+        }
+
+        let resultA = FlintDelayedBlockController(environment: envA)
+            .trigger(scopeName: "TransientRecheck", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(flickered)
+        let observedA = try XCTUnwrap(callerBObservedA)
+        guard case let .success(.started(startedA)) = resultA else {
+            return XCTFail("Transient recheck failure must preserve Caller B's live block: \(resultA)")
+        }
+        XCTAssertEqual(startedA.id, observedA.id)
+        XCTAssertFalse(startedA.needsRepair)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.count, 1)
+
+        // Subcase A2 (RB-2a transient ledger.peek() failure when report.armed == 0):
+        // Temporarily hide ledger.json right after Caller A's reconcile() exhausts retries so
+        // verifiedAcceptedStatus()'s peek fails transiently, then restore on repair's recordHealth.
+        // Caller A must still preserve Caller B's live block instead of tearing it down.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.rb2aPeek.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        let ledgerURL = directory.appendingPathComponent("ledger.json")
+        let hiddenURL = directory.appendingPathComponent("ledger.json.hidden")
+        defer {
+            if FileManager.default.fileExists(atPath: hiddenURL.path),
+               !FileManager.default.fileExists(atPath: ledgerURL.path) {
+                try? FileManager.default.moveItem(at: hiddenURL, to: ledgerURL)
+            }
+        }
+        var envPeek = makeEnv()
+        let applyPeek = envPeek.applyShield
+        var racedWritesPeek = 0
+        var hidLedgerOnce = false
+        var restoredLedgerOnce = false
+        var callerBObservedPeek: FlintDelayedBlockStatus?
+        envPeek.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data != nil, racedWritesPeek < 3 {
+                racedWritesPeek += 1
+                if racedWritesPeek == 1 {
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                    if case let .success(.alreadyActive(active)) = self.controller()
+                        .trigger(scopeName: "CallerBPeek", selection: callerBSelection, graceMinutes: 3, blockMinutes: 15) {
+                        callerBObservedPeek = active
+                    } else {
+                        XCTFail("Expected Caller B to observe .alreadyActive before transient peek failure")
+                    }
+                }
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ArmedPeek \(racedWritesPeek)" }
+            }
+            return applyPeek(name, data)
+        }
+        envPeek.publishStatus = {
+            if racedWritesPeek == 3 && !hidLedgerOnce {
+                hidLedgerOnce = true
+                try? FileManager.default.moveItem(at: ledgerURL, to: hiddenURL)
+            }
+        }
+        envPeek.recordHealth = { _, report in
+            if hidLedgerOnce && !restoredLedgerOnce && report.recordUnreadable == true {
+                restoredLedgerOnce = true
+                try? FileManager.default.moveItem(at: hiddenURL, to: ledgerURL)
+            }
+        }
+        let resultPeek = FlintDelayedBlockController(environment: envPeek)
+            .trigger(scopeName: "TransientPeek", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(hidLedgerOnce)
+        XCTAssertTrue(restoredLedgerOnce)
+        let observedPeek = try XCTUnwrap(callerBObservedPeek)
+        guard case let .success(.started(startedPeek)) = resultPeek else {
+            return XCTFail("Transient ledger.peek() failure must preserve Caller B's live block: \(resultPeek)")
+        }
+        XCTAssertEqual(startedPeek.id, observedPeek.id)
+        XCTAssertFalse(startedPeek.needsRepair)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.count, 1)
+
+        // Subcase B (RB-2a persistent monitor loss when report.armed == 0):
+        // Monitor disappears after Caller A's reconcile() and repair cannot re-register it ->
+        // must retire cleanly rather than return false .started with needsRepair == true.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.rb2aPersist.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var envB = makeEnv()
+        let applyB = envB.applyShield
+        let ensureB = envB.ensureMonitor
+        var racedWritesB = 0
+        var dropAndBlock = false
+        envB.ensureMonitor = { spec, cal in
+            self.assertLedgerUnlockedForMonitorWork()
+            if dropAndBlock { return false }
+            return ensureB(spec, cal)
+        }
+        envB.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName, data != nil, racedWritesB < 3 {
+                racedWritesB += 1
+                if racedWritesB == 1 {
+                    XCTAssertEqual(self.controller().reconcile().armed, 1)
+                }
+                _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ArmedPersistDrop \(racedWritesB)" }
+            }
+            return applyB(name, data)
+        }
+        envB.publishStatus = {
+            if racedWritesB == 3 && !dropAndBlock {
+                dropAndBlock = true
+                self.registered = self.registered.filter { !$0.key.hasPrefix(FlintDelayedBlock.activityPrefix) }
+            }
+        }
+        envB.registeredActivities = {
+            self.assertLedgerUnlockedForMonitorWork()
+            return self.allInventory()
+        }
+
+        let resultB = FlintDelayedBlockController(environment: envB)
+            .trigger(scopeName: "PersistentDropRB2a", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(dropAndBlock)
+        XCTAssertEqual(resultB, .failure(.registrationFailed))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+        XCTAssertNil(controller().status())
+    }
+
+    func testTriggerPreservesConcurrentArmAcrossTOCTOUWithoutMonitorWorkUnderLockAndRetiresOnSuspension() throws {
+        // Subcase A (RB-2b TOCTOU race): Caller A's reconcile() commits needsRepair == true (armed == 0)
+        // so verifiedAcceptedStatus() returns nil. Before retireCreated() locks, Worker B arms `created`
+        // and Caller B observes `.alreadyActive`. retireCreated() must preserve it with zero monitor IPC under lock.
+        var envA = makeEnv()
+        var armBeforeRetire = false
+        var armedInRace = false
+        let callerBSelection = try nineAppsSelection()
+        var callerBObserved: FlintDelayedBlockStatus?
+        envA.ensureMonitor = { _, _ in
+            self.assertLedgerUnlockedForMonitorWork()
+            return false
+        }
+        envA.registeredActivities = {
+            self.assertLedgerUnlockedForMonitorWork()
+            return self.allInventory()
+        }
+        envA.stopMonitors = { names in
+            self.assertLedgerUnlockedForMonitorWork()
+            for name in names { self.registered.removeValue(forKey: name) }
+        }
+        envA.publishStatus = {
+            if !armedInRace {
+                armBeforeRetire = true
+            }
+        }
+        let baseNow = envA.clock.now
+        envA.clock.now = {
+            if armBeforeRetire {
+                armBeforeRetire = false
+                armedInRace = true
+                XCTAssertEqual(self.controller().reconcile().armed, 1)
+                if case let .success(.alreadyActive(active)) = self.controller()
+                    .trigger(scopeName: "CallerB", selection: callerBSelection, graceMinutes: 3, blockMinutes: 15) {
+                    callerBObserved = active
+                } else {
+                    XCTFail("Expected Caller B to observe .alreadyActive during TOCTOU race")
+                }
+            }
+            return baseNow()
+        }
+
+        let resultA = FlintDelayedBlockController(environment: envA)
+            .trigger(scopeName: "TOCTOUArm", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(armedInRace)
+        let observed = try XCTUnwrap(callerBObserved)
+        guard case let .success(.started(started)) = resultA else {
+            return XCTFail("RB-2b TOCTOU race must preserve Caller B's live block: \(resultA)")
+        }
+        XCTAssertEqual(started.id, observed.id)
+        XCTAssertFalse(started.needsRepair)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.count, 1)
+
+        // Subcase B (Suspension during TOCTOU / resume after suspended reconcile):
+        // Emergency Pass activates during trigger()'s reconcile() (setting suspendedUntil and leaving shield empty),
+        // then resumes right before retireCreated(). trigger() must still retire and return .recoverySuspended,
+        // never returning a false .started over an empty shield or leaving the block silently armed.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.rb2bSuspend.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        let healthy = FlintScheduleRule(
+            id: "rb2b-pass-anchor",
+            name: "Workday",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 8, endHour: 18),
+            protection: .init(timeZoneID: "UTC")
+        )
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        let pass = emergencyPass()
+        var envB = makeEnv()
+        let ensureB = envB.ensureMonitor
+        var activatedPass = false
+        var resumedBeforeRetire = false
+        envB.ensureMonitor = { spec, cal in
+            self.assertLedgerUnlockedForMonitorWork()
+            if !activatedPass, spec.name.hasPrefix(FlintDelayedBlock.activityPrefix) {
+                activatedPass = true
+                do {
+                    let preview = try pass.preview().get()
+                    _ = try pass.use(previewRevision: preview.revision, operationID: "rb2b-suspend-race").get()
+                } catch {
+                    XCTFail("Expected Emergency Pass to activate: \(error)")
+                }
+            }
+            return ensureB(spec, cal)
+        }
+        envB.publishStatus = {
+            if activatedPass && !resumedBeforeRetire {
+                resumedBeforeRetire = true
+                do {
+                    _ = try pass.resumeNow().get()
+                } catch {
+                    XCTFail("Expected Emergency Pass to resume: \(error)")
+                }
+            }
+        }
+        let resultB = FlintDelayedBlockController(environment: envB)
+            .trigger(scopeName: "SuspendThenResume", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(activatedPass)
+        XCTAssertTrue(resumedBeforeRetire)
+        XCTAssertEqual(resultB, .failure(.recoverySuspended))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+        XCTAssertNil(controller().status())
+        let savedB = try ledger().peek().get().delayedBlock
+        XCTAssertEqual(savedB?.finished, true)
+        XCTAssertEqual(savedB?.needsRepair, false)
+
+        // Subcase C (Emergency Pass activates during post-lock monitor check after .observeArmed):
+        // Worker B arms `created` before retireCreated() locks; .observeArmed returns outside the lock;
+        // Emergency Pass activates during registeredActivities() before confirmPreservedArmed finishes.
+        // trigger() must refuse false .started, retire `created`, and return .recoverySuspended.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.rb2bMidObserve.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        let passC = emergencyPass()
+        var envC = makeEnv()
+        var armBeforeRetireC = false
+        var armedInRaceC = false
+        var suspendedDuringObserveC = false
+        envC.ensureMonitor = { _, _ in
+            self.assertLedgerUnlockedForMonitorWork()
+            return false
+        }
+        envC.publishStatus = {
+            if !armedInRaceC {
+                armBeforeRetireC = true
+            }
+        }
+        let baseNowC = envC.clock.now
+        envC.clock.now = {
+            if armBeforeRetireC {
+                armBeforeRetireC = false
+                armedInRaceC = true
+                XCTAssertEqual(self.controller().reconcile().armed, 1)
+            }
+            return baseNowC()
+        }
+        envC.registeredActivities = {
+            self.assertLedgerUnlockedForMonitorWork()
+            if armedInRaceC && !suspendedDuringObserveC {
+                suspendedDuringObserveC = true
+                do {
+                    let preview = try passC.preview().get()
+                    _ = try passC.use(previewRevision: preview.revision, operationID: "rb2b-mid-observe-pass").get()
+                } catch {
+                    XCTFail("Expected Emergency Pass to activate during post-lock monitor check: \(error)")
+                }
+            }
+            return self.allInventory()
+        }
+        let resultC = FlintDelayedBlockController(environment: envC)
+            .trigger(scopeName: "MidObserveSuspend", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(armedInRaceC)
+        XCTAssertTrue(suspendedDuringObserveC)
+        XCTAssertEqual(resultC, .failure(.recoverySuspended))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+        XCTAssertNil(controller().status())
+        let savedC = try ledger().peek().get().delayedBlock
+        XCTAssertEqual(savedC?.finished, true)
+        XCTAssertEqual(savedC?.needsRepair, false)
+    }
+
+    func testDelayedBlockExitShieldRestoreHandlesTransientAndPersistentWriteFailuresTruthfully() throws {
+        // Subcase A (RB-3 transient exit applyShield failure):
+        // Caller A's stale clear wipes flint.db (lastShieldWrite == .cleared) after Worker B armed `created`
+        // (needsRepair == false). Exit reconciler's first applyShield(data) returns false; bounded retry restores it.
+        var envA = makeEnv()
+        let applyA = envA.applyShield
+        let ensureA = envA.ensureMonitor
+        var staleClearCountA = 0
+        var restoreAttemptsA = 0
+        envA.ensureMonitor = { spec, cal in
+            if staleClearCountA < 3 {
+                return false
+            }
+            return ensureA(spec, cal)
+        }
+        envA.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName {
+                if data == nil, staleClearCountA < 3 {
+                    staleClearCountA += 1
+                    if staleClearCountA == 1 {
+                        XCTAssertEqual(self.controller().reconcile().armed, 1)
+                        XCTAssertNotNil(self.shields[FlintDelayedBlock.storeName])
+                    }
+                    _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ArmedBeforeStaleClear \(staleClearCountA)" }
+                    return applyA(name, nil)
+                }
+                if data != nil, staleClearCountA == 3 {
+                    restoreAttemptsA += 1
+                    if restoreAttemptsA == 1 {
+                        return false // transient failure on exit pass 0
+                    }
+                }
+            }
+            return applyA(name, data)
+        }
+
+        let resultA = FlintDelayedBlockController(environment: envA)
+            .trigger(scopeName: "RB3Transient", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(staleClearCountA, 3)
+        XCTAssertEqual(restoreAttemptsA, 2, "Exit reconciler must retry once after a transient applyShield == false")
+        guard case let .success(.started(startedA)) = resultA else {
+            return XCTFail("Transient exit write failure should recover via bounded retry: \(resultA)")
+        }
+        XCTAssertFalse(startedA.needsRepair)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName], "Shield must be restored before reporting .started")
+
+        // Subcase B (RB-3 persistent exit applyShield failure):
+        // Same stale clear wipes flint.db (lastShieldWrite == .cleared) while Worker B committed needsRepair == false,
+        // but applyShield(data) persistently returns false. trigger() must NEVER return .started(needsRepair: false)
+        // over an empty shield.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.rb3Persist.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var envB = makeEnv()
+        let applyB = envB.applyShield
+        let ensureB = envB.ensureMonitor
+        var staleClearCountB = 0
+        var failedRestoreAttemptsB = 0
+        envB.ensureMonitor = { spec, cal in
+            if staleClearCountB < 3 { return false }
+            return ensureB(spec, cal)
+        }
+        envB.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName {
+                if data == nil, staleClearCountB < 3 {
+                    staleClearCountB += 1
+                    if staleClearCountB == 1 {
+                        XCTAssertEqual(self.controller().reconcile().armed, 1)
+                        XCTAssertNotNil(self.shields[FlintDelayedBlock.storeName])
+                    }
+                    _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ArmedPersistFail \(staleClearCountB)" }
+                    return applyB(name, nil)
+                }
+                if data != nil, staleClearCountB == 3 {
+                    failedRestoreAttemptsB += 1
+                    return false
+                }
+            }
+            return applyB(name, data)
+        }
+
+        let resultB = FlintDelayedBlockController(environment: envB)
+            .trigger(scopeName: "RB3Persistent", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(staleClearCountB, 3)
+        XCTAssertGreaterThanOrEqual(failedRestoreAttemptsB, 3, "Exit reconciler must perform bounded retries before failing")
+        XCTAssertLessThanOrEqual(failedRestoreAttemptsB, 6, "Exit retries must stay strictly bounded")
+        XCTAssertEqual(resultB, .failure(.registrationFailed))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertNil(controller().status())
+        XCTAssertTrue(registered.keys.filter { $0.hasPrefix(FlintDelayedBlock.activityPrefix) }.isEmpty)
+
+        // Subcase C (RB-3 persistent failure on both apply and clear):
+        // Cleanup clear also fails -> trigger() reports .stateUnavailable and keeps needsRepair == true truthfully.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.rb3AllFail.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        var envC = makeEnv()
+        let applyC = envC.applyShield
+        let ensureC = envC.ensureMonitor
+        var staleClearCountC = 0
+        envC.ensureMonitor = { spec, cal in
+            if staleClearCountC < 3 { return false }
+            return ensureC(spec, cal)
+        }
+        envC.applyShield = { name, data in
+            if name == FlintDelayedBlock.storeName {
+                if data == nil, staleClearCountC < 3 {
+                    staleClearCountC += 1
+                    if staleClearCountC == 1 {
+                        XCTAssertEqual(self.controller().reconcile().armed, 1)
+                    }
+                    _ = self.ledger().transaction { $0.delayedBlock?.scopeName = "ArmedAllFail \(staleClearCountC)" }
+                    return applyC(name, nil)
+                }
+                if staleClearCountC == 3 {
+                    return false
+                }
+            }
+            return applyC(name, data)
+        }
+
+        let resultC = FlintDelayedBlockController(environment: envC)
+            .trigger(scopeName: "RB3AllFail", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertEqual(staleClearCountC, 3)
+        XCTAssertEqual(resultC, .failure(.stateUnavailable))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, true)
+    }
+
+    func testTriggerTreatsDamagedOwnBlockDuringRetirementAsStateUnavailable() throws {
+        // RB-4a: If our own created block becomes structurally damaged before retireCreated() locks,
+        // trigger() must return .stateUnavailable (not .registrationFailed or .recoverySuspended)
+        // and leave the damaged record untouched for recovery.
+        var env = makeEnv()
+        var damagedCreated = false
+        var createdID: UUID?
+        env.ensureMonitor = { _, _ in false }
+        env.publishStatus = {
+            if !damagedCreated {
+                damagedCreated = true
+                _ = self.ledger().transaction { state in
+                    createdID = state.delayedBlock?.id
+                    state.delayedBlock?.blockSeconds = 86_400
+                }
+            }
+        }
+
+        let result = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "RB4aDamaged", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(damagedCreated)
+        XCTAssertEqual(result, .failure(.stateUnavailable))
+        let saved = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertEqual(saved.id, createdID)
+        XCTAssertFalse(saved.hasValidStructure)
+        XCTAssertEqual(saved.blockSeconds, 86_400)
+        XCTAssertFalse(saved.finished)
+    }
+
     func testTriggerProtectsValidConcurrentArmObservedAsAlreadyActive() throws {
         var env = makeEnv()
         let apply = env.applyShield
@@ -2918,5 +3426,35 @@ extension FlintDelayedBlockTests {
         _ = FlintUsageCooldownController(environment: env).reconcile()
         XCTAssertEqual(attempts, 3)
         XCTAssertEqual(shields[rule.storeName], selection)
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testTriggerCannotClaimSuccessIfPassStartsWhileConfirmingFirstMonitor() throws {
+        let pass = emergencyPass()
+        var env = makeEnv()
+        var committed = false
+        var redeemed = false
+        env.publishStatus = { committed = true }
+        env.registeredActivities = {
+            let observed = self.allInventory()
+            if committed && !redeemed {
+                redeemed = true
+                do {
+                    let preview = try pass.preview().get()
+                    _ = try pass.use(previewRevision: preview.revision, operationID: "during-monitor-readback").get()
+                } catch {
+                    XCTFail("Expected pass during monitor confirmation: \(error)")
+                }
+            }
+            return observed
+        }
+        let result = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "Readback", selection: try nineAppsSelection(), graceMinutes: 0, blockMinutes: 15)
+        XCTAssertTrue(redeemed)
+        XCTAssertEqual(result, .failure(.recoverySuspended))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.finished, true)
+        XCTAssertTrue(registered.keys.allSatisfy { !$0.hasPrefix(FlintDelayedBlock.activityPrefix) })
     }
 }
