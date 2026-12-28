@@ -1218,6 +1218,11 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
             }
             XCTAssertEqual(h.writes, 0, "Unknown original web intent cannot import an easier exit")
             h.advance(end.timeIntervalSince(h.now))
+            if sessionOwner {
+                // Expired but unretired session projection remains fail-closed until retired.
+                XCTAssertEqual(h.editor().save(.default, requestID: "legacy-repair"), .unavailable)
+                h.active = nil
+            }
             XCTAssertEqual(h.editor().save(.default, requestID: "legacy-repair"), .saved)
         }
     }

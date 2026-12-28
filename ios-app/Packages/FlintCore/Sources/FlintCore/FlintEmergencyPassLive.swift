@@ -115,7 +115,7 @@ extension FlintEmergencyPassEnvironment {
                     finalize: {
                         let report = FlintRemovalGuardReconciler.reconcile()
                         return report.offFinalized && report.decision != .keep
-                            && (report.applied
+                            && ((report.applied && report.migrated)
                                 || (report.decision == .deny
                                     && !AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime))
                     }

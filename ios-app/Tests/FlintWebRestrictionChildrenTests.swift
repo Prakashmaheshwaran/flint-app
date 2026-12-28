@@ -274,9 +274,9 @@ final class FlintWebRestrictionChildrenTests: XCTestCase {
         let h = try RuleHarness(); defer { h.clean() }
         let config = FlintWebRestrictions(enabled: true)
         XCTAssertTrue(config.save(to: h.defaults))
-        let active = session(h, contractVersion: nil)
+        var active: FlintActiveSession? = session(h, contractVersion: nil)
         let children = FlintWebRestrictionChildren(defaults: h.defaults, recoveryDirectory: h.recoveryDirectory)
-        XCTAssertEqual(children.resolve(.session(active), global: config), config)
+        XCTAssertEqual(children.resolve(.session(try XCTUnwrap(active)), global: config), config)
         var object = try root(h); object[FlintWebRestrictionChildren.schemaKey] = 999
         try saveRoot(object, h)
         let original = try XCTUnwrap(h.defaults.data(forKey: FlintWebRestrictions.storageKey))
@@ -290,6 +290,9 @@ final class FlintWebRestrictionChildrenTests: XCTestCase {
         }
         XCTAssertEqual(h.defaults.data(forKey: FlintWebRestrictions.storageKey), original)
         h.advance(60)
+        // Expired but unretired session projection remains fail-closed until retired.
+        XCTAssertEqual(editor.save(config, requestID: "repair"), .unavailable)
+        active = nil
         XCTAssertEqual(editor.save(config, requestID: "repair"), .saved)
         XCTAssertFalse(children.needsRecovery)
         let key = try XCTUnwrap(h.defaults.dictionaryRepresentation().keys.first { $0.hasPrefix("flint.webRestrictions.recovered.") })
