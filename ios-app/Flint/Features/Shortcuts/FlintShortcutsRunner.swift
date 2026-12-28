@@ -36,8 +36,10 @@ extension AppIntent {
 /// `FlintSessionController` raises its own `FlintSessionError` (empty selection, token cap) once a
 /// selection is in hand; these cover what happens earlier — nothing picked yet, or nothing running
 /// to stop. App Intents surfaces `errorDescription` to the user as spoken/printed text.
-enum FlintShortcutsError: Error, LocalizedError {
+enum FlintShortcutsError: Error, LocalizedError, Equatable {
     case noSelectionAvailable
+    case missingAppGroup
+    case invalidDuration(breakLevel: BreakLevel)
     case noActiveSession
     case hardcoreLocked
     /// Harder: a wait started (or is still running) before the session can be ended.
@@ -45,26 +47,33 @@ enum FlintShortcutsError: Error, LocalizedError {
     /// Harder: the wait has passed; the final confirmation happens in Flint (ADR-012 §2).
     case confirmInFlint
     case stateUnavailable
-    /// A Pomodoro chain (2+ rounds) outside the plan bounds (design §2).
+    /// A Pomodoro chain or single-round input outside valid bounds.
     case invalidPomodoroPlan
 
     var errorDescription: String? {
         switch self {
         case .noSelectionAvailable:
             return "Open Flint and choose the apps or websites to block first — Shortcuts reuses your saved selection."
+        case .missingAppGroup:
+            return "The chosen app group is no longer available. Choose another group in Shortcuts."
+        case let .invalidDuration(breakLevel):
+            if breakLevel == .easy {
+                return "Duration must be 0 (until stopped) or between 1 and \(FlintShortcutsRunner.maxSessionMinutes) minutes."
+            }
+            return "\(breakLevel.rawValue.capitalized) sessions require between 1 and \(FlintShortcutsRunner.maxSessionMinutes) minutes."
         case .noActiveSession:
-            return "Nothing is being blocked right now."
+            return "No focus session is running right now."
         case .hardcoreLocked:
-            return "This is a Hardcore session — it can't be stopped early. It ends on its own, or use the Emergency Pass in Flint."
+            return "This is a Hardcore session — it can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
         case let .waitRunning(remaining):
             let minutes = max(1, Int((remaining / 60).rounded(.up)))
-            return "This is a Harder session, so it didn't end yet: a \(minutes)-minute wait is running. After it, open Flint to end the session."
+            return "This is a Harder session, so it didn’t end yet: a \(minutes)-minute wait is running. After it, open Flint to end the session."
         case .confirmInFlint:
             return "The wait is over, but a Harder session only ends after you confirm in Flint. Open Flint to end it."
         case .stateUnavailable:
-            return "Flint couldn't read its protection state, so nothing was changed. Open Flint to check."
+            return "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
         case .invalidPomodoroPlan:
-            return "That Pomodoro can't start: focus must be 5–120 minutes in steps of 5, rests 1–60 minutes, and 2–8 rounds. A long rest needs both its length (5–60 minutes, at least the normal rest) and how often it comes (every 2 rounds up to one fewer than the total). Use 1 round for a single focus session."
+            return "That Pomodoro can’t start: focus must be 1–\(FlintShortcutsRunner.maxSessionMinutes) minutes (5–120 minutes in steps of 5 for multi-round chains), rests 1–60 minutes, and rounds 1–8. A long rest needs both its length (5–60 minutes, at least the normal rest) and how often it comes (every 2 rounds up to one fewer than the total). Leave Rounds empty or use 1 for a single focus session."
         }
     }
 }
@@ -76,6 +85,9 @@ enum FlintShortcutsError: Error, LocalizedError {
 /// Resolution mirrors `FlintSessionRequest`'s contract: a non-nil `appGroupID` blocks that saved
 /// group's selection; nil falls back to the user's current/last selection in the App Group.
 enum FlintShortcutsRunner {
+    /// Longest timed session accepted by `FlintSessionAutoClearPlan` (23h 59m = 1,439 min).
+    /// Checked before any minute-to-second multiplication so `Int.max` never reaches arithmetic.
+    static let maxSessionMinutes: Int = Int(FlintSessionAutoClearPlan.maximumDuration / 60)
 
     struct PreparedStart {
         let request: FlintSessionRequest
@@ -87,23 +99,53 @@ enum FlintShortcutsRunner {
         var pomodoro: FlintPomodoroPlan? = nil
     }
 
-    /// The selection a request refers to, or nil if there's nothing saved to block.
-    static func resolveSelection(for request: FlintSessionRequest) -> FamilyActivitySelection? {
-        let store = FlintGroupStore()
-        if let id = request.appGroupID {
-            return store?.loadAppGroups().first(where: { $0.id == id })?.selection
+    /// Validates duration inputs before any arithmetic, token creation, or controller side effect.
+    static func validateSessionRequest(_ request: FlintSessionRequest, source: FlintSessionSource = .shortcut) throws {
+        if source == .pomodoro {
+            guard request.durationMinutes > 0, request.durationMinutes <= maxSessionMinutes else {
+                throw FlintShortcutsError.invalidPomodoroPlan
+            }
+            return
         }
-        return store?.loadSelection()
+        if request.durationMinutes < 0 || request.durationMinutes > maxSessionMinutes {
+            throw FlintShortcutsError.invalidDuration(breakLevel: request.breakLevel)
+        }
+        if request.durationMinutes == 0 && request.breakLevel != .easy {
+            throw FlintShortcutsError.invalidDuration(breakLevel: request.breakLevel)
+        }
     }
 
-    /// Start a block from a portable `FlintSessionRequest`. Throws `.noSelectionAvailable` when the
-    /// request resolves to nothing, so the user gets a useful prompt instead of a generic failure.
+    /// The selection a request refers to, distinguishing missing explicit group from unavailable storage.
+    static func resolveSelectionResult(for request: FlintSessionRequest) -> FlintSavedGroupReader.SelectionLookup {
+        FlintSavedGroupReader.resolveSelection(appGroupID: request.appGroupID)
+    }
+
+    /// The selection a request refers to, or nil if there's nothing saved to block.
+    static func resolveSelection(for request: FlintSessionRequest) -> FamilyActivitySelection? {
+        if case let .found(selection) = resolveSelectionResult(for: request) { return selection }
+        return nil
+    }
+
+    /// Start a block from a portable `FlintSessionRequest`. Validates duration and resolves selection
+    /// before preparing any start token.
     static func prepare(_ request: FlintSessionRequest, source: FlintSessionSource = .shortcut,
                         requestID: String? = nil, pomodoro: FlintPomodoroPlan? = nil,
                         controller: FlintSessionController = FlintSessionController(),
                         selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil) throws -> PreparedStart {
-        guard let selection = (selectionResolver ?? resolveSelection)(request) else {
-            throw FlintShortcutsError.noSelectionAvailable
+        try validateSessionRequest(request, source: source)
+        let selection: FamilyActivitySelection
+        if let selectionResolver {
+            guard let resolved = selectionResolver(request) else {
+                throw request.appGroupID == nil ? FlintShortcutsError.noSelectionAvailable : FlintShortcutsError.missingAppGroup
+            }
+            selection = resolved
+        } else {
+            switch resolveSelectionResult(for: request) {
+            case let .found(resolved): selection = resolved
+            case .missingExplicitGroup: throw FlintShortcutsError.missingAppGroup
+            case .noSelection: throw FlintShortcutsError.noSelectionAvailable
+            case .unavailable: throw FlintShortcutsError.stateUnavailable
+            }
         }
         let token = try controller.prepareStartToken(selection: selection, duration: request.duration,
             breakLevel: request.breakLevel, name: request.name, source: source, origin: .shortcut,
@@ -153,7 +195,8 @@ enum FlintShortcutsRunner {
     }
 
     /// A saved cadence starts its whole chain when it forms a valid plan; a single-round cadence
-    /// keeps the legacy one-round behavior and an out-of-bounds chain is refused.
+    /// keeps the legacy one-round behavior and an out-of-bounds chain or extreme input is refused
+    /// before any arithmetic or side effect.
     @discardableResult
     static func startPomodoro(
         _ config: FlintPomodoroConfig,
@@ -164,13 +207,34 @@ enum FlintShortcutsRunner {
         controller: FlintSessionController = FlintSessionController(),
         selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil
     ) throws -> FlintActiveSession {
-        guard let plan = FlintPomodoroPlan(config: config) else {
-            // Only a single round runs as an ordinary focus session; a chain outside the plan
-            // bounds is refused with its limits instead of silently running as one round.
-            guard config.rounds <= 1 else { throw FlintShortcutsError.invalidPomodoroPlan }
+        guard config.focusMinutes > 0,
+              config.focusMinutes <= maxSessionMinutes,
+              (1...FlintPomodoroPlan.roundsRange.upperBound).contains(config.rounds) else {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if (config.longRestMinutes != nil) != (config.longRestEvery != nil) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if let longRestMinutes = config.longRestMinutes,
+           !FlintPomodoroPlan.longRestRange.contains(longRestMinutes) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if let longRestEvery = config.longRestEvery,
+           !(2...(FlintPomodoroPlan.roundsRange.upperBound - 1)).contains(longRestEvery) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if config.rounds == 1 {
+            guard config.longRestMinutes == nil,
+                  config.longRestEvery == nil,
+                  FlintPomodoroPlan.restRange.contains(config.breakMinutes) else {
+                throw FlintShortcutsError.invalidPomodoroPlan
+            }
             let request = pomodoroRoundRequest(config, appGroupID: appGroupID, breakLevel: breakLevel)
             return try start(request, source: .pomodoro, confirmed: confirmed, requestID: requestID,
                 controller: controller, selectionResolver: selectionResolver)
+        }
+        guard let plan = FlintPomodoroPlan(config: config) else {
+            throw FlintShortcutsError.invalidPomodoroPlan
         }
         return try startPomodoro(plan: plan, appGroupID: appGroupID, breakLevel: breakLevel,
             confirmed: confirmed, requestID: requestID, controller: controller,
@@ -188,12 +252,13 @@ enum FlintShortcutsRunner {
         )
     }
 
-    /// The legacy one-round request: a single focus session of `focusMinutes`.
+    /// The legacy one-round request: a single focus session of `focusMinutes` without clamping,
+    /// so non-positive or extreme lengths are preserved and rejected by validation.
     static func pomodoroRoundRequest(_ config: FlintPomodoroConfig, appGroupID: String?,
                                     breakLevel: BreakLevel) -> FlintSessionRequest {
         FlintSessionRequest(
             appGroupID: appGroupID,
-            durationMinutes: max(1, config.focusMinutes),
+            durationMinutes: config.focusMinutes,
             breakLevel: breakLevel,
             name: "Pomodoro"
         )

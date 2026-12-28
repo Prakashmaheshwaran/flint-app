@@ -1,35 +1,60 @@
 import SwiftUI
 import FlintCore
 
-/// A running session: the ember travels its arc as the clock runs down, and breath rings
-/// pulse around it. The bottom bar holds the only ways out the break level allows.
+/// A running session: remaining time, end time, single icon stack without duplicate overflow,
+/// release terms, and the exit controls permitted by the break level.
 struct SessionView: View {
     @ObservedObject var vm: SessionViewModel
+    @ObservedObject var auth: AuthorizationModel
+    var readRecoveryGate: () -> FlintPassRecoveryGate
+
+    @MainActor
+    init(
+        vm: SessionViewModel,
+        auth: AuthorizationModel? = nil,
+        readRecoveryGate: @escaping () -> FlintPassRecoveryGate = { FlintPassRecoveryGate.read() }
+    ) {
+        self.vm = vm
+        self.auth = auth ?? AuthorizationModel()
+        self.readRecoveryGate = readRecoveryGate
+    }
+
     @State private var showPass = false
     @State private var passStatus: FlintEmergencyPassStatus?
+    @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
     @State private var passRefreshID = UUID()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var liveGate: FlintLiveProtectionGate {
+        FlintLiveProtectionGate.evaluate(authorized: auth.status == .approved, recoveryGate: recoveryGate)
+    }
 
     var body: some View {
         ZStack {
-            EmberLandscape(horizonOffset: 8, orbCenter: nil)
-            // The arc is laid out on the 390-pt artboard; at accessibility sizes the enlarged
-            // countdown and captions sit where the orb passes, so it is left out (as on M02).
-            if !typeSize.isAccessibilitySize {
-                SunArc(progress: vm.progress)
+            if colorScheme == .dark {
+                EmberLandscape(horizonOffset: 8, orbCenter: nil)
+                if !typeSize.isAccessibilitySize {
+                    SunArc(progress: vm.progress)
+                }
+            } else {
+                FlintGroundBackground(fadeHeight: 280, glow: 0.14)
             }
 
             if let active = vm.active {
+                let displayName = FlintDisplayText.trimmedName(active.name, fallback: "Focus session")
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
-                        FlintDotPill(text: active.name, tint: FlintBrand.bone)
+                        FlintDotPill(text: displayName, tint: FlintBrand.bone)
                         Spacer(minLength: 8)
-                        FlintDotPill(text: levelName(active.breakLevel),
-                                     tint: FlintBrand.emberText,
-                                     dot: nil,
-                                     icon: active.breakLevel == .easy ? "lock.open" : "lock")
-                            .accessibilityLabel("\(levelName(active.breakLevel)) break level")
+                        FlintDotPill(
+                            text: levelName(active.breakLevel),
+                            tint: FlintBrand.emberText,
+                            dot: nil,
+                            icon: active.breakLevel == .easy ? "lock.open" : "lock"
+                        )
+                        .accessibilityLabel("\(levelName(active.breakLevel)) break level")
                     }
                     .padding(.top, 8)
 
@@ -37,7 +62,7 @@ struct SessionView: View {
                         VStack(spacing: 8) {
                             if let phase = vm.phaseLine {
                                 Text(phase)
-                                    .font(FlintFont.text(14, weight: .semibold))
+                                    .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
                                     .foregroundStyle(FlintBrand.emberText)
                                     .multilineTextAlignment(.center)
                                     .accessibilityIdentifier("session.pomodoro.phase")
@@ -49,8 +74,6 @@ struct SessionView: View {
                                 .flintSecondary(14)
                                 .multilineTextAlignment(.center)
                         }
-                        // Board: header ends at 92pt, timer at 120pt — keep the ends-at
-                        // line clear of the sun's breathing rings.
                         .padding(.top, 16)
                     } else {
                         Text("No time limit").flintTitle(34).padding(.top, 50)
@@ -60,15 +83,24 @@ struct SessionView: View {
                     Text("Breathe with the light.")
                         .font(FlintFont.display(17))
                         .foregroundStyle(FlintBrand.softBone)
-                        .padding(.bottom, 24)
+                        .padding(.bottom, 16)
                     if typeSize.isAccessibilitySize {
-                        // Keep every control reachable when text grows.
                         ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if !liveGate.isEnforcing {
+                                    sessionProtectionWarning(liveGate)
+                                }
+                                controlBar(active)
+                            }
+                        }
+                        .frame(maxHeight: 380)
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !liveGate.isEnforcing {
+                                sessionProtectionWarning(liveGate)
+                            }
                             controlBar(active)
                         }
-                        .frame(maxHeight: 360)
-                    } else {
-                        controlBar(active)
                     }
                 }
                 .padding(.horizontal, 20)
@@ -103,87 +135,205 @@ struct SessionView: View {
             Button("Cancel", role: .cancel, action: vm.cancelBreak)
             Button("Take a 5-minute break", action: vm.confirmBreak)
         } message: { Text(vm.breakPreview.message) }
-        .preferredColorScheme(.dark)
-        .onAppear { refreshPassStatus(); vm.refreshBreakStatus() }
-        .onChange(of: scenePhase) { phase in if phase == .active { refreshPassStatus(); vm.refreshBreakStatus() } }
-        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refreshPassStatus() }
-        .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in refreshPassStatus() }
+        .onAppear {
+            auth.refresh()
+            recoveryGate = readRecoveryGate()
+            refreshPassStatus()
+            vm.refreshBreakStatus()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                auth.refresh()
+                recoveryGate = readRecoveryGate()
+                refreshPassStatus()
+                vm.refreshBreakStatus()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in
+            auth.refresh()
+            recoveryGate = readRecoveryGate()
+            refreshPassStatus()
+        }
+        .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in
+            recoveryGate = readRecoveryGate()
+            refreshPassStatus()
+        }
+        .task(id: recoveryExpiryRefreshDate) {
+            guard let target = recoveryExpiryRefreshDate else { return }
+            let delay = max(0.1, target.timeIntervalSinceNow)
+            let nanos = UInt64(min(delay, 86_400) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            auth.refresh()
+            recoveryGate = readRecoveryGate()
+            refreshPassStatus()
+        }
+    }
+
+    private var recoveryExpiryRefreshDate: Date? {
+        FlintExpiryRefreshSchedule.nextRefreshDate(now: Date(), recoveryGate: recoveryGate)
+    }
+
+    @ViewBuilder
+    private func sessionProtectionWarning(_ gate: FlintLiveProtectionGate) -> some View {
+        switch gate {
+        case .enforcing:
+            EmptyView()
+        case .pausedUnauthorized:
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Screen Time access is off", systemImage: "exclamationmark.triangle")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    Text("This session stays on its schedule, but blocking is paused until Screen Time access is restored.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                    AuthorizationControls(auth: auth, identifierPrefix: "session.authorization")
+                }
+            }
+            .accessibilityIdentifier("session.protection.warning")
+        case let .suspendedRecovery(until):
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Protection paused for recovery", systemImage: "shield.slash")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    Text("Emergency Pass suspended blocking until \(FlintDisplayText.clockTime(until)).")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityIdentifier("session.protection.warning")
+        case .unavailable:
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Protection state unavailable", systemImage: "exclamationmark.triangle")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    Text("Flint can’t verify whether blocking is active or paused for recovery right now. This session stays on its schedule.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityIdentifier("session.protection.warning")
+        }
     }
 
     private func controlBar(_ active: FlintActiveSession) -> some View {
-            VStack(alignment: .leading, spacing: 12) {
-                // What is resting: real icons for the running session's own frozen selection.
-                // An Allow List session names the apps it keeps *available* instead, so they are
-                // shown without the resting treatment and the line says which mode is running.
-                if let resting = vm.activeSelection, SessionViewModel.count(of: resting) > 0 {
-                    let restingCount = SessionViewModel.count(of: resting)
-                    HStack(spacing: 8) {
-                        FlintAppIconStack(targets: resting.flintPickedTargets, size: 32,
-                                          border: Color(hex: 0x161518), limit: 5, resting: !active.isAllowList)
-                        if restingCount > 5 {
-                            Text("+\(restingCount - 5)")
-                                .font(FlintFont.text(11, weight: .semibold))
-                                .foregroundStyle(FlintBrand.mist)
-                                .frame(width: 32, height: 32)
-                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(FlintBrand.bone(0.07)))
-                        }
-                        Spacer(minLength: 8)
-                        Text(active.isAllowList
-                             ? "Allow List · \(SessionViewModel.summary(of: resting)) available"
-                             : "\(SessionViewModel.summary(of: resting)) resting")
-                            .font(FlintFont.text(12))
-                            .foregroundStyle(FlintBrand.mist)
+        let enforcing = liveGate.isEnforcing
+        return VStack(alignment: .leading, spacing: 12) {
+            if let resting = vm.activeSelection, SessionViewModel.count(of: resting) > 0 {
+                let restingCount = SessionViewModel.count(of: resting)
+                let scopeCopy: String = {
+                    let summary = SessionViewModel.summary(of: resting)
+                    switch liveGate {
+                    case .enforcing:
+                        return active.isAllowList
+                            ? "Allow List · \(summary) available"
+                            : "\(summary) resting"
+                    case .pausedUnauthorized:
+                        return "\(summary) selected · paused while Screen Time is off"
+                    case .suspendedRecovery:
+                        return "\(summary) selected · paused for recovery"
+                    case .unavailable:
+                        return "\(summary) selected · protection state unavailable"
                     }
-                    .accessibilityElement(children: .combine)
-                }
-
-                Rectangle().fill(FlintBrand.bone(0.08)).frame(height: 1)
-
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(levelLine(active.breakLevel))
-                            .font(FlintFont.text(14, weight: .semibold))
-                            .foregroundStyle(FlintBrand.bone)
-                        Text(levelDetail(active.breakLevel))
-                            .font(FlintFont.text(12))
-                            .foregroundStyle(FlintBrand.mist)
-                            .fixedSize(horizontal: false, vertical: true)
+                }()
+                let spokenCopy: String = {
+                    let summary = SessionViewModel.summary(of: resting)
+                    switch liveGate {
+                    case .enforcing:
+                        return active.isAllowList
+                            ? "Allow List, \(summary) available"
+                            : "\(summary) resting"
+                    case .pausedUnauthorized:
+                        return "\(summary) selected, paused while Screen Time is off"
+                    case .suspendedRecovery:
+                        return "\(summary) selected, paused for recovery"
+                    case .unavailable:
+                        return "\(summary) selected, protection state unavailable"
                     }
+                }()
+                HStack(spacing: 10) {
+                    FlintAppIconStack(
+                        targets: resting.flintPickedTargets,
+                        size: 32,
+                        border: FlintBrand.card,
+                        limit: 5,
+                        resting: enforcing && !active.isAllowList,
+                        totalCount: restingCount
+                    )
                     Spacer(minLength: 8)
-                    Button {
-                        refreshPassStatus()
-                        withAnimation(.easeOut(duration: 0.3)) { showPass = true }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "key.viewfinder").font(.system(size: 13, weight: .regular))
-                            Text(passStatus?.isAvailable == true ? "Pass · 1" : "Pass")
-                                .font(FlintFont.text(12, weight: .semibold))
-                        }
-                    }
-                    .buttonStyle(GhostButtonStyle(height: 40))
-                    .accessibilityLabel("Emergency Pass, \(passStatus?.label ?? "protection state unavailable")")
+                    Text(scopeCopy)
+                        .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.mist)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spokenCopy)
+            }
 
-                breakStatusPreview(active)
-                breakRow(active)
-                if let error = vm.errorText {
-                    Text(error).flintSecondary(12).accessibilityIdentifier("session.action.error")
+            FlintHairline()
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    levelSummary(active)
+                    Spacer(minLength: 8)
+                    passButton
                 }
-                if let notice = vm.breakNotice {
-                    HStack {
-                        Text(notice).flintSecondary(12)
-                        Button("Dismiss", action: vm.acknowledgeBreakNotice).buttonStyle(GhostButtonStyle(height: 36))
-                    }
+                VStack(alignment: .leading, spacing: 10) {
+                    levelSummary(active)
+                    passButton
                 }
             }
-            .padding(14)
-            .background(
-                RoundedRectangle(cornerRadius: 26, style: .continuous).fill(.ultraThinMaterial)
-                    .environment(\.colorScheme, .dark)
-                    .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .fill(Color(hex: 0x181618).opacity(0.72)))
-            )
-            .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(FlintBrand.bone(0.10)))
+
+            breakStatusPreview(active)
+            breakRow(active)
+            if let error = vm.errorText {
+                Text(error).font(FlintFont.text(12)).foregroundStyle(FlintBrand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("session.action.error")
+            }
+            if let notice = vm.breakNotice {
+                HStack {
+                    Text(notice).flintSecondary(12)
+                    Button("Dismiss", action: vm.acknowledgeBreakNotice).buttonStyle(GhostButtonStyle(height: 44))
+                }
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(FlintBrand.card.opacity(0.94))
+        )
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+    }
+
+    private func levelSummary(_ active: FlintActiveSession) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(levelLine(active.breakLevel))
+                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                .foregroundStyle(FlintBrand.bone)
+            Text(levelDetail(active))
+                .font(FlintFont.text(13, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var passButton: some View {
+        Button {
+            refreshPassStatus()
+            withAnimation(.easeOut(duration: 0.3)) { showPass = true }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "key.viewfinder").font(.system(size: 13, weight: .medium))
+                Text(passStatus?.hasAvailablePass == true ? "Pass · 1" : "Pass")
+                    .font(FlintFont.text(13, weight: .semibold))
+            }
+        }
+        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+        .accessibilityLabel("Emergency Pass, \(passStatus?.label ?? "protection state unavailable")")
     }
 
     private func endsLine(_ active: FlintActiveSession) -> String {
@@ -198,11 +348,15 @@ struct SessionView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func levelDetail(_ level: BreakLevel) -> String {
-        switch level {
-        case .easy: "You can stop whenever you like."
-        case .harder: "Each early stop waits a few minutes first."
-        case .hardcore: "Flint can’t be deleted while Hardcore runs."
+    private func levelDetail(_ active: FlintActiveSession) -> String {
+        switch active.breakLevel {
+        case .easy: return "You can stop whenever you like."
+        case .harder: return "Each early stop waits a few minutes first."
+        case .hardcore:
+            if let endsAt = active.endsAt {
+                return "Hardcore runs until \(FlintDisplayText.clockTime(endsAt)) unless you use Emergency Pass."
+            }
+            return "Hardcore runs until the set end unless you use Emergency Pass."
         }
     }
 
@@ -214,7 +368,7 @@ struct SessionView: View {
                 Text(vm.ordinaryBreak?.applicationPending == true ? "Applying break" : "Break · \(Self.clock(vm.breakRemaining)) left")
                     .flintSecondary(12)
                 Spacer(minLength: 8)
-                Button("Resume now", action: vm.resumeBreakNow).buttonStyle(GhostButtonStyle(height: 36))
+                Button("Resume now", action: vm.resumeBreakNow).buttonStyle(GhostButtonStyle(height: 44))
             }
         } else if vm.breakPreview.isActionable {
             EmptyView()
@@ -224,28 +378,36 @@ struct SessionView: View {
         }
     }
 
-    /// The second row: break request (Harder) or end early (Easy/Harder).
     @ViewBuilder private func breakRow(_ active: FlintActiveSession) -> some View {
-        HStack(spacing: 8) {
-            if vm.breakPreview.isActionable {
-                Button(action: vm.requestBreak) {
-                    Text("Take a 5-minute break")
-                }
-                .buttonStyle(GhostButtonStyle(height: 40))
-                .accessibilityLabel("Take a 5-minute break")
-                .accessibilityHint(vm.breakPreview.message)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                breakRowActions(active)
             }
-            Spacer(minLength: 8)
-            if active.breakLevel != .hardcore {
-                Button("End early", action: vm.stop)
-                    .buttonStyle(GhostButtonStyle(height: 40))
-                    .accessibilityHint(vm.stopPreview)
-            } else {
-                Text(vm.stopPreview)
-                    .font(FlintFont.text(12))
-                    .foregroundStyle(FlintBrand.mist)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                breakRowActions(active)
             }
+        }
+    }
+
+    @ViewBuilder private func breakRowActions(_ active: FlintActiveSession) -> some View {
+        if vm.breakPreview.isActionable {
+            Button(action: vm.requestBreak) {
+                Text("Take a 5-minute break")
+            }
+            .buttonStyle(GhostButtonStyle(height: 44))
+            .accessibilityLabel("Take a 5-minute break")
+            .accessibilityHint(vm.breakPreview.message)
+        }
+        Spacer(minLength: 8)
+        if active.breakLevel != .hardcore {
+            Button("End early", action: vm.stop)
+                .buttonStyle(GhostButtonStyle(height: 44))
+                .accessibilityHint(vm.stopPreview)
+        } else {
+            Text(vm.stopPreview)
+                .font(FlintFont.text(12))
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -287,8 +449,7 @@ struct SessionView: View {
     }
 }
 
-/// The sun's path across a session: a dotted arc, the travelled part drawn solid, and the
-/// ember (with its breath rings) at the current point. Reference geometry: E06-Session.
+/// The sun's path across a session: dotted arc, solid travelled part, and breathing ember.
 struct SunArc: View {
     let progress: Double
     var showsRings = true
@@ -296,8 +457,6 @@ struct SunArc: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathe = false
 
-    // Apex control at y 140 (was 90): mid-session the orb rose behind the "ends at" caption,
-    // grey on ember. At 140 its top edge stays clear of the caption at t = 0.5.
     private let p0 = CGPoint(x: 50, y: 470), p1 = CGPoint(x: 195, y: 140), p2 = CGPoint(x: 340, y: 470)
 
     var body: some View {
@@ -350,10 +509,7 @@ struct SunArc: View {
     }
 }
 
-/// Harder's friction: a breathing wait before an early stop. If the urge passes, go back.
-/// The wait itself is persisted by Flint (1, then 5, then 15 minutes for repeated early stops
-/// of the same session, ADR-012 §4) — closing this screen or the app doesn't reset it, and going
-/// back cancels it without counting.
+/// Harder's friction: a breathing wait before an early stop.
 struct BreakWaitView: View {
     let wait: SessionViewModel.HarderStop
     let onBack: () -> Void
@@ -378,66 +534,66 @@ struct BreakWaitView: View {
 
     var body: some View {
         ZStack {
-            FlintBrand.night.ignoresSafeArea()
+            FlintBrand.ground.ignoresSafeArea()
             GeometryReader { geometry in
-            ScrollView(showsIndicators: false) {
-            VStack(spacing: 0) {
-                Text(heading)
-                    .flintEyebrow()
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 30)
-                    .background(Capsule().fill(FlintBrand.bone(0.08)))
-                    .overlay(Capsule().strokeBorder(FlintBrand.bone(0.10)))
-                    .padding(.top, 24)
-                Text("Breathe while you wait.")
-                    .flintTitle(30)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 18)
-                    .padding(.horizontal, 20)
-                Text(left == 0 ? (readyExplanation ?? explanation) : explanation)
-                    .flintSecondary(15)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(3)
-                    .frame(maxWidth: 300)
-                    .padding(.top, 10)
-                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Text(heading)
+                            .flintEyebrow()
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 30)
+                            .background(Capsule().fill(FlintBrand.card))
+                            .overlay(Capsule().strokeBorder(FlintBrand.border))
+                            .padding(.top, 24)
+                        Text("Breathe while you wait.")
+                            .flintTitle(30)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 18)
+                            .padding(.horizontal, 20)
+                        Text(left == 0 ? (readyExplanation ?? explanation) : explanation)
+                            .flintSecondary(15)
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                            .frame(maxWidth: 300)
+                            .padding(.top, 10)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                Spacer(minLength: 24)
-                ZStack {
-                    Circle()
-                        .fill(RadialGradient(colors: [FlintBrand.ember.opacity(0.28), FlintBrand.ember.opacity(0.06),
-                                                      FlintBrand.ember.opacity(0)],
-                                             center: .center, startRadius: 0, endRadius: 130))
+                        Spacer(minLength: 24)
+                        ZStack {
+                            Circle()
+                                .fill(RadialGradient(colors: [FlintBrand.ember.opacity(0.26), FlintBrand.ember.opacity(0.06),
+                                                              FlintBrand.ember.opacity(0)],
+                                                     center: .center, startRadius: 0, endRadius: 130))
+                                .frame(width: 280, height: 280)
+                                .scaleEffect(reduceMotion ? 0.9 : (breathe ? 1 : 0.78))
+                            Circle().stroke(FlintBrand.border, lineWidth: 2).frame(width: 256, height: 256)
+                            Circle()
+                                .trim(from: 0, to: 1 - left / total)
+                                .stroke(FlintBrand.emberText, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .frame(width: 256, height: 256)
+                            VStack(spacing: 8) {
+                                Text(SessionView.clock(left)).flintNumber(64)
+                                Text(reduceMotion ? "breathe slowly" : (breathe ? "breathe out" : "breathe in")).flintSecondary()
+                            }
+                        }
                         .frame(width: 280, height: 280)
-                        .scaleEffect(reduceMotion ? 0.9 : (breathe ? 1 : 0.78))
-                    Circle().stroke(FlintBrand.bone(0.12), lineWidth: 2).frame(width: 256, height: 256)
-                    Circle()
-                        .trim(from: 0, to: 1 - left / total)
-                        .stroke(FlintBrand.ember, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 256, height: 256)
-                    VStack(spacing: 8) {
-                        Text(SessionView.clock(left)).flintNumber(64)
-                        Text(reduceMotion ? "breathe slowly" : (breathe ? "breathe out" : "breathe in")).flintSecondary()
-                    }
-                }
-                .frame(width: 280, height: 280)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(left > 0 ? "\(Int(left.rounded())) seconds until \(finalAction)" : "\(finalAction) is ready to confirm")
-                Spacer(minLength: 24)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(left > 0 ? "\(Int(left.rounded())) seconds until \(finalAction)" : "\(finalAction) is ready to confirm")
+                        Spacer(minLength: 24)
 
-                VStack(spacing: 8) {
-                    Button("I’m good, go back", action: onBack).buttonStyle(BoneButtonStyle())
-                    Button(left > 0 ? "\(finalAction) · in \(SessionView.clock(left))" : finalAction, action: onStop)
-                        .buttonStyle(QuietButtonStyle())
-                        .overlay(Capsule().strokeBorder(FlintBrand.bone(0.12)))
-                        .disabled(left > 0)
+                        VStack(spacing: 8) {
+                            Button("I’m good, go back", action: onBack).buttonStyle(BoneButtonStyle())
+                            Button(left > 0 ? "\(finalAction) · in \(SessionView.clock(left))" : finalAction, action: onStop)
+                                .buttonStyle(QuietButtonStyle())
+                                .overlay(Capsule().strokeBorder(FlintBrand.controlBorder))
+                                .disabled(left > 0)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 36)
+                    .frame(minHeight: geometry.size.height)
                 }
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 36)
-            .frame(minHeight: geometry.size.height)
-            }
             }
         }
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { now = $0 }
@@ -445,7 +601,6 @@ struct BreakWaitView: View {
             guard !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 4).repeatForever(autoreverses: true)) { breathe = true }
         }
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -458,62 +613,65 @@ struct UnevenTop: Shape {
     }
 }
 
-/// The ember has set: a session ran to its end.
+/// A session ran to its end: actual focused duration and Done.
 struct SessionCompleteView: View {
     @ObservedObject private var history = FocusHistoryModel.shared
     let finished: SessionViewModel.Finished
     let onDone: () -> Void
     let onAgain: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            EmberLandscape(horizonOffset: 8, orbCenter: nil, showsMist: false)
-            SunArc(progress: 1, showsRings: false, complete: true)
+            if colorScheme == .dark {
+                EmberLandscape(horizonOffset: 8, orbCenter: nil, showsMist: false)
+                SunArc(progress: 1, showsRings: false, complete: true)
+            } else {
+                FlintGroundBackground(fadeHeight: 280, glow: 0.14)
+            }
             GeometryReader { geometry in
-            ScrollView(showsIndicators: false) {
-            VStack(spacing: 0) {
-                Text("\(finished.name) · Complete")
-                    .flintEyebrow(FlintBrand.mist)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 30)
-                    .background(Capsule().fill(FlintBrand.bone(0.08)))
-                    .overlay(Capsule().strokeBorder(FlintBrand.bone(0.10)))
-                    .padding(.top, 48)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Text("\(FlintDisplayText.trimmedName(finished.name, fallback: "Focus")) · Complete")
+                            .flintEyebrow(FlintBrand.mist)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 30)
+                            .background(Capsule().fill(FlintBrand.card))
+                            .overlay(Capsule().strokeBorder(FlintBrand.border))
+                            .padding(.top, 48)
 
-                Text("The ember has set.")
-                    .flintTitle(34)
-                    .padding(.top, 18)
-                Text(completeLine)
-                    .flintSecondary(15)
-                    .padding(.top, 10)
-                if let rounds = finished.roundsText {
-                    Text(rounds)
-                        .flintSecondary(13)
-                        .padding(.top, 4)
-                        .accessibilityIdentifier("session.complete.rounds")
+                        Text("The ember has set.")
+                            .flintTitle(34)
+                            .padding(.top, 18)
+                        Text(completeLine)
+                            .flintSecondary(15)
+                            .padding(.top, 10)
+                        if let rounds = finished.roundsText {
+                            Text(rounds)
+                                .flintSecondary(13)
+                                .padding(.top, 4)
+                                .accessibilityIdentifier("session.complete.rounds")
+                        }
+                        if finished.isPreview { Text("DEBUG · Seeded preview events").flintSecondary(12).padding(.top, 8) }
+                        if finished.historyDegraded { Text(FocusHistoryText.degraded).flintSecondary(13).padding(.top, 8) }
+
+                        Spacer(minLength: 24)
+                        stats
+                        Spacer(minLength: 16).frame(maxHeight: 28)
+
+                        VStack(spacing: 8) {
+                            Button("Done", action: onDone).buttonStyle(BoneButtonStyle())
+                            Button("Go again", action: onAgain).buttonStyle(QuietButtonStyle())
+                                .frame(minHeight: 48)
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 36)
+                    .frame(minHeight: geometry.size.height)
                 }
-                if finished.isPreview { Text("DEBUG · Seeded preview events").flintSecondary(12).padding(.top, 8) }
-                if finished.historyDegraded { Text(FocusHistoryText.degraded).flintSecondary(13).padding(.top, 8) }
-
-                Spacer(minLength: 24)
-                stats
-                // Board: stats sit below the ridges, just above the actions, clear of the set sun.
-                Spacer(minLength: 16).frame(maxHeight: 28)
-
-                VStack(spacing: 8) {
-                    Button("Done", action: onDone).buttonStyle(BoneButtonStyle())
-                    Button("Go again", action: onAgain).buttonStyle(QuietButtonStyle())
-                        .frame(minHeight: 48)
-                }
-            }
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 36)
-            .frame(minHeight: geometry.size.height)
-            }
             }
         }
-        .preferredColorScheme(.dark)
     }
 
     private var completeLine: String {
@@ -526,7 +684,7 @@ struct SessionCompleteView: View {
     }
 
     private var stats: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             statCard(value: FocusHistoryText.duration(finished.todaySeconds), label: "Today")
             statCard(value: FocusHistoryText.duration(finished.focusedSeconds), label: "This session")
         }
@@ -549,8 +707,7 @@ struct SessionCompleteView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)
-        .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .fill(Color(hex: 0x181618).opacity(0.7)))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.10)))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card.opacity(0.92)))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 }

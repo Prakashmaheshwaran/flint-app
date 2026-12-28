@@ -26,13 +26,26 @@ public struct FlintProtectionObservation: Codable, Equatable {
     private static let key = "flint.protection.lastObservation.v1"
 
     public static func load(from defaults: UserDefaults? = .flintGroup) -> Self? {
-        guard let data = defaults?.data(forKey: key) else { return nil }
+        guard let defaults else { return nil }
+        var indexed: Any?
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults),
+                  let values = FlintRuleIndex.snapshot(in: directory, file: .health) else { return nil }
+            indexed = values[key]
+        }
+        guard let data = (indexed ?? defaults.object(forKey: key)) as? Data else { return nil }
         // A legacy arming ledger has no observation timestamp/trigger: never invent them.
         return try? JSONDecoder().decode(Self.self, from: data)
     }
 
     public func save(to defaults: UserDefaults? = .flintGroup) {
-        defaults?.set(try? JSONEncoder().encode(self), forKey: Self.key)
+        guard let defaults, let data = try? JSONEncoder().encode(self) else { return }
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults) else { return }
+            _ = FlintRuleIndex.access(in: directory, file: .health, replacing: [Self.key: data])
+        } else {
+            defaults.set(data, forKey: Self.key)
+        }
     }
 }
 

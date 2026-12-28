@@ -97,7 +97,7 @@ final class FlintSessionPersistence {
                 guard authority.latest?.matches(raw) == true else { return unavailable() }
                 // A crash after the terminal commit can leave the old projection/resources.
                 if raw.naturalEndObservedAt == nil { env.shield.clear() }
-                store.clearActiveSession(); store.clearSessionSelection()
+                guard store.retireProjection() else { return unavailable() }
                 env.registrar.stopMonitoring([raw.monitorName] + FlintSessionController.pomodoroCarrierNames(for: raw))
             }
             return Resolution(available: true,
@@ -121,7 +121,7 @@ final class FlintSessionPersistence {
                   terminate(session, outcome: .unconfirmed, route: "natural_end_unconfirmed", at: observedEnd) != nil else {
                 return unavailable()
             }
-            store.clearActiveSession(); store.clearSessionSelection()
+            guard store.retireProjection() else { return unavailable() }
             env.registrar.stopMonitoring([session.monitorName] + FlintSessionController.pomodoroCarrierNames(for: session))
             return Resolution(available: true, timeVerdict: verdict, releaseAlreadyObserved: true)
         }
@@ -146,7 +146,7 @@ final class FlintSessionPersistence {
                 guard store.loadActiveSession() == observed, markApplied(observed),
                       emitStartIfPending(observed),
                       terminate(observed, outcome: .completed, route: "completed", at: instant.wall) != nil else { return false }
-                cleanupTerminated(observed, previousMonitor: generation.previousMonitorName, in: store)
+                guard cleanupTerminated(observed, previousMonitor: generation.previousMonitorName, in: store) else { return false }
                 FlintSessionLifecycle.didEnd(observed, route: .completed, at: instant.wall,
                     logicalEnd: instant.wall.addingTimeInterval(-max(0, observed.logicalOverrun(clock: instant.clock) ?? 0)))
                 clearArmFailure()
@@ -204,7 +204,7 @@ final class FlintSessionPersistence {
             store.saveActiveSession(session)
             guard store.loadActiveSession() == session,
                   terminate(session, outcome: .unconfirmed, route: "start_expired_unapplied", at: env.clock.now()) != nil else { return false }
-            cleanupTerminated(session, previousMonitor: generation.previousMonitorName, in: store)
+            guard cleanupTerminated(session, previousMonitor: generation.previousMonitorName, in: store) else { return false }
             clearArmFailure()
             return true
         }
@@ -214,9 +214,7 @@ final class FlintSessionPersistence {
                 calendar: env.clock.calendar(), strategy: .endWarning)
             do { try env.registrar.startMonitoring(session.monitorName, plan: plan) } catch { return false }
         }
-        if let selection { store.saveSessionSelection(selection, sessionID: session.id) }
-        store.saveActiveSession(session)
-        guard store.loadActiveSession() == session else { return false }
+        guard store.persistProjection(session, selection: selection) else { return false }
         if !session.isLogicallyExpired(clock: env.clock) {
             // A Pomodoro parent replays its phase, never a stale focus claim (design §4), and
             // applyShield picks the block-list or allow-list write for the session's mode (F02).
@@ -242,13 +240,14 @@ final class FlintSessionPersistence {
     }
 
     private func cleanupTerminated(_ session: FlintActiveSession, previousMonitor: String?,
-                                   in store: FlintSessionStateStoring) {
+                                   in store: FlintSessionStateStoring) -> Bool {
         if session.naturalEndObservedAt == nil { env.shield.clear() }
-        store.clearActiveSession(); store.clearSessionSelection()
+        guard store.retireProjection() else { return false }
         var monitors = [session.monitorName] + FlintSessionController.pomodoroCarrierNames(for: session)
         if let previousMonitor, previousMonitor != session.monitorName { monitors.append(previousMonitor) }
         env.registrar.stopMonitoring(monitors)
         env.reconcileRemovalGuard()
+        return true
     }
 
     private func clearArmFailure() {

@@ -34,18 +34,21 @@ final class LimitsViewModel: ObservableObject {
     }
 }
 
-/// App limits (M13's limit cards, M15's editor). Daily time budgets per selection.
+/// Daily time limits: per-selection daily minute budgets, distinct from recurring cooldowns and open caps.
 struct LimitsView: View {
     @StateObject private var vm = LimitsViewModel()
     @StateObject private var flow = RuleMutationFlow()
     @State private var showAdd = false
     @State private var editing: FlintLimitRule?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center) {
-                    Text("App limits").flintTitle(32).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("App limits")
+                        .flintTitle(30)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button { showAdd = true } label: {
                         Image(systemName: "plus").font(.system(size: 18, weight: .bold))
@@ -53,55 +56,83 @@ struct LimitsView: View {
                     .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
                     .accessibilityLabel("New time limit")
                 }
-                .padding(.top, 8)
+                .padding(.top, 4)
 
-                Text("Daily time budgets").flintEyebrow().padding(.top, 22)
-                if vm.health.domains["limits"]?.failures.contains(where: { $0.activityName == "limits" }) == true {
-                    Text("Saved Time Limits are unavailable. Existing protection was preserved.")
-                        .font(FlintFont.text(13))
-                        .foregroundStyle(FlintBrand.danger)
-                }
-                if vm.limits.isEmpty {
-                    FlintCard(radius: 22, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
-                        Text("No time limits yet").font(FlintFont.text(15, weight: .semibold))
-                            .foregroundStyle(FlintBrand.bone)
-                        Text("Cap daily usage — say 30 minutes of social, then it rests until tomorrow.")
-                            .flintSecondary(13).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 12)
-                    Button("Add a time limit") { showAdd = true }
-                        .buttonStyle(GhostButtonStyle(height: 40))
-                        .padding(.top, 4)
-                } else {
-                    VStack(spacing: 10) {
-                        ForEach(vm.limits) { limit in row(limit) }
-                    }
-                    .padding(.top, 12)
-                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Daily minute budgets")
+                        .flintEyebrow(FlintBrand.mist)
+                        .padding(.horizontal, 4)
+                        .accessibilityAddTraits(.isHeader)
 
-                NavigationLink { OpenLimitsView() } label: {
-                    FlintCard(radius: 22, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Open limits").font(FlintFont.text(15, weight: .semibold))
-                                    .foregroundStyle(FlintBrand.bone)
-                                Text("Cap opens per day instead of minutes").flintSecondary(12)
-                            }
-                            Spacer(minLength: 8)
-                            FlintChevron()
+                    if vm.health.domains["limits"]?.failures.contains(where: { $0.activityName == "limits" }) == true {
+                        FlintCard(radius: 20, padding: EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)) {
+                            Text("Saved Time Limits are unavailable. Existing protection was preserved.")
+                                .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                                .foregroundStyle(FlintBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if vm.limits.isEmpty {
+                        FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                            Text("No time limits yet")
+                                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                                .foregroundStyle(FlintBrand.bone)
+                            Text("Cap total daily minutes (e.g., 30 minutes of social), then rest until midnight.")
+                                .flintSecondary(14)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Add a time limit") { showAdd = true }
+                                .buttonStyle(EmberButtonStyle(height: 48))
+                                .padding(.top, 10)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            ForEach(vm.limits) { limit in row(limit) }
                         }
                     }
                 }
-                .buttonStyle(.plain)
-                .padding(.top, 24)
-                Text("The block screen’s button spends one open to let you through.")
-                    .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone).padding(.top, 8)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Other limit types")
+                        .flintEyebrow(FlintBrand.mist)
+                        .padding(.horizontal, 4)
+                        .accessibilityAddTraits(.isHeader)
+
+                    VStack(spacing: 0) {
+                        NavigationLink { UsageCooldownsView() } label: {
+                            FlintRow(
+                                title: "Usage cooldowns",
+                                subtitle: "Recurring use budgets followed by strict cooldown locks",
+                                chevron: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        NavigationLink { OpenLimitsView() } label: {
+                            FlintRow(
+                                title: "Open limits",
+                                subtitle: "Cap opens per day instead of minutes",
+                                chevron: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+
+                    Text("Daily limits reset at local midnight. Open limits spend one access credit from the block screen.")
+                        .font(FlintFont.text(12, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.stone)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 4)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.top, 8)
             .padding(.bottom, 32)
         }
-        .background(FlintGroundBackground())
+        .background(FlintGroundBackground(fadeHeight: 200, glow: 0.10))
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showAdd) { LimitEditor(limit: nil) { vm.save($0, confirmation: $1, creating: true) } }
@@ -115,41 +146,81 @@ struct LimitsView: View {
 
     private func row(_ limit: FlintLimitRule) -> some View {
         let active = limit.enabled
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Button { editing = limit } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(limit.name).font(FlintFont.text(15, weight: .semibold))
-                                .foregroundStyle(active ? FlintBrand.bone : FlintBrand.faint)
-                            Text("\(limit.thresholdMinutes) min").font(FlintFont.display(14))
-                                .foregroundStyle(FlintBrand.mist).monospacedDigit()
-                        }
-                        Text("A day · \(limit.breakLevel.rawValue.capitalized)")
-                            .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone)
-                        if limit.protection?.requiresTierReview == true {
-                            Text("Review migrated tier").font(FlintFont.text(11))
-                        }
-                        if active {
-                            Text(FlintRuleProtectionStatus.status(enabled: limit.enabled, activityName: limit.activityName,
-                                domain: "limits", health: vm.health, observation: vm.observation,
-                                authorized: AuthorizationCenter.shared.authorizationStatus == .approved).label)
-                                .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+        let displayName = FlintDisplayText.trimmedName(limit.name, fallback: "Daily limit")
+        let total = limit.selection.applicationTokens.count + limit.selection.categoryTokens.count + limit.selection.webDomainTokens.count
+
+        let editButton = Button { editing = limit } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(displayName)
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(active ? FlintBrand.bone : FlintBrand.faint)
+                        .fixedSize(horizontal: false, vertical: true)
+                    FlintStatusPill(text: "\(limit.thresholdMinutes) min/day", style: active ? .ember : .quiet)
                 }
-                .buttonStyle(.plain)
-                Toggle(limit.name, isOn: Binding(get: { limit.enabled }, set: { _ in
-                    flow.run(scope: limit.name, operation: { vm.toggle(limit, confirmation: $0) },
-                             cancel: { vm.cancel(limit.id, confirmation: $0) })
-                }))
-                .toggleStyle(EmberToggleStyle()).labelsHidden().fixedSize()
+                Text("Resets daily · \(limit.breakLevel.rawValue.capitalized)")
+                    .font(FlintFont.text(13, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.mist)
+                if limit.protection?.requiresTierReview == true {
+                    Text("Review migrated tier")
+                        .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.emberText)
+                }
+                if active {
+                    Text(FlintRuleProtectionStatus.status(
+                        enabled: limit.enabled,
+                        activityName: limit.activityName,
+                        domain: "limits",
+                        health: vm.health,
+                        observation: vm.observation,
+                        authorized: AuthorizationCenter.shared.authorizationStatus == .approved
+                    ).label)
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.stone)
+                }
             }
-            if !limit.selection.flintPickedTargets.isEmpty {
-                FlintAppIconStack(targets: limit.selection.flintPickedTargets, size: 28,
-                                  border: FlintBrand.card, limit: 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        let toggleControl = Toggle(
+            "\(displayName) daily limit",
+            isOn: Binding(get: { limit.enabled }, set: { _ in
+                flow.run(scope: limit.name, operation: { vm.toggle(limit, confirmation: $0) },
+                         cancel: { vm.cancel(limit.id, confirmation: $0) })
+            })
+        )
+        .toggleStyle(EmberToggleStyle(showsLabel: false))
+        .fixedSize()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    editButton
+                    HStack {
+                        Text(active ? "Enabled" : "Off")
+                            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.mist)
+                            .accessibilityHidden(true)
+                        Spacer()
+                        toggleControl
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    editButton
+                    toggleControl
+                }
+            }
+            if total > 0 {
+                FlintAppIconStack(
+                    targets: limit.selection.flintPickedTargets,
+                    size: 28,
+                    border: FlintBrand.card,
+                    limit: 6,
+                    totalCount: total
+                )
             }
             if let protection = limit.protection, protection.queuedChange != nil {
                 QueuedRuleChangeView(protection: protection) {
@@ -157,13 +228,14 @@ struct LimitsView: View {
                 }
             }
         }
-        .padding(14)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 }
 
-/// M15's app limit editor: the app, the daily allowance dial, the tier it falls back to.
+/// App limit editor: selection, daily minute allowance dial, and strictness tier.
 struct LimitEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -180,6 +252,9 @@ struct LimitEditor: View {
     @State private var breakLevel: BreakLevel
     @State private var selection: FamilyActivitySelection
     @State private var showPicker = false
+    @StateObject private var deletionGuard = RuleDeletionGuardMonitor()
+    @State private var showDeletionGuardSheet = false
+    @Environment(\.scenePhase) private var scenePhase
 
     init(limit: FlintLimitRule?, onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
          onSave: @escaping (FlintLimitRule, FlintRuleConfirmation?) -> FlintRuleMutationResult) {
@@ -207,12 +282,17 @@ struct LimitEditor: View {
                         Button { showPicker = true } label: {
                             HStack(spacing: 12) {
                                 if selectionCount > 0 {
-                                    FlintAppIconStack(targets: selection.flintPickedTargets, size: 44,
-                                                      border: FlintBrand.card, limit: 1)
+                                    FlintAppIconStack(
+                                        targets: selection.flintPickedTargets,
+                                        size: 40,
+                                        border: FlintBrand.card,
+                                        limit: 3,
+                                        totalCount: selectionCount
+                                    )
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(selectionCount == 0 ? "Choose apps and sites" : "\(selectionCount) \(selectionCount == 1 ? "item" : "items")")
-                                        .font(FlintFont.text(18, weight: .bold))
+                                    Text(selectionCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(selectionCount))
+                                        .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
                                         .foregroundStyle(FlintBrand.bone)
                                         .fixedSize(horizontal: false, vertical: true)
                                     Text(selectionCount == 0 ? "Apple’s picker" : "Tap to change")
@@ -220,18 +300,14 @@ struct LimitEditor: View {
                                         .foregroundStyle(FlintBrand.mist)
                                 }
                                 Spacer(minLength: 8)
-                                // The subtitle already says how to change it; at accessibility
-                                // sizes this trailing label broke the title mid-word.
                                 if !typeSize.isAccessibilitySize {
-                                    Text("Change")
-                                        .font(FlintFont.text(13, weight: .semibold))
-                                        .foregroundStyle(FlintBrand.mist)
+                                    FlintChevron()
                                 }
                             }
-                            .padding(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
+                            .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -244,21 +320,23 @@ struct LimitEditor: View {
                                 .font(FlintFont.text(24, weight: .bold, relativeTo: .title2))
                                 .foregroundStyle(FlintBrand.bone)
                                 .frame(minHeight: 44)
-                                .overlay(alignment: .bottom) { FlintHairline(opacity: 0.14) }
+                                .overlay(alignment: .bottom) { FlintHairline(opacity: 0.2) }
                         }
                         .padding(.horizontal, 4)
                         .padding(.top, 16)
 
                         if let issue = selectionIssue {
                             Text(issue.message).font(FlintFont.text(13))
-                                .foregroundStyle(FlintBrand.danger).padding(.top, 8)
+                                .foregroundStyle(FlintBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 8)
                         }
 
                         ZStack {
-                            Circle().stroke(FlintBrand.bone(0.10), lineWidth: 12)
+                            Circle().stroke(FlintBrand.border, lineWidth: 12)
                             Circle()
                                 .trim(from: 0, to: min(1, Double(minutes) / 120))
-                                .stroke(FlintBrand.ember, style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                                .stroke(FlintBrand.emberText, style: StrokeStyle(lineWidth: 12, lineCap: .round))
                                 .rotationEffect(.degrees(-90))
                             VStack(spacing: 2) {
                                 Text(TodayView.duration(minutes: minutes)).flintNumber(44)
@@ -286,9 +364,9 @@ struct LimitEditor: View {
                                     .accessibilityLabel("Five minutes more")
                             }
                         }
-                        .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 10))
-                        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(FlintBrand.card))
-                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+                        .padding(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
+                        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
                         .padding(.top, 18)
 
                         Text("When time runs out")
@@ -299,17 +377,26 @@ struct LimitEditor: View {
                         FlintSegmented(options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
                                        selection: $breakLevel)
                             .padding(.top, 10)
-                        Text("Rests until tomorrow.").flintSecondary().padding(.top, 10).padding(.horizontal, 4)
+                        Text("Rests until tomorrow (local midnight).").flintSecondary().padding(.top, 10).padding(.horizontal, 4)
 
-                        if let onDelete {
-                            Button("Delete limit") {
-                                flow.run(scope: name, operation: onDelete,
-                                    cancel: { ticket in if let existingID { FlintLimitsController().cancelPendingChange(existingID, confirmation: ticket) } },
-                                    onSaved: { dismiss() })
+                        if let onDelete, let existingID {
+                            let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? (original?.name ?? "Limit") : name
+                            RuleDeletionActionRow(
+                                presentation: deletionGuard.presentation(
+                                    itemName: displayName,
+                                    itemType: "limit",
+                                    stableID: existingID
+                                )
+                            ) {
+                                if deletionGuard.status == .allowed {
+                                    flow.run(scope: displayName, operation: onDelete,
+                                        cancel: { ticket in FlintLimitsController().cancelPendingChange(existingID, confirmation: ticket) },
+                                        onSaved: { dismiss() })
+                                } else {
+                                    showDeletionGuardSheet = true
+                                }
                             }
-                            .font(FlintFont.text(14, weight: .semibold))
-                            .foregroundStyle(FlintBrand.danger)
-                            .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.top, 24)
                         }
                     }
@@ -320,8 +407,29 @@ struct LimitEditor: View {
             .padding(.horizontal, 20)
         }
         .familyActivityPicker(isPresented: $showPicker, selection: $selection)
-        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showDeletionGuardSheet) {
+            if let existingID {
+                let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (original?.name ?? "Limit") : name
+                RuleDeletionGuardSheet(
+                    presentation: deletionGuard.presentation(
+                        itemName: displayName,
+                        itemType: "limit",
+                        stableID: existingID
+                    ),
+                    onCheckAgain: { deletionGuard.refresh() },
+                    onOpenEmergencyPass: { dismiss() },
+                    onDismiss: { showDeletionGuardSheet = false }
+                )
+            }
+        }
         .ruleMutationFlow(flow)
+        .onAppear { deletionGuard.refresh() }
+        .onChange(of: scenePhase) { if $0 == .active { deletionGuard.refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in deletionGuard.refresh() }
+        .onChange(of: deletionGuard.status) { status in
+            if showDeletionGuardSheet && status == .allowed { showDeletionGuardSheet = false }
+        }
     }
 
     private var selectionCount: Int {

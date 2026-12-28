@@ -31,11 +31,13 @@ public final class FlintProtectionReconciler {
     private let publish: () -> Void
     private let now: () -> Date
     private let prepare: () async -> Void
+    private let storageReady: () -> Bool
     private var tail: Task<FlintProtectionObservation, Never>?
 
     /// `publish` re-publishes the shared status projection once every layer has reconciled.
     public init(layers: [any FlintProtectionLayer], now: @escaping () -> Date = Date.init,
                 persist: @escaping (FlintProtectionObservation) -> Void = { $0.save() },
+                storageReady: @escaping () -> Bool = { true },
                 prepare: @escaping () async -> Void = {},
                 publish: @escaping () -> Void = {}) {
         self.layers = layers
@@ -43,6 +45,7 @@ public final class FlintProtectionReconciler {
         self.persist = persist
         self.publish = publish
         self.prepare = prepare
+        self.storageReady = storageReady
     }
 
     @discardableResult
@@ -50,9 +53,16 @@ public final class FlintProtectionReconciler {
         let previous = tail
         let next = Task { @MainActor in
             _ = await previous?.value
+            @MainActor func unavailable() -> FlintProtectionObservation {
+                let report = FlintArmingHealth.DomainReport(attempted: 0, failures: [
+                    .init(activityName: "schedules", reason: "Saved schedules need recovery. Try again.")])
+                return .init(observedAt: now(), trigger: trigger, domains: ["schedules": report])
+            }
+            guard storageReady() else { return unavailable() }
             await prepare()
             var domains: [String: FlintArmingHealth.DomainReport] = [:]
             for layer in layers {
+                guard storageReady() else { return unavailable() }
                 do {
                     domains[layer.domain] = try await layer.reconcile(trigger: trigger)
                 } catch {
@@ -60,6 +70,7 @@ public final class FlintProtectionReconciler {
                         failures: [.init(activityName: layer.domain, reason: String(describing: error))])
                 }
             }
+            guard storageReady() else { return unavailable() }
             let observation = FlintProtectionObservation(observedAt: now(), trigger: trigger, domains: domains)
             persist(observation)
             publish()

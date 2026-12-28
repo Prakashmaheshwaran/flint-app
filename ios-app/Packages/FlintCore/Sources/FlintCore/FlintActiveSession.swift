@@ -57,6 +57,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
     public let naturalEndObservedAt: Date?
     /// Disclosed opt-in frozen at acceptance. Missing in older documents means not opted in.
     public let removalGuard: Bool?
+    public let hardcoreGeneration: UUID?
+    public let allFiniteGuard: UUID?
     /// The frozen phase plan of a Pomodoro chain (F01). nil = an ordinary single session; old
     /// records decode without it and keep behaving as before.
     public let pomodoro: FlintPomodoroPlan?
@@ -94,6 +96,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
         remainingCheckpoint: FlintSessionRemainingCheckpoint? = nil,
         naturalEndObservedAt: Date? = nil,
         removalGuard: Bool? = nil,
+        allFiniteGuard: UUID? = nil,
+        hardcoreGeneration: UUID? = nil,
         pomodoro: FlintPomodoroPlan? = nil,
         pomodoroObservedPhase: Int? = nil,
         allowListMode: Bool? = nil
@@ -120,6 +124,8 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
         self.remainingCheckpoint = remainingCheckpoint
         self.naturalEndObservedAt = naturalEndObservedAt
         self.removalGuard = removalGuard
+        self.allFiniteGuard = allFiniteGuard
+        self.hardcoreGeneration = hardcoreGeneration
         self.pomodoro = pomodoro
         self.pomodoroObservedPhase = pomodoroObservedPhase
         self.allowListMode = allowListMode
@@ -197,7 +203,7 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             plannedDuration: plannedDuration, startRequestID: startRequestID,
             clockRearmCount: clockRearmCount, remainingCheckpoint: checkpoint,
             naturalEndObservedAt: naturalEndObservedAt ?? self.naturalEndObservedAt,
-            removalGuard: removalGuard, pomodoro: pomodoro,
+            removalGuard: removalGuard, allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration, pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoroObservedPhase, allowListMode: allowListMode)
     }
 
@@ -273,7 +279,7 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             clockRearmCount: countsTowardClockLimit ? (clockRearmCount ?? 0) + 1 : clockRearmCount,
             remainingCheckpoint: remainingCheckpoint,
             naturalEndObservedAt: naturalEndObservedAt,
-            removalGuard: removalGuard,
+            removalGuard: removalGuard, allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
             pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoroObservedPhase,
             allowListMode: allowListMode
@@ -291,7 +297,7 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             contractVersion: contractVersion, origin: origin, ownerID: ownerID,
             plannedDuration: plannedDuration, startRequestID: startRequestID,
             clockRearmCount: clockRearmCount, remainingCheckpoint: remainingCheckpoint,
-            naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard,
+            naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard, allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
             pomodoro: pomodoro, pomodoroObservedPhase: index)
     }
 

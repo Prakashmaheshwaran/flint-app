@@ -55,9 +55,16 @@ final class FlintRuleThresholdTests: XCTestCase {
             protection: .init(timeZoneID: "UTC")))
         FlintLimitThresholds.markReached(old, at: h.now, in: h.defaults, clock: h.clock)
         let arbiter = FlintRuleArbiter(environment: h.environment)
+        guard case .deletionBlocked = arbiter.delete(FlintLimitRule.self, id: old.id,
+            revision: old.revision, confirmation: nil) else { return XCTFail() }
+        guard case let .confirmationRequired(off, _) = arbiter.setEnabled(FlintLimitRule.self,
+            id: old.id, enabled: false, revision: old.revision, confirmation: nil) else { return XCTFail() }
+        XCTAssertEqual(arbiter.setEnabled(FlintLimitRule.self, id: old.id, enabled: false,
+            revision: old.revision, confirmation: off), .applied)
+        let rev = try XCTUnwrap(h.load(FlintLimitRule.self).first).revision
         guard case let .confirmationRequired(ticket, _) = arbiter.delete(FlintLimitRule.self,
-            id: old.id, revision: old.revision, confirmation: nil) else { return XCTFail() }
-        XCTAssertEqual(arbiter.delete(FlintLimitRule.self, id: old.id, revision: old.revision, confirmation: ticket), .applied)
+            id: old.id, revision: rev, confirmation: nil) else { return XCTFail() }
+        XCTAssertEqual(arbiter.delete(FlintLimitRule.self, id: old.id, revision: rev, confirmation: ticket), .applied)
         XCTAssertEqual(arbiter.upsert(old, creating: true), .applied)
         XCTAssertEqual(FlintLimitThresholds.reachedToday(now: h.now, in: h.defaults, clock: h.clock), [:])
     }

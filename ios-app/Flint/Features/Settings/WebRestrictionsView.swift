@@ -11,6 +11,7 @@ struct WebRestrictionsView: View {
     @State private var needsChildRecovery = false
     @State private var outcome: FlintWebRestrictionEditor.Outcome?
     @State private var requestID = UUID().uuidString
+    @State private var blockedDeletion: RuleDeletionGuardPresentation?
 
     init() {
         _restrictions = State(initialValue: .default)
@@ -98,18 +99,27 @@ struct WebRestrictionsView: View {
             }
 
             Section {
-                Text("This filter applies only to Safari. Other browsers are not filtered. "
-                     + "Safari filtering and its side effects cannot be verified in the Simulator.")
+                Text("This filter applies only to Safari. Other browsers are not filtered.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
                 if let message = restrictions.validationMessage {
-                    Section { Text(message).foregroundStyle(FlintBrand.ember) }
+                    Section { Text(message).foregroundStyle(FlintBrand.emberText) }
                 }
                 if let outcome {
                     Section {
                         Text(message(for: outcome))
-                        if outcome == .confirmationRequired {
+                        if case let .deletionBlocked(blockers, nextOpportunity, hasOpenEnded) = outcome {
+                            Button("Why can’t I remove blocked sites?") {
+                                blockedDeletion = RuleDeletionGuardPresentation(
+                                    itemName: "blocked websites",
+                                    itemType: "web",
+                                    stableID: "blockedDomains",
+                                    status: .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
+                                )
+                            }
+                            .accessibilityIdentifier("delete.web.blockedDomains")
+                        } else if outcome == .confirmationRequired {
                             Button("Confirm website changes") { attemptSave(confirmed: true) }
                         } else if case .waiting = outcome {
                             Button("Check wait") { attemptSave() }
@@ -130,6 +140,17 @@ struct WebRestrictionsView: View {
         .navigationTitle("Web & Safari")
         .navigationBarTitleDisplayMode(.inline)
         .disabled(isSaving)
+        .sheet(item: Binding(
+            get: { blockedDeletion.map { WebBlockedSheetItem(presentation: $0) } },
+            set: { if $0 == nil { blockedDeletion = nil } }
+        )) { item in
+            RuleDeletionGuardSheet(
+                presentation: item.presentation,
+                onCheckAgain: { recheckDeletionGuard() },
+                onOpenEmergencyPass: { blockedDeletion = nil },
+                onDismiss: { blockedDeletion = nil }
+            )
+        }
         .task { await refresh() }
         .onChange(of: restrictions) { newValue in
             guard !isReading, newValue != savedConfig else { outcome = nil; return }
@@ -151,7 +172,14 @@ struct WebRestrictionsView: View {
             }.value
             isSaving = false
             outcome = result
-            if result == .saved {
+            if case let .deletionBlocked(blockers, nextOpportunity, hasOpenEnded) = result {
+                blockedDeletion = RuleDeletionGuardPresentation(
+                    itemName: "blocked websites",
+                    itemType: "web",
+                    stableID: "blockedDomains",
+                    status: .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
+                )
+            } else if result == .saved {
                 savedConfig = candidate
                 readState = .available(candidate)
                 needsChildRecovery = false
@@ -159,6 +187,32 @@ struct WebRestrictionsView: View {
             } else if result == .unavailable || result == .busy {
                 await refresh(resetDraft: false)
                 if readState == .busy { outcome = .busy }
+            }
+        }
+    }
+
+    private func recheckDeletionGuard() {
+        Task {
+            let evaluated = await Task.detached(priority: .userInitiated) {
+                FlintRuleDeletionGuard.evaluate()
+            }.value
+            switch evaluated {
+            case .allowed:
+                blockedDeletion = nil
+            case .unavailable:
+                blockedDeletion = RuleDeletionGuardPresentation(
+                    itemName: "blocked websites",
+                    itemType: "web",
+                    stableID: "blockedDomains",
+                    status: .unavailable
+                )
+            case let .blocked(blockers, nextOpportunity, hasOpenEnded):
+                blockedDeletion = RuleDeletionGuardPresentation(
+                    itemName: "blocked websites",
+                    itemType: "web",
+                    stableID: "blockedDomains",
+                    status: .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
+                )
             }
         }
     }
@@ -184,6 +238,8 @@ struct WebRestrictionsView: View {
 
     private func message(for outcome: FlintWebRestrictionEditor.Outcome) -> String {
         switch outcome {
+        case .deletionBlocked:
+            return "Blocked websites can’t be removed while protection is active. Your draft was kept; nothing will be removed automatically."
         case .saved: return "Website rules saved."
         case let .protected(end):
             let deadline = end.map { "Protected until \($0.formatted(date: .abbreviated, time: .shortened)). " }
@@ -250,4 +306,9 @@ private struct DomainListSection: View {
         domains.append(domain)
         input = ""
     }
+}
+
+private struct WebBlockedSheetItem: Identifiable {
+    let id = UUID()
+    let presentation: RuleDeletionGuardPresentation
 }

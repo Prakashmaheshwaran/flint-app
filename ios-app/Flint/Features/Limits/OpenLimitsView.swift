@@ -37,98 +37,175 @@ final class OpenLimitsViewModel: ObservableObject {
     }
 }
 
-/// Create/edit daily quotas of bounded, explicitly accepted access credits. A pushable `View` (no own
-/// `NavigationStack`, like `SleepModeView`) — `LimitsView` links here.
-///
-/// Selected apps/sites stay shielded between accepted credits. Each credit lasts up to five
-/// minutes, clipped at the quota reset; another protection can prevent its use. Native shield
-/// delivery and re-application require physical-device verification.
+/// Daily open-credit quotas: cap how many 5-minute access credits an app or website can use per day.
 struct OpenLimitsView: View {
     @StateObject private var vm = OpenLimitsViewModel()
     @StateObject private var flow = RuleMutationFlow()
     @State private var showAdd = false
     @State private var editing: FlintOpenLimitRule?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        Group {
-            if vm.rules.isEmpty {
-                if vm.health.domains["openLimits"]?.failures.contains(where: { $0.activityName == "openLimits" }) == true {
-                    Text("Saved Open Limits are unavailable. Existing protection was preserved.").padding()
-                } else { emptyState }
-            } else {
-                List {
-                    ForEach(vm.rules) { rule in
-                        Button { editing = rule } label: { row(rule) }
-                            .buttonStyle(.plain)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Open limits")
+                        .flintTitle(30)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button { showAdd = true } label: {
+                        Image(systemName: "plus").font(.system(size: 18, weight: .bold))
                     }
-                    .onDelete { set in
-                        let selected = set.map { vm.rules[$0] }
-                        flow.run(scope: selected.map(\.name).joined(separator: ", "),
-                            operation: { vm.delete(selected, confirmation: $0) },
-                            cancel: { ticket in selected.forEach { vm.cancel($0.id, confirmation: ticket) } })
+                    .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
+                    .accessibilityLabel("New open limit")
+                }
+                .padding(.top, 4)
+
+                if vm.health.domains["openLimits"]?.failures.contains(where: { $0.activityName == "openLimits" }) == true {
+                    FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                        Text("Saved Open Limits are unavailable. Existing protection was preserved.")
+                            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if vm.rules.isEmpty {
+                    FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                        Text("No open limits yet")
+                            .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                            .foregroundStyle(FlintBrand.bone)
+                        Text("Choose how many access credits you can use each day for an app or website. Each accepted credit gives up to 5 minutes, ending sooner at the daily reset. Apps and sites stay blocked between credits.")
+                            .flintSecondary(14)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Add an open limit") { showAdd = true }
+                            .buttonStyle(EmberButtonStyle(height: 48))
+                            .padding(.top, 10)
+                    }
+                } else {
+                    VStack(spacing: 12) {
+                        ForEach(vm.rules) { rule in
+                            row(rule)
+                        }
                     }
                 }
+
+                Text("Each open credit lasts up to 5 minutes and resets daily in the rule’s saved time zone. Another active rule may prevent credit use.")
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.stone)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
         }
-        // The text-only states would otherwise take the form background only behind themselves.
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .flintForm()
-        .navigationTitle("Open Limits")
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { showAdd = true } label: { Image(systemName: "plus") }
-            }
-        }
+        .background(FlintGroundBackground(fadeHeight: 200, glow: 0.10))
+        .flintTabBarInset()
+        .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showAdd) { OpenLimitEditor(rule: nil) { vm.save($0, confirmation: $1, creating: true) } }
-        .sheet(item: $editing) { rule in OpenLimitEditor(rule: rule) { vm.save($0, confirmation: $1) } }
+        .sheet(item: $editing) { rule in
+            OpenLimitEditor(rule: rule, onDelete: { vm.delete(rule, confirmation: $0) }) { vm.save($0, confirmation: $1) }
+        }
         .ruleMutationFlow(flow)
         .onAppear { vm.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "hand.tap")
-                .font(.system(size: 44)).foregroundStyle(FlintBrand.spark)
-            Text("No open limits yet").font(.headline)
-            Text("Choose how many access credits you can use each day for an app or website. "
-                 + "Each accepted credit gives up to 5 minutes, ending sooner at the daily reset. "
-                 + "Apps and sites stay blocked between credits; another rule may prevent their use.")
-                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button { showAdd = true } label: { Text("Add an open limit") }
-                .buttonStyle(.borderedProminent).tint(FlintBrand.spark)
-        }
-        .padding(32)
-    }
-
     private func row(_ rule: FlintOpenLimitRule) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(rule.name).font(.body.weight(.medium))
-                Text("\(rule.opensAllowed) \(rule.opensAllowed == 1 ? "credit" : "credits")/day")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("\(rule.breakLevel.rawValue.capitalized) · \(rule.protection?.timeZoneID ?? TimeZone.current.identifier)")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let protection = rule.protection, protection.queuedChange != nil {
-                    QueuedRuleChangeView(protection: protection) {
-                        flow.run(scope: rule.name, operation: { _ in vm.cancelQueued(rule, expected: protection) })
-                    }
+        let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Open limit")
+        let creditLabel = "\(rule.opensAllowed) \(rule.opensAllowed == 1 ? "open" : "opens")/day"
+        let total = FlintTokens.tokenCount(in: rule.selection)
+
+        let editButton = Button { editing = rule } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(displayName)
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
+                        .fixedSize(horizontal: false, vertical: true)
+                    FlintStatusPill(text: creditLabel, style: rule.enabled ? .ember : .quiet)
                 }
-                if rule.protection?.requiresTierReview == true { Text("Review migrated tier").font(.caption) }
+                Text("\(rule.breakLevel.rawValue.capitalized) · Resets daily (\(rule.protection?.timeZoneID ?? TimeZone.current.identifier))")
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+                if rule.protection?.requiresTierReview == true {
+                    Text("Review migrated tier")
+                        .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.emberText)
+                }
                 if rule.enabled {
-                    Text(FlintRuleProtectionStatus.status(enabled: rule.enabled, activityName: rule.activityName,
-                        domain: "openLimits", health: vm.health, observation: vm.observation,
-                        authorized: AuthorizationCenter.shared.authorizationStatus == .approved).label)
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(FlintRuleProtectionStatus.status(
+                        enabled: rule.enabled,
+                        activityName: rule.activityName,
+                        domain: "openLimits",
+                        health: vm.health,
+                        observation: vm.observation,
+                        authorized: AuthorizationCenter.shared.authorizationStatus == .approved
+                    ).label)
+                    .font(FlintFont.text(12, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.stone)
                 }
             }
-            Spacer()
-            Toggle("", isOn: Binding(get: { rule.enabled }, set: { _ in
-                flow.run(scope: rule.name, operation: { vm.toggle(rule, confirmation: $0) }, cancel: { vm.cancel(rule.id, confirmation: $0) })
-            }))
-                .labelsHidden().tint(FlintBrand.spark)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 4)
+        .buttonStyle(.plain)
+
+        let toggleControl = Toggle(
+            "\(displayName) open limit",
+            isOn: Binding(get: { rule.enabled }, set: { _ in
+                flow.run(scope: rule.name, operation: { vm.toggle(rule, confirmation: $0) }, cancel: { vm.cancel(rule.id, confirmation: $0) })
+            })
+        )
+        .toggleStyle(EmberToggleStyle(showsLabel: false))
+        .fixedSize()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    editButton
+                    HStack {
+                        Text(rule.enabled ? "Enabled" : "Off")
+                            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.mist)
+                            .accessibilityHidden(true)
+                        Spacer()
+                        toggleControl
+                    }
+                }
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    editButton
+                    toggleControl
+                }
+            }
+
+            if total > 0 {
+                FlintAppIconStack(
+                    targets: rule.selection.flintPickedTargets,
+                    size: 28,
+                    border: FlintBrand.card,
+                    limit: 6,
+                    totalCount: total
+                )
+            }
+
+            if let protection = rule.protection, protection.queuedChange != nil {
+                QueuedRuleChangeView(protection: protection) {
+                    flow.run(scope: rule.name, operation: { _ in vm.cancelQueued(rule, expected: protection) })
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+        .contextMenu {
+            Button(role: .destructive) {
+                flow.run(scope: rule.name, operation: { vm.delete(rule, confirmation: $0) },
+                         cancel: { vm.cancel(rule.id, confirmation: $0) })
+            } label: { Label("Delete", systemImage: "trash") }
+        }
     }
 }
 
@@ -138,6 +215,7 @@ struct OpenLimitEditor: View {
     private let existingID: String?
     private let existingEnabled: Bool
     private let original: FlintOpenLimitRule?
+    private let onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)?
     private let onSave: (FlintOpenLimitRule, FlintRuleConfirmation?) -> FlintRuleMutationResult
     @StateObject private var flow = RuleMutationFlow()
 
@@ -146,11 +224,19 @@ struct OpenLimitEditor: View {
     @State private var breakLevel: BreakLevel
     @State private var selection: FamilyActivitySelection
     @State private var showPicker = false
+    @StateObject private var deletionGuard = RuleDeletionGuardMonitor()
+    @State private var showDeletionGuardSheet = false
+    @Environment(\.scenePhase) private var scenePhase
 
-    init(rule: FlintOpenLimitRule?, onSave: @escaping (FlintOpenLimitRule, FlintRuleConfirmation?) -> FlintRuleMutationResult) {
+    init(
+        rule: FlintOpenLimitRule?,
+        onDelete: ((FlintRuleConfirmation?) -> FlintRuleMutationResult)? = nil,
+        onSave: @escaping (FlintOpenLimitRule, FlintRuleConfirmation?) -> FlintRuleMutationResult
+    ) {
         self.existingID = rule?.id
         self.existingEnabled = rule?.enabled ?? true
         self.original = rule
+        self.onDelete = rule == nil ? nil : onDelete
         self.onSave = onSave
         _name = State(initialValue: rule?.name ?? "")
         _opensAllowed = State(initialValue: rule?.opensAllowed ?? 3)
@@ -159,69 +245,161 @@ struct OpenLimitEditor: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section { TextField("Name", text: $name) }
-                Section("Credits per day: \(opensAllowed)") {
-                    Stepper("", value: $opensAllowed, in: 1...20, step: 1).labelsHidden()
-                }
-                Section {
-                    Button { showPicker = true } label: {
-                        HStack {
-                            Text(tokenCount == 0 ? "Choose apps & sites" : "\(tokenCount) selected")
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+        ZStack {
+            FlintBrand.ground.ignoresSafeArea()
+            VStack(spacing: 0) {
+                FlintEditorHeader(
+                    title: existingID == nil ? "New open limit" : "Open limit",
+                    canSave: selectionIssue == nil,
+                    onCancel: { dismiss() },
+                    onSave: { save() }
+                )
+                .padding(.top, 14)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Button { showPicker = true } label: {
+                            HStack(spacing: 12) {
+                                if tokenCount > 0 {
+                                    FlintAppIconStack(
+                                        targets: selection.flintPickedTargets,
+                                        size: 40,
+                                        border: FlintBrand.card,
+                                        limit: 3,
+                                        totalCount: tokenCount
+                                    )
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tokenCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(tokenCount))
+                                        .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
+                                        .foregroundStyle(FlintBrand.bone)
+                                    Text(tokenCount == 0 ? "Apple’s picker" : "Tap to change")
+                                        .font(FlintFont.text(13, relativeTo: .subheadline))
+                                        .foregroundStyle(FlintBrand.mist)
+                                }
+                                Spacer(minLength: 8)
+                                FlintChevron()
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        footerNote
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Name").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
+                            TextField("", text: $name, prompt: Text("Open limit").foregroundColor(FlintBrand.faint))
+                                .accessibilityLabel("Name")
+                                .font(FlintFont.text(22, weight: .bold, relativeTo: .title2))
+                                .foregroundStyle(FlintBrand.bone)
+                                .frame(minHeight: 44)
+                                .overlay(alignment: .bottom) { FlintHairline(opacity: 0.2) }
+                        }
+                        .padding(.horizontal, 4)
+
+                        FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                            Stepper(value: $opensAllowed, in: 1...20, step: 1) {
+                                HStack {
+                                    Text("Opens per day")
+                                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                                        .foregroundStyle(FlintBrand.bone)
+                                    Spacer()
+                                    Text("\(opensAllowed) \(opensAllowed == 1 ? "open" : "opens")")
+                                        .font(FlintFont.display(18, relativeTo: .headline))
+                                        .foregroundStyle(FlintBrand.emberText)
+                                        .monospacedDigit()
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Break level")
+                                .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                                .foregroundStyle(FlintBrand.bone)
+                                .padding(.horizontal, 4)
+                            FlintSegmented(
+                                options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
+                                selection: $breakLevel
+                            )
+                        }
+
+                        if let onDelete, let existingID {
+                            let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? (original?.name ?? "Open limit") : name
+                            RuleDeletionActionRow(
+                                presentation: deletionGuard.presentation(
+                                    itemName: displayName,
+                                    itemType: "openLimit",
+                                    stableID: existingID
+                                )
+                            ) {
+                                if deletionGuard.status == .allowed {
+                                    flow.run(scope: displayName, operation: onDelete,
+                                        cancel: { ticket in FlintOpenLimitsController().cancelPendingChange(existingID, confirmation: ticket) },
+                                        onSaved: { dismiss() })
+                                } else {
+                                    showDeletionGuardSheet = true
+                                }
+                            }
+                            .padding(.top, 8)
                         }
                     }
-                } header: {
-                    Text("Apps & sites")
-                } footer: {
-                    footerText
-                }
-                Section("Break level") {
-                    Picker("Break level", selection: $breakLevel) {
-                        Text("Easy").tag(BreakLevel.easy)
-                        Text("Harder").tag(BreakLevel.harder)
-                        Text("Hardcore").tag(BreakLevel.hardcore)
-                    }
-                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, 32)
                 }
             }
-            .flintForm()
-            .navigationTitle(existingID == nil ? "New open limit" : "Edit open limit")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }
-                        .disabled(selectionIssue != nil)
-                }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
+        }
+        .familyActivityPicker(isPresented: $showPicker, selection: $selection)
+        .sheet(isPresented: $showDeletionGuardSheet) {
+            if let existingID {
+                let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (original?.name ?? "Open limit") : name
+                RuleDeletionGuardSheet(
+                    presentation: deletionGuard.presentation(
+                        itemName: displayName,
+                        itemType: "openLimit",
+                        stableID: existingID
+                    ),
+                    onCheckAgain: { deletionGuard.refresh() },
+                    onOpenEmergencyPass: { dismiss() },
+                    onDismiss: { showDeletionGuardSheet = false }
+                )
             }
-            .familyActivityPicker(isPresented: $showPicker, selection: $selection)
-            .ruleMutationFlow(flow)
+        }
+        .ruleMutationFlow(flow)
+        .onAppear { deletionGuard.refresh() }
+        .onChange(of: scenePhase) { if $0 == .active { deletionGuard.refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in deletionGuard.refresh() }
+        .onChange(of: deletionGuard.status) { status in
+            if showDeletionGuardSheet && status == .allowed { showDeletionGuardSheet = false }
         }
     }
 
-    /// Individually-enforceable tokens only. Whole categories can't be open-limited (Apple's
-    /// tokens are opaque, so a tapped app can't be matched back to a category's counter — see
-    /// `FlintOpenLimitRule`), which is why category picks don't count toward Save here.
     private var tokenCount: Int {
         FlintTokens.tokenCount(in: selection)
     }
 
-    private var footerText: Text {
+    @ViewBuilder private var footerNote: some View {
         if let issue = selectionIssue {
-            return Text(issue.message(for: .openLimit) + (issue == .emptySelection && !selection.categoryTokens.isEmpty
+            Text(issue.message(for: .openLimit) + (issue == .emptySelection && !selection.categoryTokens.isEmpty
                 ? " Open Limits require specific apps or websites; categories cannot be open-limited." : ""))
+                .font(FlintFont.text(13, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.danger)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if !selection.categoryTokens.isEmpty {
+            Text("Categories stay saved but cannot use access credits. Choose individual apps or websites for up to 5 minutes per credit.")
+                .flintSecondary(13)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("Apps and sites stay blocked between credits. Each accepted credit gives up to 5 minutes, ending sooner at the daily reset.")
+                .flintSecondary(13)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        if !selection.categoryTokens.isEmpty {
-            return Text("Categories stay saved but cannot use access credits. "
-                        + "Choose individual apps or websites for up to 5 minutes per credit.")
-        }
-        return Text("Apps and sites stay blocked between credits. Each accepted credit gives up to 5 minutes, "
-                    + "ending sooner at the daily reset. Another protection may prevent credit use.")
     }
 
     private func save() {

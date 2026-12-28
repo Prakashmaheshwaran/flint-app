@@ -11,6 +11,19 @@ private struct LegacyArmingDomainReport: Codable {
 /// App-Group round-trip. (The DeviceActivity registrations whose outcomes this ledger records
 /// are device-gated, like every shield.)
 final class FlintArmingHealthTests: XCTestCase {
+    func testScheduleListDistinguishesUnreadableFromEmptyAndMonitorFailure() {
+        let health = FlintArmingHealth()
+        XCTAssertNil(health.scheduleListFailure(readFailed: false))
+        XCTAssertEqual(health.scheduleListFailure(readFailed: true), "Flint couldn’t read your saved schedules. Try again.")
+        let monitor = FlintArmingHealth.Failure(activityName: "flint.schedule.a", reason: "Registration failed")
+        let individual = health.replacing("schedules", with: .init(attempted: 1, failures: [monitor]))
+        XCTAssertNil(individual.scheduleListFailure(readFailed: false))
+        let domain = FlintArmingHealth.Failure(activityName: "schedules", reason: "Recovery required")
+        let failed = health.replacing("schedules", with: .init(attempted: 0, failures: [monitor, domain]))
+        XCTAssertEqual(failed.scheduleListFailure(readFailed: true), domain.reason)
+        XCTAssertEqual(failed.scheduleListFailure(readFailed: false), domain.reason)
+    }
+
 
     func testEmptyLedgerIsHealthyAndQuiet() {
         let health = FlintArmingHealth()

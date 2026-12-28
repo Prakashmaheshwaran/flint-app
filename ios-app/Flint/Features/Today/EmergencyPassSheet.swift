@@ -2,7 +2,7 @@ import SwiftUI
 import FlintCore
 
 /// One explicit confirmation surface for Sessions, Settings and PIN-independent recovery.
-/// Holds last two seconds; the accessible alternative presents the same scope, then confirms.
+/// States scope, availability, and consequence before confirmation while preserving cancel and dismissal.
 struct EmergencyPassSheet: View {
     let onKeep: () -> Void
     let onApplied: () -> Void
@@ -26,39 +26,40 @@ struct EmergencyPassSheet: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color(hex: 0x05060A).opacity(0.6).ignoresSafeArea().onTapGesture(perform: onKeep)
+            Color.black.opacity(0.5).ignoresSafeArea().onTapGesture(perform: onKeep)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     FlintSheetGrabber()
                     HStack {
                         Spacer()
-                        Button("Done", action: onKeep).buttonStyle(GhostButtonStyle(height: 38))
+                        Button("Done", action: onKeep).buttonStyle(GhostButtonStyle(height: 44))
                             .accessibilityLabel("Keep focusing")
                             .accessibilityInputLabels([Text("Done"), Text("Keep focusing")])
                     }
                     VStack(alignment: .leading, spacing: 0) {
                         ZStack {
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .fill(FlintBrand.ember.opacity(0.14))
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(FlintBrand.ember.opacity(0.5))
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(FlintBrand.emberText.opacity(0.5))
                             Image(systemName: "key.viewfinder")
-                                .font(.system(size: 26, weight: .regular))
-                                .foregroundStyle(FlintBrand.ember)
+                                .font(.system(size: 24, weight: .medium))
+                                .foregroundStyle(FlintBrand.emberText)
                         }
-                        .frame(width: 64, height: 64)
+                        .frame(width: 56, height: 56)
                         .accessibilityHidden(true)
                         Text(status?.pass.isRecovering == true ? "Recovery" : "Use your Emergency Pass?")
                             .flintTitle(26)
-                            .padding(.top, 18)
+                            .padding(.top, 16)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("One pass per rolling 7 days after use. Global recovery lasts up to 60 minutes; you can resume sooner.")
+                            .accessibilityAddTraits(.isHeader)
+                        Text("One pass per rolling 7 days after use. Global recovery pauses active protection for up to 60 minutes; you can resume sooner.")
                             .flintSecondary(15)
                             .lineSpacing(3)
-                            .padding(.top, 10)
+                            .padding(.top, 8)
                             .fixedSize(horizontal: false, vertical: true)
                         passTiles
-                            .padding(.top, 18)
+                            .padding(.top, 16)
                     }
                     if status?.timeUncertain == true {
                         Text("Times are estimates adjusted after a restart or clock change. The pass stays spent.")
@@ -69,10 +70,13 @@ struct EmergencyPassSheet: View {
                     } else if let preview {
                         confirmation(preview)
                     } else if let error {
-                        Text(error).flintSecondary(15)
+                        FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                            Text(error).flintSecondary(14).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     if let error, preview != nil || status?.pass.isRecovering == true {
                         Text(error).font(FlintFont.text(14)).foregroundStyle(FlintBrand.danger)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if status?.needsApplication == true, status?.pass.isRecovering != true {
                         Text("The pass was saved. Finish its remaining work before starting new protection.").flintSecondary(14)
@@ -81,12 +85,11 @@ struct EmergencyPassSheet: View {
                     Button("Refresh status", action: refresh).buttonStyle(QuietButtonStyle())
                     FlintPrivacyNote(text: "Your rules and counters stay on this iPhone.", color: FlintBrand.stone)
                 }
-                .padding(24)
+                .padding(20)
             }
-            .frame(maxHeight: 670)
-            .background(UnevenTop(radius: 32).fill(FlintBrand.sheet).ignoresSafeArea(edges: .bottom))
+            .frame(maxHeight: 680)
+            .background(UnevenTop(radius: 28).fill(FlintBrand.sheet).ignoresSafeArea(edges: .bottom))
         }
-        .preferredColorScheme(.dark)
         .onAppear(perform: refresh)
         .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { _ in refresh() }
         .confirmationDialog("Use this Emergency Pass?", isPresented: $accessibleConfirmation, titleVisibility: .visible) {
@@ -105,14 +108,11 @@ struct EmergencyPassSheet: View {
         .accessibilityAddTraits(.isModal)
     }
 
-    /// The two honest numbers this sheet knows: whether a pass is available, and when the next
-    /// one arrives. No invented session clock — the underlying screen already shows it.
     private var passTiles: some View {
-        HStack(spacing: 8) {
-            passTile(value: status?.isAvailable == true ? "1" : "0",
-                     label: status?.isAvailable == true ? "pass left this week" : "passes left this week",
-                     ember: status?.isAvailable == true)
-            passTile(value: nextPassValue, label: "next pass", ember: false)
+        let tiles = EmergencyPassSheetTiles(status: status)
+        return HStack(spacing: 10) {
+            passTile(value: tiles.countValue, label: tiles.countLabel, ember: tiles.isHighlighted)
+            passTile(value: tiles.nextPassValue, label: "next pass", ember: false)
         }
         .accessibilityElement(children: .combine)
     }
@@ -131,29 +131,35 @@ struct EmergencyPassSheet: View {
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(ember ? FlintBrand.ember.opacity(0.10) : FlintBrand.bone(0.05)))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(ember ? FlintBrand.ember.opacity(0.3) : FlintBrand.bone(0.08)))
-    }
-
-    private var nextPassValue: String {
-        guard let date = status?.nextAvailableAt else { return status?.isAvailable == true ? "Ready" : "—" }
-        return date.formatted(.dateTime.month(.abbreviated).day())
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .fill(ember ? FlintBrand.ember.opacity(0.10) : FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(ember ? FlintBrand.emberText.opacity(0.45) : FlintBrand.border))
     }
 
     private func confirmation(_ preview: FlintPassPreview) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("End these sessions now").flintEyebrow()
-            if preview.scope.sessions.isEmpty { Text("No transient session").flintSecondary(14) }
-            ForEach(preview.scope.sessions) { Text(EmergencyPassDisclosure.session($0, redacted: redacted)).flintSecondary(15) }
-            Text("Suspend these active commitments").flintEyebrow()
-            commitmentList(preview.scope.rules)
-            Text("All personal protection pauses, including rules starting during recovery. Safari child restrictions and eligible removal guards release. Pending waits and access grants cancel; counters stay spent.")
-                .flintSecondary(14)
-            Text("Resume estimate: \(FlintEmergencyPassStatus.dateText(preview.resumeAt))").flintSecondary(14)
-            Text("Next pass estimate: \(FlintEmergencyPassStatus.dateText(preview.nextPassAt))").flintSecondary(14)
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                Text("End these sessions now").flintEyebrow()
+                if preview.scope.sessions.isEmpty { Text("No transient session").flintSecondary(14) }
+                ForEach(preview.scope.sessions) { Text(EmergencyPassDisclosure.session($0, redacted: redacted)).flintSecondary(15) }
+
+                FlintHairline().padding(.vertical, 6)
+
+                Text("Suspend these active commitments").flintEyebrow()
+                commitmentList(preview.scope.rules)
+
+                FlintHairline().padding(.vertical, 6)
+
+                Text("All personal protection pauses, including rules starting during recovery. Safari child restrictions and eligible removal guards release. Pending waits and access grants cancel; counters stay spent.")
+                    .flintSecondary(13)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Resume estimate: \(FlintEmergencyPassStatus.dateText(preview.resumeAt))")
+                    .font(FlintFont.text(13, weight: .semibold)).foregroundStyle(FlintBrand.bone).padding(.top, 4)
+                Text("Next pass estimate: \(FlintEmergencyPassStatus.dateText(preview.nextPassAt))")
+                    .flintSecondary(13)
+            }
             holdButton(preview)
             Button("Use pass with confirmation…") {
                 accessiblePreview = preview
@@ -174,14 +180,18 @@ struct EmergencyPassSheet: View {
             if let ended = status?.recovery?.scope.sessions, !ended.isEmpty {
                 Text("Ended: \(ended.map { EmergencyPassDisclosure.session($0, redacted: redacted) }.joined(separator: ", "))").flintSecondary(14)
             }
-            Text("Active commitments suspended now").flintEyebrow()
-            if let scope { commitmentList(scope.rules) }
-            else { Text("The current commitment list is unavailable. Refresh status.").flintSecondary(14) }
-            Text("Expected at the recovery end").flintEyebrow()
-            if let resumingScope { commitmentList(resumingScope.rules) }
-            else { Text("Flint couldn't read the complete resume list. Refresh status.").flintSecondary(14) }
-            Text("Rules keep their original ends. An occurrence ending during recovery will not replay. New sessions require you to resume first.")
-                .flintSecondary(14)
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                Text("Active commitments suspended now").flintEyebrow()
+                if let scope { commitmentList(scope.rules) }
+                else { Text("The current commitment list is unavailable. Refresh status.").flintSecondary(14) }
+                FlintHairline().padding(.vertical, 6)
+                Text("Expected at the recovery end").flintEyebrow()
+                if let resumingScope { commitmentList(resumingScope.rules) }
+                else { Text("Flint couldn't read the complete resume list. Refresh status.").flintSecondary(14) }
+                Text("Rules keep their original ends. An occurrence ending during recovery will not replay. New sessions require you to resume first.")
+                    .flintSecondary(13)
+                    .padding(.top, 4)
+            }
             Button("Resume protection now") { apply(controller.resumeNow()) }
                 .buttonStyle(BoneButtonStyle())
             if !(scope?.rules.isEmpty ?? true) {
@@ -189,7 +199,7 @@ struct EmergencyPassSheet: View {
                     disablingScope = scope
                     disableConfirmation = true
                 }
-                    .buttonStyle(QuietButtonStyle())
+                    .buttonStyle(QuietButtonStyle(color: FlintBrand.danger))
             }
             Button("Retry recovery application") { apply(controller.reconcile()) }
                 .buttonStyle(QuietButtonStyle())
@@ -209,13 +219,15 @@ struct EmergencyPassSheet: View {
     private func holdButton(_ preview: FlintPassPreview) -> some View {
         ZStack(alignment: .leading) {
             GeometryReader { geometry in
-                Rectangle().fill(FlintBrand.ember.opacity(0.2)).frame(width: geometry.size.width * fill)
+                Rectangle().fill(FlintBrand.ember.opacity(0.24)).frame(width: geometry.size.width * fill)
             }
-            Text("Hold for 2 seconds to use pass").font(FlintFont.text(15, weight: .medium))
+            Text("Hold for 2 seconds to use pass")
+                .font(FlintFont.text(15, weight: .semibold))
+                .foregroundStyle(FlintBrand.bone)
                 .frame(maxWidth: .infinity)
         }
         .frame(height: 52).clipShape(Capsule())
-        .overlay(Capsule().strokeBorder(FlintBrand.ember.opacity(0.5)))
+        .overlay(Capsule().strokeBorder(FlintBrand.emberText.opacity(0.75)))
         .contentShape(Capsule())
         .onLongPressGesture(minimumDuration: 2, pressing: { pressing in
             holding = pressing
@@ -276,16 +288,12 @@ struct EmergencyPassSheet: View {
         guard !accessibleConfirmation, !disableConfirmation, !holding else { return }
         let request = UUID(); refreshID = request
         Task {
-            // Construct the controller in the worker task; no view/controller capture crosses
-            // actors. Only immutable Sendable snapshots return to the main actor.
             let update = await Task.detached(priority: .utility) {
                 let reader = FlintEmergencyPassController()
                 return (reader.status(), reader.currentScope(), reader.resumingScope(), reader.preview())
             }.value
             guard refreshID == request, !accessibleConfirmation, !disableConfirmation, !holding else { return }
             status = try? update.0.get()
-            // Once read-back proves this operation committed, subsequent explicit uses get a new
-            // ID. Recovery retries use reconcile(), while an ambiguous read retains the old ID.
             if status?.recovery?.operationID == operationID { operationID = UUID().uuidString }
             scope = try? update.1.get()
             resumingScope = try? update.2.get()
@@ -295,6 +303,27 @@ struct EmergencyPassSheet: View {
                 preview = nil
                 if status?.pass.isRecovering != true { error = failure.localizedDescription }
             }
+        }
+    }
+}
+
+/// Pure summary tiles for `EmergencyPassSheet`. Uses `hasAvailablePass` so an unspent pass
+/// with no active rules (`.nothingToRecover`) still reports 1 pass left / Ready instead of 0 / —.
+struct EmergencyPassSheetTiles: Equatable {
+    let countValue: String
+    let countLabel: String
+    let isHighlighted: Bool
+    let nextPassValue: String
+
+    init(status: FlintEmergencyPassStatus?) {
+        let ready = status?.hasAvailablePass == true
+        countValue = ready ? "1" : "0"
+        countLabel = ready ? "pass left this week" : "passes left this week"
+        isHighlighted = ready
+        if let date = status?.nextAvailableAt {
+            nextPassValue = date.formatted(.dateTime.month(.abbreviated).day())
+        } else {
+            nextPassValue = ready ? "Ready" : "—"
         }
     }
 }

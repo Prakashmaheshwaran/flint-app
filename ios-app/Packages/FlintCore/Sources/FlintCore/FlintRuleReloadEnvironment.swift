@@ -10,33 +10,118 @@ enum FlintDesiredRules {
     typealias Key = FlintRuleStoreKey
     private struct Marker: Codable { let schema: Int }
 
+    /// Called inside the pair snapshot, before bootstrap, ownership, or migration
+    /// writes. A receipt or an earlier empty commit cannot prove Sleep was unused.
+    static func sleepIntentIsReadable(in defaults: UserDefaults, proposed: [FlintScheduleRule]? = nil) -> Bool {
+        let config: FlintSleepConfig
+        do {
+            guard let saved = try FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults) else {
+                // Standalone legacy rules can predate the Sleep editor.
+                if defaults.ruleObject("flint.sleepConfig.original.adr012") == nil { return true }
+                FlintStorageDiagnostics.note("Sleep configuration missing")
+                return false
+            }
+            config = saved
+        } catch {
+            FlintStorageDiagnostics.note("Sleep configuration validation failed")
+            return false
+        }
+        let rules: [FlintScheduleRule]
+        if let proposed {
+            rules = proposed
+        } else {
+            guard let raw = FlintSleepPair.object(Key.schedules.rawValue, in: defaults) else {
+                if !config.enabled { return true }
+                FlintStorageDiagnostics.note("Sleep enabled with missing schedules")
+                return false
+            }
+            guard let data = raw as? Data,
+                  let saved = try? JSONDecoder().decode([FlintScheduleRule].self, from: data) else {
+                FlintStorageDiagnostics.note("Saved rule validation failed")
+                return false
+            }
+            rules = saved
+        }
+        return matchesSleep(config, rules: rules)
+    }
+
+    static func matchesSleep(_ config: FlintSleepConfig, rules: [FlintScheduleRule]) -> Bool {
+        // Rules can change tiers independently. A queued Sleep edit also saves
+        // the new intent while the previous occurrence remains protected.
+        func matches(_ id: String, required: Bool) -> Bool {
+            let windows = rules.filter { $0.id == id }
+            guard let rule = windows.first else { return !required }
+            guard windows.count == 1 else { return false }
+            if rule.enabled == required { return true }
+            // Sleep queues removal as a delete. An unrelated edit cannot
+            // explain a disabled config with an active window.
+            guard !required, let change = rule.protection?.queuedChange else { return false }
+            return change.action == .delete && change.snapshot == nil
+        }
+        guard matches(FlintSleepRulesController.nightID, required: config.enabled && config.sleepAssist != .off),
+              matches(FlintSleepRulesController.morningID, required: config.enabled && config.morningAssist == .fullAssist) else {
+            FlintStorageDiagnostics.note("Sleep protection does not match saved schedules")
+            return false
+        }
+        return true
+    }
+
     static func load<Rule: FlintGatedRule>(_ type: Rule.Type, key: Key, from defaults: UserDefaults?,
                                          at now: Date = Date(), migrating: Bool = true,
                                          recoveryDirectory: URL? = FlintRuleRecovery.directory,
                                          nativeActivities: Set<String>? = nil,
                                          ledgerState: (() -> FlintLedgerState?)? = nil) -> [Rule]? {
-        guard let defaults, defaults.flintSynchronize() else { return nil }
+        guard let defaults else { FlintStorageDiagnostics.note("Saved rule preferences unavailable"); return nil }
+        if key != .schedules {
+            guard defaults.ruleReadReady else { return nil }
+            return loadLocked(type, key: key, from: defaults, at: now, migrating: migrating,
+                recoveryDirectory: recoveryDirectory, nativeActivities: nativeActivities, ledgerState: ledgerState)
+        }
+        return FlintSleepPair.access(defaults, recover: migrating) {
+            loadLocked(type, key: key, from: defaults, at: now, migrating: migrating,
+                       recoveryDirectory: recoveryDirectory, nativeActivities: nativeActivities, ledgerState: ledgerState)
+        } ?? nil
+    }
+
+    private static func loadLocked<Rule: FlintGatedRule>(_ type: Rule.Type, key: Key, from defaults: UserDefaults,
+        at now: Date, migrating: Bool, recoveryDirectory: URL?, nativeActivities: Set<String>?,
+        ledgerState: (() -> FlintLedgerState?)?) -> [Rule]? {
         let initialization = FlintRuleInitialization.receipt(in: defaults)
-        guard initialization != .invalid, initialization != .preparing else { return nil }
+        guard initialization != .invalid, initialization != .preparing else {
+            FlintStorageDiagnostics.note("Rule receipt invalid or incomplete"); return nil
+        }
         guard FlintRuleRecovery.available(key.original, defaults: defaults, directory: recoveryDirectory),
               FlintRuleRecovery.available(key.rawValue + ".quarantine.adr012", defaults: defaults,
-                directory: recoveryDirectory) else { return nil }
-        let marker = defaults.object(forKey: key.marker)
-        guard initialization != .complete || marker != nil else { return nil }
+                directory: recoveryDirectory) else { FlintStorageDiagnostics.note("Rule recovery data unreadable"); return nil }
+        func stored(_ name: String) -> Any? {
+            key == .schedules ? FlintSleepPair.object(name, in: defaults) : defaults.ruleObject(name)
+        }
+        let marker = stored(key.marker)
+        guard initialization != .complete || marker != nil else {
+            FlintStorageDiagnostics.note("Rule marker missing"); return nil
+        }
         if let marker {
             guard let data = marker as? Data,
                   let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   Set(fields.keys) == ["schema"],
-                  let decoded = try? JSONDecoder().decode(Marker.self, from: data), decoded.schema == 1 else { return nil }
+                  let decoded = try? JSONDecoder().decode(Marker.self, from: data), decoded.schema == 1 else {
+                FlintStorageDiagnostics.note("Rule marker invalid"); return nil
+            }
         }
-        guard let object = defaults.object(forKey: key.rawValue) else {
+        guard let object = stored(key.rawValue) else {
+            guard key != .schedules || sleepIntentIsReadable(in: defaults) else { return nil }
+            // The live host commits even a never-used domain. A display
+            // fallback or extension cannot infer [] after bootstrap failed.
+            guard !defaults.usesRuleIndex else {
+                FlintStorageDiagnostics.note("Saved rule domain not initialized"); return nil
+            }
             // A deleted key on an established domain must never mean "remove all activities".
-            guard marker == nil, defaults.object(forKey: key.original) == nil,
-                  defaults.object(forKey: key.rawValue + ".quarantine.adr012") == nil,
+            guard marker == nil, defaults.ruleObject(key.original) == nil,
+                  defaults.ruleObject(key.rawValue + ".quarantine.adr012") == nil,
                   !FlintRuleInitialization.hasDomainEvidence(key, in: defaults,
                     activities: nativeActivities ?? Set(DeviceActivityCenter().activities.map(\.rawValue)),
                     ledger: (ledgerState ?? { FlintProtectionLedger.appGroup().flatMap { try? $0.peek().get() } })(),
-                    directory: recoveryDirectory) else { return nil }
+                    directory: recoveryDirectory) else { FlintStorageDiagnostics.note("Established rule data missing"); return nil }
             // A read-only peek may describe an actually empty installation. Serialized host
             // startup/mutation writes the positive receipt and all three domains together.
             return []
@@ -49,11 +134,16 @@ enum FlintDesiredRules {
               // The marker is written only after every record has current metadata. Losing
               // that metadata later is corruption, never another import of legacy rights.
               rules.allSatisfy({ $0.validationIssue == nil && (marker == nil || $0.protection != nil) }) else {
-            if migrating, defaults.object(forKey: key.rawValue + ".quarantine.adr012") == nil {
+            FlintStorageDiagnostics.note("Saved rule validation failed")
+            if migrating, defaults.ruleObject(key.rawValue + ".quarantine.adr012") == nil {
                 FlintRuleRecovery.retain(object, key: key.rawValue + ".quarantine.adr012",
                     defaults: defaults, directory: recoveryDirectory)
             }
             return nil
+        }
+        if key == .schedules {
+            guard let schedules = rules as? [FlintScheduleRule],
+                  sleepIntentIsReadable(in: defaults, proposed: schedules) else { return nil }
         }
         // R-07: a persisted ADR-012 record with retained finite evidence but no time anchor
         // (written before PC-54/55 support, or with the optional field selectively lost)
@@ -97,15 +187,27 @@ enum FlintDesiredRules {
     static func unavailable(_ domain: String, previous: FlintArmingHealth) -> FlintArmingHealth.DomainReport {
         .init(enabled: previous.domains[domain]?.enabled ?? 0, attempted: 0, armed: 0,
               failures: [.init(activityName: domain,
-                reason: "Saved rules are unavailable and need recovery. Existing finite protection was preserved; Flint did not change registrations or shields. Restore a known-good device backup or try again after updating Flint. Your saved data was retained for recovery.")])
+                reason: domain == "schedules" ? FlintArmingHealth.scheduleReadFailure :
+                    "Saved rules are unavailable and need recovery. Existing finite protection was preserved; Flint did not change registrations or shields. Restore a known-good device backup or try again after updating Flint. Your saved data was retained for recovery.")])
     }
 
     static func save<Rule: FlintGatedRule>(_ rules: [Rule], key: Key, to defaults: UserDefaults?,
-        encode: ([Rule]) throws -> Data = { try JSONEncoder().encode($0) }) -> Bool {
-        guard let defaults, defaults.flintSynchronize(), Set(rules.map(\.id)).count == rules.count,
+        encode: ([Rule]) throws -> Data = { try JSONEncoder().encode($0) },
+        sleepData: Data? = nil) -> Bool {
+        guard let defaults, defaults.ruleReadReady, Set(rules.map(\.id)).count == rules.count,
               rules.allSatisfy({ $0.validationIssue == nil && $0.protection != nil }),
               let data = try? encode(rules),
               let marker = try? JSONEncoder().encode(Marker(schema: 1)) else { return false }
+        if key != .schedules {
+            return sleepData == nil && saveDomain(data, marker: marker, key: key, defaults: defaults)
+        }
+        return FlintSleepPair.access(defaults) {
+            FlintSleepPair.commit(sleepData, rules: data, marker: marker, in: defaults)
+        } == true
+    }
+
+    private static func saveDomain(_ data: Data, marker: Data, key: Key, defaults: UserDefaults) -> Bool {
+        if defaults.usesRuleIndex { return defaults.commitRuleValues([key.rawValue: data, key.marker: marker]) }
         let previous = defaults.object(forKey: key.rawValue)
         let previousMarker = defaults.object(forKey: key.marker)
         var saved = false
@@ -216,6 +318,10 @@ struct FlintRuleReloadEnvironment {
     var existingWebStores: (() -> Bool?)? = nil
     var captureRemovalGuard: (UserDefaults?) -> Bool = { FlintRemovalGuardSettings.capture(defaults: $0) }
     var reconcileRemovalGuard: () -> Void = { FlintRemovalGuardReconciler.reconcile() }
+    /// Read-only hint for missed boundaries. Only the locked, validated owner can mutate a store.
+    var scheduleStoreMismatch: ((FlintScheduleRule, Bool) -> Bool)?
+    var verifyScheduleStore: ((FlintScheduleRule, Bool) -> Bool)?
+    var scheduleCheckStore: FlintGroupStore?
 
     /// The caller holds the transition lock. Checkpoint before decisions, but do not freeze a
     /// successor here: queued changes must apply before the next occurrence can be accepted.
@@ -265,6 +371,8 @@ struct FlintRuleReloadEnvironment {
                         next[index].breakLevel == .hardcore && captureRemovalGuard(defaults)
                     }
                     next[index].protection?.removalGuard = capture
+                    next[index].protection?.hardcoreGeneration = capture == true ? FlintRemovalGuardSettings.hardcoreGeneration(defaults) : nil
+                    next[index].protection?.allFiniteGuard = current.flatMap { FlintRemovalGuardSettings.captureFinite(defaults: defaults, start: $0.start) }
                 }
                 next[index].protection?.occurrence = current
                 changed.append(next[index])
@@ -280,7 +388,7 @@ struct FlintRuleReloadEnvironment {
                 clearStore(rule.storeName)
             }
         }
-        if !changed.isEmpty { reconcileRemovalGuard() }
+        if !changed.isEmpty { FlintRuleStoreLock.afterUnlock(environment: self, reconcileRemovalGuard) }
         return next
     }
 
@@ -305,7 +413,7 @@ struct FlintRuleReloadEnvironment {
                 group.saveArmingHealth(group.loadArmingHealth().replacing(domain, with: report))
             }, loadHealth: { group?.loadArmingHealth() ?? .init() },
             reconcileOpenCredits: { FlintOpenCredit.reconcile() },
-            lockDirectory: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: FlintGroupStore.appGroupID)?
+            lockDirectory: FlintGroupStore.container?
                 .appendingPathComponent("FlintRules", isDirectory: true),
             timeLimitIsShielded: { limit, now in
                 let store = ManagedSettingsStore(named: .init(limit.storeName))
@@ -316,7 +424,9 @@ struct FlintRuleReloadEnvironment {
             }, withTransitionBoundary: { body in
                 // One cross-process order: session transition → rule domain → ledger.
                 FlintSessionController().withTransition {
-                    guard FlintEmergencyPassController.prepareForPolicyMutation() else { return false }
+                    guard FlintEmergencyPassController.prepareForPolicyMutation() else {
+                        FlintStorageDiagnostics.note("Pass preparation unavailable"); return false
+                    }
                     body(); return true
                 } ?? false
             }, markLimitThreshold: { FlintLimitThresholds.markReached($0, at: $1) },
@@ -328,7 +438,18 @@ struct FlintRuleReloadEnvironment {
             recoveryGate: { FlintPassRecoveryGate.read() },
             observeLimitThreshold: { activity, event in
                 _ = FlintEmergencyPassController().noteTimeLimitThreshold(activity: activity, event: event)
-            }, ordinaryPolicyDidChange: { FlintOrdinaryBreaks.policyDidChange() })
+            }, ordinaryPolicyDidChange: { FlintOrdinaryBreaks.policyDidChange() },
+            scheduleStoreMismatch: { rule, active in
+                let store = ManagedSettingsStore(named: .init(rule.storeName))
+                let shielded = store.shield.applications != nil || store.shield.applicationCategories != nil
+                    || store.shield.webDomains != nil || store.shield.webDomainCategories != nil
+                guard active else { return shielded }
+                guard !shielded else { return false }
+                if rule.allowList { return true }
+                let selection = FlintOrdinaryBreaks.filteredSelection(rule.selection, storeName: rule.storeName)
+                return !selection.applicationTokens.isEmpty || !selection.categoryTokens.isEmpty
+                    || !selection.webDomainTokens.isEmpty
+            }, verifyScheduleStore: FlintRuleShield.verified, scheduleCheckStore: group)
     }
 }
 #endif

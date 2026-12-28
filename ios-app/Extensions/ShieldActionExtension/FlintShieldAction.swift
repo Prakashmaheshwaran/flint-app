@@ -12,7 +12,7 @@ final class FlintShieldAction: ShieldActionDelegate {
     ) {
         completionHandler(ShieldCreditAction.response(to: action,
                                                       acceptanceEnabled: FlintOpenCredit.shieldAcceptanceEnabled) {
-            (try? FlintOpenCredit.accept(for: application).get()) != nil
+            FlintGroupStore.scheduleStorageReady && (try? FlintOpenCredit.accept(for: application).get()) != nil
         })
     }
 
@@ -22,7 +22,7 @@ final class FlintShieldAction: ShieldActionDelegate {
     ) {
         completionHandler(ShieldCreditAction.response(to: action,
                                                       acceptanceEnabled: FlintOpenCredit.shieldAcceptanceEnabled) {
-            (try? FlintOpenCredit.accept(for: webDomain).get()) != nil
+            FlintGroupStore.scheduleStorageReady && (try? FlintOpenCredit.accept(for: webDomain).get()) != nil
         })
     }
 

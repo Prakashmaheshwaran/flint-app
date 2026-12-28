@@ -152,6 +152,16 @@ public struct FlintArmingHealth: Codable, Equatable {
 
     public var isHealthy: Bool { failures.isEmpty }
 
+    static let scheduleReadFailure = "Flint couldn’t read your saved schedules. Try again."
+
+    /// Domain failures concern the saved list; individual monitor failures belong to their rules.
+    public func scheduleListFailure(readFailed: Bool) -> String? {
+        if let failure = domains["schedules"]?.failures.first(where: { $0.activityName == "schedules" }) {
+            return failure.reason
+        }
+        return readFailed ? Self.scheduleReadFailure : nil
+    }
+
     /// True when registrations are close enough to the OS cap that the next few rules are at
     /// risk — the UI warns while there is still room to consolidate.
     public var isNearCap: Bool {

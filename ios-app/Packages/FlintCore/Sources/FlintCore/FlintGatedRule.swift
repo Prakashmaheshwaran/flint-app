@@ -215,6 +215,37 @@ extension FlintOpenLimitRule: FlintGatedRule {
 /// Every write completely assigns the fields this store owns. A mode flip must not retain
 /// .all() domains or old explicit app shields (R-35, PC-11/65).
 enum FlintRuleShield {
+    static func verified(_ rule: FlintScheduleRule, active: Bool) -> Bool {
+        let status = AuthorizationCenter.shared.authorizationStatus
+        if status != .approved {
+            guard #available(iOS 26.4, *), status == .approvedWithDataAccess else { return false }
+        }
+        let store = FlintManagedRuleShieldWriter(store: ManagedSettingsStore(named: .init(rule.storeName)))
+        if !active { return matches(rule, selection: nil, store: store) }
+        guard FlintSelectionValidation.armIssue(for: rule.selection, context: rule.allowList ? .allowList : .blockList) == nil,
+              let selection = FlintOrdinaryBreaks.verifiedSelection(rule.selection, storeName: rule.storeName,
+                                                                   allowList: rule.allowList) else { return false }
+        return matches(rule, selection: selection, store: store)
+    }
+
+    /// nil means inactive. An active selection can also be empty during a break.
+    static func matches(_ rule: FlintScheduleRule, selection: FamilyActivitySelection?,
+                        store: FlintRuleShieldReading) -> Bool {
+        guard let selection else {
+            return store.currentApplications == nil && store.currentApplicationCategories == nil
+                && store.currentWebDomains == nil && store.currentWebDomainCategories == nil
+        }
+        if rule.allowList {
+            return store.currentApplications == nil && store.currentWebDomains == nil
+                && store.currentApplicationCategories == .all(except: selection.applicationTokens)
+                && store.currentWebDomainCategories == .all()
+        }
+        return store.currentApplications == (selection.applicationTokens.isEmpty ? nil : selection.applicationTokens)
+            && store.currentWebDomains == (selection.webDomainTokens.isEmpty ? nil : selection.webDomainTokens)
+            && store.currentApplicationCategories == (selection.categoryTokens.isEmpty ? nil : .specific(selection.categoryTokens))
+            && store.currentWebDomainCategories == nil
+    }
+
     @discardableResult
     static func apply<Rule: FlintGatedRule>(_ rule: Rule, clock: FlintClock = .system) -> Bool {
         FlintSessionController().withTransition {

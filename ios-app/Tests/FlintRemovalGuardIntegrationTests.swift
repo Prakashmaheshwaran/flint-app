@@ -13,7 +13,9 @@ final class FlintRemovalGuardIntegrationTests: XCTestCase {
             let failed = FlintProtectionReconciler.removalGuardReport(.init(decision: decision))
             XCTAssertEqual(failed.attempted, 1)
             XCTAssertEqual(failed.failures.count, 1)
-            let applied = FlintProtectionReconciler.removalGuardReport(.init(decision: decision, applied: true, migrated: true))
+            let unfinalized = FlintProtectionReconciler.removalGuardReport(.init(decision: decision, applied: true, migrated: true))
+            XCTAssertEqual(unfinalized.failures.count, 1)
+            let applied = FlintProtectionReconciler.removalGuardReport(.init(decision: decision, applied: true, migrated: true, offFinalized: true))
             XCTAssertTrue(applied.failures.isEmpty)
         }
     }
@@ -78,6 +80,402 @@ final class FlintRemovalGuardIntegrationTests: XCTestCase {
         XCTAssertNil(h.rules.load(FlintScheduleRule.self).first?.protection?.removalGuard)
         XCTAssertNil(h.guardValue)
         XCTAssertNil(h.store.session?.removalGuard)
+    }
+
+    func testLegacyQueuedDeleteNeutralizationBeforeExpirySurvivesNextRollover() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        var rule = h.install(h.schedule(tier: .hardcore))
+        let window = try XCTUnwrap(rule.protection?.occurrence)
+        let revision = rule.revision
+        let fingerprint = "delete:\(rule.id)"
+        rule.protection?.queuedChange = .init(action: .delete, baseRevision: revision,
+            window: window, snapshot: nil, fingerprint: fingerprint)
+        XCTAssertTrue(FlintDesiredRules.save([rule], key: .schedules, to: h.defaults))
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+        XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self))
+        let migrated = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        XCTAssertNil(migrated.protection?.queuedChange)
+        XCTAssertEqual(migrated.revision, revision + 1)
+        XCTAssertEqual(migrated.activityName, rule.activityName)
+        let monitor = FlintRuleMonitor(environment: h.environment)
+        h.advance(to: window.end)
+        XCTAssertTrue(monitor.handle(.end, activity: migrated.activityName))
+        h.advance(to: window.start.addingTimeInterval(86_400))
+        XCTAssertTrue(monitor.handle(.start, activity: migrated.activityName))
+        XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self))
+        let next = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        XCTAssertEqual(next.id, rule.id)
+        XCTAssertEqual(next.protection?.incarnation, rule.protection?.incarnation)
+        XCTAssertTrue(next.enabled)
+        XCTAssertNil(next.protection?.queuedChange)
+        XCTAssertEqual(next.protection?.occurrence?.start, h.now)
+    }
+
+    func testDualRemovalGuardOverlapAndExpiryReleasesOnlyAtLastEligibleOwner() throws {
+        let h = try RemovalGuardHarness(); defer { h.clean() }
+        var env = h.environment
+        let store = FlintRemovalGuardPreference.Store(defaults: h.rules.defaults,
+                                                       key: FlintRemovalGuardPreference.allActiveBlocksKey)
+        env.allFinitePreference = store
+        var owners: [FlintRemovalGuardOwner] = []
+        env.inventory = { _ in owners }
+        let settings = FlintRemovalGuardSettings(environment: env)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+        let consent = try XCTUnwrap(FlintRemovalGuardSettings.captureFinite(defaults: h.rules.defaults))
+        let start = h.rules.now
+        let mono = h.rules.monotonic
+        func owner(_ id: String, _ seconds: Double, hardcore: Bool, capture: UUID?) -> FlintRemovalGuardOwner {
+            let end = start.addingTimeInterval(seconds)
+            return .init(cause: .init(causeID: id, occurrenceID: id, revision: 1,
+                kind: .recurringSchedule, tier: hardcore ? .hardcore : .easy, isActive: true,
+                end: end, legacyRights: false), registration: .observed, removalGuard: hardcore,
+                logicalEnd: .init(wall: end, monotonic: mono + seconds, bootID: h.rules.boot),
+                timeKnown: true, passRecovered: false, allFiniteGuard: capture)
+        }
+        owners = [owner("both", 60, hardcore: true, capture: consent),
+                  owner("finite", 120, hardcore: false, capture: consent),
+                  owner("hardcore", 180, hardcore: true, capture: nil)]
+        let guardController = FlintRemovalGuardReconciler(environment: env)
+        let report = guardController.reconcile()
+        XCTAssertEqual(report.allFiniteUntil, start.addingTimeInterval(120))
+        XCTAssertEqual(report.hardcoreUntil, start.addingTimeInterval(180))
+        XCTAssertEqual(h.guardValue, true)
+        h.rules.advance(60)
+        XCTAssertEqual(guardController.reconcile().decision, .deny)
+        h.rules.advance(60)
+        let last = guardController.reconcile()
+        XCTAssertNil(last.allFiniteUntil)
+        XCTAssertEqual(last.decision, .deny)
+        XCTAssertEqual(h.guardValue, true)
+        h.rules.advance(60)
+        XCTAssertEqual(guardController.reconcile().decision, .release)
+        XCTAssertNil(h.guardValue)
+    }
+
+    func testAllFinitePendingOffBindsExistingOwnersWithoutRolloverExtension() throws {
+        let h = try RemovalGuardHarness(); defer { h.clean() }
+        var env = h.environment
+        let store = FlintRemovalGuardPreference.Store(defaults: h.rules.defaults,
+                                                       key: FlintRemovalGuardPreference.allActiveBlocksKey)
+        env.allFinitePreference = store
+        var owners: [FlintRemovalGuardOwner] = []
+        env.inventory = { _ in owners }
+        let settings = FlintRemovalGuardSettings(environment: env)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+        func occurrence(_ id: String, duration: Double) -> FlintRemovalGuardOwner {
+            let end = h.rules.now.addingTimeInterval(duration)
+            return .init(cause: .init(causeID: "daily", occurrenceID: id, revision: 1,
+                kind: .timeLimit, tier: .easy, isActive: true, end: end, legacyRights: false),
+                registration: .observed, removalGuard: false,
+                logicalEnd: .init(wall: end, monotonic: h.rules.monotonic + duration, bootID: h.rules.boot),
+                timeKnown: true, passRecovered: false,
+                allFiniteGuard: FlintRemovalGuardSettings.captureFinite(defaults: h.rules.defaults, start: h.rules.now))
+        }
+        let deadline = h.rules.now.addingTimeInterval(120)
+        owners = [occurrence("first", duration: 60), occurrence("second", duration: 120)]
+        XCTAssertNotNil(owners[0].allFiniteGuard)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: false, disclosureAccepted: false),
+                       .deferred(until: deadline))
+        h.rules.advance(60)
+        owners[0] = occurrence("next", duration: 600)
+        XCTAssertNil(owners[0].allFiniteGuard)
+        let reconciler = FlintRemovalGuardReconciler(environment: env)
+        XCTAssertEqual(reconciler.reconcile().allFiniteUntil, deadline)
+        guard case let .value(pending, _) = store.load() else { return XCTFail() }
+        XCTAssertEqual(pending.deferredOffUntil, deadline)
+        h.rules.advance(60)
+        XCTAssertEqual(reconciler.reconcile().decision, .release)
+        XCTAssertNil(h.guardValue)
+        guard case let .value(off, _) = store.load() else { return XCTFail() }
+        XCTAssertFalse(off.enabled)
+        XCTAssertNil(off.deferredOffUntil)
+    }
+
+    func testFiniteWakesRejectSameNameWrongScheduleWithoutWeakeningHardcore() throws {
+        for tier in [BreakLevel.easy, .hardcore] {
+            let h = try RemovalGuardHarness(); defer { h.clean() }
+            try h.optIn()
+            let settings = FlintRemovalGuardSettings(environment: h.environment)
+            XCTAssertFalse(settings.dualStatus().allFinite.enabled)
+            XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: false), .disclosureRequired)
+            XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+            let rule = try h.createSchedule(tier: tier)
+            XCTAssertNotNil(rule.protection?.allFiniteGuard)
+            XCTAssertNotNil(h.derive().allFiniteUntil)
+            let key = DeviceActivityName(rule.activityName)
+            let real = try XCTUnwrap(h.rules.center.held[key])
+            var end = real.schedule.intervalEnd
+            end.year = 2031
+            h.rules.center.held[key] = .init(name: rule.activityName, schedule: .init(
+                intervalStart: real.schedule.intervalStart, intervalEnd: end, repeats: true))
+            let report = h.derive()
+            XCTAssertNil(report.allFiniteUntil)
+            XCTAssertEqual(report.decision, tier == .hardcore ? .deny : .release)
+            h.rules.center.held[key] = real
+            XCTAssertNotNil(h.derive().allFiniteUntil)
+        }
+    }
+
+    func testFiniteLimitNeedsThresholdAndCannotRetrofitExistingOwner() throws {
+        let h = try RemovalGuardHarness(); defer { h.clean() }
+        let original = try h.createSchedule(tier: .easy)
+        let settings = FlintRemovalGuardSettings(environment: h.environment)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+        XCTAssertNil(try h.save(original).protection?.allFiniteGuard)
+        XCTAssertEqual(h.derive().decision, .release)
+        let limit = FlintLimitRule(id: "limit", name: "Daily", thresholdMinutes: 20,
+            breakLevel: .easy, protection: .init(timeZoneID: "UTC"))
+        XCTAssertEqual(FlintRuleArbiter(environment: h.ruleEnvironment).upsert(limit), .applied)
+        let saved = try XCTUnwrap(h.rules.load(FlintLimitRule.self).first)
+        let key = DeviceActivityName(saved.activityName)
+        let real = try XCTUnwrap(h.rules.center.held[key])
+        XCTAssertEqual(h.derive().decision, .deny)
+        h.rules.center.held[key] = .init(name: saved.activityName, schedule: real.schedule)
+        XCTAssertEqual(h.derive().decision, .release)
+    }
+
+    func testPassFinalizesOnlyPendingScopeAndReconsentDoesNotResurrectCaptures() throws {
+        let h = try RemovalGuardHarness(); defer { h.clean() }
+        try h.optIn()
+        let settings = FlintRemovalGuardSettings(environment: h.environment)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+        _ = try h.createSchedule()
+        let report = h.derive()
+        XCTAssertNotNil(report.hardcoreUntil)
+        XCTAssertNotNil(report.allFiniteUntil)
+        guard case .deferred = settings.request(scope: .allFiniteActiveBlocks, enabled: false,
+            disclosureAccepted: false) else { return XCTFail() }
+        let pass = h.passController()
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "finite-pass").get()
+        XCTAssertNil(h.guardValue)
+        XCTAssertFalse(settings.dualStatus().allFinite.enabled)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+        _ = try pass.resumeNow().get()
+        let resumed = h.derive()
+        XCTAssertNotNil(resumed.hardcoreUntil)
+        XCTAssertNil(resumed.allFiniteUntil)
+    }
+
+    func testFailedPendingOffWriteDuringPassReleaseBlocksRearmUntilPersistedOnResume() throws {
+        for scope in [FlintRemovalGuardScope.allFiniteActiveBlocks, .hardcoreOnly] {
+            let h = try RemovalGuardHarness(); defer { h.clean() }
+            let settings = FlintRemovalGuardSettings(environment: h.environment)
+            XCTAssertEqual(settings.request(scope: scope, enabled: true, disclosureAccepted: true), .saved)
+            _ = try h.createSchedule(tier: .hardcore)
+            XCTAssertEqual(h.guardValue, true)
+            guard case .deferred = settings.request(scope: scope, enabled: false, disclosureAccepted: false) else {
+                return XCTFail("Expected deferred off for \(scope)")
+            }
+
+            let pass = h.passController()
+            let preview = try pass.preview().get()
+
+            // Inject preference persistence failure during Emergency Pass release.
+            h.failPreferenceSave = true
+            XCTAssertThrowsError(try pass.use(previewRevision: preview.revision, operationID: "failed-off-\(scope)").get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+            XCTAssertNil(h.guardValue, "Guard itself still clears during recovery")
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, true)
+            XCTAssertEqual(settings.request(scope: scope, enabled: true, disclosureAccepted: true), .unavailable,
+                           "Cannot silently reuse old consent while pass release still owes pending-off persistence")
+
+            // Resume while preference write is STILL failing: must NOT rearm the still-active rule.
+            XCTAssertThrowsError(try pass.resumeNow().get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+            XCTAssertNil(h.guardValue, "Still-active rule with matching consent must NOT rearm while off persistence fails")
+            let retryWhileBroken = h.derive()
+            XCTAssertEqual(retryWhileBroken.decision, .keep)
+            XCTAssertFalse(retryWhileBroken.offFinalized)
+            XCTAssertNil(h.guardValue)
+
+            // Once storage recovers, retry persists off BEFORE reading owners so the still-active rule never rearms.
+            h.failPreferenceSave = false
+            _ = try pass.reconcile().get()
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, false)
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.resumePending, false)
+            XCTAssertNil(h.guardValue)
+            let store = scope == .hardcoreOnly ? h.preference : h.allFinitePreference
+            guard case let .value(saved, _) = store.load() else { return XCTFail() }
+            XCTAssertFalse(saved.enabled)
+            XCTAssertNil(saved.deferredOffUntil)
+
+            // Re-enabling after verified off persistence still cannot resurrect the old active rule's capture.
+            XCTAssertEqual(settings.request(scope: scope, enabled: true, disclosureAccepted: true), .saved)
+            let afterReenable = h.derive()
+            XCTAssertEqual(afterReenable.decision, .release)
+            XCTAssertNil(h.guardValue)
+        }
+    }
+
+    func testFailedFiniteOffWriteRecoversOnResumeWithoutDroppingNonPendingHardcoreScope() throws {
+        let h = try RemovalGuardHarness(); defer { h.clean() }
+        try h.optIn()
+        let settings = FlintRemovalGuardSettings(environment: h.environment)
+        XCTAssertEqual(settings.request(scope: .allFiniteActiveBlocks, enabled: true, disclosureAccepted: true), .saved)
+        _ = try h.createSchedule(tier: .hardcore)
+        guard case .deferred = settings.request(scope: .allFiniteActiveBlocks, enabled: false, disclosureAccepted: false) else {
+            return XCTFail()
+        }
+        let pass = h.passController()
+        let preview = try pass.preview().get()
+        h.failPreferenceSave = true
+        XCTAssertThrowsError(try pass.use(previewRevision: preview.revision, operationID: "dual-retry").get())
+        XCTAssertNil(h.guardValue)
+
+        // Storage recovers before direct resumeNow(): finite off persists first, Hardcore resumes normally.
+        h.failPreferenceSave = false
+        _ = try pass.resumeNow().get()
+        let resumed = h.derive()
+        XCTAssertNotNil(resumed.hardcoreUntil)
+        XCTAssertNil(resumed.allFiniteUntil)
+        XCTAssertEqual(h.guardValue, true)
+        XCTAssertFalse(settings.dualStatus().allFinite.enabled)
+    }
+
+    func testFailedOffWriteFollowedByPairContentionOnResumeDoesNotClearPendingOrRearmOnRetry() throws {
+        for scope in [FlintRemovalGuardScope.allFiniteActiveBlocks, .hardcoreOnly] {
+            let h = try RemovalGuardHarness(); defer { h.clean() }
+            let settings = FlintRemovalGuardSettings(environment: h.environment)
+            XCTAssertEqual(settings.request(scope: scope, enabled: true, disclosureAccepted: true), .saved)
+            _ = try h.createSchedule(tier: .hardcore)
+            XCTAssertEqual(h.guardValue, true)
+            guard case .deferred = settings.request(scope: scope, enabled: false, disclosureAccepted: false) else {
+                return XCTFail("Expected deferred off for \(scope)")
+            }
+
+            let pass = h.passController()
+            let preview = try pass.preview().get()
+            h.failPreferenceSave = true
+            XCTAssertThrowsError(try pass.use(previewRevision: preview.revision, operationID: "pair-contention-\(scope)").get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+            XCTAssertNil(h.guardValue)
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, true)
+
+            // Storage writes can succeed now, but hold the live sleep-pair lock during resume.
+            h.failPreferenceSave = false
+            var fd = open(h.rules.directory.appendingPathComponent("flint-sleep-pair.lock").path, O_RDWR)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { if fd >= 0 { close(fd) } }
+            XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+            XCTAssertFalse(FlintSleepPair.ready(h.rules.defaults))
+
+            XCTAssertThrowsError(try pass.resumeNow().get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, true,
+                           "Pair contention must not allow resume to clear releasePending")
+            let contended = h.derive()
+            XCTAssertEqual(contended.decision, .keep)
+            XCTAssertFalse(contended.offFinalized)
+            XCTAssertNil(h.guardValue)
+
+            // Release pair contention, then retry reconcile and confirm no rearm of the still-active rule.
+            close(fd)
+            fd = -1
+            XCTAssertTrue(FlintSleepPair.ready(h.rules.defaults))
+            _ = try pass.reconcile().get()
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, false)
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.resumePending, false)
+            XCTAssertNil(h.guardValue)
+            let store = scope == .hardcoreOnly ? h.preference : h.allFinitePreference
+            guard case let .value(saved, _) = store.load() else { return XCTFail() }
+            XCTAssertFalse(saved.enabled)
+            XCTAssertNil(saved.deferredOffUntil)
+
+            let afterRetry = h.derive()
+            XCTAssertEqual(afterRetry.decision, .release)
+            XCTAssertTrue(afterRetry.offFinalized)
+            XCTAssertNil(h.guardValue, "Still-active rule must never rearm after pair-contended resume retries")
+        }
+    }
+
+    func testFailedOffWriteFollowedByUnavailableRecoveryGateOnResumeDoesNotClearPendingOrRearmOnRetry() throws {
+        for scope in [FlintRemovalGuardScope.allFiniteActiveBlocks, .hardcoreOnly] {
+            let h = try RemovalGuardHarness(); defer { h.clean() }
+            let settings = FlintRemovalGuardSettings(environment: h.environment)
+            XCTAssertEqual(settings.request(scope: scope, enabled: true, disclosureAccepted: true), .saved)
+            _ = try h.createSchedule(tier: .hardcore)
+            XCTAssertEqual(h.guardValue, true)
+            guard case .deferred = settings.request(scope: scope, enabled: false, disclosureAccepted: false) else {
+                return XCTFail("Expected deferred off for \(scope)")
+            }
+
+            let pass = h.passController()
+            let preview = try pass.preview().get()
+            h.failPreferenceSave = true
+            XCTAssertThrowsError(try pass.use(previewRevision: preview.revision, operationID: "unavailable-gate-\(scope)").get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+            XCTAssertNil(h.guardValue)
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, true)
+
+            // Preference writes can succeed now, but recovery gate reads as unavailable during resume.
+            h.failPreferenceSave = false
+            h.forceUnavailableRecoveryGate = true
+            XCTAssertThrowsError(try pass.resumeNow().get()) {
+                XCTAssertEqual($0 as? FlintEmergencyPassError, .applying)
+            }
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, true,
+                           "Unavailable recovery gate must not allow resume to clear releasePending")
+            let unavailable = h.derive()
+            XCTAssertEqual(unavailable.decision, .keep)
+            XCTAssertFalse(unavailable.offFinalized)
+            XCTAssertNil(h.guardValue)
+
+            // Recovery gate becomes readable again: retry finalizes off before reading owners and never rearms.
+            h.forceUnavailableRecoveryGate = false
+            _ = try pass.reconcile().get()
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.releasePending, false)
+            XCTAssertEqual(try h.rules.ledger.peek().get().emergencyRecovery?.resumePending, false)
+            XCTAssertNil(h.guardValue)
+            let store = scope == .hardcoreOnly ? h.preference : h.allFinitePreference
+            guard case let .value(saved, _) = store.load() else { return XCTFail() }
+            XCTAssertFalse(saved.enabled)
+            XCTAssertNil(saved.deferredOffUntil)
+
+            let afterRetry = h.derive()
+            XCTAssertEqual(afterRetry.decision, .release)
+            XCTAssertTrue(afterRetry.offFinalized)
+            XCTAssertNil(h.guardValue, "Still-active rule must never rearm after unavailable-gate resume retries")
+        }
+    }
+
+    func testExpiredInterruptedStartTombstoneReleasesGuardInsteadOfStrandingDenial() throws {
+        let h = try RemovalGuardHarness(); defer { h.clean() }
+        try h.optIn()
+        h.guardValue = true
+        XCTAssertThrowsError(try h.start(duration: 300, afterCommit: { throw RemovalGuardHarness.Failure.injected }))
+
+        // Non-idle installing generation must keep (never write).
+        let whileInstalling = h.derive()
+        XCTAssertEqual(whileInstalling.decision, .keep)
+        XCTAssertEqual(h.guardValue, true)
+
+        // Advance past expiry and reconcile so finishInstallation writes a proven-idle tombstone on the installing generation.
+        h.rules.advance(360)
+        _ = h.controller().reconcile()
+        let authority = try XCTUnwrap(h.rules.ledger.peek().get().sessionAuthority)
+        XCTAssertEqual(authority.latest?.phase, .installing)
+        XCTAssertTrue(authority.provesIdle)
+        XCTAssertTrue(authority.isValid)
+
+        // Proven-idle installing tombstone must release device-wide denial rather than stranding it.
+        let afterTombstone = h.derive()
+        XCTAssertEqual(afterTombstone.decision, .release)
+        XCTAssertTrue(afterTombstone.applied)
+        XCTAssertNil(h.guardValue)
+
+        // Corrupt tombstone (fails authority.isValid) must still return nil / keep.
+        var corruptState = try h.rules.ledger.peek().get()
+        corruptState.sessionAuthority?.tombstone?.generationRevision = 999
+        XCTAssertNil(FlintRemovalGuardInventory.project(
+            session: nil, recordPresent: false, state: corruptState,
+            schedules: [], limits: [], openLimits: [], activities: [], clock: h.rules.clock
+        ))
     }
 
     func testPendingOffPersistsDoesNotChangeCaptureAndCannotBeExtendedByNewOwners() throws {
@@ -211,7 +609,9 @@ final class FlintRemovalGuardIntegrationTests: XCTestCase {
         var environment = h.environment
         environment.recoveryGate = { _ in .unavailable }
         environment.inventory = { _ in XCTFail("Unknown recovery cannot authorize an inventory decision"); return [] }
-        XCTAssertEqual(FlintRemovalGuardReconciler(environment: environment).reconcile().decision, .keep)
+        let unknownReport = FlintRemovalGuardReconciler(environment: environment).reconcile()
+        XCTAssertEqual(unknownReport.decision, .keep)
+        XCTAssertFalse(unknownReport.offFinalized)
         XCTAssertTrue(h.events.isEmpty)
         XCTAssertEqual(h.guardValue, true); XCTAssertEqual(h.legacyValue, true)
     }
@@ -442,7 +842,9 @@ final class FlintRemovalGuardIntegrationTests: XCTestCase {
         XCTAssertEqual(h.derive().decision, .release)
         var busy = h.environment; busy.withAuthority = { _ in false }
         h.events = []
-        XCTAssertEqual(FlintRemovalGuardReconciler(environment: busy).reconcile().decision, .keep)
+        let busyReport = FlintRemovalGuardReconciler(environment: busy).reconcile()
+        XCTAssertEqual(busyReport.decision, .keep)
+        XCTAssertFalse(busyReport.offFinalized)
         XCTAssertTrue(h.events.isEmpty)
         XCTAssertTrue(FlintRemovalGuardSettings(environment: busy).status().unavailable)
     }
@@ -459,7 +861,27 @@ private final class RemovalGuardHarness {
     var migrated = false
     var authorized = true
     var failure = "none"
-    var preference: FlintRemovalGuardPreference.Store { .init(defaults: rules.defaults) }
+    var failPreferenceSave = false
+    var forceUnavailableRecoveryGate = false
+    private func wrappedPreferenceStore(key: String) -> FlintRemovalGuardPreference.Store {
+        let defaults = rules.defaults
+        return .init(read: {
+            guard defaults.ruleReadReady else { throw FlintRemovalGuardPreference.Error.unavailable }
+            guard let object = defaults.ruleObject(key) else { return nil }
+            guard let data = object as? Data else { throw FlintRemovalGuardPreference.Error.unavailable }
+            return data
+        }, write: { data in
+            if self.failPreferenceSave { throw FlintRemovalGuardPreference.Error.unavailable }
+            if defaults.usesRuleIndex {
+                guard defaults.commitRuleValues([key: data]) else { throw FlintRemovalGuardPreference.Error.unavailable }
+                return
+            }
+            defaults.set(data, forKey: key)
+            guard defaults.flintSynchronize() else { throw FlintRemovalGuardPreference.Error.unavailable }
+        })
+    }
+    var preference: FlintRemovalGuardPreference.Store { wrappedPreferenceStore(key: FlintRemovalGuardPreference.key) }
+    var allFinitePreference: FlintRemovalGuardPreference.Store { wrappedPreferenceStore(key: FlintRemovalGuardPreference.allActiveBlocksKey) }
     init() throws {
         rules = try RuleHarness()
         store.defaults = rules.defaults
@@ -471,15 +893,20 @@ private final class RemovalGuardHarness {
         .init(clock: rules.clock, withAuthority: { body in
             FlintRuleStoreLock.withLock(environment: self.rules.environment) { body(); return true } ?? false
         }, recoveryGate: { clock in
-            .read(ledger: self.rules.ledger, at: .init(clock: clock))
+            self.forceUnavailableRecoveryGate ? .unavailable : .read(ledger: self.rules.ledger, at: .init(clock: clock))
+        }, pendingPassRelease: {
+            guard case let .success(state) = self.rules.ledger.peek(), state.hasValidPassRecovery else { return nil }
+            return state.emergencyRecovery?.releasePending == true
+        }, storageReady: {
+            FlintSleepPair.ready(self.rules.defaults)
         }, inventory: { clock in
             FlintRemovalGuardInventory.load(environment: self.rules.environment, store: self.store, clock: clock)
         }, isAuthorized: { self.authorized }, write: { name, value in
             self.events.append("write:\(name):\(value == true ? "true" : "nil")")
             if self.failure == "write" { throw Failure.injected }
             if value == true {
-                let phase = try self.rules.ledger.peek().get().sessionAuthority?.latest?.phase
-                XCTAssertNotEqual(phase, .installing)
+                let authority = try self.rules.ledger.peek().get().sessionAuthority
+                XCTAssertFalse(authority.map { !$0.provesIdle && $0.latest?.phase == .installing } == true)
             }
             self.guardValue = value
         }, migrationComplete: { self.migrated }, clearLegacy: {
@@ -490,7 +917,7 @@ private final class RemovalGuardHarness {
             self.events.append("marker")
             if self.failure == "marker" { throw Failure.injected }
             self.migrated = true
-        }, preference: preference)
+        }, preference: preference, allFinitePreference: allFinitePreference)
     }
     @discardableResult func derive() -> FlintRemovalGuardReconciler.Report {
         FlintRemovalGuardReconciler(environment: environment).reconcile()
@@ -544,8 +971,11 @@ private final class RemovalGuardHarness {
                 XCTAssertTrue(FlintPassRecoveryGate.read(ledger: self.rules.ledger, at: .init(clock: self.rules.clock)).isRecovering)
                 beforeRelease()
                 let report = self.derive()
-                guard report.applied && report.migrated else { throw Failure.injected }
-            }, resume: { _, _ in _ = self.derive() }, emit: { _ in }))
+                guard report.applied && report.migrated && report.offFinalized else { throw Failure.injected }
+            }, resume: { _, _ in
+                let report = self.derive()
+                guard report.offFinalized else { throw Failure.injected }
+            }, emit: { _ in }))
     }
 }
 

@@ -53,6 +53,46 @@ final class FlintProtectionLedgerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("ledger.json").path))
     }
 
+    func testFirstMarkerFailureCannotReplayAnIncrementOnRetry() throws {
+        var attempts = 0
+        var calls = 0
+        func increment() -> Result<Void, FlintLedgerError> {
+            FlintProtectionLedger(directory: directory, clock: clock,
+                initializedMarker: { self.marker }, setInitializedMarker: { date in
+                    attempts += 1
+                    if attempts == 1 { throw FlintLedgerError.unavailable("injected") }
+                    self.marker = date
+                }).transaction {
+                    calls += 1
+                    $0.harder["counter", default: .init()].committedCount += 1
+                }
+        }
+        XCTAssertThrowsError(try increment().get())
+        XCTAssertEqual(calls, 0)
+        let baseline = try ledger().peek().get()
+        XCTAssertNil(baseline.harder["counter"])
+        advance(60)
+        try increment().get()
+        XCTAssertEqual(marker, baseline.initializedAt)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(try ledger().peek().get().harder["counter"]?.committedCount, 1)
+    }
+
+    func testColdRetryAfterMarkerFailurePreservesLegacySpend() throws {
+        let spent = FlintLegacyValue.value(now.addingTimeInterval(-3600).timeIntervalSince1970)
+        let first = FlintProtectionLedger(directory: directory, clock: clock,
+            initializedMarker: { self.marker }, setInitializedMarker: { _ in
+                throw FlintLedgerError.unavailable("injected")
+            }, migrate: { $0.importLegacyPass(spent, at: $1) })
+        XCTAssertThrowsError(try first.read().get())
+        advance(60)
+        let recovered = try ledger(legacy: spent).read().get()
+        XCTAssertEqual(recovered.pass.usage, .used)
+        XCTAssertEqual(recovered.pass.cooldownRemaining, FlintProtectionConstants.passPeriod - 3660)
+        XCTAssertEqual(try ledger(legacy: .absent).read().get().pass.usage, .used)
+    }
+
     func testMutationsPersistAcrossInstances() throws {
         _ = ledger().transaction { $0.migrations.insert("x") }
         XCTAssertTrue(try state().migrations.contains("x"))

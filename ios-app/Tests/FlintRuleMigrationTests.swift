@@ -175,13 +175,14 @@ final class FlintRuleMigrationTests: XCTestCase {
         XCTAssertFalse(FlintDesiredRules.save([legacy], key: Rule.domain, to: h.defaults),
             "current saves must never mint another legacy record")
         let source = try JSONEncoder().encode([legacy])
-        h.defaults.set(source, forKey: Rule.domain.rawValue)
+        if Rule.domain == .schedules { try h.defaults.replacePairField("rules", with: source) }
+        else { h.defaults.set(source, forKey: Rule.domain.rawValue) }
         for migrating in [false, true] {
             XCTAssertNil(FlintDesiredRules.load(Rule.self, key: Rule.domain, from: h.defaults,
                 at: h.now, migrating: migrating, recoveryDirectory: h.recoveryDirectory))
-            XCTAssertEqual(h.defaults.data(forKey: Rule.domain.rawValue), source)
+            XCTAssertEqual(FlintSleepPair.object(Rule.domain.rawValue, in: h.defaults) as? Data, source)
         }
-        XCTAssertNotNil(h.defaults.object(forKey: Rule.domain.marker))
+        XCTAssertNotNil(FlintSleepPair.object(Rule.domain.marker, in: h.defaults))
         XCTAssertEqual(h.backup(Rule.domain.rawValue + ".quarantine.adr012"), source)
     }
 
@@ -253,14 +254,14 @@ final class FlintRuleMigrationTests: XCTestCase {
     func testDeleteOnlyRuleKeyAfterInitializationIsUnavailableR22PC37PC62() throws {
         let h = try RuleHarness(); defer { h.clean() }
         let rule = h.install(h.schedule(tier: .hardcore))
-        XCTAssertNotNil(h.defaults.object(forKey: FlintRuleStoreKey.schedules.marker))
-        h.defaults.removeObject(forKey: FlintRuleStoreKey.schedules.rawValue)
+        XCTAssertNotNil(FlintSleepPair.object(FlintRuleStoreKey.schedules.marker, in: h.defaults))
+        try h.defaults.replacePairField("rules", with: nil)
         let controller = FlintSchedulesController(environment: h.environment)
         _ = controller.reload()
         XCTAssertEqual(controller.delete(rule.id, revision: rule.revision), .unavailable)
         XCTAssertEqual(controller.setEnabled(rule.id, false, revision: rule.revision), .unavailable)
         XCTAssertTrue(h.cleared.isEmpty); XCTAssertTrue(h.center.starts.isEmpty); XCTAssertTrue(h.center.stops.isEmpty)
-        XCTAssertTrue(h.reports["schedules"]?.failures.first?.reason.contains("unavailable") == true)
+        XCTAssertEqual(h.reports["schedules"]?.failures.first?.reason, FlintArmingHealth.scheduleReadFailure)
     }
 
     func testAbsentFreshKeyCanInitializeButPartialUnknownMarkerCannotR22PC70PC71() throws {

@@ -1,5 +1,6 @@
 import XCTest
-import FlintCore
+import FamilyControls
+@testable import FlintCore
 
 final class FlintProtectionStatusCurrentStateTests: XCTestCase {
     private let now = ISO8601DateFormatter().date(from: "2026-10-28T15:00:00Z")!
@@ -17,7 +18,7 @@ final class FlintProtectionStatusCurrentStateTests: XCTestCase {
         // unavailable (R-22), and this fixture exercises a healthy complete installation.
         XCTAssertTrue(store.saveLimits([]))
         XCTAssertTrue(FlintOpenLimitRule.saveAll([], to: defaults))
-        store.saveRules([.init(id: "schedule", name: "Work", schedule: .init(startHour: 9, endHour: 17))])
+        XCTAssertTrue(store.saveRules([.init(id: "schedule", name: "Work", schedule: .init(startHour: 9, endHour: 17))]))
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         return (defaults, store)
     }
@@ -147,7 +148,9 @@ final class FlintProtectionStatusCurrentStateTests: XCTestCase {
     func testTypedRuleLoadersPreserveCorruptionAsUnavailable() throws {
         for key in ["flint.rules", "flint.limits", "flint.openLimit.rules"] {
             let (defaults, _) = try fixture()
-            defaults.set(Data("corrupt-fixture".utf8), forKey: key)
+            let corrupt = Data("corrupt-fixture".utf8)
+            if key == "flint.rules" { try defaults.replacePairField("rules", with: corrupt) }
+            else { defaults.set(corrupt, forKey: key) }
             let inputs = FlintProtectionStatus.currentInputs(now: now, defaults: defaults, ledgerPass: pass,
                 ruleObservations: observations, quotaCalendar: calendar, environment: environment())
             XCTAssertTrue(inputs.recordUnreadable)
@@ -167,5 +170,24 @@ final class FlintProtectionStatusCurrentStateTests: XCTestCase {
         XCTAssertEqual(result.session?.origin, .focusFilter)
         let data = try JSONEncoder().encode(result)
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private-owner-sentinel"))
+    }
+
+    func testAuthorizationResolutionDistinguishesExtensionNotDeterminedWhilePreservingDenied() {
+        typealias Env = FlintProtectionStatus.ObservationEnvironment
+        // Host app: both .denied and .notDetermined report known absence of authorization.
+        XCTAssertEqual(Env.resolveAuthorization(.approved, isExtension: false), true)
+        XCTAssertEqual(Env.resolveAuthorization(.denied, isExtension: false), false)
+        XCTAssertEqual(Env.resolveAuthorization(.notDetermined, isExtension: false), false)
+
+        // App extensions: .denied stays known permission loss (false), while .notDetermined is
+        // unreadable (nil) because extensions can observe .notDetermined before XPC hydration.
+        XCTAssertEqual(Env.resolveAuthorization(.approved, isExtension: true), true)
+        XCTAssertEqual(Env.resolveAuthorization(.denied, isExtension: true), false)
+        XCTAssertNil(Env.resolveAuthorization(.notDetermined, isExtension: true))
+
+        if #available(iOS 26.4, *) {
+            XCTAssertEqual(Env.resolveAuthorization(.approvedWithDataAccess, isExtension: false), true)
+            XCTAssertEqual(Env.resolveAuthorization(.approvedWithDataAccess, isExtension: true), true)
+        }
     }
 }

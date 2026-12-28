@@ -100,6 +100,37 @@ final class FlintEmergencyPassControllerTests: XCTestCase {
         prepareScope: { self.preparations += 1 }, readScope: readOnlyScope))
     }
 
+    #if DEBUG
+    func testRetryDistinguishesMissingLedgerWithoutReinitializing() {
+        marker = now
+        let detail = FlintStorageDiagnostics.capture {
+            XCTAssertEqual(controller().reconcile(), .failure(.unavailable))
+        }
+        XCTAssertEqual(detail, "Pass ledger missing after initialization")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ledger().fileURL.path))
+        XCTAssertEqual(marker, now)
+        XCTAssertTrue(effects.isEmpty)
+    }
+
+    func testRetryReportsOnlySafeCheckpointCategories() {
+        let cases: [(FlintLedgerError, String)] = [
+            (.unavailable("cannot read ledger: /private/secret"), "Pass ledger unreadable"),
+            (.unavailable("ledger schema 999 is newer than this build"), "Pass ledger incompatible with this build"),
+            (.unavailable("ledger is corrupt"), "Pass ledger corrupt"),
+            (.unavailable("ledger marker unreadable"), "Pass ledger checkpoint failed"),
+            (.unavailable("transaction aborted: /private/secret"), "Pass ledger checkpoint failed"),
+            (.busy, "Pass ledger checkpoint failed")
+        ]
+        for (error, expected) in cases {
+            let detail = FlintStorageDiagnostics.capture {
+                FlintEmergencyPassController.noteCheckpointFailure(.failure(error))
+            }
+            XCTAssertEqual(detail, expected)
+        }
+        XCTAssertEqual(FlintStorageDiagnostics.capture {}, "No storage failure captured.")
+    }
+    #endif
+
     private func advance(_ seconds: TimeInterval) {
         now = now.addingTimeInterval(seconds); monotonic += seconds
     }
@@ -268,6 +299,69 @@ final class FlintEmergencyPassControllerTests: XCTestCase {
         XCTAssertFalse(effects.contains("release"))
     }
 
+    func testMissingBootSeparatesPolicyPreparationFromPassAuthority() throws {
+        boot = nil
+        let c = controller()
+        try c.prepareOrdinaryPolicy().get()
+        try c.prepareForNewSession().get()
+        XCTAssertEqual(c.status(), .failure(.unavailable))
+        XCTAssertEqual(c.preview(), .failure(.unavailable))
+        let before = try ledger().peek().get()
+        scopeReadable = false
+        XCTAssertThrowsError(try c.prepareOrdinaryPolicy().get())
+        XCTAssertEqual(try ledger().peek().get(), before)
+        XCTAssertTrue(effects.isEmpty)
+    }
+
+    func testMissingBootOrdinaryGateNeverCheckpointsOrReplaysActivePass() throws {
+        _ = try use()
+        let before = try ledger().peek().get()
+        let previous = effects
+        boot = nil
+        advance(7200)
+        let c = controller()
+        XCTAssertThrowsError(try c.prepareOrdinaryPolicy().get())
+        XCTAssertThrowsError(try c.prepareForNewSession().get())
+        c.handleRecoveryBoundary(activity: try XCTUnwrap(before.emergencyRecovery?.carrierName))
+        XCTAssertThrowsError(try c.use(previewRevision: "scope-a", operationID: "pass-a").get())
+        XCTAssertThrowsError(try c.resumeNow().get())
+        XCTAssertEqual(try ledger().peek().get(), before)
+        XCTAssertEqual(effects, previous)
+    }
+
+    func testMissingBootBlocksUnacknowledgedResumeAndUnknownHistory() throws {
+        _ = try use()
+        try ledger().transaction { $0.pass.recoveryRemaining = 0 }.get()
+        boot = nil
+        for unknown in [false, true] {
+            if unknown {
+                try ledger().transaction {
+                    $0.emergencyRecovery = nil
+                    $0.pass.lastOperationID = nil
+                    $0.pass.usage = .unknown
+                }.get()
+            }
+            let before = try ledger().peek().get()
+            XCTAssertThrowsError(try controller().prepareOrdinaryPolicy().get())
+            XCTAssertThrowsError(try controller().reconcile().get())
+            XCTAssertEqual(try ledger().peek().get(), before)
+        }
+    }
+
+    func testMissingBootCannotReplayUnreleasedPass() throws {
+        crash = true
+        XCTAssertThrowsError(try use())
+        let saved = try ledger().peek().get()
+        XCTAssertEqual(saved.emergencyRecovery?.releasePending, true)
+        boot = nil
+        crash = false
+        XCTAssertThrowsError(try controller().prepareOrdinaryPolicy().get())
+        XCTAssertThrowsError(try controller().reconcile().get())
+        XCTAssertThrowsError(try controller().prepareForNewSession().get())
+        XCTAssertEqual(try ledger().peek().get(), saved)
+        XCTAssertTrue(effects.isEmpty)
+    }
+
     func testUnknownBootCannotConfirmANewRecoveryInterval() throws {
         let preview = try controller().preview().get()
         boot = nil
@@ -280,6 +374,7 @@ final class FlintEmergencyPassControllerTests: XCTestCase {
 
     func testLosingBootIdentityEndsRecoveryAndReappliesWithoutRefundPC59() throws {
         _ = try use()
+        let saved = try ledger().peek().get()
         advance(60)
         boot = nil
         XCTAssertEqual(FlintPassRecoveryGate.read(ledger: ledger(), at: .init(clock: clock)), .enforcing)
@@ -288,6 +383,7 @@ final class FlintEmergencyPassControllerTests: XCTestCase {
         XCTAssertTrue(status.timeUncertain)
         XCTAssertEqual(status.pass.eligibility, .coolingDown(remaining: 604740))
         XCTAssertEqual(effects.filter { $0 == "resume" }.count, 1)
+        XCTAssertEqual(try ledger().peek().get(), saved)
         XCTAssertEqual(try ledger().peek().get().operations.filter { $0.kind == "pass" }.count, 1)
     }
 

@@ -219,36 +219,73 @@ public extension FlintSessionStateStoring {
     func sessionSelectionOwner() -> String? { nil }
 }
 
+extension FlintSessionStateStoring {
+    func persistProjection(_ session: FlintActiveSession, selection: FamilyActivitySelection?) -> Bool {
+        if let group = self as? FlintGroupStore, group.defaults.usesRuleIndex {
+            guard group.commitProjection(session, selection: selection) else { return false }
+        } else {
+            if let selection { saveSessionSelection(selection, sessionID: session.id) }
+            saveActiveSession(session)
+        }
+        guard loadActiveSession() == session else { return false }
+        return selection.map { loadSessionSelection(sessionID: session.id) == $0 } ?? true
+    }
+
+    func retireProjection() -> Bool {
+        if let group = self as? FlintGroupStore, group.defaults.usesRuleIndex {
+            guard group.commitProjection(nil, selection: nil) else { return false }
+        } else {
+            clearActiveSession()
+            clearSessionSelection()
+        }
+        return !hasActiveSessionRecord() && sessionSelectionOwner() == nil
+    }
+}
+
 extension FlintGroupStore: FlintSessionStateStoring {
     private struct SessionSelection: Codable {
         let sessionID: String
         let selection: FamilyActivitySelection
     }
 
-    /// Written to the App Group suite itself (FlintGroupStore's own suite is private to its
-    /// file); production stores always use that suite.
+    /// Use the same suite and durable projection as the session record.
     private static let sessionSelectionKey = "flint.activeSession.selection"
 
+    fileprivate func commitProjection(_ session: FlintActiveSession?, selection: FamilyActivitySelection?) -> Bool {
+        var values: [String: Any] = [:]
+        do {
+            if let session {
+                values["flint.activeSession"] = try JSONEncoder().encode(session)
+                if let selection {
+                    values[Self.sessionSelectionKey] = try JSONEncoder().encode(
+                        SessionSelection(sessionID: session.id, selection: selection))
+                }
+            } else {
+                values["flint.activeSession"] = "cleared-v1"
+                values[Self.sessionSelectionKey] = "cleared-v1"
+            }
+        } catch { return false }
+        return defaults.commitRuleValues(values)
+    }
+
     public func saveSessionSelection(_ selection: FamilyActivitySelection, sessionID: String) {
-        UserDefaults.flintGroup?.set(
-            try? JSONEncoder().encode(SessionSelection(sessionID: sessionID, selection: selection)),
-            forKey: Self.sessionSelectionKey
-        )
+        guard let data = try? JSONEncoder().encode(SessionSelection(sessionID: sessionID, selection: selection)) else { return }
+        defaults.storeSessionProjection(data, key: Self.sessionSelectionKey)
     }
 
     public func clearSessionSelection() {
-        UserDefaults.flintGroup?.removeObject(forKey: Self.sessionSelectionKey)
+        defaults.storeSessionProjection(nil, key: Self.sessionSelectionKey)
     }
 
     public func loadSessionSelection(sessionID: String) -> FamilyActivitySelection? {
-        guard let data = UserDefaults.flintGroup?.data(forKey: Self.sessionSelectionKey),
+        guard let data = defaults.ruleObject(Self.sessionSelectionKey) as? Data,
               let saved = try? JSONDecoder().decode(SessionSelection.self, from: data),
               saved.sessionID == sessionID else { return nil }
         return saved.selection
     }
 
     public func sessionSelectionOwner() -> String? {
-        guard let data = UserDefaults.flintGroup?.data(forKey: Self.sessionSelectionKey),
+        guard let data = defaults.ruleObject(Self.sessionSelectionKey) as? Data,
               let saved = try? JSONDecoder().decode(SessionSelection.self, from: data) else { return nil }
         return saved.sessionID
     }
@@ -274,6 +311,7 @@ public struct FlintSessionEnvironment {
     /// The cross-process session-transition lock (R-20). nil = no App Group container, where
     /// only the process-local lock applies (and no shared record can be read anyway).
     public var transitionLock: () -> FlintSessionTransitionLock?
+    fileprivate var requiresTransitionLock = false
     /// How long a monitor callback waits for that lock. Longer than an app-side wait: a skipped
     /// end leaves the block on until the host next reconciles, so the extension waits out
     /// another process's short transition rather than give up.
@@ -345,7 +383,7 @@ public struct FlintSessionEnvironment {
     }
 
     public static var live: FlintSessionEnvironment {
-        FlintSessionEnvironment(
+        var environment = FlintSessionEnvironment(
             store: { FlintGroupStore() },
             shield: LiveSessionShield(),
             webRestrictions: FlintSessionWebRestrictionAdapter(
@@ -364,6 +402,8 @@ public struct FlintSessionEnvironment {
             recoveryGate: { FlintPassRecoveryGate.read() },
             reconcileOrdinaryBreaks: { FlintOrdinaryBreaks.policyDidChange() }
         )
+        environment.requiresTransitionLock = true
+        return environment
     }
 }
 
@@ -441,6 +481,9 @@ public final class FlintSessionController {
     private func beginTransition(timeout: TimeInterval? = nil) -> FlintSessionTransitionLock.Hold? {
         if Self.transitionDepth > 0 { Self.transitionDepth += 1; return .nested }
         guard let lock = env.transitionLock() else {
+            guard !env.requiresTransitionLock else {
+                FlintStorageDiagnostics.note("Session transition lock unavailable"); return nil
+            }
             Self.transitionDepth += 1
             return .nested
         }
@@ -472,6 +515,11 @@ public final class FlintSessionController {
     public func prepareAcceptedInstallationForScope() {
         guard env.transitionLock() != nil else { return }
         _ = withTransition {
+            let now = FlintLedgerInstant(clock: env.clock)
+            if now.bootID == nil {
+                guard let ledger = env.ledger(), case let .success(state) = ledger.peek(),
+                      state.hasSettledPass(at: now) else { return }
+            }
             persistence.drainAcceptedInstallation()
             // Crash recovery re-registers a chain's parent end; its rest carriers come back here
             // too, so a recovered chain never runs without its disclosed rests.
@@ -924,6 +972,7 @@ public final class FlintSessionController {
             kind: kind, newTier: breakLevel, duration: committedDuration > 0 ? committedDuration : nil, capacityAvailable: true), !confirmed {
             throw FlintSessionError.needsConfirmation
         }
+        let finite = endsAt == nil ? nil : FlintRemovalGuardSettings.captureFinite(defaults: env.healthDefaults())
         let removalGuard = breakLevel == .hardcore && env.captureRemovalGuard()
         if let running = current, !isOver(running) {
             guard replacing else {
@@ -932,6 +981,16 @@ public final class FlintSessionController {
             }
             if running.removalGuard == true, env.removalGuardOffPending() {
                 throw FlintSessionError.replacementDenied(until: running.stableLogicalEnd(clock: env.clock), guardOffPending: true)
+            }
+            if let captured = running.allFiniteGuard, captured != finite {
+                guard let defaults = env.healthDefaults() else { throw FlintSessionError.protectionStateUnavailable }
+                let intent = FlintRemovalGuardPreference.Store(defaults: defaults,
+                    key: FlintRemovalGuardPreference.allActiveBlocksKey).load()
+                guard case let .value(value, _) = intent else { throw FlintSessionError.protectionStateUnavailable }
+                if value.enabled, value.consentID == captured {
+                    throw FlintSessionError.replacementDenied(until: running.stableLogicalEnd(clock: env.clock),
+                        guardOffPending: value.deferredOffUntil != nil)
+                }
             }
             // An unavailable or out-of-band weaker preference also cannot erase an already
             // accepted guard via otherwise dominating targets/duration.
@@ -999,7 +1058,8 @@ public final class FlintSessionController {
             ownerID: ownerID,
             plannedDuration: endsAt.map { $0.timeIntervalSince(wallNow) },
             startRequestID: operationID,
-            removalGuard: removalGuard,
+            removalGuard: removalGuard, allFiniteGuard: finite,
+            hardcoreGeneration: removalGuard ? FlintRemovalGuardSettings.hardcoreGeneration(env.healthDefaults()) : nil,
             pomodoro: pomodoro,
             pomodoroObservedPhase: pomodoro.map { _ in 0 },
             allowListMode: allowList ? true : nil
@@ -1110,15 +1170,13 @@ public final class FlintSessionController {
         }
         try env.afterStartCommit()
 
-        // 2. Persist before anything else changes, so the monitor always finds the record that
-        //    matches the registration and shield it can see. The id-keyed target snapshot goes
-        //    first: a monitor that already sees the new record can only find its own targets.
-        store.saveSessionSelection(sessionTargets, sessionID: session.id)
-        store.saveActiveSession(session)
+        // 2. Commit the record and its frozen targets together before applying the shield.
+        guard store.persistProjection(session, selection: sessionTargets) else {
+            throw FlintSessionError.protectionStateUnavailable
+        }
         // Today's picker default stays the block-list selection: an Allow List session's
         // exceptions must never become what the next ordinary session blocks.
         if !allowList { store.saveSelection(sessionTargets) }
-        guard store.loadActiveSession() == session else { throw FlintSessionError.protectionStateUnavailable }
 
         // 3. Apply before retiring the previous dependable end. If the host dies here, the
         // installing generation can recover while the last-good predecessor remains finite.
@@ -1145,11 +1203,12 @@ public final class FlintSessionController {
                 state.sessionAuthority = restored
             }
             if let previous {
-                if let previousSelection { store.saveSessionSelection(previousSelection, sessionID: previous.id) }
-                store.saveActiveSession(previous)
+                guard store.persistProjection(previous, selection: previousSelection) else {
+                    throw FlintSessionError.protectionStateUnavailable
+                }
                 if !isOver(previous) { rearm(previous, in: store, now: now, reason: .repair) }
             } else {
-                store.clearActiveSession()
+                guard store.retireProjection() else { throw FlintSessionError.protectionStateUnavailable }
             }
             throw error
         }
@@ -1340,8 +1399,7 @@ public final class FlintSessionController {
         // Forget the record before stopping its registration: iOS may deliver intervalDidEnd
         // for a stopped activity, and it must then find no matching session — never a live
         // one to "complete" or re-arm.
-        store.clearActiveSession()
-        store.clearSessionSelection()
+        guard store.retireProjection() else { _ = persistence.unavailable(); return false }
         stopSessionRegistrations(session)
         env.reconcileOrdinaryBreaks()
         env.reconcileRemovalGuard()
@@ -1557,7 +1615,9 @@ public final class FlintSessionController {
         recordTimeVerdict(verdict, for: session, at: now)
 
         if isOver(session) {
-            end(session, route: .completed, at: now, in: store)
+            guard end(session, route: .completed, at: now, in: store) else {
+                return FlintSessionReconcileReport(outcome: .running, rearmFailed: true, recordUnreadable: true)
+            }
             FlintSessionHealth.update(in: env.healthDefaults()) { $0.unauthorizedSince = nil }
             var report = FlintSessionReconcileReport(outcome: .finishedExpired)
             report.timeVerdict = verdict
@@ -1687,7 +1747,8 @@ public final class FlintSessionController {
             clockRearmCount: (session.clockRearmCount ?? 0) + 1,
             remainingCheckpoint: session.remainingCheckpoint,
             naturalEndObservedAt: session.naturalEndObservedAt,
-            removalGuard: session.removalGuard, pomodoro: session.pomodoro,
+            removalGuard: session.removalGuard, allFiniteGuard: session.allFiniteGuard,
+            hardcoreGeneration: session.hardcoreGeneration, pomodoro: session.pomodoro,
             pomodoroObservedPhase: session.pomodoroObservedPhase)
         if store.loadActiveSession() == session { store.saveActiveSession(bounded) }
         _ = env.ledger()?.transaction { state in
@@ -1927,8 +1988,7 @@ public final class FlintSessionController {
                     let logicalEnd = observation.wall.addingTimeInterval(-lateness)
                     FlintSessionLifecycle.didEnd(session, route: .completed, at: observation.wall, logicalEnd: logicalEnd)
                 }
-                store?.clearActiveSession()
-                store?.clearSessionSelection()
+                guard store?.retireProjection() == true else { _ = persistence.unavailable(); return }
                 stopSessionRegistrations(session, also: [activity])
             } else if event == .intervalDidEnd, let store {
                 // The interval is over, but the session isn't: keep the shield, re-register. A

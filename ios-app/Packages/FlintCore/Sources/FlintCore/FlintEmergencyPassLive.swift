@@ -19,7 +19,7 @@ extension FlintEmergencyPassController {
             controller.handleRecoveryBoundary(activity: activity)
             return false
         }
-        if case .success = controller.reconcile() { return true }
+        if case .success = controller.prepareOrdinaryPolicy() { return true }
         return false
     }
 
@@ -27,7 +27,8 @@ extension FlintEmergencyPassController {
     /// Pass effects already own that transition and must not recursively replay themselves.
     static func prepareForPolicyMutation() -> Bool {
         if isInPolicyTransition { return true }
-        if case .success = FlintEmergencyPassController().reconcile() { return true }
+        guard FlintSleepPair.legacyReady(.flintGroup) else { return false }
+        if case .success = FlintEmergencyPassController().prepareOrdinaryPolicy() { return true }
         return false
     }
 
@@ -88,7 +89,7 @@ extension FlintEmergencyPassEnvironment {
                     else { ManagedSettingsStore(named: .init(name)).clearAllSettings() }
                 }
                 let guardReport = FlintRemovalGuardReconciler.reconcile()
-                guard guardReport.decision == .release, guardReport.applied, guardReport.migrated else {
+                guard guardReport.decision == .release, guardReport.applied, guardReport.migrated, guardReport.offFinalized else {
                     throw FlintEmergencyPassError.applying
                 }
                 if case let .suspended(until) = FlintPassRecoveryGate.read(), let group = FlintGroupStore() {
@@ -102,7 +103,8 @@ extension FlintEmergencyPassEnvironment {
                 }
             }, resume: { state, now in
                 try FlintEmergencyPassRuleEffects.resume(state: state, at: now)
-                _ = FlintRemovalGuardReconciler.reconcile()
+                let guardReport = FlintRemovalGuardReconciler.reconcile()
+                guard guardReport.offFinalized else { throw FlintEmergencyPassError.applying }
             }, disable: { try FlintEmergencyPassRuleEffects.disable($0) },
             emit: { recovery in
                 FlintSessionLifecycle.didUsePass(operationID: recovery.operationID,
@@ -111,11 +113,30 @@ extension FlintEmergencyPassEnvironment {
             }, publish: {
                 FlintProtectionStatus.publishAfterCommit()
             }, transition: { work in
-                session.withTransition(timeout: monitorTimeout) {
+                let before = try? FlintProtectionLedger.appGroup()?.peek().get()
+                let result = session.withTransition(timeout: monitorTimeout) {
                     FlintRuleStoreLock.withLock(environment: .live) {
                         work(); return true
                     } ?? false
                 } ?? false
+                // Restore the independent preset outside the pass/rule transactions,
+                // including a replay after the recovery carrier fired with Flint closed.
+                if let after = try? FlintProtectionLedger.appGroup()?.peek().get() {
+                    defer { if before?.emergencyRecovery != after.emergencyRecovery { FlintRemovalGuardReconciler.reconcile() } }
+                    if #available(iOS 17.4, *), before?.instagram != nil,
+                       before?.emergencyRecovery != after.emergencyRecovery || before?.instagram != after.instagram {
+                        FlintInstagram.reconcile()
+                    }
+                    if before?.usageCooldowns != nil || after.usageCooldowns != nil,
+                       before?.emergencyRecovery != after.emergencyRecovery || before?.usageCooldowns != after.usageCooldowns {
+                        FlintUsageCooldownController().reconcile()
+                    }
+                    if before?.delayedBlock != nil || after.delayedBlock != nil,
+                       before?.emergencyRecovery != after.emergencyRecovery || before?.delayedBlock != after.delayedBlock {
+                        FlintDelayedBlockController().reconcile()
+                    }
+                }
+                return result
             }, prepareAcceptedSession: {
                 session.prepareAcceptedInstallationForScope()
             }, prepareScope: {
@@ -135,7 +156,7 @@ extension FlintEmergencyPassEnvironment {
 extension FlintEmergencyPassRuleEffects {
     static func disable(_ authorization: FlintPassDisableAuthorization, defaults: UserDefaults? = .flintGroup) throws {
         try applyCommittedDisable(authorization, ledger: FlintProtectionLedger.appGroup(), defaults: defaults)
-        for rule in authorization.rules {
+        for rule in authorization.rules where rule.kind != .instagram {
             ManagedSettingsStore(named: .init(rule.storeName)).clearAllSettings()
             FlintScheduling.stopMonitoring([rule.activityName])
         }
@@ -151,7 +172,15 @@ extension FlintEmergencyPassRuleEffects {
               let recovery = state.emergencyRecovery, recovery.operationID == authorization.operationID,
               recovery.acceptedAt == authorization.acceptedAt, recovery.scope.revision == authorization.scopeRevision,
               recovery.disabledRules == authorization.rules else { throw FlintEmergencyPassError.unavailable }
-        try persistDisabledRules(authorization.rules, defaults: defaults)
+        let templates = authorization.rules.filter {
+            $0.kind != .instagram && $0.kind != .usageCooldown && $0.kind != .delayedBlock
+        }
+        if !templates.isEmpty {
+            guard let defaults, try FlintSleepPair.access(defaults, recover: true, {
+                try persistDisabledRules(templates, defaults: defaults)
+                return true
+            }) == true else { throw FlintEmergencyPassError.scopeUnavailable }
+        }
     }
 
     /// Called only after durable capability validation. A replay doesn't increment an already
@@ -174,36 +203,37 @@ extension FlintEmergencyPassRuleEffects {
         if ids.contains("schedule:sleep.morning"), sleep?.morningAssist != nil, sleep?.morningAssist != .off {
             sleep?.morningAssist = .off; changedSleep = true
         }
-        guard FlintDesiredRules.save(schedules, key: .schedules, to: defaults),
-              FlintDesiredRules.save(limits, key: .limits, to: defaults),
-              FlintDesiredRules.save(opens, key: .openLimits, to: defaults),
-              FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults) == schedules,
-              FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults) == limits,
-              FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: defaults) == opens else {
-            throw FlintEmergencyPassError.applying
-        }
+        var sleepData: Data?
         if changedSleep {
-            guard let defaults, var sleep, (sleep.revision ?? 0) < Int.max / 2 - 1 else {
+            guard var sleep, (sleep.revision ?? 0) < Int.max / 2 - 1 else {
                 throw FlintEmergencyPassError.applying
             }
             sleep.contractVersion = 12; sleep.revision = (sleep.revision ?? 0) + 1
             // The committed pass outbox is the authority for this mutation. Calling the
             // ordinary Sleep editor here would re-enter rule authorization/outbox draining.
-            let data = try JSONEncoder().encode(sleep)
-            defaults.set(data, forKey: "flint.sleepConfig")
-            guard defaults.flintSynchronize(), defaults.data(forKey: "flint.sleepConfig") == data else {
-                throw FlintEmergencyPassError.applying
-            }
-            defaults.set(1, forKey: "flint.sleepConfig.initialized")
-            guard defaults.flintSynchronize() else { throw FlintEmergencyPassError.applying }
+            sleepData = try JSONEncoder().encode(sleep)
+        }
+        // The pass outbox can replay independent limits. Commit the Sleep pair last.
+        guard FlintDesiredRules.save(limits, key: .limits, to: defaults),
+              FlintDesiredRules.save(opens, key: .openLimits, to: defaults),
+              FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults) == limits,
+              FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: defaults) == opens,
+              FlintDesiredRules.save(schedules, key: .schedules, to: defaults, sleepData: sleepData) else {
+            throw FlintEmergencyPassError.applying
         }
     }
 
     /// Preserve future/unknown config bytes instead of decoding defaults and overwriting them.
     static func sleepConfiguration(from defaults: UserDefaults?) throws -> FlintSleepConfig? {
-        guard let defaults else { throw FlintEmergencyPassError.scopeUnavailable }
-        guard let raw = defaults.object(forKey: "flint.sleepConfig") else {
-            guard defaults.object(forKey: "flint.sleepConfig.initialized") == nil else {
+        guard let defaults, let result = try FlintSleepPair.access(defaults, {
+            try readSleep(defaults)
+        }) else { throw FlintEmergencyPassError.scopeUnavailable }
+        return result
+    }
+
+    private static func readSleep(_ defaults: UserDefaults) throws -> FlintSleepConfig? {
+        guard let raw = FlintSleepPair.object("flint.sleepConfig", in: defaults) else {
+            guard FlintSleepPair.object("flint.sleepConfig.initialized", in: defaults) == nil else {
                 throw FlintEmergencyPassError.scopeUnavailable
             }
             return nil

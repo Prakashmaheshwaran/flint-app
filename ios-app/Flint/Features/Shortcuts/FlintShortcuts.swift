@@ -28,6 +28,15 @@ struct FlintShortcuts: AppShortcutsProvider {
             systemImageName: "timer"
         )
         AppShortcut(
+            intent: StartDelayedBlockIntent(),
+            phrases: [
+                "Start a delayed block with \(.applicationName)",
+                "Schedule a delayed \(.applicationName) block",
+            ],
+            shortTitle: "Start Delayed Block",
+            systemImageName: "timer.circle"
+        )
+        AppShortcut(
             intent: StopSessionIntent(),
             phrases: [
                 "Stop my \(.applicationName) session",

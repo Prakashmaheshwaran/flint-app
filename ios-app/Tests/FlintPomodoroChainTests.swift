@@ -6,6 +6,27 @@ import FamilyControls
 /// F01: the frozen Pomodoro plan and its pure phase function.
 final class FlintPomodoroPlanTests: XCTestCase {
 
+    func testPomodoroConfigTotalMinutesRejectsNegativesAndSaturatesOverflow() {
+        func total(_ focus: Int, _ rest: Int, _ rounds: Int, _ long: Int? = nil, _ every: Int? = nil) -> Int {
+            FlintPomodoroConfig(focusMinutes: focus, breakMinutes: rest, rounds: rounds,
+                                longRestMinutes: long, longRestEvery: every).totalMinutes
+        }
+        XCTAssertEqual(total(25, 5, 4), 115)
+        XCTAssertEqual(total(25, 5, 4, 15, 2), 125)
+        XCTAssertEqual(total(.min, 5, 4), 0)
+        XCTAssertEqual(total(25, .min, 4), 0)
+        XCTAssertEqual(total(25, 5, .min), 0)
+        XCTAssertEqual(total(25, 5, 4, .min, 1), 0)
+        XCTAssertEqual(total(25, 5, 4, 15, .min), 0)
+        XCTAssertEqual(total(.max, 0, 2), .max)
+        XCTAssertEqual(total(1, .max, 3), .max)
+        XCTAssertEqual(total(1, 0, 3, .max, 1), .max)
+        XCTAssertEqual(total(1, .max, 2), .max)
+        XCTAssertEqual(total(1, 0, 2, .max, 1), .max)
+        XCTAssertEqual(total(25, 5, .max, .max, .max), .max)
+        XCTAssertEqual(total(1, 0, .max), .max)
+    }
+
     private func plan(_ focus: Int, _ rest: Int, _ rounds: Int,
                       long: Int? = nil, every: Int? = nil) -> FlintPomodoroPlan {
         FlintPomodoroPlan(focusMinutes: focus, restMinutes: rest, rounds: rounds,

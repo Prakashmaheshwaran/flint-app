@@ -114,6 +114,7 @@ private struct PressScale: ViewModifier {
 
 /// The one ember action per screen: 56 tall (52 for the Today hero), ember gradient, warm shadow.
 struct EmberButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
     var height: CGFloat = 56
     @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
@@ -126,6 +127,11 @@ struct EmberButtonStyle: ButtonStyle {
                 Capsule().fill(LinearGradient(
                     colors: [FlintBrand.emberTop, FlintBrand.ember], startPoint: .top, endPoint: .bottom))
             )
+            .overlay {
+                if colorScheme == .light {
+                    Capsule().strokeBorder(FlintBrand.emberText.opacity(0.45), lineWidth: 1)
+                }
+            }
             .shadow(color: FlintBrand.ember.opacity(isEnabled ? 0.28 : 0), radius: 15, y: 10)
             .opacity(isEnabled ? 1 : 0.45)
             .modifier(PressScale(pressed: configuration.isPressed))
@@ -217,7 +223,7 @@ struct GhostButtonStyle: ButtonStyle {
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
             .frame(minHeight: height)
-            .overlay(Capsule().strokeBorder(tint == FlintBrand.bone ? FlintBrand.bone(0.18) : tint.opacity(0.5)))
+            .overlay(Capsule().strokeBorder(FlintBrand.controlBorder))
             .contentShape(Capsule())
             .modifier(PressScale(pressed: configuration.isPressed))
     }
@@ -239,7 +245,7 @@ struct CircleIconButtonStyle: ButtonStyle {
                     : LinearGradient(colors: [filled ? FlintBrand.bone(0.08) : .clear, filled ? FlintBrand.bone(0.08) : .clear],
                                      startPoint: .top, endPoint: .bottom))
             )
-            .overlay(Circle().strokeBorder(filled || ember ? .clear : FlintBrand.bone(0.16)))
+            .overlay(Circle().strokeBorder(ember ? .clear : FlintBrand.controlBorder))
             .shadow(color: FlintBrand.ember.opacity(ember ? 0.25 : 0), radius: 10, y: 6)
             .contentShape(Circle())
             .modifier(PressScale(pressed: configuration.isPressed))
@@ -268,30 +274,45 @@ struct ChipButtonStyle: ButtonStyle {
 
 // MARK: - Switch
 
-/// 52×32 switch: ember track + warm knob when on, bone@0.14 + mist knob when off.
+/// Styled switch that keeps its custom ember capsule visuals and 52×44 touch target while
+/// preserving native SwiftUI `Toggle` switch accessibility (native traits, label, and system value
+/// without `.isButton` overrides or zero-size label hacks).
 struct EmberToggleStyle: ToggleStyle {
+    var showsLabel = true
+
     func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 14) {
-            configuration.label
-            Spacer(minLength: 0)
-            Button { configuration.isOn.toggle() } label: {
-                ZStack(alignment: configuration.isOn ? .trailing : .leading) {
-                    Capsule().fill(configuration.isOn ? FlintBrand.ember : FlintBrand.bone(0.14))
-                    Circle()
-                        .fill(configuration.isOn ? FlintBrand.knob : FlintBrand.mist)
-                        .frame(width: 26, height: 26)
-                        .padding(3)
-                }
-                .frame(width: 52, height: 32)
-                .animation(.easeOut(duration: 0.15), value: configuration.isOn)
+        if showsLabel {
+            HStack(spacing: 14) {
+                configuration.label.fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                switchButton(configuration)
             }
-            .buttonStyle(.plain)
-            .accessibilityHidden(true)
+        } else {
+            switchButton(configuration)
+                .accessibilityRepresentation {
+                    Toggle(isOn: configuration.$isOn) {
+                        configuration.label
+                    }
+                }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityValue(configuration.isOn ? "On" : "Off")
-        .accessibilityAction { configuration.isOn.toggle() }
+    }
+
+    private func switchButton(_ configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                Capsule().fill(configuration.isOn ? FlintBrand.ember : FlintBrand.controlBorder)
+                Circle()
+                    .fill(configuration.isOn ? FlintBrand.onEmber : Color.white)
+                    .frame(width: 26, height: 26)
+                    .padding(3)
+            }
+            .frame(width: 52, height: 32)
+            .frame(minWidth: 52, minHeight: 44)
+            .contentShape(Rectangle())
+            .animation(.easeOut(duration: 0.15), value: configuration.isOn)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
     }
 }
 
@@ -387,7 +408,7 @@ struct FlintCard<Content: View>: View {
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(FlintBrand.border))
     }
 }
 
@@ -411,7 +432,7 @@ struct FlintEmberCard<Content: View>: View {
                     .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(FlintBrand.card))
             )
             .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(FlintBrand.ember.opacity(0.35)))
+                .strokeBorder(FlintBrand.border))
     }
 }
 
@@ -427,12 +448,14 @@ struct FlintStatusPill: View {
         Text(text)
             .font(FlintFont.text(12, weight: .semibold, relativeTo: .caption))
             .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+            .lineLimit(nil)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
             .foregroundStyle(foreground)
+            .padding(.vertical, 5)
             .padding(.horizontal, 10)
             .frame(minHeight: 26)
-            .background(Capsule().fill(background))
+            .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(background))
     }
 
     private var foreground: Color {
@@ -458,6 +481,8 @@ struct FlintDotPill: View {
     var dot: Color? = FlintBrand.ember
     var icon: String?
     var height: CGFloat = 34
+    var allowsWrapping = true
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         HStack(spacing: 7) {
@@ -472,93 +497,115 @@ struct FlintDotPill: View {
             }
             Text(text)
                 .font(FlintFont.text(12, weight: .semibold, relativeTo: .caption))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .lineLimit(allowsWrapping || typeSize.isAccessibilitySize ? nil : 1)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .frame(minHeight: height)
-        .background(Capsule().fill(FlintBrand.bone(0.08)))
-        .overlay(Capsule().strokeBorder(FlintBrand.bone(0.10)))
+        .background(RoundedRectangle(cornerRadius: height / 2).fill(FlintBrand.bone(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: height / 2).strokeBorder(FlintBrand.border))
         .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 // MARK: - App tiles
 
-/// A picked app in its resting state (M00): dimmed icon, lock, inset ember ring.
-/// Real Screen Time tokens render through Apple's `Label`; initials only ever stand in for
-/// categories, where iOS publishes no icon or name.
+struct FlintAppTileMetrics {
+    let size: CGFloat
+    let resting: Bool
+
+    var showsLock: Bool { resting && size >= 32 }
+    var badgeSize: CGFloat { resting ? (showsLock ? 16 : 7) : 0 }
+    var iconOpacity: Double { 1 }
+}
+
 struct FlintAppTile: View {
     let target: PickedTarget
     var size: CGFloat = 36
     var resting = false
     var ring = true
+    var border: Color?
 
     var body: some View {
+        let metrics = FlintAppTileMetrics(size: size, resting: resting)
+        let shape = RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
         tile
+            .labelStyle(.iconOnly)
+            .font(.system(size: size * 0.82))
+            .opacity(metrics.iconOpacity)
             .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.3, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                .strokeBorder(resting && ring ? FlintBrand.ember.opacity(0.5) : .clear, lineWidth: 1.5))
-            .overlay {
+            .background(FlintBrand.bone(0.06))
+            .background(border ?? .clear)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(border ?? (resting && ring ? FlintBrand.ember.opacity(0.5) : .clear)))
+            .overlay(alignment: .bottomTrailing) {
                 if resting {
-                    Image(systemName: "lock")
-                        .font(.system(size: size * 0.4, weight: .semibold))
-                        .foregroundStyle(FlintBrand.bone)
+                    Circle()
+                        .fill(FlintBrand.ember)
+                        .frame(width: metrics.badgeSize, height: metrics.badgeSize)
+                        .overlay(Circle().strokeBorder(FlintBrand.onEmber, lineWidth: 1))
+                        .overlay {
+                            if metrics.showsLock {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(FlintBrand.onEmber)
+                            }
+                        }
                 }
             }
-            .opacity(resting ? 0.9 : 1)
             .accessibilityHidden(true)
     }
 
     @ViewBuilder private var tile: some View {
         switch target {
-        case .app(let token):
-            Label(token)
-                .labelStyle(.iconOnly)
-                .font(.system(size: size * 0.82))
-                .opacity(resting ? 0.28 : 1)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(FlintBrand.bone(0.06))
-        case .site(let token):
-            Label(token)
-                .labelStyle(.iconOnly)
-                .font(.system(size: size * 0.82))
-                .opacity(resting ? 0.28 : 1)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(FlintBrand.bone(0.06))
+        case .app(let token): Label(token)
+        case .site(let token): Label(token)
         }
     }
 }
 
-/// An overlapping row of real app tiles, "+N" for the rest. Decorative; callers keep their own
-/// count labels for VoiceOver.
+enum FlintAppIconStackLayout {
+    static func overflowCount(targetCount: Int, totalCount: Int? = nil, limit: Int) -> Int {
+        let shown = min(max(0, targetCount), max(0, limit))
+        return max(0, max(0, totalCount ?? targetCount) - shown)
+    }
+}
+
+/// Only artwork overlaps. The count includes opaque categories when supplied by the caller.
 struct FlintAppIconStack: View {
     let targets: [PickedTarget]
     var size: CGFloat = 22
     var border: Color = FlintBrand.ground
     var limit = 3
     var resting = false
+    var totalCount: Int? = nil
 
     var body: some View {
-        let shown = Array(targets.prefix(limit))
-        let hidden = targets.count - shown.count
-        HStack(spacing: -size * 0.28) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { index, target in
-                FlintAppTile(target: target, size: size, resting: resting, ring: resting)
-                    .background(RoundedRectangle(cornerRadius: size * 0.3, style: .continuous).fill(border))
-                    .overlay(RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                        .strokeBorder(border, lineWidth: 1.5))
-                    .zIndex(Double(shown.count - index))
+        let shown = Array(targets.prefix(max(0, limit)))
+        let hidden = FlintAppIconStackLayout.overflowCount(
+            targetCount: targets.count, totalCount: totalCount, limit: limit)
+        HStack(spacing: 6) {
+            if !shown.isEmpty {
+                HStack(spacing: -4) {
+                    ForEach(Array(shown.enumerated()), id: \.offset) { index, target in
+                        FlintAppTile(target: target, size: size, resting: resting, border: border)
+                            .zIndex(Double(shown.count - index))
+                    }
+                }
             }
             if hidden > 0 {
                 Text("+\(hidden)")
-                    .font(FlintFont.text(size > 30 ? 12 : 10, weight: .semibold))
+                    .font(FlintFont.text(size > 30 ? 12 : 10, weight: .semibold, relativeTo: .caption))
+                    .monospacedDigit()
                     .foregroundStyle(FlintBrand.mist)
-                    .frame(width: size, height: size)
-                    .background(RoundedRectangle(cornerRadius: size * 0.3, style: .continuous).fill(FlintBrand.bone(0.08)))
-                    .padding(.leading, size * 0.34)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .frame(minWidth: size, minHeight: size)
+                    .background(Capsule().fill(FlintBrand.bone(0.08)))
+                    .fixedSize()
             }
         }
         .accessibilityHidden(true)
@@ -598,6 +645,7 @@ struct FlintRow<Trailing: View>: View {
     var value: String?
     var chevron = false
     var minHeight: CGFloat = 54
+    var showsDivider = true
     @ViewBuilder var trailing: Trailing
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -618,20 +666,23 @@ struct FlintRow<Trailing: View>: View {
         }
         .padding(.vertical, typeSize.isAccessibilitySize ? 12 : 0)
         .frame(minHeight: minHeight)
-        .overlay(alignment: .bottom) { FlintHairline(opacity: 0.07) }
+        .overlay(alignment: .bottom) { if showsDivider { FlintHairline(opacity: 0.07) } }
         .contentShape(Rectangle())
     }
 }
 
 extension FlintRow where Trailing == EmptyView {
-    init(title: String, subtitle: String? = nil, value: String? = nil, chevron: Bool = false, minHeight: CGFloat = 58) {
-        self.init(title: title, subtitle: subtitle, value: value, chevron: chevron, minHeight: minHeight) { EmptyView() }
+    init(title: String, subtitle: String? = nil, value: String? = nil, chevron: Bool = false, minHeight: CGFloat = 58, showsDivider: Bool = true) {
+        self.init(title: title, subtitle: subtitle, value: value, chevron: chevron, minHeight: minHeight, showsDivider: showsDivider) { EmptyView() }
     }
 }
 
 struct FlintHairline: View {
     var opacity = 0.08
-    var body: some View { Rectangle().fill(FlintBrand.bone(opacity)).frame(height: 1) }
+    var body: some View {
+        // Preserve quieter dividers while treating the old default as full token strength.
+        Rectangle().fill(FlintBrand.border.opacity(min(1, opacity / 0.08))).frame(height: 1)
+    }
 }
 
 struct FlintChevron: View {
@@ -681,7 +732,7 @@ struct FlintGroundBackground: View {
                 ZStack(alignment: .top) {
                     LinearGradient(
                         stops: [
-                            .init(color: Color(hex: 0x0A0C11), location: 0),
+                            .init(color: FlintBrand.night, location: 0),
                             .init(color: FlintBrand.ground, location: 1),
                         ],
                         startPoint: .top, endPoint: .bottom
@@ -705,7 +756,7 @@ struct FlintEmberBackdrop: View {
     var body: some View {
         ZStack(alignment: .top) {
             LinearGradient(stops: [
-                .init(color: Color(hex: 0x0A0C11), location: 0),
+                .init(color: FlintBrand.night, location: 0),
                 .init(color: FlintBrand.ground, location: 1),
             ], startPoint: .top, endPoint: .bottom)
             RadialGradient(colors: [FlintBrand.ember.opacity(glow), FlintBrand.ember.opacity(0)],
@@ -909,10 +960,11 @@ enum FlintTab: String, CaseIterable, Hashable {
     }
 }
 
-/// The floating four-tab bar: 68 tall, radius 34, bone@0.10 border, active capsule bone@0.10.
+/// The floating bar includes the fade in its measured height so content clears both.
 /// Reflow into two rows when the full labels need more width (accessibility sizes).
 struct FlintTabBar: View {
     @Binding var selection: FlintTab
+    var includesFade = true
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -927,15 +979,21 @@ struct FlintTabBar: View {
             }
         }
         .padding(6)
-        .background(
-            RoundedRectangle(cornerRadius: 34, style: .continuous)
-                .fill(.ultraThinMaterial).environment(\.colorScheme, .dark)
-                .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous)
-                    .fill(FlintBrand.bar.opacity(0.9)))
-        )
-        .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).strokeBorder(FlintBrand.bone(0.10)))
+        .background(RoundedRectangle(cornerRadius: 34, style: .continuous).fill(FlintBrand.bar))
+        .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).strokeBorder(FlintBrand.border))
         .padding(.horizontal, 20)
         .padding(.bottom, 6)
+        .padding(.top, includesFade ? 24 : 4)
+        .background {
+            VStack(spacing: 0) {
+                if includesFade {
+                    LinearGradient(colors: [.clear, FlintBrand.ground], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 24)
+                }
+                FlintBrand.ground.ignoresSafeArea(edges: .bottom)
+            }
+            .allowsHitTesting(false)
+        }
     }
 
     private func row(_ tabs: [FlintTab]) -> some View {
@@ -948,7 +1006,8 @@ struct FlintTabBar: View {
                             .frame(width: 22, height: 22)
                         Text(tab.title)
                             .font(FlintFont.text(11, weight: selected ? .semibold : .medium, relativeTo: .caption2))
-                            .fixedSize()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .foregroundStyle(selected ? FlintBrand.bone : FlintBrand.stone)
                     .padding(.horizontal, 6)
@@ -1034,12 +1093,13 @@ extension View {
 struct FlintTabBarSpacer: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.flintTabBarHeight) private var barHeight
+    @Environment(\.flintTabBarDocked) private var docked
     var body: some View {
-        Color.clear.frame(height: Self.height(measured: barHeight, accessibilitySize: typeSize.isAccessibilitySize))
+        Color.clear.frame(height: docked ? 36 : Self.height(measured: barHeight, accessibilitySize: typeSize.isAccessibilitySize))
     }
 
     static func height(measured: CGFloat?, accessibilitySize: Bool) -> CGFloat {
-        let fallback: CGFloat = accessibilitySize ? 168 : 96
+        let fallback: CGFloat = accessibilitySize ? 216 : 114
         guard let measured, measured > 0 else { return fallback }
         return max(fallback, measured + 16)
     }
@@ -1049,11 +1109,22 @@ private struct FlintTabBarHeightKey: EnvironmentKey {
     static let defaultValue: CGFloat? = nil
 }
 
+private struct FlintTabBarDockedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     /// Height of the floating tab bar (including its bottom margin), measured by `RootView`.
     var flintTabBarHeight: CGFloat? {
         get { self[FlintTabBarHeightKey.self] }
         set { self[FlintTabBarHeightKey.self] = newValue }
+    }
+
+    /// True when `RootView` docks `FlintTabBar` beneath the clipped tab container so scroll views
+    /// only need clearance for the 24pt bottom fade + 12pt breathing room.
+    var flintTabBarDocked: Bool {
+        get { self[FlintTabBarDockedKey.self] }
+        set { self[FlintTabBarDockedKey.self] = newValue }
     }
 }
 

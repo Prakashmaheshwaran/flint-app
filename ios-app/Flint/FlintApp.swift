@@ -4,30 +4,45 @@ import FlintCore
 
 @main
 struct FlintApp: App {
+    @AppStorage(FlintAppearancePreference.storageKey)
+    private var appearanceRaw = FlintAppearancePreference.dark.rawValue
+
     init() {
         FlintFont.registerAll()
         FlintAppearance.apply()
     }
 
+    private var appearance: FlintAppearancePreference {
+        FlintAppearancePreference(rawValue: appearanceRaw) ?? .dark
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.colorScheme)
         }
     }
 }
 
 /// Top-level shell: an optional app-PIN gate, first-run onboarding, then the four tabs in a
-/// floating bar. A running session (and its Complete screen) covers every tab.
+/// floating bar backed by an opaque ground tray and top fade. A running session (and its Complete
+/// screen) covers every tab.
 struct RootView: View {
     @StateObject private var appLock = FlintAppLock()
     @AppStorage("flint.onboarded") private var onboarded = false
+    @AppStorage(FlintAppearancePreference.storageKey)
+    private var appearanceRaw = FlintAppearancePreference.dark.rawValue
     @StateObject private var auth = AuthorizationModel()
     @StateObject private var session = SessionViewModel()
     @State private var tab: FlintTab = .today
     @State private var showStart = false
+    @State private var openEmergencyPassOnYou = false
     @State private var tabBarHeight: CGFloat?
     @Environment(\.scenePhase) private var scenePhase
+
+    private var appearance: FlintAppearancePreference {
+        FlintAppearancePreference(rawValue: appearanceRaw) ?? .dark
+    }
 
     var body: some View {
         Group {
@@ -61,6 +76,11 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionConfigurationChanged)) { _ in
             reconcile(.configEdit)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .flintOpenEmergencyPass)) { _ in
+            showStart = false
+            openEmergencyPassOnYou = true
+            tab = .you
+        }
     }
 
     private func reconcile(_ trigger: FlintProtectionTrigger) {
@@ -86,30 +106,41 @@ struct RootView: View {
     }
 
     private var tabs: some View {
-        ZStack(alignment: .bottom) {
+        VStack(spacing: 0) {
             Group {
                 switch tab {
                 case .today: TodayView(auth: auth, vm: session, showStart: $showStart,
                                        onOpenRules: { tab = .rules })
-                case .rules: RulesView()
+                case .rules: RulesView(auth: auth)
                 case .insights: StatsView(auth: auth)
-                case .you: SettingsView()
+                case .you: SettingsView(openEmergencyPass: $openEmergencyPassOnYou)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
+            .overlay(alignment: .bottom) {
+                LinearGradient(
+                    colors: [FlintBrand.ground.opacity(0), FlintBrand.ground],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 24)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
             .environment(\.flintTabBarHeight, tabBarHeight)
+            .environment(\.flintTabBarDocked, true)
 
-            // The floating pill bar sits over the content, as in M03/M12/M13/M16.
-            FlintTabBar(selection: $tab)
+            // Docked floating bar beneath the clipped tab container so scrolled rows never sit
+            // behind the bar or falsely intercept taps/VoiceOver focus, while the 24pt gradient
+            // above softens scrolling content into the opaque ground tray.
+            FlintTabBar(selection: $tab, includesFade: false)
                 .background(GeometryReader { proxy in
                     Color.clear.preference(key: FlintTabBarHeightPreference.self, value: proxy.size.height)
                 })
         }
         .onPreferenceChange(FlintTabBarHeightPreference.self) { tabBarHeight = $0 }
         .background {
-            // Hosted outside the clipped tab content so Insights' decoration can paint the top
-            // safe-area band without sizing any viewport.
             ZStack(alignment: .top) {
                 FlintBrand.ground
                 if tab == .insights { InsightsBackdrop() }
@@ -118,7 +149,8 @@ struct RootView: View {
         }
         .ignoresSafeArea(.keyboard)
         .fullScreenCover(isPresented: Binding(get: { session.active != nil }, set: { _ in })) {
-            SessionView(vm: session)
+            SessionView(vm: session, auth: auth)
+                .preferredColorScheme(appearance.colorScheme)
         }
         .fullScreenCover(item: Binding(
             get: { session.finished.map(FinishedItem.init) },
@@ -129,6 +161,7 @@ struct RootView: View {
                 tab = .today
                 showStart = true
             })
+            .preferredColorScheme(appearance.colorScheme)
         }
     }
 }
@@ -148,13 +181,13 @@ struct PINGateView: View {
 
     var body: some View {
         ZStack {
-            EmberLandscape(horizonOffset: 20, orbCenter: CGPoint(x: 195, y: 480), orbRadius: 64)
+            FlintGroundBackground()
             // Scrolls at accessibility sizes so the PIN field and Unlock stay reachable.
             GeometryReader { geometry in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 14) {
                         FlintMark(size: 40)
-                        Text("Flint").font(FlintFont.text(48, weight: .bold, relativeTo: .largeTitle)).tracking(-1).foregroundStyle(FlintBrand.bone)
+                        Text("Flint").font(FlintFont.text(44, weight: .bold, relativeTo: .largeTitle)).tracking(-1).foregroundStyle(FlintBrand.bone)
                             .accessibilityAddTraits(.isHeader)
                         Text("Enter PIN").flintSecondary(15)
                         SecureField("PIN", text: $pin)
@@ -164,7 +197,7 @@ struct PINGateView: View {
                             .foregroundStyle(FlintBrand.bone)
                             .frame(minWidth: 180, maxWidth: typeSize.isAccessibilitySize ? 280 : 180, minHeight: 52)
                             .fixedSize(horizontal: false, vertical: true)
-                            .overlay(alignment: .bottom) { FlintHairline(opacity: 0.16) }
+                            .overlay(alignment: .bottom) { FlintHairline(opacity: 0.25) }
                         if showError {
                             Text("Incorrect PIN").font(FlintFont.text(13)).foregroundStyle(FlintBrand.danger)
                         }
@@ -191,7 +224,7 @@ struct PINGateView: View {
                             .buttonStyle(QuietButtonStyle(color: FlintBrand.mist))
                             .accessibilityHint("Use the Emergency Pass or see how to lift blocks without the PIN")
                     }
-                    .padding(.top, typeSize.isAccessibilitySize ? 40 : 110)
+                    .padding(.top, typeSize.isAccessibilitySize ? 40 : 96)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 12)
                     .frame(minHeight: geometry.size.height)

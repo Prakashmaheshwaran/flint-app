@@ -100,9 +100,26 @@ public struct FlintPomodoroConfig: Codable, Equatable, Sendable {
     public static let standard = FlintPomodoroConfig()
 
     /// Whole-cycle wall-clock minutes (focus rounds + the breaks between them).
+    /// Invalid intervals return zero. An unrepresentable positive duration saturates
+    /// so an oversized cycle cannot look like a short one.
     public var totalMinutes: Int {
-        guard rounds > 0 else { return 0 }
-        return rounds * focusMinutes + max(0, rounds - 1) * breakMinutes
+        guard rounds > 0, focusMinutes >= 0, breakMinutes >= 0,
+              (longRestMinutes ?? 0) >= 0, (longRestEvery ?? 0) >= 0 else { return 0 }
+        let rests = rounds - 1
+        let extended: Int
+        if let every = longRestEvery, every > 0, longRestMinutes != nil {
+            extended = rests / every
+        } else {
+            extended = 0
+        }
+        let focus = rounds.multipliedReportingOverflow(by: focusMinutes)
+        let regular = (rests - extended).multipliedReportingOverflow(by: breakMinutes)
+        let longer = extended.multipliedReportingOverflow(by: longRestMinutes ?? 0)
+        guard !focus.overflow, !regular.overflow, !longer.overflow else { return .max }
+        let subtotal = focus.partialValue.addingReportingOverflow(regular.partialValue)
+        guard !subtotal.overflow else { return .max }
+        let total = subtotal.partialValue.addingReportingOverflow(longer.partialValue)
+        return total.overflow ? .max : total.partialValue
     }
 }
 
@@ -211,8 +228,39 @@ public struct FlintSleepConfig: Codable, Equatable, Sendable {
     public var morningAssistMinutes: Int
     public var nightBreakLevel: BreakLevel?
     public var morningBreakLevel: BreakLevel?
-    public var revision: Int?
+    public var revision: Int? {
+        willSet {
+            // A decoded draft starts at its stored revision. Preserve that
+            // expectation even if a caller edits the public revision field.
+            if draftOrigin == nil { draftOrigin = .stored(revision) }
+        }
+    }
     public var contractVersion: Int?
+
+    // In-memory only. Synthesized decoding leaves the override nil, including
+    // for legacy records with no revision. A new draft explicitly expects absence.
+    enum Origin: Equatable, Sendable { case absent, stored(Int?) }
+    private var draftOrigin: Origin?
+    var origin: Origin { draftOrigin ?? .stored(revision) }
+    private enum CodingKeys: String, CodingKey {
+        case enabled, schedule, sleepAssist, morningAssist, allowGroupID, morningAssistMinutes
+        case nightBreakLevel, morningBreakLevel, revision, contractVersion
+    }
+
+    /// Value equality follows the wire format. Only the mutation gate compares origins.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.enabled == rhs.enabled && lhs.schedule == rhs.schedule
+            && lhs.sleepAssist == rhs.sleepAssist && lhs.morningAssist == rhs.morningAssist
+            && lhs.allowGroupID == rhs.allowGroupID && lhs.morningAssistMinutes == rhs.morningAssistMinutes
+            && lhs.nightBreakLevel == rhs.nightBreakLevel && lhs.morningBreakLevel == rhs.morningBreakLevel
+            && lhs.revision == rhs.revision && lhs.contractVersion == rhs.contractVersion
+    }
+
+    mutating func prepareForPublication(revision: Int) {
+        self.revision = revision
+        contractVersion = 12
+        draftOrigin = nil
+    }
 
     public init(
         enabled: Bool = false,
@@ -236,6 +284,7 @@ public struct FlintSleepConfig: Codable, Equatable, Sendable {
         self.morningBreakLevel = morningBreakLevel
         self.revision = revision
         self.contractVersion = contractVersion
+        draftOrigin = .absent
     }
 
     /// Sensible starting point: 10pm–7am every night, both assists off until the user opts in.
@@ -250,11 +299,30 @@ public struct FlintSleepConfig: Codable, Equatable, Sendable {
 // anyone editing `FlintGroupStore`. Keys stay namespaced under "flint.*" to match its convention.
 
 extension UserDefaults {
-    private static let flintGroupDefaults: UserDefaults? =
-        UserDefaults(suiteName: FlintGroupStore.appGroupID)
+    // A failed first lookup is not a permanent denial. Pin only a successful
+    // instance: pair ownership and the confirmed-flush exception compare identity.
+    final class FlintSuite {
+        private let lock = NSLock()
+        private var stored: UserDefaults?
+        func resolve(_ make: () -> UserDefaults?) -> UserDefaults? {
+            lock.lock()
+            let existing = stored
+            lock.unlock()
+            if let existing { return existing }
+            let candidate = make()
+            lock.lock(); defer { lock.unlock() }
+            if stored == nil { stored = candidate }
+            return stored
+        }
+    }
+    private static let flintGroupDefaults = FlintSuite()
 
     /// Flint's shared App Group defaults (nil if the App Group entitlement is missing).
-    public static var flintGroup: UserDefaults? { flintGroupDefaults }
+    public static var flintGroup: UserDefaults? {
+        let value = flintGroupDefaults.resolve { UserDefaults(suiteName: FlintGroupStore.appGroupID) }
+        if value == nil { FlintStorageDiagnostics.note("Shared preferences unavailable") }
+        return value
+    }
 
     /// The iOS release whose deprecated `synchronize()` reports a false failure.
     static let flintFalseFlushMajorVersion = 27
@@ -266,13 +334,14 @@ extension UserDefaults {
     /// catching a genuinely unavailable container.
     @discardableResult
     func flintSynchronize() -> Bool {
-        Self.flintSynchronizeDecision(
+        let confirmed = Self.flintSynchronizeDecision(
             flush: synchronize(),
             osMajorVersion: ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
             isAppGroupInstance: Self.flintGroup.map { $0 === self } == true,
-            containerAvailable: FileManager.default.containerURL(
-                forSecurityApplicationGroupIdentifier: FlintGroupStore.appGroupID) != nil,
+            containerAvailable: FlintGroupStore.container != nil,
             appGroupFlush: { CFPreferencesAppSynchronize(FlintGroupStore.appGroupID as CFString) })
+        if !confirmed { FlintStorageDiagnostics.note("Shared preferences flush unconfirmed") }
+        return confirmed
     }
 
     /// The whole exemption rule as a pure decision, so every branch is testable without forcing
@@ -284,14 +353,24 @@ extension UserDefaults {
     static func flintSynchronizeDecision(
         flush: Bool,
         osMajorVersion: Int,
-        isAppGroupInstance: Bool,
-        containerAvailable: Bool = true,
+        isAppGroupInstance: @autoclosure () -> Bool,
+        containerAvailable: @autoclosure () -> Bool = true,
         appGroupFlush: () -> Bool
     ) -> Bool {
         if flush { return true }
         guard osMajorVersion >= flintFalseFlushMajorVersion else { return false }
-        guard isAppGroupInstance, containerAvailable else { return false }
+        guard isAppGroupInstance(), containerAvailable() else { return false }
         return appGroupFlush()
+    }
+}
+
+extension FlintGroupStore {
+    // Use the system-issued URL for every target. A temporary lookup failure
+    // must not pin nil or redirect a lock to an app-private fallback.
+    static var container: URL? {
+        let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+        if url == nil { FlintStorageDiagnostics.note("Shared container lookup failed") }
+        return url
     }
 }
 
@@ -302,10 +381,15 @@ private enum FlintStubStoreKey {
 }
 
 extension FlintSleepConfig {
-    public static func load(from defaults: UserDefaults? = .flintGroup) -> FlintSleepConfig {
-        guard let data = defaults?.data(forKey: FlintStubStoreKey.sleepConfig),
-              let config = try? JSONDecoder().decode(FlintSleepConfig.self, from: data) else { return .default }
-        return config
+    public static func load(from defaults: UserDefaults? = .flintGroup) -> FlintSleepConfig? {
+        guard let defaults else { return nil }
+        return FlintSleepPair.access(defaults) {
+            guard let data = FlintSleepPair.object(FlintStubStoreKey.sleepConfig, in: defaults) as? Data,
+                  let config = try? JSONDecoder().decode(Self.self, from: data),
+                  (config.contractVersion == nil && config.revision == nil)
+                    || (config.contractVersion == 12 && (config.revision ?? 0) > 0) else { return nil }
+            return config
+        } ?? nil
     }
 
     @discardableResult
@@ -329,7 +413,21 @@ extension FlintFocusFilterConfig {
     }
 
     public func save(to defaults: UserDefaults? = .flintGroup) {
-        defaults?.set(try? JSONEncoder().encode(self), forKey: FlintStubStoreKey.focusFilter)
+        guard let defaults, let data = try? JSONEncoder().encode(self) else { return }
+        #if canImport(FamilyControls) && canImport(DeviceActivity) && canImport(ManagedSettings)
+        if defaults === UserDefaults.flintGroup {
+            _ = FlintRuleStoreLock.withLock(environment: .live) {
+                if let appGroupID {
+                    guard FlintGroupStore(projectionDefaults: defaults).loadAppGroupsIfAvailable()?
+                        .contains(where: { $0.id == appGroupID }) == true else { return }
+                }
+                defaults.set(data, forKey: FlintStubStoreKey.focusFilter)
+                defaults.flintSynchronize()
+            }
+            return
+        }
+        #endif
+        defaults.set(data, forKey: FlintStubStoreKey.focusFilter)
     }
 }
 

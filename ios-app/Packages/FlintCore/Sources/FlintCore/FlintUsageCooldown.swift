@@ -1,0 +1,647 @@
+import Foundation
+
+/// Pure monotonic/wall clock helpers for recurring cumulative-use cooldowns and
+/// delayed grace-then-block timers.
+///
+/// Handles iOS 27's `boottime:` fallback identity safely: when `kern.bootsessionuuid`
+/// is unavailable (EPERM), a wall-clock jump also shifts `kern.boottime`. Because a
+/// same-boot monotonic reading stays nondecreasing across a wall jump, we NEVER treat
+/// a shifted `boottime:` with `now.monotonic >= anchor.monotonic` as a reboot — preventing
+/// wall-clock-forward bypass of cooldowns or lock windows.
+public enum FlintUsageClockMath {
+    public struct ElapsedResult: Equatable, Sendable {
+        public let elapsed: TimeInterval
+        public let confirmedReboot: Bool
+    }
+
+    public static func elapsed(from anchor: FlintLedgerInstant, carried: TimeInterval,
+                               to now: FlintLedgerInstant) -> ElapsedResult {
+        if let sameBoot = anchor.elapsed(until: now) {
+            return .init(elapsed: carried + max(0, sameBoot), confirmedReboot: false)
+        }
+        if now.monotonic < anchor.monotonic {
+            return .init(elapsed: carried + max(0, now.wall.timeIntervalSince(anchor.wall)), confirmedReboot: true)
+        }
+        if let oldBoot = anchor.bootID, let newBoot = now.bootID,
+           !oldBoot.hasPrefix(FlintClock.fallbackIDPrefix),
+           !newBoot.hasPrefix(FlintClock.fallbackIDPrefix),
+           oldBoot != newBoot {
+            return .init(elapsed: carried + max(0, now.wall.timeIntervalSince(anchor.wall)), confirmedReboot: true)
+        }
+        // Same-boot candidate where `boottime:` moved (wall-clock jump on iOS 27) or a boot id
+        // is missing: trust monotonic elapsed time so neither a forward jump nor a backward jump
+        // can bypass a cooldown or stretch a grace window.
+        return .init(elapsed: carried + max(0, now.monotonic - anchor.monotonic), confirmedReboot: false)
+    }
+
+    /// Grace-phase elapsed time: behaves conservatively like a release interval so neither
+    /// a confirmed reboot nor an ambiguous boot change (iOS 27 `boottime:` shift or missing
+    /// boot identity) can extend a finite grace window, while capping any ambiguous wall-clock
+    /// boost at `graceSeconds` so a same-boot forward wall jump can never bypass the lock.
+    public static func graceElapsed(from anchor: FlintLedgerInstant, carried: TimeInterval,
+                                    graceSeconds: TimeInterval, to now: FlintLedgerInstant) -> ElapsedResult {
+        let wallDelta = now.wall.timeIntervalSince(anchor.wall)
+        if let oldBoot = anchor.bootID, let newBoot = now.bootID,
+           oldBoot == newBoot,
+           now.monotonic >= anchor.monotonic {
+            return .init(elapsed: carried + (now.monotonic - anchor.monotonic), confirmedReboot: false)
+        }
+
+        let base = elapsed(from: anchor, carried: carried, to: now)
+        if base.confirmedReboot {
+            let rollback = wallDelta < -FlintTimeIntegrity.discontinuityThreshold
+                || (now.monotonic < anchor.monotonic
+                    && wallDelta < now.monotonic - FlintTimeIntegrity.discontinuityThreshold)
+            if rollback {
+                // Wall clock went backwards across a reboot during grace: fail closed into the lock
+                // rather than extending grace indefinitely.
+                return .init(elapsed: max(base.elapsed, graceSeconds), confirmedReboot: true)
+            }
+            return base
+        }
+
+        // Ambiguous boot change (`boottime:` fallback changed or boot identity missing) with
+        // nondecreasing monotonic uptime: an undetected reboot under-counts monotonic time while
+        // a forward wall jump over-counts wall time. Rollback evidence fails closed out of grace;
+        // otherwise cap the wall contribution at `graceSeconds` so grace can never be extended
+        // and the subsequent lock can never be skipped.
+        let monotonicDelta = max(0, now.monotonic - anchor.monotonic)
+        let monotonicElapsed = carried + monotonicDelta
+        if wallDelta < monotonicDelta - FlintTimeIntegrity.discontinuityThreshold {
+            return .init(elapsed: max(monotonicElapsed, graceSeconds), confirmedReboot: false)
+        }
+        let wallGraceElapsed = min(graceSeconds, carried + max(0, wallDelta))
+        return .init(elapsed: max(monotonicElapsed, wallGraceElapsed), confirmedReboot: false)
+    }
+}
+
+// MARK: - Generic Recurring Cumulative-Use Cooldown Rules
+
+/// Generic, user-configured recurring cumulative-use cooldown rule (no hardcoded presets).
+///
+/// The OS (`DeviceActivityEvent` with `includesPastActivity = false`) owns cumulative foreground
+/// usage accounting. Monotonic/wall anchors reject impossible callbacks and enforce the finite
+/// cooldown duration without ordinary early exit or breaks (Emergency Pass remains separate).
+///
+/// Each enabled rule holds a single `DeviceActivityName` in steady state:
+///  - Metering (idle): repeating `00:00:00 → 23:59:59` schedule carrying the usage threshold event
+///    plus a `+1m` repair event on the same activity (0 extra OS slots).
+///  - Cooling down: a single combined one-shot successor activity starting at `ceil(cooldownEnd)`
+///    and spanning `23h55m`, carrying the next cycle's fresh usage threshold event (`includesPastActivity: false`).
+///    Its `intervalDidStart` wakes the monitor to lift the cooldown (even on a late phone wake),
+///    and it immediately meters the next cycle with zero extra activity slots.
+public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable {
+    public static let activityPrefix = "flint.cooldown."
+    public static let heartbeatActivity = "flint.cooldown.heartbeat"
+    public static let storePrefix = "flint.cd."
+    public static let minUsageMinutes = 1
+    public static let maxUsageMinutes = 720
+    public static let minCooldownMinutes = 1
+    public static let maxCooldownMinutes = 1440
+    /// Length of the dated meter window (< 24h to stay within DeviceActivity one-shot bounds).
+    public static let postCooldownWindowSpan: TimeInterval = 23 * 3600 + 55 * 60
+    /// Small lead so fresh dated metering intervals start cleanly in the future on iOS.
+    public static let freshMeterStartLead: TimeInterval = 2
+
+    public static func makeFreshMeterWindow(at now: FlintLedgerInstant) -> (start: Date, end: Date) {
+        let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: now.wall.addingTimeInterval(freshMeterStartLead))
+        return (start, start.addingTimeInterval(postCooldownWindowSpan))
+    }
+
+    public let id: String
+    public var name: String
+    /// Encoded `FamilyActivitySelection`. Opaque tokens remain local to the ledger/device.
+    public var selectionData: Data
+    public var usageMinutes: Int
+    public var cooldownMinutes: Int
+    public var enabled: Bool
+
+    public var generation: UUID
+    public var anchor: FlintLedgerInstant
+    public var carried: TimeInterval
+    public var allFiniteGuard: UUID?
+    public var cooling: Bool
+    public var cooldownEnd: Date?
+    public var cooldownOffset: Int?
+    public var meterWindowStart: Date?
+    public var meterWindowEnd: Date?
+    public var usageRegistered: Bool
+    public var needsRepair: Bool
+    public var wakeUnavailable: Bool
+    public var pending: Bool
+    public var retired: Bool
+    /// Optional user-queued disable/removal that takes effect only after the active cooldown ends.
+    public var removeAfterCooldown: Bool
+    /// Exact displaced activity names retained until replacement verification commits.
+    public var displaced: Set<String>
+    /// Verified post-commit names awaiting `stopMonitoring` completion.
+    public var cleanup: Set<String>
+
+    public init(
+        id: String = Self.makeID(),
+        name: String,
+        selectionData: Data,
+        usageMinutes: Int,
+        cooldownMinutes: Int,
+        enabled: Bool = true,
+        now: FlintLedgerInstant
+    ) {
+        self.id = id
+        self.name = Self.normalizedName(name)
+        self.selectionData = selectionData
+        self.usageMinutes = usageMinutes
+        self.cooldownMinutes = cooldownMinutes
+        self.enabled = enabled
+        self.generation = UUID()
+        self.anchor = now
+        self.carried = 0
+        self.cooling = false
+        self.cooldownEnd = nil
+        self.cooldownOffset = nil
+        if enabled {
+            let window = Self.makeFreshMeterWindow(at: now)
+            self.meterWindowStart = window.start
+            self.meterWindowEnd = window.end
+        } else {
+            self.meterWindowStart = nil
+            self.meterWindowEnd = nil
+        }
+        self.usageRegistered = false
+        self.needsRepair = false
+        self.wakeUnavailable = false
+        self.pending = true
+        self.retired = false
+        self.removeAfterCooldown = false
+        self.displaced = []
+        self.cleanup = []
+    }
+
+    public static func makeID() -> String {
+        String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(8))
+    }
+
+    public static func normalizedName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Usage cooldown" : String(trimmed.prefix(80))
+    }
+
+    public static func isValidID(_ id: String) -> Bool {
+        !id.isEmpty && id.count <= 32
+            && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) }
+    }
+
+    public var usageDuration: TimeInterval { TimeInterval(usageMinutes * 60) }
+    public var cooldownDuration: TimeInterval { TimeInterval(cooldownMinutes * 60) }
+    public var storeName: String { Self.storePrefix + id }
+    public var commitmentID: String { "usageCooldown:\(id)" }
+    public var meterActivity: String { Self.activityPrefix + "m." + id + "." + generation.uuidString }
+    public var thresholdEvent: String { Self.activityPrefix + "e." + id + "." + generation.uuidString }
+    public var repairEvent: String { thresholdEvent + ".repair" }
+
+    public var activeNames: Set<String> {
+        guard enabled, !retired else { return [] }
+        return [meterActivity]
+    }
+
+    public var ownedNames: Set<String> {
+        activeNames.union(displaced).union(cleanup).filter { $0.hasPrefix(Self.activityPrefix) }
+    }
+
+    public func isActiveCooldown(at now: FlintLedgerInstant) -> Bool {
+        guard enabled, !retired, cooling else { return false }
+        return remainingCooldown(at: now) > 0
+    }
+
+    public func remainingCooldown(at now: FlintLedgerInstant) -> TimeInterval {
+        guard cooling else { return 0 }
+        let elapsed = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now).elapsed
+        return max(0, cooldownDuration - elapsed)
+    }
+
+    public func projectedCooldownEnd(at now: FlintLedgerInstant) -> Date? {
+        let remaining = remainingCooldown(at: now)
+        guard remaining > 0 else { return nil }
+        return now.wall.addingTimeInterval(remaining)
+    }
+
+    public func shouldShield(at now: FlintLedgerInstant, enforcing: Bool, wakeReady: Bool) -> Bool {
+        guard enforcing, enabled, !retired, wakeReady else { return false }
+        return isActiveCooldown(at: now)
+    }
+
+    /// Advance the rule state for a wall/monotonic observation and optional OS callback.
+    /// Returns `true` when the state changed and needs persistence/reconciliation.
+    @discardableResult
+    public mutating func advance(
+        at now: FlintLedgerInstant,
+        calendar: Calendar,
+        activity: String? = nil,
+        event: String? = nil
+    ) -> Bool {
+        guard enabled, !retired else { return false }
+        let before = self
+        let previousNames = activeNames
+        defer {
+            if previousNames != activeNames {
+                displaced.formUnion(previousNames.subtracting(activeNames))
+            }
+            if self != before { pending = true }
+        }
+
+        let measured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
+        if cooling {
+            let remaining = cooldownDuration - measured.elapsed
+            if remaining > 0 {
+                if measured.confirmedReboot {
+                    anchor = now
+                    carried = measured.elapsed
+                }
+                let end = now.wall.addingTimeInterval(remaining)
+                let zone = calendar.timeZone.secondsFromGMT(for: end)
+                if cooldownOffset != zone || abs((cooldownEnd?.timeIntervalSince(end)) ?? .infinity) > 1 {
+                    generation = UUID()
+                    cooldownEnd = end
+                    cooldownOffset = zone
+                    let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
+                    meterWindowStart = start
+                    meterWindowEnd = start.addingTimeInterval(Self.postCooldownWindowSpan)
+                    usageRegistered = false
+                }
+                return self != before
+            }
+
+            // Cooldown naturally elapsed.
+            allFiniteGuard = nil
+            cooling = false
+            cooldownEnd = nil
+            cooldownOffset = nil
+            wakeUnavailable = false
+
+            if removeAfterCooldown {
+                enabled = false
+                removeAfterCooldown = false
+                meterWindowStart = nil
+                meterWindowEnd = nil
+                carried = 0
+                anchor = now
+                usageRegistered = false
+                return true
+            }
+
+            // If the post-cooldown dated window also already passed (e.g., phone off > 24h),
+            // roll over cleanly to a fresh dated meter window.
+            if let windowEnd = meterWindowEnd, now.wall >= windowEnd {
+                generation = UUID()
+                let window = Self.makeFreshMeterWindow(at: now)
+                meterWindowStart = window.start
+                meterWindowEnd = window.end
+                usageRegistered = false
+                carried = 0
+                anchor = now
+                return true
+            }
+
+            // Preserve the successor's true eligibility start (not callback delivery time)
+            // so real usage accumulated before a delayed callback is still credited.
+            let overdue = max(0, measured.elapsed - cooldownDuration)
+            let eligibleSince: TimeInterval
+            if let windowStart = meterWindowStart {
+                eligibleSince = max(0, min(overdue, now.wall.timeIntervalSince(windowStart)))
+            } else {
+                eligibleSince = overdue
+            }
+            carried = max(0, eligibleSince - now.monotonic)
+            anchor = FlintLedgerInstant(
+                wall: now.wall.addingTimeInterval(-eligibleSince),
+                monotonic: max(0, now.monotonic - eligibleSince),
+                bootID: now.bootID
+            )
+            return true
+        }
+
+        // Metering phase (not cooling).
+        // Roll over a dated metering window once its end arrives so metering stays continuous.
+        if let windowEnd = meterWindowEnd,
+           now.wall >= windowEnd || (activity == meterActivity && event == nil && now.wall >= windowEnd.addingTimeInterval(-1)) {
+            generation = UUID()
+            let window = Self.makeFreshMeterWindow(at: now)
+            meterWindowStart = window.start
+            meterWindowEnd = window.end
+            usageRegistered = false
+            carried = 0
+            anchor = now
+            return true
+        }
+
+        // Handle threshold or +1m repair threshold callback for the exact active generation.
+        guard activity == meterActivity, let event,
+              event == thresholdEvent || event == repairEvent else {
+            // Migrate legacy daily-repeating rules (no dated window) onto a fresh dated window
+            // so iOS monitors cumulative usage in a clean interval instead of a mid-day repeating window.
+            if meterWindowStart == nil || meterWindowEnd == nil {
+                generation = UUID()
+                let window = Self.makeFreshMeterWindow(at: now)
+                meterWindowStart = window.start
+                meterWindowEnd = window.end
+                usageRegistered = false
+                carried = 0
+                anchor = now
+                return true
+            }
+            return self != before
+        }
+
+        if let windowStart = meterWindowStart, now.wall < windowStart.addingTimeInterval(-1) {
+            resetMeter(at: now)
+            return true
+        }
+
+        // Reject impossible callbacks delivered before `usageMinutes` could possibly have elapsed.
+        // Because the OS threshold event is one-shot per interval, rotate the meter identity so
+        // the next legitimate usage cycle is still observed.
+        let requiredElapsed = max(0, usageDuration - FlintTimeIntegrity.endSlack)
+        guard measured.elapsed >= requiredElapsed else {
+            resetMeter(at: now)
+            return true
+        }
+
+        // Valid threshold reached: enter finite Pro cooldown with no ordinary early exit.
+        cooling = true
+        generation = UUID()
+        anchor = now
+        carried = 0
+        usageRegistered = false
+        wakeUnavailable = false
+        let end = now.wall.addingTimeInterval(cooldownDuration)
+        cooldownEnd = end
+        cooldownOffset = calendar.timeZone.secondsFromGMT(for: end)
+        let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
+        meterWindowStart = start
+        meterWindowEnd = start.addingTimeInterval(Self.postCooldownWindowSpan)
+        return true
+    }
+
+    public mutating func resetMeter(at now: FlintLedgerInstant) {
+        if enabled && !retired { displaced.insert(meterActivity) }
+        generation = UUID()
+        usageRegistered = false
+        wakeUnavailable = false
+        if enabled && !retired {
+            let window = Self.makeFreshMeterWindow(at: now)
+            meterWindowStart = window.start
+            meterWindowEnd = window.end
+        } else {
+            meterWindowStart = nil
+            meterWindowEnd = nil
+        }
+        carried = 0
+        anchor = now
+        pending = true
+    }
+
+    public mutating func disableByEmergencyPass(at now: FlintLedgerInstant) {
+        if enabled && !retired { displaced.insert(meterActivity) }
+        enabled = false
+        cooling = false
+        cooldownEnd = nil
+        cooldownOffset = nil
+        meterWindowStart = nil
+        meterWindowEnd = nil
+        removeAfterCooldown = false
+        usageRegistered = false
+        wakeUnavailable = false
+        carried = 0
+        anchor = now
+        pending = true
+    }
+}
+
+/// Container persisted additively inside `FlintLedgerState`.
+public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
+    public var rules: [FlintUsageCooldownRule]
+    /// Exact displaced names left behind after a rule was deleted and awaits `stopMonitoring`.
+    public var retiredActivities: Set<String>
+    /// Exact store names whose deleted rule needs one final `clearAllSettings`.
+    public var retiredStores: Set<String>
+
+    public init(rules: [FlintUsageCooldownRule] = [], retiredActivities: Set<String> = [], retiredStores: Set<String> = []) {
+        self.rules = rules
+        self.retiredActivities = retiredActivities
+        self.retiredStores = retiredStores
+    }
+
+    public var enabledRules: [FlintUsageCooldownRule] {
+        rules.filter { $0.enabled && !$0.retired }
+    }
+
+    public var ownedActivities: Set<String> {
+        var result = retiredActivities
+        for rule in rules { result.formUnion(rule.ownedNames) }
+        result.insert(FlintUsageCooldownRule.heartbeatActivity)
+        return result.filter { $0.hasPrefix(FlintUsageCooldownRule.activityPrefix) }
+    }
+}
+
+// MARK: - Generic Grace-Then-Block Timer (iOS Shortcut)
+
+/// One-shot wall-clock grace window followed by a finite additive block (e.g., 3m grace → 15m lock).
+///
+/// Safety invariants:
+///  - Additive only: uses its own dedicated `ManagedSettingsStore` (`flint.db`). Triggering NEVER
+///    unlocks or weakens any active schedule, cooldown, or focus session.
+///  - Non-extendable: retriggering while in grace or lock is a strict no-op (never shifts `blockStart`
+///    or `blockEnd`).
+///  - Single OS registration: 1 `DeviceActivityName` (`flint.db.<generation>`) covers both the
+///    grace→block transition (`intervalDidStart` at `blockStart`) and block release (`intervalDidEnd`
+///    at `blockEnd`, or `intervalWillEndWarning` when `blockSeconds < 15m`).
+public struct FlintDelayedBlock: Codable, Equatable, Sendable {
+    public static let activityPrefix = "flint.db."
+    public static let storeName = "flint.db"
+    public static let commitmentID = "delayedBlock"
+    public static let minGraceMinutes = 0
+    public static let maxGraceMinutes = 60
+    public static let minBlockMinutes = 1
+    public static let maxBlockMinutes = 720
+
+    public enum Phase: Equatable, Sendable {
+        case grace(until: Date, blockEnd: Date)
+        case blocking(until: Date)
+        case finished
+
+        public var isActive: Bool { self != .finished }
+        public var isBlocking: Bool {
+            if case .blocking = self { return true }
+            return false
+        }
+    }
+
+    public let id: UUID
+    public var generation: UUID
+    public var scopeName: String
+    public var selectionData: Data
+    public var graceSeconds: TimeInterval
+    public var blockSeconds: TimeInterval
+    public var anchor: FlintLedgerInstant
+    public var carried: TimeInterval
+    public var blockStart: Date
+    public var blockEnd: Date
+    public var utcOffsetAtEnd: Int
+    public var allFiniteGuard: UUID?
+    /// Persisted one-way ratchet once the lock phase starts so a post-reboot `boottime:` shift
+    /// can never regress an active lock back into `.grace` and clear the shield.
+    public var enteredBlocking: Bool
+    public var finished: Bool
+    public var needsRepair: Bool
+    public var displaced: Set<String>
+    public var cleanup: Set<String>
+
+    private enum CodingKeys: String, CodingKey {
+        case id, generation, scopeName, selectionData, graceSeconds, blockSeconds
+        case anchor, carried, blockStart, blockEnd, utcOffsetAtEnd
+        case allFiniteGuard, enteredBlocking, finished, needsRepair, displaced, cleanup
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        generation = try c.decode(UUID.self, forKey: .generation)
+        scopeName = try c.decode(String.self, forKey: .scopeName)
+        selectionData = try c.decode(Data.self, forKey: .selectionData)
+        graceSeconds = try c.decode(TimeInterval.self, forKey: .graceSeconds)
+        blockSeconds = try c.decode(TimeInterval.self, forKey: .blockSeconds)
+        anchor = try c.decode(FlintLedgerInstant.self, forKey: .anchor)
+        carried = try c.decode(TimeInterval.self, forKey: .carried)
+        blockStart = try c.decode(Date.self, forKey: .blockStart)
+        blockEnd = try c.decode(Date.self, forKey: .blockEnd)
+        utcOffsetAtEnd = try c.decode(Int.self, forKey: .utcOffsetAtEnd)
+        allFiniteGuard = try c.decodeIfPresent(UUID.self, forKey: .allFiniteGuard)
+        enteredBlocking = try c.decodeIfPresent(Bool.self, forKey: .enteredBlocking) ?? (graceSeconds <= 0)
+        finished = try c.decode(Bool.self, forKey: .finished)
+        needsRepair = try c.decode(Bool.self, forKey: .needsRepair)
+        displaced = try c.decode(Set<String>.self, forKey: .displaced)
+        cleanup = try c.decode(Set<String>.self, forKey: .cleanup)
+    }
+
+    public init(
+        id: UUID = UUID(),
+        scopeName: String,
+        selectionData: Data,
+        graceMinutes: Int,
+        blockMinutes: Int,
+        now: FlintLedgerInstant,
+        calendar: Calendar
+    ) {
+        self.id = id
+        self.generation = UUID()
+        let trimmed = scopeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.scopeName = trimmed.isEmpty ? "Selected apps" : String(trimmed.prefix(80))
+        self.selectionData = selectionData
+        self.graceSeconds = TimeInterval(graceMinutes * 60)
+        self.blockSeconds = TimeInterval(blockMinutes * 60)
+        self.anchor = now
+        self.carried = 0
+        self.blockStart = now.wall.addingTimeInterval(self.graceSeconds)
+        self.blockEnd = self.blockStart.addingTimeInterval(self.blockSeconds)
+        self.utcOffsetAtEnd = calendar.timeZone.secondsFromGMT(for: self.blockEnd)
+        self.enteredBlocking = (graceMinutes == 0)
+        self.finished = false
+        self.needsRepair = false
+        self.displaced = []
+        self.cleanup = []
+    }
+
+    public var totalSeconds: TimeInterval { graceSeconds + blockSeconds }
+    public var graceMinutes: Int { Int((graceSeconds / 60).rounded()) }
+    public var blockMinutes: Int { Int((blockSeconds / 60).rounded()) }
+    public var activityName: String { Self.activityPrefix + generation.uuidString }
+
+    public var activeNames: Set<String> { finished ? [] : [activityName] }
+    public var ownedNames: Set<String> {
+        activeNames.union(displaced).union(cleanup).filter { $0.hasPrefix(Self.activityPrefix) }
+    }
+
+    public static func canStart(existing: FlintDelayedBlock?, at now: FlintLedgerInstant) -> Bool {
+        guard let existing, !existing.finished else { return true }
+        return existing.phase(at: now) == .finished
+    }
+
+    public func effectiveElapsed(at now: FlintLedgerInstant) -> FlintUsageClockMath.ElapsedResult {
+        if enteredBlocking {
+            let raw = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
+            return .init(elapsed: max(raw.elapsed, graceSeconds), confirmedReboot: raw.confirmedReboot)
+        }
+        return FlintUsageClockMath.graceElapsed(
+            from: anchor, carried: carried, graceSeconds: graceSeconds, to: now
+        )
+    }
+
+    public func phase(at now: FlintLedgerInstant) -> Phase {
+        guard !finished else { return .finished }
+        let elapsed = effectiveElapsed(at: now).elapsed
+        if !enteredBlocking && elapsed < graceSeconds {
+            let untilStart = graceSeconds - elapsed
+            let untilEnd = totalSeconds - elapsed
+            return .grace(
+                until: now.wall.addingTimeInterval(untilStart),
+                blockEnd: now.wall.addingTimeInterval(untilEnd)
+            )
+        }
+        if elapsed < totalSeconds {
+            return .blocking(until: now.wall.addingTimeInterval(totalSeconds - elapsed))
+        }
+        return .finished
+    }
+
+    public func shouldShield(at now: FlintLedgerInstant, enforcing: Bool) -> Bool {
+        guard enforcing, !finished else { return false }
+        return phase(at: now).isBlocking
+    }
+
+    /// Advance phase, handle reboot re-anchoring and clock/timezone shifts, and mark completion.
+    @discardableResult
+    public mutating func advance(at now: FlintLedgerInstant, calendar: Calendar) -> Bool {
+        guard !finished else { return false }
+        let before = self
+        let previousNames = activeNames
+        defer {
+            if previousNames != activeNames {
+                displaced.formUnion(previousNames.subtracting(activeNames))
+            }
+        }
+
+        let measured = effectiveElapsed(at: now)
+        if measured.elapsed >= totalSeconds {
+            finished = true
+            return true
+        }
+        if !enteredBlocking && measured.elapsed >= graceSeconds {
+            enteredBlocking = true
+            // Checkpoint lock entry so a subsequent reboot with lower uptime detects the reboot
+            // accurately and never regresses back into grace.
+            anchor = now
+            carried = measured.elapsed
+        } else if measured.confirmedReboot {
+            anchor = now
+            carried = measured.elapsed
+        }
+        let expectedStart = now.wall.addingTimeInterval(max(0, graceSeconds - measured.elapsed))
+        let expectedEnd = now.wall.addingTimeInterval(totalSeconds - measured.elapsed)
+        let zone = calendar.timeZone.secondsFromGMT(for: expectedEnd)
+        let inGrace = !enteredBlocking && measured.elapsed < graceSeconds
+        let startMoved = inGrace && abs(blockStart.timeIntervalSince(expectedStart)) > 1
+        let endMoved = abs(blockEnd.timeIntervalSince(expectedEnd)) > 1
+        if utcOffsetAtEnd != zone || startMoved || endMoved {
+            generation = UUID()
+            blockStart = expectedStart
+            blockEnd = expectedEnd
+            utcOffsetAtEnd = zone
+        }
+        return self != before
+    }
+
+    public mutating func finishByEmergencyPass() {
+        guard !finished else { return }
+        displaced.insert(activityName)
+        finished = true
+    }
+}

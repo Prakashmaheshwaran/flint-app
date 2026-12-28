@@ -126,6 +126,9 @@ enum AppDetailLoader {
         let ledgerPass = FlintProtectionLedger.appGroup().flatMap { try? $0.peek().get() }?.pass
         let inputs = FlintProtectionStatus.currentInputs(now: now, ledgerPass: ledgerPass)
         let store = FlintGroupStore()
+        guard let rules = store?.loadRules() else {
+            return AppDetailPresentation(.init(state: .unavailable, causes: [], coverageUncertain: true))
+        }
         // The running session's frozen selection and its recorded mode, never the picker's next
         // selection: an Allow List session's kept apps are not blocked by it.
         let sessionSelection = inputs.activeSession.flatMap {
@@ -134,7 +137,7 @@ enum AppDetailLoader {
         let coverage = FlintProtectionStatus.coverageScopes(for: .init(
             protection: inputs, sessionSelection: sessionSelection,
             sessionAllowListMode: inputs.activeSession?.session.isAllowList ?? false,
-            schedules: store?.loadRules() ?? [], timeLimits: store?.loadLimits() ?? [],
+            schedules: rules, timeLimits: store?.loadLimits() ?? [],
             openLimits: FlintOpenLimitRule.loadAll()))
         let result = FlintProtectionStatus.contributors(
             for: targetKey, inputs: inputs, coverageByCauseID: coverage,

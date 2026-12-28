@@ -4,7 +4,7 @@ import ManagedSettings
 import FlintCore
 
 /// E05 host summary around Apple's picker: what the selection holds, in words and — on a device
-/// with Screen Time access — as the apps', categories' and sites' own icons. Tokens are opaque;
+/// with Screen Time access — as app and site icons with categories included in the count. Tokens are opaque;
 /// only Apple's `Label(token)` can show them, so nothing here reads or stores a name.
 struct SelectionSummaryRow: View {
     let selection: FamilyActivitySelection
@@ -45,40 +45,16 @@ struct SelectionSummaryRow: View {
         .accessibilityHint(Text("Opens Apple’s picker"))
     }
 
-    /// Up to `maxIcons` of Apple's token labels, then "+N". Decorative for VoiceOver: the counts
-    /// above already say what is selected.
+    /// Keep one overflow count, even when only categories were selected.
     private var icons: some View {
-        let apps = Array(selection.applicationTokens)
-        let categories = Array(selection.categoryTokens)
-        let sites = Array(selection.webDomainTokens)
-        let limit = max(0, maxIcons)
-        let shownApps = Array(apps.prefix(limit))
-        let shownCategories = Array(categories.prefix(max(0, limit - shownApps.count)))
-        let shownSites = Array(sites.prefix(max(0, limit - shownApps.count - shownCategories.count)))
-        let hidden = counts.total - shownApps.count - shownCategories.count - shownSites.count
-        return HStack(spacing: 8) {
-            ForEach(shownApps, id: \.self) { token in
-                FlintAppTile(target: .app(token), size: 36)
-            }
-            ForEach(shownCategories, id: \.self) { token in
-                Label(token).labelStyle(.iconOnly)
-                    .font(.system(size: 30))
-                    .frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            }
-            ForEach(shownSites, id: \.self) { token in
-                FlintAppTile(target: .site(token), size: 36)
-            }
-            if hidden > 0 {
-                Text("+\(hidden)")
-                    .font(FlintFont.text(12, weight: .semibold))
-                    .foregroundStyle(FlintBrand.mist)
-                    .frame(width: 36, height: 36)
-                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(FlintBrand.bone(0.06)))
-            }
+        let targets = selection.flintPickedTargets
+        return ViewThatFits(in: .horizontal) {
+            FlintAppIconStack(targets: targets, size: 36, border: FlintBrand.card,
+                              limit: maxIcons, totalCount: counts.total)
+            FlintAppIconStack(targets: targets, size: 32, border: FlintBrand.card,
+                              limit: min(2, maxIcons), totalCount: counts.total)
+            FlintAppIconStack(targets: targets, size: 28, limit: 0, totalCount: counts.total)
         }
-        .frame(minHeight: 36)
-        .accessibilityHidden(true)
     }
 
     private var counts: SelectionCounts {
@@ -89,7 +65,8 @@ struct SelectionSummaryRow: View {
 }
 
 /// Pure count wording, testable without tokens.
-struct SelectionCounts: Equatable {    var apps = 0
+struct SelectionCounts: Equatable {
+    var apps = 0
     var categories = 0
     var sites = 0
 
@@ -116,6 +93,14 @@ struct SelectionCounts: Equatable {    var apps = 0
 }
 
 extension FamilyActivitySelection {
+    /// The shield's allow-list exceptions are application tokens only.
+    func scheduleSelection(allowList: Bool) -> FamilyActivitySelection {
+        guard allowList else { return self }
+        var apps = FamilyActivitySelection()
+        apps.applicationTokens = applicationTokens
+        return apps
+    }
+
     /// Every picked app and site as a renderable tile. Categories are omitted: they carry no
     /// app icon and their members are opaque to Flint.
     var flintPickedTargets: [PickedTarget] {

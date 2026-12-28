@@ -26,7 +26,10 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
             XCTAssertEqual(mutate(ticket), .queued(until: end))
         }
         h.now = ISO8601DateFormatter().date(from: "2026-10-28T18:00:00Z")! // same boot; no elapsed advancement
-        if operation != .queuedOff {
+        if operation == .delete {
+            guard case .deletionBlocked = mutate(nil) else { return XCTFail() }
+            XCTAssertNil(h.load(FlintScheduleRule.self).first?.protection?.queuedChange)
+        } else if operation != .queuedOff {
             guard case let .deferRequired(ticket, end) = mutate(nil) else { return XCTFail("R-07: active Hardcore must defer") }
             XCTAssertEqual(mutate(ticket), .queued(until: end))
         }
@@ -37,11 +40,15 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
         XCTAssertNotNil(h.center.held[.init(rule.activityName)])
         h.advance(7 * 3600) // the real 17:00 boundary, seven observed hours after arming
         XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self))
+        if operation == .delete {
+            XCTAssertTrue(h.cleared.isEmpty); XCTAssertTrue(h.center.stops.isEmpty)
+            XCTAssertTrue(try XCTUnwrap(h.load(FlintScheduleRule.self).first).enabled)
+            return
+        }
         XCTAssertEqual(h.cleared, [rule.storeName])
         XCTAssertEqual(h.center.stops.flatMap { $0 }, [rule.activityName])
         XCTAssertNil(h.center.held[.init(rule.activityName)])
-        if operation == .delete { XCTAssertTrue(h.load(FlintScheduleRule.self).isEmpty) }
-        else { XCTAssertFalse(try XCTUnwrap(h.load(FlintScheduleRule.self).first).enabled) }
+        XCTAssertFalse(try XCTUnwrap(h.load(FlintScheduleRule.self).first).enabled)
         XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self))
         XCTAssertEqual(h.cleared, [rule.storeName])
         XCTAssertEqual(h.center.stops.flatMap { $0 }, [rule.activityName], "R-07: release exactly once")
@@ -77,12 +84,12 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
                 XCTAssertEqual(arbiter.setEnabled(FlintScheduleRule.self, id: installed.id, enabled: false,
                     revision: installed.revision, confirmation: ticket), .queued(until: end))
             }
-            var objects = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(h.defaults.data(forKey: key))) as? [[String: Any]])
+            var objects = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(h.defaults.scheduleBytes)) as? [[String: Any]])
             var protection = try XCTUnwrap(objects[0]["protection"] as? [String: Any])
             XCTAssertNotNil(protection.removeValue(forKey: "timeAnchor"))
             if seed == .lostAnchorAndOccurrenceQueued { XCTAssertNotNil(protection.removeValue(forKey: "occurrence")) }
             objects[0]["protection"] = protection
-            h.defaults.set(try JSONSerialization.data(withJSONObject: objects), forKey: key)
+            try h.defaults.replacePairField("rules", with: JSONSerialization.data(withJSONObject: objects))
         }
         let rule = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
         XCTAssertEqual(rule.protection?.timeAnchor?.isValid, false, "absence is not trusted time")
@@ -222,15 +229,15 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
         rule.protection?.timeAnchor = .init(timeline: anchor.timeline, wall: anchor.wall,
             monotonic: anchor.monotonic, bootID: anchor.bootID, deviceZoneID: "unrecognized-diagnostic-zone")
         XCTAssertNil(rule.validationIssue)
-        let source = h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue)
+        let source = h.defaults.scheduleBytes
         h.advance(0.25)
         _ = h.environment.observedRules(FlintScheduleRule.self)
         h.advance(0.25)
         _ = h.environment.observedRules(FlintScheduleRule.self)
-        XCTAssertEqual(h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), source)
+        XCTAssertEqual(h.defaults.scheduleBytes, source)
         h.advance(0.5)
         _ = h.environment.observedRules(FlintScheduleRule.self)
-        XCTAssertNotEqual(h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), source)
+        XCTAssertNotEqual(h.defaults.scheduleBytes, source)
     }
 
     func testFreezeCannotActivateSuccessorAcrossAnUnappliedDueQueue() throws {
@@ -242,11 +249,11 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
         _ = arbiter.setEnabled(FlintScheduleRule.self, id: rule.id, enabled: false, revision: rule.revision, confirmation: ticket)
         h.advance(to: end.addingTimeInterval(86400))
         let rules = try XCTUnwrap(h.environment.observedRules(FlintScheduleRule.self))
-        let source = h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue)
+        let source = h.defaults.scheduleBytes
         let frozen = try XCTUnwrap(h.environment.freezeOccurrences(rules))
         XCTAssertNil(frozen.first?.validationIssue)
         XCTAssertEqual(frozen.first?.protection?.occurrence, rule.protection?.occurrence)
-        XCTAssertEqual(h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), source)
+        XCTAssertEqual(h.defaults.scheduleBytes, source)
         XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self))
         XCTAssertFalse(try XCTUnwrap(h.load(FlintScheduleRule.self).first).enabled)
     }
@@ -416,7 +423,7 @@ final class FlintRuleOccurrenceClockTests: XCTestCase {
         XCTAssertTrue(status.isActive(at: h.now))
         XCTAssertEqual(status.currentWindow?.end, causes.first?.end)
         XCTAssertEqual(status.currentWindow?.end, h.now.addingTimeInterval(5 * 3600))
-        guard case .deferRequired = FlintRuleArbiter(environment: h.environment).delete(FlintScheduleRule.self,
+        guard case .deletionBlocked = FlintRuleArbiter(environment: h.environment).delete(FlintScheduleRule.self,
             id: rule.id, revision: rule.revision, confirmation: nil) else { return XCTFail() }
         h.advance(5 * 3600)
         XCTAssertTrue(FlintWebRestrictionEditor.affectedCauses(previous: before, candidate: after,

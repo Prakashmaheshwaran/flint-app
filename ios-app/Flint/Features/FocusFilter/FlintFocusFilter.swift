@@ -2,24 +2,32 @@
 import AppIntents
 import FlintCore
 
+enum FlintFocusFilterError: LocalizedError, Equatable {
+    case activationFailed(String)
+    case statusUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case let .activationFailed(reason): return reason
+        case .statusUnavailable:
+            return "Flint couldn’t verify whether the Focus filter is active, so nothing changed. Open Flint to check."
+        }
+    }
+}
+
 /// Flint's iOS **Focus Filter** (`SetFocusFilterIntent`). The user attaches it to a system Focus
 /// (Settings → Focus → a Focus → Add Filter → Flint); iOS then runs `perform()` whenever that Focus
 /// turns on or off. On → Flint starts a block of the chosen preset (Easy may last while the Focus
 /// is on; Harder/Hardcore need a set length) unless another session is already running; off →
 /// it asks to end that block under its tier: Easy ends, Harder starts its wait, Hardcore keeps
 /// running until its end. Stopping the block inside Flint never turns the Focus off.
-///
-/// **Verified by build only.** Focus activation is a device-side system event the Simulator can't
-/// raise, so the on/off path can't be exercised in CI. What's exercised on device is the reconcile
-/// in `perform()`: `Self.current` (the active Flint Focus filter, or a throw when none is) decides
-/// whether to start or stop the block.
 struct FlintFocusFilter: SetFocusFilterIntent {
     static var title: LocalizedStringResource = "Block apps during a Focus"
 
     static var description: IntentDescription? =
         "Start a Flint block automatically while this Focus is on. When the Focus ends, an Easy block stops; a Harder block starts its wait, then you confirm in Flint; a Hardcore block keeps running until its end."
 
-    /// Which saved preset to block. Unset = whatever you last selected in Block Now.
+    /// Which saved preset to block. Unset = whatever you last selected in Start focus.
     @Parameter(title: "Block")
     var preset: FlintAppGroupEntity?
 
@@ -27,7 +35,7 @@ struct FlintFocusFilter: SetFocusFilterIntent {
     /// Choosing it here is the confirmation of its rights (ADR-012 §2), so its rights are stated
     /// here and in the summary below.
     @Parameter(title: "Strictness",
-               description: "Easy ends with the Focus. Harder needs a wait, then confirming in Flint. Hardcore can't be ended early — not in Flint, not by turning the Focus off — until it ends or you use the Emergency Pass.",
+               description: "Easy ends with the Focus. Harder needs a wait, then confirming in Flint. Hardcore runs until the set end unless you use Emergency Pass.",
                default: .easy)
     var strictness: FocusFilterBreakLevel
 
@@ -47,48 +55,104 @@ struct FlintFocusFilter: SetFocusFilterIntent {
     }
 
     private var subtitle: LocalizedStringResource {
+        if minutes < 0 {
+            return "Minutes can’t be negative — set 0 or more"
+        }
+        if minutes > FlintShortcutsRunner.maxSessionMinutes {
+            return "Minutes can’t exceed \(FlintShortcutsRunner.maxSessionMinutes) — choose a shorter length"
+        }
         switch (strictness.breakLevel, minutes > 0) {
         case (.easy, true): return "Easy · \(minutes) min"
         case (.easy, false): return "Easy · while the Focus is on"
         case (.harder, true): return "Harder · \(minutes) min · ending needs a wait"
-        case (.hardcore, true): return "Hardcore · \(minutes) min · can't be ended early"
-        case (_, false): return "\(strictness.label) needs a set length — set Minutes, or this won't start"
+        case (.hardcore, true): return "Hardcore · \(minutes) min · runs until the set end"
+        case (_, false): return "\(strictness.label) needs a set length — set Minutes, or this won’t start"
         }
     }
 
-    /// The block this filter's parameters describe.
+    /// The block this filter's parameters describe. Preserves raw `minutes` so negative values are
+    /// rejected explicitly instead of silently turning into open-ended Easy blocks.
     var sessionRequest: FlintSessionRequest {
         FlintSessionRequest(
             appGroupID: preset?.id,
-            durationMinutes: max(0, minutes),
+            durationMinutes: minutes,
             breakLevel: strictness.breakLevel,
-            allowListMode: false,   // brick/allow-list mode isn't wired into the engine yet — don't imply it
+            allowListMode: false,
             name: FocusFilterController.sessionName
         )
     }
 
     func perform() async throws -> some IntentResult {
         let controller = FocusFilterController()
-        // `Self.current` is the Flint Focus filter active right now; it throws when none is. Use it
-        // purely as "is a Flint Focus on?" and start from *this* filter's params (so a fresh
-        // activation doesn't depend on `current` having propagated its payload yet).
-        if (try? await Self.current) != nil {
-            controller.activate(sessionRequest)
-        } else {
-            controller.deactivate()
-        }
+        try await Self.reconcile(
+            readCurrent: { try await Self.current },
+            request: sessionRequest,
+            activate: { controller.activate($0) },
+            deactivate: { controller.deactivate() },
+            lastRefusalReason: { FlintSessionHealth.load().lastRefusal?.reason },
+            recordFailure: { reason in
+                FlintSessionHealth.recordRefusal(action: .start, name: FocusFilterController.sessionName, reason: reason)
+            }
+        )
         return .result()
     }
 
-    /// Pre-fill new filters in the Focus settings UI from the user's in-app Focus-Filter defaults
-    /// (`FlintFocusFilterConfig`, edited in `FocusFilterView`).
+    /// Distinguishes `SetFocusFilterIntentError.notFound` (Focus is genuinely off -> deactivate)
+    /// from unexpected/unavailable errors (leave protection unchanged and surface the failure),
+    /// and never ignores a failed activation.
+    static func reconcile(
+        readCurrent: () async throws -> FlintFocusFilter,
+        request: FlintSessionRequest,
+        activate: (FlintSessionRequest) -> Bool,
+        deactivate: () -> Void,
+        lastRefusalReason: () -> String?,
+        recordFailure: (String) -> Void
+    ) async throws {
+        let isActive: Bool
+        do {
+            _ = try await readCurrent()
+            isActive = true
+        } catch SetFocusFilterIntentError.notFound {
+            isActive = false
+        } catch {
+            let reason = FlintFocusFilterError.statusUnavailable.errorDescription ?? "Focus status unavailable."
+            recordFailure(reason)
+            throw FlintFocusFilterError.statusUnavailable
+        }
+
+        if isActive {
+            guard activate(request) else {
+                let reason = lastRefusalReason() ?? "Flint couldn’t start the Focus block. Open Flint to check."
+                throw FlintFocusFilterError.activationFailed(reason)
+            }
+        } else {
+            deactivate()
+        }
+    }
+
+    /// Pre-fill new filters in the Focus settings UI from the user's in-app Focus-Filter defaults.
+    /// Easy always emits `0` (follows the Focus), and a missing/unreadable explicit group never
+    /// silently retargets the suggestion to "your last selection".
     static func suggestedFocusFilters(for context: FocusFilterSuggestionContext) async -> [FlintFocusFilter] {
-        let config = FlintFocusFilterConfig.load()
+        buildSuggestedFilters(
+            config: FlintFocusFilterConfig.load(),
+            loadGroups: { FlintSavedGroupReader.loadIfAvailable() }
+        )
+    }
+
+    static func buildSuggestedFilters(
+        config: FlintFocusFilterConfig,
+        loadGroups: () -> [FlintAppGroup]?
+    ) -> [FlintFocusFilter] {
         let suggestion = FlintFocusFilter()
         suggestion.strictness = FocusFilterBreakLevel(config.breakLevel)
-        suggestion.minutes = config.durationMinutes
-        if let id = config.appGroupID,
-           let group = FlintGroupStore()?.loadAppGroups().first(where: { $0.id == id }) {
+        suggestion.minutes = config.breakLevel == .easy
+            ? 0
+            : min(FlintShortcutsRunner.maxSessionMinutes, max(15, config.durationMinutes))
+        if let id = config.appGroupID {
+            guard let groups = loadGroups(), let group = groups.first(where: { $0.id == id }) else {
+                return []
+            }
             suggestion.preset = FlintAppGroupEntity(group)
         }
         return [suggestion]

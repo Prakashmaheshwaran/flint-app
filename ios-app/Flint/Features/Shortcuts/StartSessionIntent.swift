@@ -15,7 +15,7 @@ struct StartSessionIntent: AppIntent {
     /// Background by design: blocking shouldn't yank the user out of whatever they're doing.
     static var openAppWhenRun = false
 
-    @Parameter(title: "Minutes", description: "How long to focus. 0 means until you stop (Easy only).", default: 25)
+    @Parameter(title: "Minutes", description: "How long to focus (1–1439). 0 means until you stop (Easy only).", default: 25)
     var minutes: Int
 
     @Parameter(title: "Strictness", default: .easy)
@@ -37,7 +37,7 @@ struct StartSessionIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let request = FlintSessionRequest(
             appGroupID: appGroup?.id,
-            durationMinutes: max(0, minutes),
+            durationMinutes: minutes,
             breakLevel: strictness.breakLevel,
             name: "Focus"
         )

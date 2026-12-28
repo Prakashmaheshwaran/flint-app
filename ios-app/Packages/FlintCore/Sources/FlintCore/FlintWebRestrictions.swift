@@ -283,9 +283,10 @@ extension FlintWebRestrictions {
     /// The optional native-store probe keeps isolated persistence tests independent of the OS.
     static func loadForEnforcement(from defaults: UserDefaults?,
                                   existingWebStores: (() -> Bool)? = nil) -> FlintWebRestrictions? {
-        guard let defaults, defaults.flintSynchronize() else { return nil }
-        guard let stored = defaults.object(forKey: storageKey) else {
-            guard defaults.object(forKey: initializedMarkerKey) == nil else { return nil }
+        guard let defaults, defaults.ruleReadReady else { return nil }
+        guard let stored = defaults.ruleObject(storageKey) else {
+            guard defaults.ruleObject(initializedMarkerKey) == nil,
+                  defaults.ruleObject(childInitializedMarkerKey) == nil else { return nil }
             guard !hasExistingWebStores(in: defaults, probe: existingWebStores) else {
                 // A positive or unknowable native owner stays unavailable even if a later
                 // native read loses visibility (for example after authorization changes).
@@ -298,7 +299,7 @@ extension FlintWebRestrictions {
         }
         // Even malformed legacy bytes prove this domain existed. Retain the original bytes
         // and back-fill the marker before decoding; losing the key later cannot reset intent.
-        guard markInitialized(in: defaults) else { return nil }
+        guard !(stored is NSNull), markInitialized(in: defaults) else { return nil }
         guard let data = stored as? Data else { return nil }
         return try? JSONDecoder().decode(FlintWebRestrictions.self, from: data)
     }
@@ -308,7 +309,8 @@ extension FlintWebRestrictions {
         #if canImport(FamilyControls) && canImport(DeviceActivity) && canImport(ManagedSettings)
         guard validationMessage == nil,
               FlintRuleStoreLock.initializationReadiness(environment: .live) == .ready else { return false }
-        return FlintSessionController().withTransition {
+        let env = FlintRuleReloadEnvironment.live
+        return FlintRuleStoreLock.withLock(environment: env) {
             guard let group = FlintGroupStore(), let snapshot = FlintWebRestrictionEditor.Snapshot.observing(
                 session: group.loadActiveSession(), recordPresent: group.hasActiveSessionRecord(),
                 rules: FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: .flintGroup, migrating: false),
@@ -317,7 +319,11 @@ extension FlintWebRestrictions {
             let children = FlintWebRestrictionChildren.live
             // Freeze old effective intent before replacing future preferences. Unavailable
             // established children remain unavailable, with their bytes preserved by the write.
-            guard children.observe(snapshot, global: Self.loadForEnforcement(from: .flintGroup), clock: .system) else { return false }
+            guard let previous = Self.loadForEnforcement(from: .flintGroup) else { return false }
+            let deleting = FlintWebRestrictionEditor.removesBlock(from: previous, to: self)
+            if deleting && !FlintRuleDeletionGuard.locked(env).isAllowed { return false }
+            guard children.observe(snapshot, global: previous, clock: .system) else { return false }
+            if deleting { return FlintRuleDeletionGuard.locked(env, publishing: .web(self, nil)).isAllowed }
             return save(to: .flintGroup)
         } ?? false
         #else
@@ -341,7 +347,7 @@ extension FlintWebRestrictions {
         var previous = keys.map { defaults.object(forKey: $0) }
         var committed = false
         defer {
-            if !committed {
+            if !committed && !defaults.usesRuleIndex {
                 for (key, object) in zip(keys, previous) {
                     if let object { defaults.set(object, forKey: key) }
                     else { defaults.removeObject(forKey: key) }
@@ -363,10 +369,11 @@ extension FlintWebRestrictions {
                 }
             }
         }
-        guard defaults.flintSynchronize() else { return false }
+        guard defaults.ruleReadReady else { return false }
         // Snapshot after synchronization, while the transition excludes other writers.
-        previous = keys.map { defaults.object(forKey: $0) }
-        let stored = defaults.object(forKey: storageKey)
+        previous = keys.map { defaults.ruleObject($0) }
+        guard !previous.contains(where: { $0 is NSNull }) else { return false }
+        let stored = previous[0]
         var root = (stored as? Data).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
         if root.isEmpty, let stored {
             let bytes = (stored as? Data) ?? (try? PropertyListSerialization.data(fromPropertyList: stored, format: .binary, options: 0))
@@ -383,6 +390,12 @@ extension FlintWebRestrictions {
             root["_flintWebChildren"] = children.base64EncodedString()
         }
         guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]) else { return false }
+        if defaults.usesRuleIndex {
+            // Pass replay must see the frozen children and their parent in one generation.
+            var values: [String: Any] = [storageKey: data, initializedMarkerKey: true]
+            if children != nil { values[childMarker] = true }
+            return defaults.commitRuleValues(values)
+        }
         defaults.set(data, forKey: Self.storageKey)
         guard defaults.flintSynchronize(), defaults.data(forKey: Self.storageKey) == data else { return false }
         guard Self.markInitialized(in: defaults) else { return false }
@@ -395,7 +408,8 @@ extension FlintWebRestrictions {
     }
 
     private static func markInitialized(in defaults: UserDefaults) -> Bool {
-        if defaults.object(forKey: initializedMarkerKey) != nil { return true }
+        if let marker = defaults.ruleObject(initializedMarkerKey) { return !(marker is NSNull) }
+        if defaults.usesRuleIndex { return defaults.commitRuleValues([initializedMarkerKey: true]) }
         defaults.set(true, forKey: initializedMarkerKey)
         return defaults.flintSynchronize() && defaults.object(forKey: initializedMarkerKey) != nil
     }
@@ -410,8 +424,9 @@ extension FlintWebRestrictions {
     }
 
     static func retainUnavailableIntent(to defaults: UserDefaults?, recoveryDirectory: URL?, force: Bool = false) -> Bool {
-        guard let defaults, defaults.flintSynchronize() else { return false }
-        if let object = defaults.object(forKey: Self.storageKey) {
+        guard let defaults, defaults.ruleReadReady else { return false }
+        if let object = defaults.ruleObject(Self.storageKey) {
+            guard !(object is NSNull) else { return false }
             let config = (object as? Data).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
             if force || config == nil || config?.validationMessage != nil {
                 let bytes: Data
@@ -436,10 +451,12 @@ extension FlintWebRestrictions {
         // permissive raw-JSON parse would silently omit unknown or quarantined records.
         let domain = FlintRuleStoreKey.schedules
         let quarantine = domain.rawValue + ".quarantine.adr012"
-        guard defaults.object(forKey: quarantine) == nil else { return true }
-        let ruleEvidence = [domain.rawValue, domain.marker, domain.original].contains {
-            defaults.object(forKey: $0) != nil
-        }
+        guard defaults.ruleObject(quarantine) == nil else { return true }
+        guard let ruleEvidence = FlintSleepPair.access(defaults, {
+            [domain.rawValue, domain.marker, domain.original].contains {
+                FlintSleepPair.object($0, in: defaults) != nil
+            }
+        }) else { return true }
         let rules: [FlintScheduleRule]
         if ruleEvidence {
             guard let saved = FlintDesiredRules.load(FlintScheduleRule.self, key: domain,

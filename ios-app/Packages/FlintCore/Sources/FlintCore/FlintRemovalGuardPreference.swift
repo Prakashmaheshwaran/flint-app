@@ -4,12 +4,14 @@ import Foundation
 /// The off fallback is ONLY for new captures. Existing owners use their frozen optional
 /// removalGuard field, never a fresh preference read (ADR-012 §10/12, PC-79).
 public struct FlintRemovalGuardPreference: Codable, Equatable, Sendable {
+    public static let allActiveBlocksKey = "flint.removalGuard.allActiveBlocks.preference"
     public static let key = "flint.removalGuard.preference"
     public static let currentVersion = 1
     public static let currentDisclosureVersion = 1
 
     public let version: Int
     public let enabled: Bool
+    public let consentID: UUID?
     public let disclosedAt: Date?
     public let disclosureVersion: Int?
     /// A display estimate, never expiry authority. Existing captures retain their rights;
@@ -18,7 +20,8 @@ public struct FlintRemovalGuardPreference: Codable, Equatable, Sendable {
     public let deferredOffUntil: Date?
 
     public init(enabled: Bool = false, disclosedAt: Date? = nil, disclosureVersion: Int? = nil,
-                deferredOffUntil: Date? = nil) {
+                deferredOffUntil: Date? = nil, consentID: UUID? = nil) {
+        self.consentID = consentID
         version = Self.currentVersion
         self.enabled = enabled
         self.disclosedAt = disclosedAt
@@ -27,12 +30,13 @@ public struct FlintRemovalGuardPreference: Codable, Equatable, Sendable {
     }
 
     public enum Error: Swift.Error, Equatable { case invalid, unavailable, readBackFailed }
-    private enum CodingKeys: String, CodingKey { case version, enabled, disclosedAt, disclosureVersion, deferredOffUntil }
+    private enum CodingKeys: String, CodingKey { case version, enabled, consentID, disclosedAt, disclosureVersion, deferredOffUntil }
     private static let disclosureContext = CodingUserInfoKey(rawValue: "FlintRemovalGuardPreference.disclosureVersion")!
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         version = try values.decode(Int.self, forKey: .version)
+        consentID = try values.decodeIfPresent(UUID.self, forKey: .consentID)
         enabled = try values.decode(Bool.self, forKey: .enabled)
         let date = try values.decodeIfPresent(Date.self, forKey: .disclosedAt)
         let disclosure = try values.decodeIfPresent(Int.self, forKey: .disclosureVersion)
@@ -116,21 +120,24 @@ public struct FlintRemovalGuardPreference: Codable, Equatable, Sendable {
         /// The App Group suite must be the memoized instance: `flintSynchronize` grants its
         /// iOS 27 exemption by object identity. A second suite object for the same domain would
         /// still see the misreported failure. Explicitly named suites keep their own domain.
+        /// Only the canonical suite participates in the shared file transaction.
         static func defaults(forSuite suiteName: String) -> UserDefaults? {
-            if suiteName == FlintGroupStore.appGroupID, let shared = UserDefaults.flintGroup {
-                return shared
-            }
+            if suiteName == FlintGroupStore.appGroupID { return UserDefaults.flintGroup }
             return UserDefaults(suiteName: suiteName)
         }
 
-        public init(defaults: UserDefaults) {
+        public init(defaults: UserDefaults, key: String = FlintRemovalGuardPreference.key) {
             self.init(read: {
-                guard defaults.flintSynchronize() else { throw Error.unavailable }
-                guard let object = defaults.object(forKey: FlintRemovalGuardPreference.key) else { return nil }
+                guard defaults.ruleReadReady else { throw Error.unavailable }
+                guard let object = defaults.ruleObject(key) else { return nil }
                 guard let data = object as? Data else { throw Error.unavailable }
                 return data
             }, write: { data in
-                defaults.set(data, forKey: FlintRemovalGuardPreference.key)
+                if defaults.usesRuleIndex {
+                    guard defaults.commitRuleValues([key: data]) else { throw Error.unavailable }
+                    return
+                }
+                defaults.set(data, forKey: key)
                 guard defaults.flintSynchronize() else { throw Error.unavailable }
             })
         }
@@ -154,4 +161,8 @@ public struct FlintRemovalGuardPreference: Codable, Equatable, Sendable {
             }
         }
     }
+}
+
+public enum FlintRemovalGuardScope: Equatable, Sendable {
+    case hardcoreOnly, allFiniteActiveBlocks
 }

@@ -35,6 +35,23 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
     }
     private enum Capture: Error { case pending }
 
+    func testInstagramAloneAllowsRecoveryAndExactDisable() throws {
+        var cycle = InstagramCycle(token: Data([1]), now: .init(clock: clock))
+        cycle.installing = false
+        try ledger().transaction { $0.instagram = cycle }.get()
+        let scope = try FlintEmergencyPassScope.load(state: ledger().peek().get(), at: .init(clock: clock),
+            defaults: defaults, calendar: calendar, hasThresholdShield: { _ in false })
+        XCTAssertEqual(scope.rules.map(\.activityName), [cycle.night])
+        XCTAssertTrue(scope.stores.contains(InstagramCycle.cycleStore))
+        XCTAssertTrue(scope.stores.contains(InstagramCycle.nightStore))
+        let capability = try authorization(for: scope.rules)
+        XCTAssertEqual(capability.rules.map(\.activityName), [cycle.night])
+        let saved = try ledger().peek().get()
+        XCTAssertEqual(saved.instagram?.disabled, true)
+        XCTAssertEqual(saved.instagram?.token, cycle.token)
+        XCTAssertTrue(FlintPassRecoveryGate.evaluate(saved, at: .init(clock: clock)).isRecovering)
+    }
+
     /// Obtain a real sealed capability through consumption + the exact disable transaction.
     /// Throwing from the fake effect simulates a crash before application/acknowledgement.
     private func authorization(for rules: [FlintPassCommitment]) throws -> FlintPassDisableAuthorization {
@@ -70,6 +87,8 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
         let bytes = try JSONEncoder().encode([legacy])
         defaults.set(bytes, forKey: FlintRuleStoreKey.schedules.rawValue)
         XCTAssertTrue(defaults.synchronize())
+        let pair = try XCTUnwrap(FlintSleepPair.directory(defaults))
+        defer { try? FileManager.default.removeItem(at: pair) }
         let before = defaults.persistentDomain(forName: suite) ?? [:]
         let scope = try FlintEmergencyPassScope.load(state: .init(initializedAt: now), at: .init(clock: clock),
             defaults: defaults, calendar: calendar, migrating: false, hasThresholdShield: { _ in false })
@@ -257,7 +276,8 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
             window: try XCTUnwrap(rule.oneShot), snapshot: try JSONEncoder().encode(rule), fingerprint: "reviewed")
         rule.protection?.queuedChange = queued
         XCTAssertTrue(FlintDesiredRules.save([rule], key: .schedules, to: defaults))
-        defaults.set(try JSONEncoder().encode(FlintSleepConfig(enabled: true, sleepAssist: .fullAssist)), forKey: "flint.sleepConfig")
+        XCTAssertTrue(FlintSleepRulesController.persist(try JSONEncoder().encode(
+            FlintSleepConfig(enabled: true, sleepAssist: .fullAssist)), in: defaults))
         let reviewed = try load().rules
         let authorization = try authorization(for: reviewed)
         try FlintEmergencyPassRuleEffects.applyCommittedDisable(authorization, ledger: ledger(), defaults: defaults)
@@ -266,11 +286,11 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
         XCTAssertNil(disabled.protection?.queuedChange)
         XCTAssertNil(disabled.protection?.occurrence)
         XCTAssertEqual(disabled.protection?.revision, 2)
-        XCTAssertEqual(FlintSleepConfig.load(from: defaults).sleepAssist, .off)
-        XCTAssertEqual(FlintSleepConfig.load(from: defaults).revision, 2)
+        XCTAssertEqual(FlintSleepConfig.load(from: defaults)?.sleepAssist, .off)
+        XCTAssertEqual(FlintSleepConfig.load(from: defaults)?.revision, 2)
         try FlintEmergencyPassRuleEffects.applyCommittedDisable(authorization, ledger: ledger(), defaults: defaults)
         XCTAssertEqual(FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults)?.first, disabled)
-        XCTAssertEqual(FlintSleepConfig.load(from: defaults).revision, 2)
+        XCTAssertEqual(FlintSleepConfig.load(from: defaults)?.revision, 2)
     }
 
     func testOldDisableCannotDisableAnEnabledReplacementRevision() throws {
@@ -344,33 +364,33 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
     func testUnknownOrMissingEstablishedSleepConfigClosesScopeWithoutOverwritingIt() throws {
         let rule = schedule("sleep.night", from: now.addingTimeInterval(-300), until: now.addingTimeInterval(7200))
         XCTAssertTrue(FlintDesiredRules.save([rule], key: .schedules, to: defaults))
-        defaults.set(try JSONEncoder().encode(FlintSleepConfig(enabled: true, sleepAssist: .fullAssist)), forKey: "flint.sleepConfig")
+        XCTAssertTrue(FlintSleepRulesController.persist(try JSONEncoder().encode(
+            FlintSleepConfig(enabled: true, sleepAssist: .fullAssist)), in: defaults))
         let authorization = try authorization(for: load().rules)
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(FlintSleepConfig())) as? [String: Any])
         fields["contractVersion"] = 99
         fields["futureMeaningfulState"] = true
         let raw = try JSONSerialization.data(withJSONObject: fields)
-        defaults.set(raw, forKey: "flint.sleepConfig")
+        try defaults.replacePairField("config", with: raw)
         XCTAssertThrowsError(try load())
         XCTAssertThrowsError(try FlintEmergencyPassRuleEffects.applyCommittedDisable(authorization, ledger: ledger(), defaults: defaults))
-        XCTAssertEqual(defaults.data(forKey: "flint.sleepConfig"), raw)
-        defaults.removeObject(forKey: "flint.sleepConfig")
-        defaults.set(1, forKey: "flint.sleepConfig.initialized")
+        XCTAssertEqual(FlintSleepPair.configData(in: defaults), raw)
+        try defaults.replacePairField("config", with: nil)
         XCTAssertThrowsError(try load())
-        XCTAssertNil(defaults.object(forKey: "flint.sleepConfig"))
+        XCTAssertNil(FlintSleepPair.configData(in: defaults))
     }
 
     func testOrdinaryCallerWithoutCommittedPassCapabilityCannotDisableSleep() throws {
         let rule = schedule("sleep.night", from: now.addingTimeInterval(-300), until: now.addingTimeInterval(7200))
         XCTAssertTrue(FlintDesiredRules.save([rule], key: .schedules, to: defaults))
         let config = try JSONEncoder().encode(FlintSleepConfig(enabled: true, sleepAssist: .fullAssist))
-        defaults.set(config, forKey: "flint.sleepConfig")
-        let saved = defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue)
+        XCTAssertTrue(FlintSleepRulesController.persist(config, in: defaults))
+        let saved = defaults.scheduleBytes
         XCTAssertThrowsError(try FlintEmergencyPassRuleEffects.applyCommittedDisable(nil, ledger: ledger(), defaults: defaults)) {
             XCTAssertEqual($0 as? FlintEmergencyPassError, .unavailable)
         }
-        XCTAssertEqual(defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), saved)
-        XCTAssertEqual(defaults.data(forKey: "flint.sleepConfig"), config)
+        XCTAssertEqual(defaults.scheduleBytes, saved)
+        XCTAssertEqual(FlintSleepPair.configData(in: defaults), config)
         XCTAssertEqual(try ledger().read().get().pass.usage, .neverUsed)
     }
 
@@ -378,17 +398,17 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
         let rule = schedule("one", from: now.addingTimeInterval(-300), until: now.addingTimeInterval(7200))
         XCTAssertTrue(FlintDesiredRules.save([rule], key: .schedules, to: defaults))
         let authorization = try authorization(for: load().rules)
-        let original = defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue)
+        let original = defaults.scheduleBytes
         _ = try ledger().transaction { $0.emergencyRecovery?.disabledRules = [] }.get()
         XCTAssertThrowsError(try FlintEmergencyPassRuleEffects.applyCommittedDisable(authorization, ledger: ledger(), defaults: defaults))
-        XCTAssertEqual(defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), original)
+        XCTAssertEqual(defaults.scheduleBytes, original)
     }
 
     func testDisableCapabilityIsBoundToItsCommittedPassOperationAndScope() throws {
         let rule = schedule("one", from: now.addingTimeInterval(-300), until: now.addingTimeInterval(7200))
         XCTAssertTrue(FlintDesiredRules.save([rule], key: .schedules, to: defaults))
         let permit = try authorization(for: load().rules)
-        let original = defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue)
+        let original = defaults.scheduleBytes
         let oldScope = try XCTUnwrap(ledger().peek().get().emergencyRecovery?.scope)
         _ = try ledger().transaction { state in
             // Preserve a structurally valid record while changing its bound review revision.
@@ -410,6 +430,6 @@ final class FlintEmergencyPassScopeTests: XCTestCase {
             state.emergencyRecovery = replacement
         }.get()
         XCTAssertThrowsError(try FlintEmergencyPassRuleEffects.applyCommittedDisable(permit, ledger: ledger(), defaults: defaults))
-        XCTAssertEqual(defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), original)
+        XCTAssertEqual(defaults.scheduleBytes, original)
     }
 }

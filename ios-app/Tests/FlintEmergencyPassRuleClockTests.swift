@@ -54,14 +54,14 @@ final class FlintEmergencyPassRuleClockTests: XCTestCase {
         _ = h.install(h.schedule(tier: .hardcore))
         let baseline = try scope(h).revision
         var objects = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(
-            h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue))) as? [[String: Any]])
+            h.defaults.scheduleBytes)) as? [[String: Any]])
         var protection = try XCTUnwrap(objects[0]["protection"] as? [String: Any])
         protection["futurePolicy"] = ["first", "second"]; objects[0]["protection"] = protection
-        h.defaults.set(try JSONSerialization.data(withJSONObject: objects), forKey: FlintRuleStoreKey.schedules.rawValue)
+        try h.defaults.replacePairField("rules", with: JSONSerialization.data(withJSONObject: objects))
         let first = try scope(h).revision
         XCTAssertNotEqual(first, baseline, "new policy fields are included by default")
         protection["futurePolicy"] = ["second", "first"]; objects[0]["protection"] = protection
-        h.defaults.set(try JSONSerialization.data(withJSONObject: objects), forKey: FlintRuleStoreKey.schedules.rawValue)
+        try h.defaults.replacePairField("rules", with: JSONSerialization.data(withJSONObject: objects))
         XCTAssertNotEqual(try scope(h).revision, first, "only known Set arrays are sorted")
     }
 
@@ -156,7 +156,7 @@ final class FlintEmergencyPassRuleClockTests: XCTestCase {
                 let original = h.install(h.schedule(tier: .hardcore))
                 let originalScope = try scope(h)
                 var objects = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(
-                    h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue))) as? [[String: Any]])
+                    h.defaults.scheduleBytes)) as? [[String: Any]])
                 var metadata = try XCTUnwrap(objects[0]["protection"] as? [String: Any])
                 if futureShape {
                     metadata["timeAnchor"] = ["futureSchema": 99]
@@ -168,7 +168,7 @@ final class FlintEmergencyPassRuleClockTests: XCTestCase {
                         "checkpoint": ["wall": h.now.timeIntervalSinceReferenceDate, "monotonic": 1000, "bootID": h.boot]]
                 }
                 objects[0]["protection"] = metadata
-                h.defaults.set(try JSONSerialization.data(withJSONObject: objects), forKey: FlintRuleStoreKey.schedules.rawValue)
+                try h.defaults.replacePairField("rules", with: JSONSerialization.data(withJSONObject: objects))
                 h.now.addTimeInterval(6 * 3600)
                 let recoveredScope = try scope(h)
                 XCTAssertEqual(recoveredScope.revision, originalScope.revision)
@@ -187,7 +187,7 @@ final class FlintEmergencyPassRuleClockTests: XCTestCase {
                 XCTAssertTrue(h.reports["ruleTime.schedules"]?.failures.contains { $0.reason.contains("budget unavailable") } == true)
                 XCTAssertTrue(h.cleared.isEmpty)
                 metadata["revision"] = "corrupt policy"; objects[0]["protection"] = metadata
-                h.defaults.set(try JSONSerialization.data(withJSONObject: objects), forKey: FlintRuleStoreKey.schedules.rawValue)
+                try h.defaults.replacePairField("rules", with: JSONSerialization.data(withJSONObject: objects))
                 XCTAssertEqual(pass.preview(), .failure(.scopeUnavailable), "policy corruption still fails closed")
             }
         } catch { XCTFail("Bookkeeping recovery failed: \(error)") }
@@ -224,11 +224,11 @@ final class FlintEmergencyPassRuleClockTests: XCTestCase {
         _ = h.install(rule)
         let first = try scope(h).revision
         var objects = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(
-            h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue))) as? [[String: Any]])
+            h.defaults.scheduleBytes)) as? [[String: Any]])
         var schedule = try XCTUnwrap(objects[0]["schedule"] as? [String: Any])
         for order in [[4, 5], [5, 4]] {
             schedule["daysOfWeek"] = order; objects[0]["schedule"] = schedule
-            h.defaults.set(try JSONSerialization.data(withJSONObject: objects), forKey: FlintRuleStoreKey.schedules.rawValue)
+            try h.defaults.replacePairField("rules", with: JSONSerialization.data(withJSONObject: objects))
             XCTAssertEqual(try scope(h).revision, first)
         }
     }

@@ -4,9 +4,17 @@ import FlintCore
 import UserNotifications
 import UIKit
 
-/// The You tab: is protection healthy, and everything that isn't a rule.
+/// The You tab: protection health with actionable checks, Emergency Pass, appearance preference
+/// (Dark / Light / System), notifications, security/controls, and offline legal documents.
 struct SettingsView: View {
+    @Binding var openEmergencyPass: Bool
     @EnvironmentObject private var appLock: FlintAppLock
+
+    init(openEmergencyPass: Binding<Bool> = .constant(false)) {
+        _openEmergencyPass = openEmergencyPass
+    }
+    @AppStorage(FlintAppearancePreference.storageKey)
+    private var appearanceRaw = FlintAppearancePreference.dark.rawValue
     @State private var showSetPIN = false
     @State private var pinAction: PINAction?
     @State private var openSetupAfterAuthentication = false
@@ -20,94 +28,64 @@ struct SettingsView: View {
     @State private var observation = FlintProtectionObservation.load()
     @State private var sessionHealth = FlintSessionHealth.load()
     @State private var activeSession = FlintSessionController().activeSession
+    @State private var checkingHealth = false
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var appearance: FlintAppearancePreference {
+        FlintAppearancePreference(rawValue: appearanceRaw) ?? .dark
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center) {
-                        Text("You").flintTitle(32).accessibilityAddTraits(.isHeader)
-                        Spacer()
-                        FlintDotPill(text: "No account", tint: FlintBrand.mist, dot: nil, icon: "lock")
+            GeometryReader { geometry in
+                let gutter: CGFloat = geometry.size.width <= 380 ? 16 : 20
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Text("You").flintTitle(32).accessibilityAddTraits(.isHeader)
+                            Spacer()
+                            FlintDotPill(text: "No account", tint: FlintBrand.mist, dot: nil, icon: "lock")
+                        }
+                        .padding(.top, 4)
+
+                        healthCard
+
+                        quickActions
+
+                        appearanceSection
+
+                        VStack(spacing: 12) {
+                            FlintLiveActivitySetting()
+                            FlintRemovalGuardSetting()
+                        }
+
+                        controlsSection
+
+                        legalSection
+
+                        FlintPrivacyNote(text: "No account. No analytics. Your lists and history stay on this phone.",
+                                         color: FlintBrand.stone)
                     }
-                    .padding(.top, 8)
-
-                    healthCard.padding(.top, 24)
-
-                    quickActions.padding(.top, 10)
-
-                    FlintLiveActivitySetting()
-                        .padding(.top, 6)
-                    FlintRemovalGuardSetting()
-
-                    VStack(spacing: 0) {
-                        Button {
-                            appLock.cancelPINChange()
-                            if appLock.pinIsSet { pinAction = .change } else { showSetPIN = true }
-                        } label: {
-                            FlintRow(title: "App lock", value: appLock.pinIsSet ? "On" : "Off", chevron: true)
-                        }
-                        if appLock.pinIsSet {
-                            Button { pinAction = .remove } label: {
-                                FlintRow(title: "Remove PIN")
-                            }
-                        }
-                        NavigationLink { AppsListView() } label: {
-                            FlintRow(title: String(localized: "Apps and sites"),
-                                     subtitle: String(localized: "What covers each one now"), chevron: true)
-                        }
-                        NavigationLink { WebRestrictionsView() } label: {
-                            FlintRow(title: "Website rules", subtitle: "Safari restrictions and Private Browsing", chevron: true)
-                        }
-                        NavigationLink { FocusFilterView() } label: {
-                            FlintRow(title: "Shortcuts and Focus modes", subtitle: "Start and stop with a system Focus", chevron: true)
-                        }
-                        NavigationLink { HelpView() } label: {
-                            FlintRow(title: String(localized: "How Flint works"),
-                                     subtitle: String(localized: "Strictness, Emergency Pass and limits"), chevron: true)
-                        }
-                        Link(destination: URL(string: "https://github.com/Prakashmaheshwaran/flint-app")!) {
-                            FlintRow(title: "About Flint", value: "Open source", chevron: true)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 18)
-
-                    Button { confirmClearHistory = true } label: {
-                        FlintRow(title: "Clear focus history", subtitle: FocusHistoryText.definition)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("settings.clearFocusHistory")
-                    if let historyFeedback { Text(historyFeedback).flintSecondary(13) }
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Legal").flintEyebrow()
-                            .accessibilityAddTraits(.isHeader)
-                            .padding(.top, 28)
-                        VStack(spacing: 0) {
-                            ForEach(FlintLegalDocumentKind.allCases) { kind in
-                                NavigationLink { LegalDocumentView(kind: kind) } label: {
-                                    FlintRow(title: kind.title, chevron: true)
-                                }
-                                .accessibilityIdentifier(kind.accessibilityIdentifier)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 8)
-                    }
-
-                    FlintPrivacyNote(text: "No account. No analytics. Your lists and history stay on this phone.",
-                                     color: FlintBrand.stone)
-                        .padding(.top, 22)
+                    .padding(.horizontal, gutter)
+                    .padding(.top, 4)
+                    .padding(.bottom, 32)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 32)
+                .background(FlintGroundBackground(fadeHeight: 200, glow: 0.10))
+                .flintTabBarInset()
             }
-            .background(FlintGroundBackground(glow: 0.12))
-            .flintTabBarInset()
             .toolbar(.hidden, for: .navigationBar)
-            .onAppear(perform: refresh)
+            .onAppear {
+                refresh()
+                if openEmergencyPass {
+                    openEmergencyPass = false
+                    showPass = true
+                }
+            }
+            .onChange(of: openEmergencyPass) { pending in
+                guard pending else { return }
+                openEmergencyPass = false
+                showPass = true
+            }
             .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refresh() }
             .sheet(isPresented: $showPass, onDismiss: refresh) {
                 EmergencyPassSheet(onKeep: { showPass = false }, onApplied: refresh)
@@ -133,8 +111,6 @@ struct SettingsView: View {
             }
             .onChange(of: appLock.state.phase) { phase in
                 if phase == .background {
-                    // A protected background scene must not leave a sheet dismissal
-                    // animation waiting behind the separate app-lock window.
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
                     withTransaction(transaction) {
@@ -150,50 +126,195 @@ struct SettingsView: View {
         }
     }
 
-    /// M16's action card: notifications, and the way into the Emergency Pass.
+    // MARK: Appearance (Dark default / Light / System checked rows)
+
+    private var appearanceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Appearance")
+                .flintEyebrow(FlintBrand.mist)
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 0) {
+                ForEach(Array(FlintAppearancePreference.allCases.enumerated()), id: \.element.id) { index, option in
+                    let selected = option == appearance
+                    Button {
+                        appearanceRaw = option.rawValue
+                    } label: {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.title)
+                                    .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                                    .foregroundStyle(FlintBrand.bone)
+                                Text(option.detail)
+                                    .font(FlintFont.text(12, relativeTo: .caption))
+                                    .foregroundStyle(FlintBrand.mist)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(FlintBrand.emberText)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.vertical, 12)
+                        .frame(minHeight: 54)
+                        .overlay(alignment: .bottom) {
+                            if index < FlintAppearancePreference.allCases.count - 1 { FlintHairline() }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(option.title), \(option.detail)")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("settings.appearance.\(option.rawValue)")
+                }
+            }
+            .padding(.horizontal, 16)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+        }
+    }
+
+    // MARK: Controls & Privacy
+
+    private var controlsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Controls")
+                .flintEyebrow(FlintBrand.mist)
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 0) {
+                Button {
+                    appLock.cancelPINChange()
+                    if appLock.pinIsSet { pinAction = .change } else { showSetPIN = true }
+                } label: {
+                    FlintRow(title: "App lock", value: appLock.pinIsSet ? "On" : "Off", chevron: true)
+                }
+                if appLock.pinIsSet {
+                    Button { pinAction = .remove } label: {
+                        FlintRow(title: "Remove PIN")
+                    }
+                }
+                NavigationLink { AppsListView() } label: {
+                    FlintRow(title: String(localized: "Apps and sites"),
+                             subtitle: String(localized: "What covers each one now"), chevron: true)
+                }
+                NavigationLink { WebRestrictionsView() } label: {
+                    FlintRow(title: "Website rules", subtitle: "Safari restrictions and Private Browsing", chevron: true)
+                }
+                NavigationLink { FocusFilterView() } label: {
+                    FlintRow(title: "Shortcuts and Focus modes", subtitle: "Start and stop with a system Focus", chevron: true)
+                }
+                NavigationLink { HelpView() } label: {
+                    FlintRow(title: String(localized: "How Flint works"),
+                             subtitle: String(localized: "Strictness, Emergency Pass and limits"), chevron: true)
+                }
+                Link(destination: URL(string: "https://github.com/Prakashmaheshwaran/flint-app")!) {
+                    FlintRow(title: "About Flint", value: "Open source", chevron: true)
+                }
+                Button { confirmClearHistory = true } label: {
+                    FlintRow(title: "Clear focus history", subtitle: FocusHistoryText.definition, showsDivider: false)
+                }
+                .accessibilityIdentifier("settings.clearFocusHistory")
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+
+            if let historyFeedback {
+                Text(historyFeedback).flintSecondary(13).padding(.horizontal, 4)
+            }
+        }
+    }
+
+    private var legalSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Legal")
+                .flintEyebrow(FlintBrand.mist)
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 0) {
+                ForEach(Array(FlintLegalDocumentKind.allCases.enumerated()), id: \.element.id) { index, kind in
+                    NavigationLink { LegalDocumentView(kind: kind) } label: {
+                        FlintRow(title: kind.title, chevron: true,
+                                 showsDivider: index < FlintLegalDocumentKind.allCases.count - 1)
+                    }
+                    .accessibilityIdentifier(kind.accessibilityIdentifier)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+        }
+    }
+
+    // MARK: Quick actions (Emergency Pass + Notifications)
+
     private var quickActions: some View {
-        VStack(spacing: 10) {
-            CompletionNotificationSettingsRow()
+        VStack(spacing: 12) {
             Button { showPass = true } label: {
                 actionCard(icon: "key.viewfinder",
                            title: "Emergency Pass",
-                           detail: passStatus?.label ?? "Protection state unavailable",
-                           trailing: passStatus?.isAvailable == true ? "Available" : "Details")
+                           detail: passPresentation.actionDetail,
+                           trailing: passPresentation.actionTrailing)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("settings.emergencyPass")
+
+            CompletionNotificationSettingsRow()
         }
     }
 
     private func actionCard(icon: String, title: String, detail: String, trailing: String?) -> some View {
-        HStack(spacing: 14) {
+        let leading = HStack(spacing: 14) {
             Image(systemName: icon)
-                .font(.system(size: 24, weight: .regular))
+                .font(.system(size: 22, weight: .medium))
                 .foregroundStyle(FlintBrand.emberText)
                 .frame(width: 28)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(FlintFont.text(15, weight: .semibold))
+                    .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(FlintBrand.bone)
                 Text(detail)
-                    .font(FlintFont.text(13))
+                    .font(FlintFont.text(13, relativeTo: .subheadline))
                     .foregroundStyle(FlintBrand.mist)
                     .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 8)
-            if let trailing {
-                Text(trailing)
-                    .font(FlintFont.text(13, weight: .semibold))
-                    .foregroundStyle(FlintBrand.emberText)
-                    .fixedSize()
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                leading
+                Spacer(minLength: 8)
+                if let trailing {
+                    Text(trailing)
+                        .font(FlintFont.text(13, weight: .semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .fixedSize()
+                }
+                FlintChevron()
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                leading
+                if let trailing {
+                    Text(trailing)
+                        .font(FlintFont.text(13, weight: .semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                }
             }
         }
-        .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 14))
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         .contentShape(Rectangle())
     }
 
@@ -226,6 +347,16 @@ struct SettingsView: View {
         activeSession = FlintSessionController().activeSession
     }
 
+    private func recheckProtection() {
+        guard !checkingHealth else { return }
+        checkingHealth = true
+        Task {
+            await FlintProtectionReconciler.shared.reconcile(trigger: .foreground)
+            refresh()
+            checkingHealth = false
+        }
+    }
+
     private var health: FlintArmingHealth {
         var domains = observation?.domains ?? [:]
         for (name, report) in armingHealth.domains {
@@ -252,15 +383,10 @@ struct SettingsView: View {
         case .approved: return "Screen Time access allowed"
         case .denied: return "Screen Time access denied or revoked"
         case .notDetermined: return "Screen Time access not requested"
-        // SDKs add authorization modes; preserve an honest fallback on older builds too.
         default: return "Screen Time access state unknown"
         }
     }
 
-    /// Whether every enabled schedule, Time Limit, and Open Limit passed Flint's checks and was
-    /// accepted by iOS at the last re-arm. iOS provides a finite, undocumented registration pool
-    /// shared by Flint's monitors; Flint surfaces a refused registration instead of letting the
-    /// rule die silently.
     private var healthCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             ViewThatFits(in: .horizontal) {
@@ -274,20 +400,20 @@ struct SettingsView: View {
                     rulesOnLabel
                 }
             }
-            Rectangle().fill(FlintBrand.bone(0.08)).frame(height: 1)
+            FlintHairline()
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 8) {
                     healthFact("Screen Time", authorizationShort)
                     healthFact("Background", backgroundShort)
-                    healthFact("Emergency Pass", passShort)
+                    healthFact("Emergency Pass", passPresentation.shortValue)
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     healthFact("Screen Time", authorizationShort).frame(maxWidth: .infinity, alignment: .leading)
                     healthFact("Background", backgroundShort).frame(maxWidth: .infinity, alignment: .leading)
-                    healthFact("Emergency Pass", passShort).frame(maxWidth: .infinity, alignment: .leading)
+                    healthFact("Emergency Pass", passPresentation.shortValue).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            Rectangle().fill(FlintBrand.bone(0.08)).frame(height: 1)
+            FlintHairline()
             VStack(alignment: .leading, spacing: 8) {
                 check(authStatus == .approved, authorizationCopy)
                 if stale {
@@ -306,22 +432,23 @@ struct SettingsView: View {
                             Text("App deletion restriction: \(report.armed == 1 ? "requested from Screen Time" : "not requested"). Behavior varies by iOS version.")
                                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
                         } else {
-                        let summary = "\(domainTitle(domain)): \(report.enabled) enabled · \(report.attempted) attempted · \(report.armed) armed · "
-                            + (report.observed.map { "\($0) observed registered" } ?? "registration not observed")
-                        let currentFailure = report.failures.contains {
-                            domain != "session" || $0.activityName == "session"
-                                || (activeSession != nil && $0.activityName != "session.lastAttempt")
-                        }
-                        if !currentFailure && (report.enabled == 0 || (domain == "session" && !sessionHasCurrentIssue)) {
-                            Text(summary).font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
-                        } else {
-                            check(!currentFailure && report.observed != nil, summary)
-                        }
+                            let summary = "\(domainTitle(domain)): \(report.enabled) enabled · \(report.attempted) attempted · \(report.armed) armed · "
+                                + (report.observed.map { "\($0) observed registered" } ?? "registration not observed")
+                            let currentFailure = report.failures.contains {
+                                domain != "session" || $0.activityName == "session"
+                                    || (activeSession != nil && $0.activityName != "session.lastAttempt")
+                            }
+                            if !currentFailure && (report.enabled == 0 || (domain == "session" && !sessionHasCurrentIssue)) {
+                                Text(summary).font(FlintFont.text(13)).foregroundStyle(FlintBrand.stone)
+                            } else {
+                                check(!currentFailure && report.observed != nil, summary)
+                            }
                         }
                         ForEach(Array(report.failures.enumerated()), id: \.offset) { _, failure in
                             Text("\(causeTitle(failure.activityName, domain: domain)) — \(failure.reason)")
                                 .font(FlintFont.text(12))
-                                .foregroundStyle(FlintBrand.mist)
+                                .foregroundStyle(FlintBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -331,39 +458,70 @@ struct SettingsView: View {
                 }
                 Text("Registration does not verify that a shield or background callback took effect.")
                     .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone)
-                check(passStatus?.isAvailable == true, "Emergency Pass · \(passStatus?.label ?? "Protection state unavailable")")
+                check(passPresentation.checkOK, passPresentation.checkLabel)
                 if health.isNearCap {
                     Text("Flint last armed \(health.armedTotal) protection activities. iOS does not publish a fixed "
                          + "limit; refusals have been observed around \(FlintArmingHealth.observedActivityThreshold). "
                          + "Consider merging schedules or removing unused rules before adding more.")
                         .font(FlintFont.text(12))
-                        .foregroundStyle(FlintBrand.ember)
+                        .foregroundStyle(FlintBrand.emberText)
                 }
+            }
+
+            if !healthy {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        repairActions
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        repairActions
+                    }
+                }
+                .padding(.top, 4)
             }
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(healthy ? FlintBrand.border : FlintBrand.danger.opacity(0.6), lineWidth: healthy ? 1 : 1.5)
+        )
+    }
+
+    @ViewBuilder private var repairActions: some View {
+        Button(checkingHealth ? "Checking…" : "Check protection") {
+            recheckProtection()
+        }
+        .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
+        .disabled(checkingHealth)
+
+        if authStatus != .approved {
+            Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
+                .font(FlintFont.text(13, weight: .semibold))
+                .foregroundStyle(FlintBrand.emberText)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .overlay(Capsule().strokeBorder(FlintBrand.emberText.opacity(0.6)))
+        }
     }
 
     private var healthStatus: some View {
         HStack(alignment: .center, spacing: 12) {
             ZStack {
-                Circle().fill((healthy ? FlintBrand.ember : FlintBrand.danger).opacity(0.14))
+                Circle().fill((healthy ? FlintBrand.ember : FlintBrand.danger).opacity(0.16))
                     .frame(width: 40, height: 40)
-                Circle().fill(healthy ? FlintBrand.ember : FlintBrand.danger)
+                Circle().fill(healthy ? FlintBrand.emberText : FlintBrand.danger)
                     .frame(width: 10, height: 10)
-                    .shadow(color: (healthy ? FlintBrand.ember : FlintBrand.danger).opacity(0.9), radius: 5)
             }
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(passStatus?.pass.isRecovering == true ? "Protection suspended for recovery"
                     : healthy ? "Protection is healthy" : "Protection needs attention")
-                    .font(FlintFont.text(16, weight: .semibold))
+                    .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(FlintBrand.bone)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(checkedLine)
-                    .font(FlintFont.text(13))
+                    .font(FlintFont.text(13, relativeTo: .subheadline))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -372,9 +530,10 @@ struct SettingsView: View {
     }
 
     private var rulesOnLabel: some View {
-        Text(enabledRuleCount == 0 ? "No rules on" : "\(enabledRuleCount) \(enabledRuleCount == 1 ? "rule" : "rules") on")
+        let count = enabledRuleCount
+        return Text(count.map { $0 == 0 ? "No rules on" : "\($0) \($0 == 1 ? "rule" : "rules") on" } ?? "Rules unavailable")
             .font(FlintFont.text(12, weight: .semibold))
-            .foregroundStyle(enabledRuleCount == 0 ? FlintBrand.mist : FlintBrand.emberText)
+            .foregroundStyle(count == 0 ? FlintBrand.mist : FlintBrand.emberText)
             .fixedSize()
     }
 
@@ -391,12 +550,13 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var enabledRuleCount: Int {
+    private var enabledRuleCount: Int? {
         let store = FlintGroupStore()
-        let schedules = (store?.loadRules() ?? []).filter(\.enabled).count
+        guard let schedules = store?.loadRules()?.filter(\.enabled).count else { return nil }
         let limits = (store?.loadLimits() ?? []).filter(\.enabled).count
         let opens = FlintOpenLimitRule.loadAll().filter(\.enabled).count
-        return schedules + limits + opens
+        let cooldowns = FlintUsageCooldownController().rules().filter(\.enabled).count
+        return schedules + limits + opens + cooldowns
     }
 
     private var checkedLine: String {
@@ -424,11 +584,8 @@ struct SettingsView: View {
         return healthy ? "Running" : "Needs attention"
     }
 
-    private var passShort: String {
-        guard let passStatus else { return "Unavailable" }
-        if passStatus.pass.isRecovering { return "Recovering" }
-        if passStatus.isAvailable { return "Available" }
-        return passStatus.nextAvailableAt.map { "Next \($0.formatted(.dateTime.month(.abbreviated).day()))" } ?? "Unavailable"
+    private var passPresentation: SettingsEmergencyPassPresentation {
+        SettingsEmergencyPassPresentation(status: passStatus)
     }
 
     private var sessionHasCurrentIssue: Bool {
@@ -442,6 +599,8 @@ struct SettingsView: View {
         case "schedules": return "Schedules"
         case "limits": return "Time Limits"
         case "openLimits": return "Open Limits"
+        case "usageCooldowns": return "Usage Cooldowns"
+        case "delayedBlock": return "Delayed Block"
         case "webRestrictions": return "Website rules"
         case "removalGuard": return "App deletion restriction"
         default: return "Protection"
@@ -451,17 +610,14 @@ struct SettingsView: View {
     private func causeTitle(_ name: String, domain: String) -> String {
         if name == "session.lastAttempt" { return "Last session attempt" }
         if domain == "session" { return activeSession?.name ?? "Focus session" }
-        if let rule = FlintGroupStore()?.loadRules().first(where: { $0.monitorName == name }) { return rule.name }
-        if let rule = FlintGroupStore()?.loadLimits().first(where: { $0.activityName == name }) { return rule.name }
-        if let rule = FlintOpenLimitRule.loadAll().first(where: { $0.activityName == name }) { return rule.name }
+        if let rule = FlintGroupStore()?.loadRules()?.first(where: { $0.monitorName == name }) { return FlintDisplayText.trimmedName(rule.name, fallback: "Schedule") }
+        if let rule = FlintGroupStore()?.loadLimits().first(where: { $0.activityName == name }) { return FlintDisplayText.trimmedName(rule.name, fallback: "Time limit") }
+        if let rule = FlintOpenLimitRule.loadAll().first(where: { $0.activityName == name }) { return FlintDisplayText.trimmedName(rule.name, fallback: "Open limit") }
+        if domain == "usageCooldowns",
+           let rule = FlintUsageCooldownController().rules().first(where: { $0.id == name || name.contains($0.id) }) {
+            return FlintDisplayText.trimmedName(rule.name, fallback: "Usage cooldown")
+        }
         return domainTitle(domain)
-    }
-
-    private var checkedTime: some View {
-        Text(observation.map { "Checked by Flint at \($0.observedAt.formatted(date: .abbreviated, time: .shortened))" }
-             ?? "Never checked by Flint")
-            .font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
-            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func check(_ ok: Bool, _ text: String) -> some View {
@@ -472,6 +628,48 @@ struct SettingsView: View {
                 .frame(width: 14)
             Text(text).font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Pure presentation for the You screen's Emergency Pass fact, health check row, and action card.
+/// Uses `hasAvailablePass` rather than `isAvailable` so an unspent pass with no active rules
+/// (`.nothingToRecover`) displays consistently as Available without a warning icon.
+struct SettingsEmergencyPassPresentation: Equatable {
+    let shortValue: String
+    let checkOK: Bool
+    let checkLabel: String
+    let actionDetail: String
+    let actionTrailing: String
+
+    init(status: FlintEmergencyPassStatus?) {
+        let label = status?.label ?? "Protection state unavailable"
+        actionDetail = label
+        checkLabel = "Emergency Pass · \(label)"
+        guard let status else {
+            shortValue = "Unavailable"
+            checkOK = false
+            actionTrailing = "Details"
+            return
+        }
+        if status.needsApplication {
+            shortValue = "Needs attention"
+            checkOK = false
+            actionTrailing = "Details"
+        } else if status.pass.isRecovering {
+            shortValue = "Recovering"
+            checkOK = false
+            actionTrailing = "Details"
+        } else if status.hasAvailablePass {
+            shortValue = "Available"
+            checkOK = true
+            actionTrailing = "Available"
+        } else {
+            shortValue = status.nextAvailableAt.map {
+                "Next \($0.formatted(.dateTime.month(.abbreviated).day()))"
+            } ?? "Unavailable"
+            checkOK = false
+            actionTrailing = "Details"
         }
     }
 }
@@ -532,65 +730,83 @@ final class CompletionNotificationSettingsModel: ObservableObject {
 struct CompletionNotificationSettingsRow: View {
     @StateObject private var notifications = CompletionNotificationSettingsModel()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 14) {
+            let leading = HStack(alignment: .center, spacing: 14) {
                 Image(systemName: "bell")
-                    .font(.system(size: 24, weight: .regular))
+                    .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(FlintBrand.emberText)
                     .frame(width: 28)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Notifications")
-                        .font(FlintFont.text(15, weight: .semibold))
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                         .foregroundStyle(FlintBrand.bone)
                     Text("A quiet nudge when a session ends.")
-                        .font(FlintFont.text(13))
+                        .font(FlintFont.text(13, relativeTo: .subheadline))
                         .foregroundStyle(FlintBrand.mist)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
-                if notifications.allowed {
-                    Toggle(isOn: Binding(get: { notifications.enabled }, set: notifications.setEnabled)) {
-                        Text("Focus time notifications")
-                    }
-                    .toggleStyle(EmberToggleStyle())
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityIdentifier("settings.completionNotifications.toggle")
-                } else if notifications.status == .notDetermined {
-                    Button(notifications.isRequesting ? "Requesting…" : "Enable", action: notifications.request)
-                        .font(FlintFont.text(13, weight: .semibold))
-                        .foregroundStyle(FlintBrand.emberText)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 38)
-                        .background(Capsule().fill(FlintBrand.ember.opacity(0.16)))
-                        .disabled(notifications.isRequesting)
-                        .accessibilityIdentifier("settings.completionNotifications.request")
-                } else {
-                    Text(notifications.statusText)
-                        .font(FlintFont.text(12, weight: .semibold))
-                        .foregroundStyle(FlintBrand.mist)
-                        .fixedSize()
+            }
+
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    leading
+                    trailingControl
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    leading
+                    Spacer(minLength: 8)
+                    trailingControl
                 }
             }
+
             if notifications.showsSettingsLink {
                 Link("Open notification settings", destination: URL(string: UIApplication.openSettingsURLString)!)
                     .font(FlintFont.text(14, weight: .semibold))
-                    .foregroundStyle(FlintBrand.bone)
+                    .foregroundStyle(FlintBrand.emberText)
                     .frame(minHeight: 44)
                     .accessibilityIdentifier("settings.completionNotifications.settings")
             }
             Text("Optional. Applies to sessions you start after turning this on.")
                 .font(FlintFont.text(12))
                 .foregroundStyle(FlintBrand.stone)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 14))
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         .onAppear { notifications.refresh() }
         .onChange(of: scenePhase) { if $0 == .active { notifications.refresh() } }
+    }
+
+    @ViewBuilder private var trailingControl: some View {
+        if notifications.allowed {
+            Toggle(isOn: Binding(get: { notifications.enabled }, set: notifications.setEnabled)) {
+                Text("Focus time notifications")
+            }
+            .toggleStyle(EmberToggleStyle(showsLabel: false))
+            .fixedSize()
+            .accessibilityIdentifier("settings.completionNotifications.toggle")
+        } else if notifications.status == .notDetermined {
+            Button(notifications.isRequesting ? "Requesting…" : "Enable", action: notifications.request)
+                .font(FlintFont.text(13, weight: .semibold))
+                .foregroundStyle(FlintBrand.emberText)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .background(Capsule().fill(FlintBrand.ember.opacity(0.16)))
+                .overlay(Capsule().strokeBorder(FlintBrand.emberText.opacity(0.45)))
+                .disabled(notifications.isRequesting)
+                .accessibilityIdentifier("settings.completionNotifications.request")
+        } else {
+            Text(notifications.statusText)
+                .font(FlintFont.text(12, weight: .semibold))
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize()
+        }
     }
 }

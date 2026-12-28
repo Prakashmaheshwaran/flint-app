@@ -44,6 +44,9 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var pomodoroPhase: FlintPomodoroPlan.Phase?
     @Published private(set) var phaseRemaining: TimeInterval = 0
     @Published private(set) var savedGroups: [FlintAppGroup] = []
+    @Published var groupFeedback: String?
+    @Published var blockedGroupDeletion: RuleDeletionGuardPresentation?
+    private let appGroupsController = FlintAppGroupsController()
     @Published var finished: Finished? {
         didSet {
             if finished == nil, let oldValue {
@@ -114,7 +117,7 @@ final class SessionViewModel: ObservableObject {
         self.reconcileOrdinaryBreak = reconcileOrdinaryBreak
         if !observeLifecycle { active = initialSession; return }
         if let saved = FlintGroupStore()?.loadSelection() { selection = saved }
-        savedGroups = FlintGroupStore()?.loadAppGroups() ?? []
+        savedGroups = appGroupsController.loadGroupsIfAvailable() ?? []
         let savedPomodoro = FlintPomodoroConfig.load()
         pomodoroFocusMinutes = savedPomodoro.focusMinutes
         pomodoroRestMinutes = savedPomodoro.breakMinutes
@@ -188,12 +191,25 @@ final class SessionViewModel: ObservableObject {
 
     // MARK: Saved app groups (presets)
 
+    func refreshGroups() {
+        if let loaded = appGroupsController.loadGroupsIfAvailable() {
+            savedGroups = loaded
+        }
+    }
+
     func saveSelectionAsGroup(name: String) {
-        guard selectionCount > 0, let store = FlintGroupStore() else { return }
-        var groups = store.loadAppGroups()
-        groups.append(FlintAppGroup(name: name.isEmpty ? "Group" : name, selection: selection))
-        store.saveAppGroups(groups)
-        savedGroups = groups
+        guard selectionCount > 0 else { return }
+        let group = FlintAppGroup(name: name.isEmpty ? "Group" : name, selection: selection)
+        switch appGroupsController.saveGroup(group) {
+        case let .success(updated):
+            savedGroups = updated
+            groupFeedback = nil
+        case .failure(.staleState):
+            refreshGroups()
+            groupFeedback = "Saved groups changed. Try saving again."
+        case .failure(.unavailable), .failure(.protectedGroup), .failure(.deletionBlocked):
+            groupFeedback = "Couldn’t save app group right now. Try again."
+        }
     }
 
     func applyGroup(_ group: FlintAppGroup) {
@@ -202,12 +218,61 @@ final class SessionViewModel: ObservableObject {
         persistSelection()
     }
 
-    func deleteGroup(_ id: String) {
-        guard let store = FlintGroupStore() else { return }
-        var groups = store.loadAppGroups()
-        groups.removeAll { $0.id == id }
-        store.saveAppGroups(groups)
-        savedGroups = groups
+    func deleteGroup(_ group: FlintAppGroup) {
+        let displayName = FlintDisplayText.trimmedName(group.name, fallback: "Group")
+        switch appGroupsController.deleteGroup(id: group.id) {
+        case let .success(updated):
+            savedGroups = updated
+            groupFeedback = nil
+            blockedGroupDeletion = nil
+        case let .failure(.deletionBlocked(blockers, nextOpportunity, hasOpenEnded)):
+            groupFeedback = nil
+            blockedGroupDeletion = RuleDeletionGuardPresentation(
+                itemName: displayName,
+                itemType: "group",
+                stableID: group.id,
+                status: .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
+            )
+        case let .failure(.protectedGroup(reason)):
+            groupFeedback = "Can’t delete \(displayName): \(reason)"
+        case .failure(.staleState):
+            refreshGroups()
+            groupFeedback = "Saved groups changed. Check the list and try again."
+        case .failure(.unavailable):
+            blockedGroupDeletion = RuleDeletionGuardPresentation(
+                itemName: displayName,
+                itemType: "group",
+                stableID: group.id,
+                status: .unavailable
+            )
+        }
+    }
+
+    func recheckBlockedGroupDeletion() {
+        guard let current = blockedGroupDeletion else { return }
+        Task {
+            let evaluated = await Task.detached(priority: .userInitiated) {
+                FlintRuleDeletionGuard.evaluate()
+            }.value
+            switch evaluated {
+            case .allowed:
+                blockedGroupDeletion = nil
+            case .unavailable:
+                blockedGroupDeletion = RuleDeletionGuardPresentation(
+                    itemName: current.itemName,
+                    itemType: current.itemType,
+                    stableID: current.stableID,
+                    status: .unavailable
+                )
+            case let .blocked(blockers, nextOpportunity, hasOpenEnded):
+                blockedGroupDeletion = RuleDeletionGuardPresentation(
+                    itemName: current.itemName,
+                    itemType: current.itemType,
+                    stableID: current.stableID,
+                    status: .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
+                )
+            }
+        }
     }
 
     var selectionCount: Int { Self.count(of: selection) }

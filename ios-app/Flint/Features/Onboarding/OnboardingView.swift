@@ -21,23 +21,24 @@ struct OnboardingView: View {
                     .transition(.opacity)
             }
         }
-        .preferredColorScheme(.dark)
     }
 }
 
-/// M01. At default sizes the composition matches the reference; at accessibility sizes the
-/// column scrolls instead of shrinking or clipping its text.
+/// Welcome screen: local-first promise before requesting Screen Time access.
 private struct WelcomeView: View {
     let onBegin: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            // At accessibility sizes the promises wrap down across the horizon; leave the
-            // decorative orb out there so they stay legible.
-            EmberLandscape(horizonOffset: 20,
-                           orbCenter: typeSize.isAccessibilitySize ? nil : CGPoint(x: 195, y: 470),
-                           orbRadius: 64)
+            if colorScheme == .dark {
+                EmberLandscape(horizonOffset: 20,
+                               orbCenter: typeSize.isAccessibilitySize ? nil : CGPoint(x: 195, y: 470),
+                               orbRadius: 64)
+            } else {
+                FlintGroundBackground(fadeHeight: 320, glow: 0.14)
+            }
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: 0) {
@@ -52,7 +53,7 @@ private struct WelcomeView: View {
                                 .flintTagline(19)
                                 .frame(maxWidth: 280)
                         }
-                        .padding(.top, typeSize.isAccessibilitySize ? 32 : 104)
+                        .padding(.top, typeSize.isAccessibilitySize ? 32 : 96)
 
                         Spacer(minLength: 32)
                         VStack(spacing: 14) {
@@ -75,15 +76,12 @@ private struct WelcomeView: View {
         }
     }
 
-    /// Three quiet promise tiles (M01). One combined VoiceOver element.
     private var promises: some View {
         let items: [(icon: String, label: String)] = [
             ("lock", "Every feature free"),
             ("person.crop.circle.badge.xmark", "No account"),
             ("iphone", "Stays on your phone"),
         ]
-        // At accessibility sizes three side-by-side tiles break words mid-word, so they stack
-        // as full-width rows with the icon leading.
         let large = typeSize.isAccessibilitySize
         let tiles = large ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
         let tile = large ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 6))
@@ -91,7 +89,7 @@ private struct WelcomeView: View {
             ForEach(items, id: \.label) { item in
                 tile {
                     Image(systemName: item.icon)
-                        .font(.system(size: 17, weight: .regular))
+                        .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(FlintBrand.emberText)
                         .accessibilityHidden(true)
                     Text(item.label)
@@ -100,21 +98,21 @@ private struct WelcomeView: View {
                         .multilineTextAlignment(large ? .leading : .center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: .infinity, alignment: large ? .leading : .center)
-                .padding(.horizontal, large ? 10 : 0)
+                .frame(maxWidth: .infinity, maxHeight: large ? nil : .infinity, alignment: large ? .leading : .center)
+                .padding(.horizontal, large ? 12 : 6)
                 .padding(.vertical, 12)
-                .padding(.horizontal, 6)
-                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(FlintBrand.bone(0.06)))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(FlintBrand.card.opacity(0.92)))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.border))
             }
         }
+        .fixedSize(horizontal: false, vertical: !large)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Every feature free, no account, stays on your phone")
     }
 }
 
-/// M02. The orb is decorative; at accessibility sizes the text scrolls across where it would
-/// sit, so it is left out there to keep the copy legible.
+/// Permissions step: explains local protection before Screen Time request, handles denied path
+/// to Settings, and rechecks status on return.
 private struct PermissionsView: View {
     @ObservedObject var auth: AuthorizationModel
     let onFinish: () -> Void
@@ -125,15 +123,14 @@ private struct PermissionsView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            FlintBrand.ground.ignoresSafeArea()
-            FlintEmberBackdrop(height: 300)
+            FlintGroundBackground(fadeHeight: 260, glow: 0.12)
 
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 6) {
                             Capsule().fill(FlintBrand.ember).frame(width: 28, height: 4)
-                            Capsule().fill(FlintBrand.bone(0.14)).frame(width: 28, height: 4)
+                            Capsule().fill(FlintBrand.border).frame(width: 28, height: 4)
                             Spacer()
                             Text("Step 1 of 2")
                                 .font(FlintFont.text(12, weight: .semibold))
@@ -142,24 +139,29 @@ private struct PermissionsView: View {
                         .padding(.top, 10)
 
                         ZStack {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .fill(FlintBrand.ember.opacity(0.14))
                             Image(systemName: "shield")
-                                .font(.system(size: 25, weight: .regular))
-                                .foregroundStyle(FlintBrand.ember)
+                                .font(.system(size: 24, weight: .medium))
+                                .foregroundStyle(FlintBrand.emberText)
                         }
-                        .frame(width: 56, height: 56)
+                        .frame(width: 52, height: 52)
                         .accessibilityHidden(true)
-                        .padding(.top, 30)
+                        .padding(.top, 24)
 
-                        title
-                        Text("Two permissions, asked once. Both can be changed later in Settings.")
+                        Text("Let Flint guard your focus.")
+                            .flintTitle(32)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 16)
+                            .accessibilityAddTraits(.isHeader)
+
+                        Text("Two permissions, asked once. Both stay on this iPhone and can be changed any time in Settings.")
                             .flintSecondary(15)
                             .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 10)
 
-                        VStack(spacing: 10) {
+                        VStack(spacing: 12) {
                             permissionCard(
                                 symbol: "lock",
                                 title: "Block apps and sites",
@@ -173,7 +175,7 @@ private struct PermissionsView: View {
                                 badge: LocalizedStringKey(notifications.statusText),
                                 highlighted: false)
                         }
-                        .padding(.top, 26)
+                        .padding(.top, 22)
 
                         notificationActions
                             .padding(.top, 10)
@@ -182,13 +184,14 @@ private struct PermissionsView: View {
                             checkLine("Your lists and history stay on this phone.")
                             checkLine("No account, no analytics, nothing uploaded.")
                         }
-                        .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+                        .padding(16)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(FlintBrand.bone(0.04)))
-                        .padding(.top, 22)
+                        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+                        .padding(.top, 20)
 
                         Spacer(minLength: 24)
-                        VStack(spacing: 6) {
+                        VStack(spacing: 8) {
                             AuthorizationControls(auth: auth, identifierPrefix: "onboarding.authorization", onApproved: onFinish)
                             Button(action: onFinish) {
                                 Text("Not now")
@@ -212,23 +215,17 @@ private struct PermissionsView: View {
                 .clipped()
             }
         }
-        .onAppear { notifications.refresh() }
-        .onChange(of: scenePhase) { if $0 == .active { notifications.refresh() } }
-    }
-
-    /// The reference breaks the title after "guard"; large text wraps it naturally instead.
-    @ViewBuilder private var title: some View {
-        Group {
-            if typeSize.isAccessibilitySize {
-                Text("Let Flint guard your focus.")
-            } else {
-                Text("Let Flint guard your focus.")
+        .onAppear {
+            auth.refresh()
+            notifications.refresh()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                auth.refresh()
+                notifications.refresh()
+                if auth.status == .approved { onFinish() }
             }
         }
-        .flintTitle(32)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.top, 18)
-        .accessibilityAddTraits(.isHeader)
     }
 
     private func permissionCard(symbol: String, title: String, detail: String,
@@ -236,18 +233,18 @@ private struct PermissionsView: View {
         let icon = ZStack {
             Circle().fill(highlighted ? FlintBrand.ember.opacity(0.14) : FlintBrand.bone(0.07))
             Image(systemName: symbol)
-                .font(.system(size: 19, weight: .regular))
-                .foregroundStyle(highlighted ? FlintBrand.ember : FlintBrand.mist)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(highlighted ? FlintBrand.emberText : FlintBrand.mist)
         }
         .frame(width: 44, height: 44)
         .accessibilityHidden(true)
         let copy = VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(FlintFont.text(15, weight: .semibold))
+                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                 .foregroundStyle(FlintBrand.bone)
                 .fixedSize(horizontal: false, vertical: true)
             Text(detail)
-                .font(FlintFont.text(13))
+                .font(FlintFont.text(13, relativeTo: .subheadline))
                 .foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -260,7 +257,6 @@ private struct PermissionsView: View {
             .fixedSize()
         return Group {
             if typeSize.isAccessibilitySize {
-                // Side by side, the icon and badge leave the copy a few characters per line.
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) { icon; Spacer(minLength: 8); pill }
                     copy
@@ -276,9 +272,9 @@ private struct PermissionsView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .strokeBorder(highlighted ? FlintBrand.ember.opacity(0.4) : FlintBrand.bone(0.08)))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(highlighted ? FlintBrand.emberText.opacity(0.55) : FlintBrand.border))
         .accessibilityElement(children: .combine)
     }
 
@@ -288,13 +284,13 @@ private struct PermissionsView: View {
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
             layout {
                 Button(notifications.isRequesting ? "Requesting…" : "Allow notifications", action: notifications.request)
-                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 40))
+                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
                     .disabled(notifications.isRequesting)
                     .accessibilityIdentifier("onboarding.notifications.request")
                 Button("Not now") { skippedNotifications = true }
                     .font(FlintFont.text(13, weight: .semibold))
                     .foregroundStyle(FlintBrand.mist)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                     .accessibilityLabel("Skip optional notifications")
                     .accessibilityInputLabels([Text("Not now"), Text("Skip optional notifications")])
                     .accessibilityIdentifier("onboarding.notifications.skip")
@@ -303,7 +299,7 @@ private struct PermissionsView: View {
         } else if notifications.showsSettingsLink {
             Link("Open notification settings", destination: URL(string: UIApplication.openSettingsURLString)!)
                 .font(FlintFont.text(14, weight: .semibold))
-                .foregroundStyle(FlintBrand.bone)
+                .foregroundStyle(FlintBrand.emberText)
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("onboarding.notifications.settings")
         }
@@ -313,7 +309,7 @@ private struct PermissionsView: View {
         HStack(spacing: 10) {
             Image(systemName: "checkmark")
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(FlintBrand.bone)
+                .foregroundStyle(FlintBrand.emberText)
                 .accessibilityHidden(true)
             Text(text)
                 .font(FlintFont.text(13))
@@ -324,7 +320,6 @@ private struct PermissionsView: View {
 }
 
 private extension View {
-    /// Rubber-banding only when content overflows (iOS 16.4+); a no-op earlier.
     @ViewBuilder func scrollBounceBehaviorBasedOnSize() -> some View {
         if #available(iOS 16.4, *) {
             scrollBounceBehavior(.basedOnSize)

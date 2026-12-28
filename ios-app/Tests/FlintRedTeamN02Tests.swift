@@ -144,15 +144,21 @@ final class FlintRedTeamN02Tests: XCTestCase {
     }
 
     // MARK: - (d) Production default seam == what session persistence writes
+    #if DEBUG
+    private final class IndexedDefaults: UserDefaults, FlintRuleIndexFixture {
+        let pairDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        func permits(_ step: FlintSleepPair.Step) -> Bool { true }
+    }
     func testRedTeamN02ProductionDefaultProviderMatchesSessionPersistence() throws {
-        let defaults = UserDefaults(suiteName: FlintGroupStore.appGroupID)
-        let key = "flint.activeSession" // FlintGroupStore's session key, written by saveActiveSession
-        let original = defaults?.data(forKey: key)
+        let suite = "FlintN02.\(UUID())"
+        let defaults = try XCTUnwrap(IndexedDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: defaults.pairDirectory, withIntermediateDirectories: false)
         defer {
-            if let original { defaults?.set(original, forKey: key) } else { defaults?.removeObject(forKey: key) }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: defaults.pairDirectory)
         }
-        let group = try XCTUnwrap(FlintGroupStore(), "App Group unavailable in the test host")
-
+        let group = FlintGroupStore(fixture: defaults)
+        let owner = { FlintOrdinaryBreaks.projectedSessionID(in: group) }
         let a: ApplicationToken = try fictionalRuleToken("target A")
         var selection = FamilyActivitySelection(); selection.applicationTokens = [a]
         let x = FlintActiveSession(name: "X", startedAt: now.wall, endsAt: now.wall.addingTimeInterval(3600),
@@ -164,7 +170,7 @@ final class FlintRedTeamN02Tests: XCTestCase {
         XCTAssertEqual(group.loadActiveSession()?.id, x.id)
         let restored = RedTeamShieldWriter()
         try FlintOrdinaryBreaks.restoreUnavailableAuthorities([record], at: instant(301),
-            writer: { _ in restored }) // no provider argument: the production default closure
+            writer: { _ in restored }, currentSessionID: owner, sessionAuthority: { nil })
         XCTAssertEqual(restored.blockedApplications, [a], "the default provider saw the persisted owner")
 
         // A stronger successor in the same projection: nothing is written over its store.
@@ -173,20 +179,36 @@ final class FlintRedTeamN02Tests: XCTestCase {
         group.saveActiveSession(y)
         XCTAssertEqual(group.loadActiveSession()?.id, y.id)
         let succeeded = RedTeamShieldWriter()
-        try FlintOrdinaryBreaks.restoreUnavailableAuthorities([record], at: instant(301), writer: { _ in succeeded })
+        try FlintOrdinaryBreaks.restoreUnavailableAuthorities([record], at: instant(301), writer: { _ in succeeded }, currentSessionID: owner, sessionAuthority: { nil })
         XCTAssertEqual(succeeded.writes, 0, "the default provider rejects a stale session owner")
 
         // A present-but-undecodable record is "no verifiable session" from the projection, never
         // "no session ⇒ idle" and never an empty/default owner. Without an applied ledger
         // authority to fall back on, nothing is written.
-        XCTAssertNotNil(defaults)
-        defaults?.set(Data("not a session record".utf8), forKey: key)
+        XCTAssertTrue(defaults.commitRuleValues(["flint.activeSession": Data("not a session record".utf8)]))
         XCTAssertTrue(group.hasActiveSessionRecord())
         XCTAssertNil(group.loadActiveSession())
         let corrupt = RedTeamShieldWriter()
-        try FlintOrdinaryBreaks.restoreUnavailableAuthorities([record], at: instant(301), writer: { _ in corrupt },
+        try FlintOrdinaryBreaks.restoreUnavailableAuthorities([record], at: instant(301), writer: { _ in corrupt }, currentSessionID: owner,
                                                              sessionAuthority: { nil })
         XCTAssertEqual(corrupt.writes, 0, "an unreadable projection alone never authorizes a reused-store write")
+    }
+
+    #endif
+
+    func testEntitledSessionProjectionMatchesDefaultProvider() throws {
+        guard FlintGroupStore.container != nil else { throw XCTSkip("Requires a signed App Group host") }
+        let group = try XCTUnwrap(FlintGroupStore())
+        guard group.hasActiveSessionRecord() else { throw XCTSkip("Requires an active test session") }
+        let session = try XCTUnwrap(group.loadActiveSession())
+        let token: ApplicationToken = try fictionalRuleToken("target A")
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [token]
+        let (record, _) = try fixture(selection, releasing: FlintOrdinaryBreaks.scope(selection), causeID: session.id)
+        let writer = RedTeamShieldWriter()
+        try FlintOrdinaryBreaks.restoreUnavailableAuthorities([record], at: instant(301),
+            writer: { _ in writer }, sessionAuthority: { nil })
+        XCTAssertEqual(writer.blockedApplications, [token])
     }
 
     // MARK: - (c)/(2) A permanently due queue: the fallback alone keeps the current owner closed

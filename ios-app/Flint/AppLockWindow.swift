@@ -43,7 +43,9 @@ struct AppLockWindow: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: WindowAnchor, context: Context) {}
+    func updateUIView(_ uiView: WindowAnchor, context: Context) {
+        context.coordinator.syncAppearance()
+    }
 
     static func dismantleUIView(_ uiView: WindowAnchor, coordinator: Coordinator) {
         coordinator.detach()
@@ -68,24 +70,34 @@ struct AppLockWindow: UIViewRepresentable {
 
         init(lock: FlintAppLock) { self.lock = lock }
 
+        func syncAppearance() {
+            let style: UIUserInterfaceStyle
+            switch FlintAppearancePreference.current() {
+            case .dark: style = .dark
+            case .light: style = .light
+            case .system: style = .unspecified
+            }
+            gateWindow?.overrideUserInterfaceStyle = style
+        }
+
         func attach(to source: UIWindow) {
             guard sourceWindow !== source, let scene = source.windowScene else { return }
             detach()
             sourceWindow = source
             let window = UIWindow(windowScene: scene)
             window.windowLevel = .alert + 1
-            window.backgroundColor = UIColor(FlintBrand.ground)
-            window.overrideUserInterfaceStyle = .dark
+            window.backgroundColor = FlintBrand.groundUI
             window.accessibilityViewIsModal = true
             let host = UIHostingController(rootView: GateContent(lock: lock))
             window.rootViewController = host
             gateWindow = window
+            syncAppearance()
 
             // UIKit snapshots shortly after didEnterBackground. Cover synchronously in
             // willDeactivate, without waiting for SwiftUI's next render or an animation.
             let curtain = UIView(frame: host.view.bounds)
             curtain.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            curtain.backgroundColor = UIColor(FlintBrand.ground)
+            curtain.backgroundColor = FlintBrand.groundUI
             curtain.isAccessibilityElement = true
             curtain.accessibilityLabel = String(localized: "Flint is hidden")
             host.view.addSubview(curtain)
@@ -112,18 +124,10 @@ struct AppLockWindow: UIViewRepresentable {
             notifications.append(NotificationCenter.default.addObserver(
                 forName: name, object: scene, queue: .main
             ) { [weak self] _ in
-                // The observer's explicit main queue is synchronous for main-thread
-                // scene notifications. Preserve the pre-snapshot timing while making
-                // that existing executor guarantee visible to Swift's actor checker.
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    // Cross-check the notification's implied phase against the scene's live
-                    // activation state: a late/coalesced background report must not lock a
-                    // foregrounded app into an unusable gate.
                     let observed = FlintAppLock.Phase(sceneActivationState: scene.activationState)
                     self.lock.transition(to: phase, ifSceneIs: observed)
-                    // Snapshot protection still happens synchronously before UIKit returns
-                    // from a background/deactivation notification.
                     self.render(self.lock.state)
                 }
             })
@@ -131,6 +135,7 @@ struct AppLockWindow: UIViewRepresentable {
 
         private func render(_ state: FlintAppLock.State) {
             guard let window = gateWindow, let source = sourceWindow else { return }
+            syncAppearance()
             source.accessibilityElementsHidden = state.isProtected
             source.isUserInteractionEnabled = !state.isProtected
             privacyCurtain?.isHidden = state.phase == .active
@@ -169,6 +174,12 @@ struct AppLockWindow: UIViewRepresentable {
 
 private struct GateContent: View {
     @ObservedObject var lock: FlintAppLock
+    @AppStorage(FlintAppearancePreference.storageKey)
+    private var appearanceRaw = FlintAppearancePreference.dark.rawValue
+
+    private var appearance: FlintAppearancePreference {
+        FlintAppearancePreference(rawValue: appearanceRaw) ?? .dark
+    }
 
     var body: some View {
         Group {
@@ -178,6 +189,6 @@ private struct GateContent: View {
                 FlintBrand.ground.ignoresSafeArea()
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(appearance.colorScheme)
     }
 }

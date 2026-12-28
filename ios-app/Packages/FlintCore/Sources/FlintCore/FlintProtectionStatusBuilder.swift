@@ -104,6 +104,10 @@ public enum FlintProtectionStatusBuilder {
     }
 
     public struct Inputs: Sendable {
+        /// Ephemeral coverage only. Never copied into the published snapshot.
+        var instagramTarget: String?
+        var usageCooldownSelections: [String: Data] = [:]
+        var delayedBlockSelection: Data?
         public var now: Date
         /// The persisted quota zone belongs in this calendar; do not auto-reset on travel.
         public var quotaCalendar: Calendar

@@ -69,6 +69,14 @@ final class FlintRuleReviewTests: XCTestCase {
                 let mutation = FlintRuleArbiter.Mutation<FlintScheduleRule>(id: old.id,
                     proposed: action == .delete ? nil : future, action: action, expectedRevision: old.revision)
                 let arbiter = FlintRuleArbiter(environment: h.environment)
+                if action == .delete {
+                    guard case .deletionBlocked = arbiter.mutate([mutation], confirmation: nil) else { return XCTFail() }
+                    h.advance(86400)
+                    if viaHost { _ = FlintSchedulesController(environment: h.environment).reload() }
+                    else { _ = FlintRuleMonitor(environment: h.environment).handle(.start, activity: old.activityName) }
+                    XCTAssertEqual(h.load(FlintScheduleRule.self).first?.activityName, old.activityName)
+                    continue
+                }
                 guard case let .deferRequired(ticket, end) = arbiter.mutate([mutation], confirmation: nil) else { return XCTFail() }
                 XCTAssertEqual(arbiter.mutate([mutation], confirmation: ticket), .queued(until: end))
                 h.advance(to: end.addingTimeInterval(40 * 3600)) // off from 06:00 until 23:00 the next day
@@ -77,7 +85,7 @@ final class FlintRuleReviewTests: XCTestCase {
                 else { _ = FlintRuleMonitor(environment: h.environment).handle(.start, activity: old.activityName) }
                 let current = h.load(FlintScheduleRule.self).first
                 switch action {
-                case .delete: XCTAssertNil(current)
+                case .delete: XCTFail("No deletion may enter queue replay")
                 case .turnOff: XCTAssertEqual(current?.enabled, false)
                 case .edit: XCTAssertEqual(current?.breakLevel, .easy)
                 }
@@ -175,23 +183,23 @@ final class FlintRuleReviewTests: XCTestCase {
     }
 
     func testFailedDefaultsFlushRestoresThePriorBlobAndInitializationMarker() throws {
-        for (initialized, successfulFlushes) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+        for (initialized, successfulFlushes) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
             let h = try RuleHarness(); defer { h.clean() }
             let original = h.install(h.schedule(tier: .easy))
             if !initialized {
                 // A pre-receipt installation may have a valid blob without its old marker.
                 h.defaults.removeObject(forKey: FlintRuleInitialization.receiptKey)
-                h.defaults.removeObject(forKey: FlintRuleStoreKey.schedules.marker)
+                try h.defaults.replacePairField("marker", with: nil)
             }
             let writer = try XCTUnwrap(FailingRuleDefaults(suiteName: h.suite))
-            let bytes = writer.data(forKey: FlintRuleStoreKey.schedules.rawValue)
-            let marker = writer.data(forKey: FlintRuleStoreKey.schedules.marker)
+            let bytes = writer.scheduleBytes
+            let marker = FlintSleepPair.object(FlintRuleStoreKey.schedules.marker, in: writer) as? Data
             var changed = original; changed.enabled = false
-            // Flush 1 reads the baseline; 2 writes the blob; 3 writes the marker.
+            // Flush 1 reads the baseline; 2 checks legacy conflicts before rename.
             writer.successfulFlushesBeforeFailure = successfulFlushes
             XCTAssertFalse(FlintDesiredRules.save([changed], key: .schedules, to: writer))
-            XCTAssertEqual(writer.data(forKey: FlintRuleStoreKey.schedules.rawValue), bytes)
-            XCTAssertEqual(writer.data(forKey: FlintRuleStoreKey.schedules.marker), marker)
+            XCTAssertEqual(writer.scheduleBytes, bytes)
+            XCTAssertEqual(FlintSleepPair.object(FlintRuleStoreKey.schedules.marker, in: writer) as? Data, marker)
             XCTAssertTrue(writer.synchronize())
             XCTAssertEqual(FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules,
                 from: writer, at: h.now, recoveryDirectory: h.recoveryDirectory), [original])

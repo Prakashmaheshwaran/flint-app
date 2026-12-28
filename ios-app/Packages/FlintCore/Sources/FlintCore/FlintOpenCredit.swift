@@ -73,9 +73,9 @@ public enum FlintOpenCredit {
         // written with that array. A genuine legacy install whose user deleted their rules
         // kept its own saved `[]` (no proof) and keeps the closed "lost established counter"
         // refusal; a surviving counter still wins either way.
-        let openRules = defaults.object(forKey: FlintRuleStoreKey.openLimits.rawValue)
+        let openRules = defaults.ruleObject(FlintRuleStoreKey.openLimits.rawValue)
         let provenNeverUsed = receipt == .complete
-            || defaults.data(forKey: FlintRuleStoreKey.openLimits.neverUsed) == FlintRuleInitialization.neverUsedProof
+            || defaults.ruleObject(FlintRuleStoreKey.openLimits.neverUsed) as? Data == FlintRuleInitialization.neverUsedProof
         let bootstrappedEmpty = (openRules as? Data) == Data("[]".utf8)
             && provenNeverUsed
             && !FlintRuleInitialization.hasDomainEvidence(
@@ -383,7 +383,19 @@ public enum FlintOpenCredit {
     private static func otherStores() -> [FlintOpenCreditContributor]? {
         guard let schedules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: .flintGroup, migrating: false),
               let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: .flintGroup, migrating: false) else { return nil }
-        return contributorStores(schedules: schedules, limits: limits).map { kind, storeName in
+        var stores = contributorStores(schedules: schedules, limits: limits)
+        if let ledgerState = try? FlintProtectionLedger.appGroup()?.peek().get() {
+            if ledgerState.instagram != nil {
+                stores += [(.schedule, InstagramCycle.nightStore), (.timeLimit, InstagramCycle.cycleStore)]
+            }
+            if let cooldowns = ledgerState.usageCooldowns {
+                stores += cooldowns.enabledRules.map { (.timeLimit, $0.storeName) }
+            }
+            if let block = ledgerState.delayedBlock, !block.finished {
+                stores.append((.schedule, FlintDelayedBlock.storeName))
+            }
+        }
+        return stores.map { kind, storeName in
             let store = ManagedSettingsStore(named: .init(storeName))
             return .init(kind: kind,
                 applications: Set((store.shield.applications ?? []).map { FlintOpenLimit.key(for: $0) }),

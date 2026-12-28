@@ -201,7 +201,7 @@ final class FlintWebRestrictionsTests: XCTestCase {
                 defaults.set(Data("[]".utf8), forKey: FlintRuleStoreKey.schedules.rawValue)
             default:
                 XCTAssertTrue(FlintDesiredRules.save([FlintScheduleRule](), key: .schedules, to: defaults))
-                defaults.removeObject(forKey: FlintRuleStoreKey.schedules.rawValue)
+                try defaults.replacePairField("rules", with: nil)
             }
             XCTAssertNil(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: { false }), kind)
             XCTAssertNil(defaults.object(forKey: "flint.webRestrictions"), kind)
@@ -270,12 +270,20 @@ final class FlintWebRestrictionsTests: XCTestCase {
 
     func testFailedFreshInitializationIsUnavailableAndCanRetryWhileStillFresh() throws {
         // Fail the synchronized before-image, config commit or marker commit after the read.
-        for successfulFlushes in [1, 2, 3] {
+        for successfulFlushes in [0, 1, 2] {
             let suite = "test.flint.web.failed-init.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(FailingWebDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
-            defaults.successfulFlushesBeforeFailure = successfulFlushes
-            XCTAssertNil(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: { false }))
+            // Arm only after the Sleep pair and native-owner checks have succeeded.
+            // An unreadable owner must latch loss detection, not count as fresh.
+            var probed = false
+            XCTAssertNil(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: {
+                probed = true
+                defaults.successfulFlushesBeforeFailure = successfulFlushes
+                return false
+            }))
+            XCTAssertTrue(probed)
+            XCTAssertNil(defaults.successfulFlushesBeforeFailure, "The intended flush must fail")
             XCTAssertNil(defaults.object(forKey: FlintWebRestrictions.initializedMarkerKey))
             XCTAssertNil(defaults.object(forKey: "flint.webRestrictions"))
             XCTAssertEqual(FlintWebRestrictions.loadForEnforcement(from: defaults, existingWebStores: { false }), .default)

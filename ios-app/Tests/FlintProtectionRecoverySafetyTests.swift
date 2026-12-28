@@ -29,10 +29,14 @@ final class FlintProtectionRecoverySafetyTests: XCTestCase {
                 XCTAssertTrue(center.stops.isEmpty)
                 XCTAssertTrue(cleared.isEmpty)
                 XCTAssertEqual(Set(reports.keys), ["schedules", "limits", "openLimits"])
-                for report in reports.values {
+                for (domain, report) in reports {
                     XCTAssertEqual(report.attempted, 0)
                     XCTAssertNil(report.observed)
-                    XCTAssertTrue(report.failures[0].reason.contains("unavailable"))
+                    if domain == "schedules" {
+                        XCTAssertEqual(report.failures.first?.reason, FlintArmingHealth.scheduleReadFailure)
+                    } else {
+                        XCTAssertTrue(report.failures.first?.reason.contains("unavailable") == true)
+                    }
                 }
             }
         }
@@ -190,12 +194,12 @@ final class FlintProtectionRecoverySafetyTests: XCTestCase {
             var edited = original
             edited.name = "Renamed"
             edited.breakLevel = .harder
-            defaults.set(try JSONEncoder().encode([edited]), forKey: FlintDesiredRules.Key.schedules.rawValue)
+            try defaults.replacePairField("rules", with: JSONEncoder().encode([edited]))
             XCTAssertTrue(controller.reload().isEmpty)
             XCTAssertTrue(center.starts.isEmpty, "metadata edits do not reset monitoring")
             let lastGood = edited
             edited.schedule.daysOfWeek = [2]
-            defaults.set(try JSONEncoder().encode([edited]), forKey: FlintDesiredRules.Key.schedules.rawValue)
+            try defaults.replacePairField("rules", with: JSONEncoder().encode([edited]))
             center.refused = [edited.monitorName]
             XCTAssertEqual(controller.reload().count, 1)
             XCTAssertEqual(report.armed, 0)

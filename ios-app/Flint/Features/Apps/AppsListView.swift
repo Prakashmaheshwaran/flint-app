@@ -93,18 +93,14 @@ struct AppsListView: View {
     }
 
     private func load() {
-        guard let store = FlintGroupStore(), let defaults = UserDefaults.flintGroup else {
+        guard let store = FlintGroupStore() else {
             readable = false
             return
         }
         // Strict reads: a stored but undecodable list is "can't read", never an empty list.
-        func strict<T: Decodable>(_ key: String, as type: [T].Type) -> [T]? {
-            guard let data = defaults.data(forKey: key) else { return [] }
-            return try? JSONDecoder().decode(type, from: data)
-        }
-        guard let rules = strict("flint.rules", as: [FlintScheduleRule].self),
-              let limits = strict("flint.limits", as: [FlintLimitRule].self),
-              let opens = strict("flint.openLimit.rules", as: [FlintOpenLimitRule].self) else {
+        guard let rules = store.loadRules(),
+              let limits = store.limitsIfAvailable(),
+              let opens = store.openLimitsIfAvailable() else {
             readable = false
             return
         }

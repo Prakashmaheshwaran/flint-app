@@ -38,7 +38,7 @@ struct HelpView: View {
                     HelpItem(title: "Emergency calls",
                              text: "Emergency SOS and emergency calls from the Lock Screen are part of iOS and are expected to stay available. This hasn’t been verified on a device yet. Apps you use for calls can be blocked like any other app, so make sure the ones you rely on stay allowed.")
                     HelpItem(title: "Deleting apps",
-                             text: "A Hardcore session restricts deleting apps until it ends. iOS applies this to every app on this iPhone, not only Flint.")
+                             text: "In You, you can ask Screen Time to restrict deletion of all apps during Hardcore or any timed block. Both options start off. Results vary by iOS version.")
                     HelpItem(title: "Changing the clock",
                              text: "Flint can’t stop the date or time being changed, and may not notice every change while it isn’t running.")
                     HelpItem(title: "Timing",

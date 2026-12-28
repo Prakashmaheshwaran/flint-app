@@ -108,6 +108,11 @@ public struct FlintLedgerState: Codable, Equatable, Sendable {
     public var sessionAuthorityVersion: Int?
     /// Additive on v2/v3. Absence means this build has never accepted an ordinary grant.
     public var ordinaryGrants: FlintOrdinaryGrantState?
+    var instagram: InstagramCycle?
+    /// Additive on v3: user-configured independent recurring cumulative-use cooldown rules.
+    public var usageCooldowns: FlintUsageCooldownState?
+    /// Additive on v3: generic grace-then-block timer (used by the Shortcuts App Intent).
+    public var delayedBlock: FlintDelayedBlock?
 
     public init(initializedAt: Date) {
         version = Self.currentVersion
@@ -129,7 +134,7 @@ public struct FlintLedgerState: Codable, Equatable, Sendable {
         case version, initializedAt, migrations, pass, harder, operations, openCredits
         case emergencyRecovery, passLimitThresholds, passSuppressedFocusOwners
         case sessionAuthority, sessionAuthorityVersion
-        case ordinaryGrants
+        case ordinaryGrants, instagram, usageCooldowns, delayedBlock
     }
 
     public init(from decoder: Decoder) throws {
@@ -151,6 +156,9 @@ public struct FlintLedgerState: Codable, Equatable, Sendable {
         passSuppressedFocusOwners = try values.decodeIfPresent(Set<String>.self, forKey: .passSuppressedFocusOwners)
         sessionAuthority = try values.decodeIfPresent(FlintSessionAuthority.self, forKey: .sessionAuthority)
         ordinaryGrants = try values.decodeIfPresent(FlintOrdinaryGrantState.self, forKey: .ordinaryGrants)
+        instagram = try values.decodeIfPresent(InstagramCycle.self, forKey: .instagram)
+        usageCooldowns = try values.decodeIfPresent(FlintUsageCooldownState.self, forKey: .usageCooldowns)
+        delayedBlock = try values.decodeIfPresent(FlintDelayedBlock.self, forKey: .delayedBlock)
         sessionAuthorityVersion = values.contains(.sessionAuthorityVersion)
             ? try values.decode(Int.self, forKey: .sessionAuthorityVersion) : nil
         if oldVersion >= 3 || sessionAuthorityVersion != nil {
@@ -265,11 +273,11 @@ public final class FlintProtectionLedger {
     static let quarantineLimit = 3
 
     private let directory: URL
-    private let initializedMarker: () -> Date?
-    private let setInitializedMarker: (Date) -> Void
+    private let initializedMarker: () throws -> Date?
+    private let setInitializedMarker: (Date) throws -> Void
     private let clock: FlintClock
     private let lockTimeout: TimeInterval
-    private let migrate: (inout FlintLedgerState, FlintLedgerInstant) -> Void
+    private let migrate: (inout FlintLedgerState, FlintLedgerInstant) throws -> Void
 
     /// - Parameters:
     ///   - initializedMarker / setInitializedMarker: a durable marker *outside* the ledger file,
@@ -282,9 +290,9 @@ public final class FlintProtectionLedger {
         directory: URL,
         clock: FlintClock,
         lockTimeout: TimeInterval = 2,
-        initializedMarker: @escaping () -> Date?,
-        setInitializedMarker: @escaping (Date) -> Void,
-        migrate: @escaping (inout FlintLedgerState, FlintLedgerInstant) -> Void = { _, _ in }
+        initializedMarker: @escaping () throws -> Date?,
+        setInitializedMarker: @escaping (Date) throws -> Void,
+        migrate: @escaping (inout FlintLedgerState, FlintLedgerInstant) throws -> Void = { _, _ in }
     ) {
         self.directory = directory
         self.clock = clock
@@ -298,19 +306,38 @@ public final class FlintProtectionLedger {
     /// The App Group key of the durable initialization marker kept outside the ledger file.
     public static let initializedMarkerKey = "flint.ledger.initializedAt"
 
+    static func marker(in defaults: UserDefaults) throws -> Date? {
+        var indexed: Any?
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults),
+                  let entries = FlintRuleIndex.snapshot(in: directory, file: .rules) else {
+                throw FlintLedgerError.unavailable("ledger marker storage unavailable")
+            }
+            indexed = entries[initializedMarkerKey]
+        }
+        guard let object = indexed ?? defaults.object(forKey: initializedMarkerKey) else { return nil }
+        let seconds = (object as? Date)?.timeIntervalSince1970 ?? (object as? NSNumber)?.doubleValue
+        guard let value = seconds, value.isFinite, value > 0 else {
+            throw FlintLedgerError.unavailable("ledger marker unreadable")
+        }
+        return Date(timeIntervalSince1970: value)
+    }
+
     public static func appGroup(clock: FlintClock = .system) -> FlintProtectionLedger? {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: FlintGroupStore.appGroupID),
+        guard let container = FlintGroupStore.container,
             let defaults = UserDefaults.flintGroup else { return nil }
         let key = initializedMarkerKey
         return FlintProtectionLedger(
             directory: container.appendingPathComponent("FlintLedger", isDirectory: true),
             clock: clock,
-            initializedMarker: {
-                let value = defaults.double(forKey: key)
-                return value > 0 ? Date(timeIntervalSince1970: value) : nil
+            initializedMarker: { try marker(in: defaults) },
+            setInitializedMarker: { date in
+                let value = date.timeIntervalSince1970
+                guard value.isFinite, value > 0, defaults.commitRuleValues([key: value]),
+                      defaults.ruleObject(key) as? Double == value else {
+                    throw FlintLedgerError.unavailable("ledger marker not committed")
+                }
             },
-            setInitializedMarker: { defaults.set($0.timeIntervalSince1970, forKey: key) },
             // Required for a usable pass: without it a new ledger stays `pendingImport` (closed).
             migrate: { state, now in
                 // Inspect the pre-import initialization evidence before adding the pass marker.
@@ -342,8 +369,10 @@ public final class FlintProtectionLedger {
         do {
             data = try Data(contentsOf: fileURL)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return .failure(.unavailable(initializedMarker() != nil
-                ? "ledger missing after initialization" : "ledger is not initialized"))
+            do {
+                return .failure(.unavailable(try initializedMarker() != nil
+                    ? "ledger missing after initialization" : "ledger is not initialized"))
+            } catch { return .failure(.unavailable("ledger marker unreadable")) }
         } catch {
             return .failure(.unavailable("cannot read ledger: \(error)"))
         }
@@ -351,7 +380,7 @@ public final class FlintProtectionLedger {
     }
 
     /// Run `body` against the current state under an exclusive cross-process lock and persist
-    /// the result atomically. If `body` throws, nothing is written and the error is returned
+    /// the result atomically. Initialization may persist independently. If `body` throws, its edits are discarded and the error is returned
     /// as `.unavailable`. Never nest transactions on one thread (it would self-deadlock across
     /// file descriptors); a nested call fails instead.
     public func transaction<T>(_ body: (inout FlintLedgerState) throws -> T) -> Result<T, FlintLedgerError> {
@@ -363,6 +392,7 @@ public final class FlintProtectionLedger {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
+            FlintStorageDiagnostics.note("Ledger directory creation", error: error)
             return .failure(.unavailable("cannot create ledger directory: \(error)"))
         }
         let lock: Int32
@@ -374,7 +404,10 @@ public final class FlintProtectionLedger {
 
         var state: FlintLedgerState
         let existed: Bool
-        switch load() {
+        let marker: Date?
+        do { marker = try initializedMarker() }
+        catch { return .failure(.unavailable("ledger marker unreadable")) }
+        switch load(marker: marker) {
         case let .success(loaded): (state, existed) = loaded
         case let .failure(error): return .failure(error)
         }
@@ -382,7 +415,18 @@ public final class FlintProtectionLedger {
         // Stay on the known v2 path until a session transition installs authority. That same
         // atomic write promotes to v3, which older readers must refuse.
         state.version = max(state.version, 2)
-        migrate(&state, FlintLedgerInstant(clock: clock))
+        // Stage imports in memory. An aborted import cannot create initialization
+        // evidence or publish a partial quota. Only the caller can run after the marker.
+        do { try migrate(&state, FlintLedgerInstant(clock: clock)) }
+        catch { return .failure(.unavailable("ledger migration aborted")) }
+        // Establish the empty, pending-import document before publishing its marker.
+        // A failed marker can be retried under this lock without replaying the caller.
+        // Never replace an existing document when repairing a missing marker.
+        if marker == nil {
+            if !existed, let failure = write(before) { return .failure(failure) }
+            do { try setInitializedMarker(before.initializedAt) }
+            catch { return .failure(.unavailable("ledger marker not committed")) }
+        }
         let result: T
         do {
             result = try body(&state)
@@ -395,10 +439,9 @@ public final class FlintProtectionLedger {
         } else if state.version >= 3 || state.sessionAuthorityVersion != nil {
             return .failure(.unavailable("session authority missing after migration"))
         }
-        if state != before || !existed {
+        if state != before {
             if let failure = write(state) { return .failure(failure) }
         }
-        if initializedMarker() == nil { setInitializedMarker(state.initializedAt) }
         return .success(result)
     }
 
@@ -406,12 +449,12 @@ public final class FlintProtectionLedger {
 
     /// The state and whether the file existed. Only a genuinely absent file (ENOENT) may start
     /// a fresh install; an unreadable one (e.g. locked before first unlock) is unavailable.
-    private func load() -> Result<(FlintLedgerState, Bool), FlintLedgerError> {
+    private func load(marker: Date?) -> Result<(FlintLedgerState, Bool), FlintLedgerError> {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            if initializedMarker() != nil {
+            if marker != nil {
                 return .failure(.unavailable("ledger missing after initialization"))
             }
             return .success((FlintLedgerState(initializedAt: clock.now()), false))
@@ -533,15 +576,21 @@ public final class FlintProtectionLedger {
         let path = directory.appendingPathComponent(Self.lockName).path
         var fd: Int32
         repeat { fd = open(path, O_CREAT | O_RDWR, 0o600) } while fd < 0 && errno == EINTR
-        guard fd >= 0 else { return .failure(.unavailable("cannot open ledger lock (errno \(errno))")) }
+        guard fd >= 0 else {
+            let code = errno
+            FlintStorageDiagnostics.note("Ledger lock open", code)
+            return .failure(.unavailable("cannot open ledger lock (errno \(code))"))
+        }
         let deadline = clock.monotonic() + lockTimeout
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
             guard code == EWOULDBLOCK || code == EINTR else {
+                FlintStorageDiagnostics.note("Ledger lock acquire", code)
                 close(fd)
                 return .failure(.unavailable("cannot lock ledger (errno \(code))"))
             }
             guard clock.monotonic() < deadline else {
+                FlintStorageDiagnostics.note("Ledger lock busy", code)
                 close(fd)
                 return .failure(.busy)
             }

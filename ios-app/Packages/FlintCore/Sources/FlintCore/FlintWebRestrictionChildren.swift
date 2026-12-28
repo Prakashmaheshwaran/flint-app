@@ -171,10 +171,11 @@ final class FlintWebRestrictionChildren {
 
     func read() -> Read {
         if let memory { return memory }
-        guard let defaults, defaults.flintSynchronize() else { return .unavailable }
-        let object = defaults.object(forKey: FlintWebRestrictions.storageKey)
+        guard let defaults, defaults.ruleReadReady else { return .unavailable }
+        let object = defaults.ruleObject(FlintWebRestrictions.storageKey)
+        guard !(object is NSNull) else { return .unavailable }
         let root = (object as? Data).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
-        let established = defaults.object(forKey: Self.markerKey) != nil
+        let established = defaults.ruleObject(Self.markerKey) != nil
             || root?[Self.schemaKey] != nil || root?[Self.bytesKey] != nil
         guard established else { return .legacy }
         struct Header: Decodable {
@@ -356,13 +357,26 @@ final class FlintWebRestrictionChildren {
     /// Unknown/corrupt child storage may be repaired only after the editor gated all owners.
     func saveAuthorized(_ config: FlintWebRestrictions, snapshot: FlintWebRestrictionEditor.Snapshot,
                         clock: FlintClock) -> Bool {
+        guard let envelope = authorizedEnvelope(config, snapshot: snapshot, clock: clock) else { return false }
+        return persist(envelope, global: config)
+    }
+
+    func prepareDeletion(_ config: FlintWebRestrictions, snapshot: FlintWebRestrictionEditor.Snapshot,
+                         clock: FlintClock) -> Data? {
+        guard let envelope = authorizedEnvelope(config, snapshot: snapshot, clock: clock),
+              envelope.isValid, acceptSave() else { return nil }
+        return try? JSONEncoder().encode(envelope)
+    }
+
+    private func authorizedEnvelope(_ config: FlintWebRestrictions, snapshot: FlintWebRestrictionEditor.Snapshot,
+                                    clock: FlintClock) -> Envelope? {
         var envelope: Envelope
         let previous = read()
         if case let .available(saved) = previous { envelope = saved } else { envelope = .init() }
         if memory == nil {
             let repair = previous == .unavailable || !envelope.retainedUnavailable.isEmpty || envelope.children.contains { $0.config == nil }
             guard FlintWebRestrictions.retainUnavailableIntent(to: defaults, recoveryDirectory: recoveryDirectory,
-                                                              force: repair) else { return false }
+                                                              force: repair) else { return nil }
         }
         let causes = Self.causes(snapshot, clock: clock)
         envelope.retainedUnavailable.removeAll()
@@ -372,7 +386,7 @@ final class FlintWebRestrictionChildren {
                 envelope.children[index].config = config
             } else { envelope.children.append(.init(cause: cause, config: config)) }
         }
-        return persist(envelope, global: config)
+        return envelope
     }
 }
 #endif

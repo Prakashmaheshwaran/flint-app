@@ -217,25 +217,42 @@ final class FlintRuleInitializationTests: XCTestCase {
             "flint.activeSession", "flint.activeSession.selection", "flint.webRestrictions", "flint.sleepConfig", "external"] {
             let h = try RuleHarness(); defer { h.clean() }
             var env = h.environment
+            // Disabled Sleep is readable sibling evidence. Malformed Sleep is a
+            // coupled schedule failure and must never bootstrap empty schedules.
+            let bytes = evidence == "flint.sleepConfig"
+                ? try JSONEncoder().encode(FlintSleepConfig(enabled: false, revision: nil, contractVersion: nil))
+                : Data("preserve raw evidence".utf8)
             if evidence == "external" { env.installationEvidence = { true } }
-            else { h.defaults.set(Data("preserve raw evidence".utf8), forKey: evidence) }
+            else { h.defaults.set(bytes, forKey: evidence) }
             XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: env))
             XCTAssertEqual(env.observedRules(FlintScheduleRule.self), [], evidence)
-            XCTAssertNotNil(h.defaults.object(forKey: FlintRuleStoreKey.schedules.rawValue))
-            XCTAssertNotNil(h.defaults.object(forKey: FlintRuleStoreKey.schedules.marker))
+            XCTAssertNotNil(h.defaults.scheduleBytes)
+            XCTAssertNotNil(FlintSleepPair.object(FlintRuleStoreKey.schedules.marker, in: h.defaults))
             XCTAssertNil(h.defaults.object(forKey: FlintRuleInitialization.receiptKey))
-            if evidence != "external" { XCTAssertEqual(h.defaults.data(forKey: evidence), Data("preserve raw evidence".utf8)) }
+            if evidence != "external" { XCTAssertEqual(h.defaults.data(forKey: evidence), bytes) }
         }
+    }
+
+    func testMalformedSleepCannotBootstrapEmptySchedules() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let bytes = Data("preserve raw evidence".utf8)
+        h.defaults.set(bytes, forKey: "flint.sleepConfig")
+        XCTAssertFalse(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
+        XCTAssertNil(h.environment.observedRules(FlintScheduleRule.self))
+        XCTAssertNil(h.defaults.scheduleBytes)
+        XCTAssertNil(FlintSleepPair.object(FlintRuleStoreKey.schedules.marker, in: h.defaults))
+        XCTAssertNil(h.defaults.object(forKey: FlintRuleInitialization.receiptKey))
+        XCTAssertEqual(h.defaults.data(forKey: "flint.sleepConfig"), bytes)
     }
 
     func testR22PostMarkerMissingDomainRemainsUnavailableAndPreservesNativeState() throws {
         let h = try RuleHarness(); defer { h.clean() }
         let rule = h.install(h.schedule(tier: .hardcore))
-        h.defaults.removeObject(forKey: FlintRuleStoreKey.schedules.rawValue)
+        try h.defaults.replacePairField("rules", with: nil)
         _ = FlintSchedulesController(environment: h.environment).reload()
         XCTAssertNotNil(h.center.held[.init(rule.activityName)])
         XCTAssertTrue(h.cleared.isEmpty); XCTAssertTrue(h.center.stops.isEmpty)
-        XCTAssertNil(h.defaults.object(forKey: FlintRuleStoreKey.schedules.rawValue))
+        XCTAssertNil(h.defaults.scheduleBytes)
         XCTAssertFalse(h.reports["schedules"]?.failures.isEmpty ?? true)
     }
 
@@ -254,8 +271,8 @@ final class FlintRuleInitializationTests: XCTestCase {
         }.get()
         XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
         for key in FlintRuleStoreKey.allCases {
-            XCTAssertEqual(h.defaults.data(forKey: key.rawValue), Data("[]".utf8))
-            XCTAssertNotNil(h.defaults.object(forKey: key.marker))
+            XCTAssertEqual(FlintSleepPair.object(key.rawValue, in: h.defaults) as? Data, Data("[]".utf8))
+            XCTAssertNotNil(FlintSleepPair.object(key.marker, in: h.defaults))
         }
         XCTAssertNil(h.defaults.object(forKey: FlintRuleInitialization.receiptKey), "upgrade is not a fresh install")
         var observation = FlintProtectionStatus.ObservationEnvironment.system
@@ -317,7 +334,7 @@ final class FlintRuleInitializationTests: XCTestCase {
         h.center.held[.init("flint.session.only")] = h.schedule(tier: .hardcore).registration()
         XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
         XCTAssertEqual(h.environment.observedRules(FlintScheduleRule.self), [])
-        XCTAssertNotNil(h.defaults.object(forKey: FlintRuleStoreKey.schedules.marker))
+        XCTAssertNotNil(FlintSleepPair.object(FlintRuleStoreKey.schedules.marker, in: h.defaults))
         XCTAssertNotNil(h.center.held[.init("flint.session.only")])
     }
 
@@ -330,8 +347,8 @@ final class FlintRuleInitializationTests: XCTestCase {
                 if key == domain {
                     XCTAssertNil(h.defaults.object(forKey: key.rawValue)); XCTAssertNotNil(h.defaults.object(forKey: key.marker))
                 } else {
-                    XCTAssertEqual(h.defaults.data(forKey: key.rawValue), Data("[]".utf8))
-                    XCTAssertNotNil(h.defaults.object(forKey: key.marker))
+                    XCTAssertEqual(FlintSleepPair.object(key.rawValue, in: h.defaults) as? Data, Data("[]".utf8))
+                    XCTAssertNotNil(FlintSleepPair.object(key.marker, in: h.defaults))
                 }
             }
         }

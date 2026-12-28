@@ -21,21 +21,23 @@ struct SleepModeController {
     /// Defensive ceiling for the morning wind-up (the UI offers 15…180; the model default is 60).
     static let maximumMorningMinutes = 720
 
-    private let rules = FlintSleepRulesController()
+    private let rules: FlintSleepRulesController
 
-    init() {}
+    init(rules: FlintSleepRulesController = .init()) { self.rules = rules }
 
     // MARK: Materialization
 
     /// Explicit save only; every affected rule is decided again at commit time.
-    func apply(_ config: FlintSleepConfig, confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
-        rules.save(config, confirmation: confirmation, origin: .interactive)
+    func apply(_ config: FlintSleepConfig, confirmation: FlintRuleConfirmation? = nil)
+        -> (result: FlintRuleMutationResult, config: FlintSleepConfig?) {
+        rules.saveWithReceipt(config, confirmation: confirmation, origin: .interactive)
     }
 
     /// Request removal through the same tier/confirmation gate as an explicit Sleep save.
     @discardableResult
     func removeAll(confirmation: FlintRuleConfirmation? = nil) -> FlintRuleMutationResult {
-        var config = FlintSleepConfig.load(); config.enabled = false
+        guard var config = rules.editorSnapshot()?.config else { return .unavailable }
+        config.enabled = false
         return rules.save(config, confirmation: confirmation, origin: .interactive)
     }
 

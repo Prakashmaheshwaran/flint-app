@@ -1,0 +1,268 @@
+import Foundation
+
+/// The OS owns cumulative usage. Clock readings only reject impossible callbacks
+/// and measure the elapsed cooldown; they never stand in for observed usage.
+struct InstagramCycle: Codable, Equatable, Sendable {
+    static let prefix = "flint.instagram."
+    static let nightStore = "flint.instagram:night"
+    static let cycleStore = "flint.instagram:cycle"
+    static let ruleID = "instagram:cycle"
+    static let cooldown: TimeInterval = 25 * 60
+
+    let id: UUID
+    let token: Data
+    var generation = UUID()
+    var anchor: FlintLedgerInstant
+    var cooling = false
+    var wake: Date?
+    var offset: Int?
+    // Decode obsolete deletion requests but never execute them.
+    var removeAt: Date?
+    var disabled: Bool?
+    var disableAt: Date?
+    var disableAnchor: FlintLedgerInstant?
+    var guardWindow: DateInterval?
+    var guardAnchor: FlintLedgerInstant?
+    var allFiniteGuard: UUID?
+    var cooldownGuard: UUID?
+    var removalAnchor: FlintLedgerInstant?
+    var needsRepair = false
+    var wakeUnavailable = false
+    var usageRegistered = false
+    var installing = true
+    var restoringDisabledPreset: Bool?
+    var retired = false
+    var carried: TimeInterval = 0
+    // Optional for migration from the original repeating meter.
+    var windows: [Window]?
+    var pending: Bool?
+    /// Persist exact displaced identities before native changes. A prefix is
+    /// enough to route callbacks, never enough to authorize a stop.
+    var displaced: Set<String>?
+    /// Verified replacement and shield readback committed; cleanup may have
+    /// been interrupted before stopMonitoring completed.
+    var cleanup: Set<String>?
+
+    struct Window: Codable, Equatable, Sendable {
+        let day: Date
+        let end: Date
+        var start: Date
+        var generation = UUID()
+        var meter: String { InstagramCycle.prefix + "usage." + generation.uuidString }
+        var event: String { InstagramCycle.prefix + "event." + generation.uuidString }
+    }
+
+    init(token: Data, now: FlintLedgerInstant, calendar: Calendar = .current) {
+        id = UUID()
+        self.token = token
+        anchor = now
+        prepareWindows(now.wall, calendar: calendar)
+    }
+
+    var night: String { Self.prefix + "night." + id.uuidString }
+    var meter: String { windows?.first?.meter ?? Self.prefix + "usage." + generation.uuidString }
+    var event: String { windows?.first?.event ?? Self.prefix + "event." + generation.uuidString }
+    var backup: String { Self.prefix + "wake." + generation.uuidString }
+    var daytime: String { Self.prefix + "day." + id.uuidString }
+    var reservations: [String] { [night + ".reserve.0", night + ".reserve.1"] }
+    var retryAnchor: Date?
+    var retry: String { Self.prefix + "retry." + generation.uuidString + "." + String(Int(retryAnchor?.timeIntervalSince1970 ?? 0)) }
+    var names: Set<String> {
+        guard !retired, disabled != true else { return [] }
+        var result = Set((windows ?? []).map(\.meter))
+        result.insert(night)
+        result.insert(daytime)
+        if cooling { result.formUnion([backup, retry]) }
+        return result
+    }
+
+    var owned: Set<String> {
+        var result = Set((windows ?? []).map(\.meter))
+        result.formUnion([night, daytime])
+        if cooling { result.formUnion([backup, retry]) }
+        return result.union(displaced ?? []).union(reservations).union(cleanup ?? [])
+            .filter { $0.hasPrefix(Self.prefix) }
+    }
+
+    /// A registration may complete after another process finished retirement.
+    /// Only the displaced owner's exact names can be cleaned up by that worker.
+    func orphaned(in inventory: Set<String>, current: Self?) -> Set<String> {
+        guard current?.id != id else { return [] }
+        return inventory.intersection(owned).subtracting(current?.owned ?? [])
+    }
+
+    /// Keep two mornings ahead. Promotion preserves the exact OS event even if
+    /// the first callback after a missed evening is tomorrow's threshold.
+    mutating func prepareWindows(_ now: Date, calendar: Calendar) {
+        guard let period = Self.occurrence(now, calendar: calendar) else { return }
+        let old = windows ?? []
+        var next: [Window] = []
+        for index in 0...3 {
+            guard let day = calendar.date(byAdding: .day, value: index, to: period.start),
+                  let end = calendar.date(bySettingHour: 22, minute: 30, second: 0, of: day),
+                  end > now, end > (wake ?? now) else { continue }
+            if let existing = old.first(where: { $0.day == day && $0.end == end }) {
+                next.append(existing)
+            } else {
+                next.append(Window(day: day, end: end, start: day))
+            }
+            if next.count == 3 { break }
+        }
+        if next != old {
+            windows = next
+            if !cooling, let first = next.first {
+                generation = first.generation
+                usageRegistered = old.contains(first)
+            }
+        }
+    }
+
+    struct Shields: Equatable {
+        let night: Bool
+        let cooldown: Bool
+        static let clear = Shields(night: false, cooldown: false)
+    }
+
+    /// Called with a fresh committed read, including after a competing retirement.
+    /// A nightly boundary cannot safely substitute for a missing 25-minute wake.
+    static func shields(owner: Self?, enforcing: Bool, at now: FlintLedgerInstant,
+                        calendar: Calendar, nightReady: Bool, meterReady: Bool) -> Shields {
+        guard enforcing, let owner, !owner.installing, !owner.retired, owner.disabled != true else { return .clear }
+        return Shields(night: (nightReady || meterReady) && isNight(now.wall, calendar: calendar),
+                       cooldown: meterReady && owner.cooling && owner.elapsed(at: now) < cooldown)
+    }
+
+    static func validSelection(apps: Int, categories: Int, sites: Int) -> Bool {
+        apps == 1 && categories == 0 && sites == 0
+    }
+
+    static func isNight(_ date: Date, calendar: Calendar) -> Bool {
+        let minute = calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
+        return minute >= 22 * 60 + 30 || minute < 11 * 60
+    }
+
+    /// One finite Hardcore occurrence per local 11:00 → 11:00, including unspent use.
+    static func occurrence(_ date: Date, calendar: Calendar) -> DateInterval? {
+        guard let end = calendar.nextDate(after: date, matching: DateComponents(hour: 11, minute: 0, second: 0),
+                                          matchingPolicy: .nextTime),
+              let start = calendar.date(byAdding: .day, value: -1, to: end),
+              start <= date, date < end, end.timeIntervalSince(start) <= 26 * 3600 else { return nil }
+        return DateInterval(start: start, end: end)
+    }
+
+    func elapsed(at now: FlintLedgerInstant) -> TimeInterval {
+        carried + (anchor.elapsed(until: now) ?? max(0, now.wall.timeIntervalSince(anchor.wall)))
+    }
+
+    func disableEstimate(_ now: FlintLedgerInstant) -> Date? {
+        guard let disableAt, let disableAnchor else { return nil }
+        let elapsed = FlintUsageClockMath.elapsed(from: disableAnchor, carried: 0, to: now).elapsed
+        return now.wall.addingTimeInterval(disableAt.timeIntervalSince(disableAnchor.wall) - elapsed)
+    }
+
+    mutating func disable() {
+        disabled = true; disableAt = nil; disableAnchor = nil
+        removeAt = nil; removalAnchor = nil
+        allFiniteGuard = nil; cooldownGuard = nil
+        pending = true
+    }
+
+    func shieldEnd(_ now: FlintLedgerInstant, calendar: Calendar) -> Date? {
+        let period = Self.occurrence(now.wall, calendar: calendar)
+        let remaining = Self.cooldown - elapsed(at: now)
+        let restEnd = cooling && remaining > 0 ? now.wall.addingTimeInterval(remaining) : nil
+        let touchesNight = period.flatMap {
+            calendar.date(bySettingHour: 22, minute: 30, second: 0, of: $0.start)
+        }.map { (restEnd ?? now.wall) >= $0 } ?? false
+        let nightEnd = Self.isNight(now.wall, calendar: calendar) || touchesNight ? period?.end : nil
+        guard let end = [nightEnd, restEnd].compactMap({ $0 }).max() else { return nil }
+        return end
+    }
+
+    mutating func advance(_ now: FlintLedgerInstant, calendar: Calendar,
+                          activity: String? = nil, threshold: String? = nil) {
+        removeAt = nil; removalAnchor = nil
+        guard !retired, !installing, disabled != true else { return }
+        let previous = names
+        defer {
+            if previous != names { displaced = (displaced ?? []).union(previous).subtracting(names) }
+        }
+        if let end = disableEstimate(now), now.wall >= end { disable(); return }
+        prepareWindows(now.wall, calendar: calendar)
+        let elapsed = elapsed(at: now)
+        if cooling {
+            let remaining = Self.cooldown - elapsed
+            if remaining > 0 {
+                if wakeUnavailable, activity == retry, threshold == retry + ".event" {
+                    retryAnchor = now.wall
+                }
+                // Re-anchor once across reboot. A backwards wall change must not
+                // keep a finite rest waiting for an old boot's clock to catch up.
+                if anchor.elapsed(until: now) == nil {
+                    anchor = now
+                    carried = elapsed
+                }
+                let end = now.wall.addingTimeInterval(remaining)
+                let zone = calendar.timeZone.secondsFromGMT(for: end)
+                if offset != zone || abs(wake?.timeIntervalSince(end) ?? .infinity) > 1 {
+                    generation = UUID()
+                    wake = end
+                    offset = zone
+                    scheduleSuccessor()
+                }
+                return
+            }
+            cooling = false
+            cooldownGuard = nil
+            retryAnchor = nil
+            wake = nil
+            offset = nil
+            wakeUnavailable = false
+            carried = 0
+            // Preserve the successor's original start, not the delivery time.
+            let start = windows?.first?.start ?? now.wall
+            let since = max(0, min(elapsed - Self.cooldown, now.wall.timeIntervalSince(start)))
+            carried = max(0, since - now.monotonic)
+            anchor = .init(wall: now.wall.addingTimeInterval(-since),
+                           monotonic: max(0, now.monotonic - since), bootID: now.bootID)
+            generation = windows?.first?.generation ?? UUID()
+        }
+        guard let window = windows?.first, activity == meter, threshold == event,
+              now.wall >= window.start, now.wall < window.end else { return }
+        guard self.elapsed(at: now) >= 300, now.wall.timeIntervalSince(window.start) >= 300 else {
+            // An impossible one-shot event may have consumed the OS threshold.
+            // Replace only that exact pair; duplicates cannot reset the new meter.
+            resetMeter(now)
+            return
+        }
+        cooling = true
+        retryAnchor = nil
+        generation = UUID()
+        anchor = now
+        carried = 0
+        usageRegistered = false
+        wake = now.wall.addingTimeInterval(Self.cooldown)
+        offset = calendar.timeZone.secondsFromGMT(for: now.wall.addingTimeInterval(Self.cooldown))
+        scheduleSuccessor()
+    }
+
+    private mutating func scheduleSuccessor() {
+        guard let wake, let first = windows?.first, wake > first.day else { return }
+        if wake >= first.end {
+            windows?.removeFirst()
+        } else {
+            windows?[0].generation = UUID()
+            windows?[0].start = Date(timeIntervalSince1970: ceil(wake.timeIntervalSince1970))
+        }
+    }
+
+    mutating func resetMeter(_ now: FlintLedgerInstant) {
+        displaced = (displaced ?? []).union([meter])
+        generation = UUID()
+        usageRegistered = false
+        if windows?.isEmpty == false { windows?[0].generation = generation }
+        wakeUnavailable = false
+        carried = 0
+        anchor = now
+    }
+}

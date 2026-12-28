@@ -50,9 +50,14 @@ public final class FlintSchedulesController {
     init(environment: FlintRuleReloadEnvironment) { self.environment = environment }
 
     public func rules() -> [FlintScheduleRule] {
+        rulesIfAvailable() ?? []
+    }
+
+    /// Preserve a failed read even when the App Group cannot record health.
+    public func rulesIfAvailable() -> [FlintScheduleRule]? {
         guard let rules = environment.rulesForDisplay(FlintScheduleRule.self) else {
             environment.recordState("schedules", FlintDesiredRules.unavailable("schedules", previous: environment.loadHealth()))
-            return []
+            return nil
         }
         return rules
     }
@@ -92,7 +97,7 @@ public final class FlintSchedulesController {
                            confirmation: FlintRuleConfirmation? = nil, origin: FlintRuleMutationOrigin = .background) -> FlintRuleMutationResult {
         let edits = rules.map { FlintRuleArbiter.Mutation(id: $0.id, proposed: $0, action: .edit, expectedRevision: $0.revision) }
         let deletes = deleting.map { FlintRuleArbiter.Mutation<FlintScheduleRule>(id: $0.id,
-            proposed: nil, action: .delete, expectedRevision: $0.revision) }
+            proposed: nil, action: .delete, expectedRevision: $0.revision, expectedIncarnation: $0.protection?.incarnation) }
         return FlintRuleArbiter(environment: environment).mutate(edits + deletes, confirmation: confirmation, origin: origin)
     }
 

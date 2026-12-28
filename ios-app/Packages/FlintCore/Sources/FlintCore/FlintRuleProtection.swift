@@ -38,6 +38,8 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
     public var occurrence: FlintRuleWindow?
     /// Captured for this occurrence only. Legacy absence is never filled from a later opt-in.
     public var removalGuard: Bool?
+    public var hardcoreGeneration: UUID?
+    public var allFiniteGuard: UUID?
     /// Optional for pre-clock records. The first serialized observation establishes it.
     public var timeAnchor: FlintRuleTimeAnchor?
     public var carrierRepair: FlintRuleCarrierRepair?
@@ -58,7 +60,7 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case incarnation, revision, contractVersion, activityRevision, timeZoneID, legacyRightsUntil
-        case usesLegacyActivityName, requiresTierReview, occurrence, removalGuard, timeAnchor, carrierRepair, queuedChange
+        case usesLegacyActivityName, requiresTierReview, occurrence, removalGuard, allFiniteGuard, hardcoreGeneration, timeAnchor, carrierRepair, queuedChange
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,6 +74,8 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
         usesLegacyActivityName = try values.decode(Bool.self, forKey: .usesLegacyActivityName)
         requiresTierReview = try values.decode(Bool.self, forKey: .requiresTierReview)
         occurrence = try values.decodeIfPresent(FlintRuleWindow.self, forKey: .occurrence)
+        hardcoreGeneration = try values.decodeIfPresent(UUID.self, forKey: .hardcoreGeneration)
+        allFiniteGuard = try values.decodeIfPresent(UUID.self, forKey: .allFiniteGuard)
         removalGuard = try values.decodeIfPresent(Bool.self, forKey: .removalGuard)
         queuedChange = try values.decodeIfPresent(FlintQueuedRuleChange.self, forKey: .queuedChange)
         // Policy decoding stays strict. Bookkeeping cannot disable the recovery surface;
@@ -112,6 +116,8 @@ public struct FlintQueuedRuleChange: Codable, Equatable, Sendable {
     public let snapshot: Data?
     public let fingerprint: String
     public var batchID: String? = nil
+    /// Preserve the exact mode when the proposed draft turns night assist off.
+    public var previousNightAssist: FlintSleepAssistLevel? = nil
     public var failureReason: String? = nil
     public var summary: String {
         switch action {
@@ -164,6 +170,7 @@ public struct FlintRuleChangePreview: Equatable, Sendable, Identifiable {
 public enum FlintRuleMutationOrigin: Equatable, Sendable { case interactive, background }
 
 public enum FlintRuleMutationResult: Equatable, Sendable {
+    case deletionBlocked(blockers: [FlintDeletionBlocker], nextOpportunity: Date?, hasOpenEnded: Bool)
     case applied
     case queued(until: Date)
     case confirmationRequired(FlintRuleConfirmation, raisesTier: Bool)

@@ -20,7 +20,6 @@ struct LockedRecoveryState: Equatable, Sendable {
     var timeUncertain: Bool
     var needsApplication: Bool
 
-    /// With a `clock`, the running block and its end follow logical time (ADR-012 §9).
     static func make(active: FlintActiveSession?, hasRecord: Bool, pass: FlintPassStatus?,
                      nextPass: Date? = nil, recoveryUntil: Date? = nil,
                      timeUncertain: Bool = false, needsApplication: Bool = false,
@@ -40,7 +39,6 @@ struct LockedRecoveryState: Equatable, Sendable {
     static func current(now: Date = Date()) -> Self {
         let controller = FlintSessionController()
         let store = FlintGroupStore()
-        // Without the App Group nothing can be read — a block may still be enforced, so say so.
         let status = try? FlintEmergencyPassController().status().get()
         return make(active: controller.activeSession, hasRecord: store?.hasActiveSessionRecord() ?? true,
                     pass: status?.pass, nextPass: status?.nextAvailableAt,
@@ -48,7 +46,6 @@ struct LockedRecoveryState: Equatable, Sendable {
                     needsApplication: status?.needsApplication ?? false, now: now, clock: .system)
     }
 
-    /// Any known active personal commitment can recover, including rules without a session.
     var canUsePass: Bool {
         eligibility == .available && running != .unreadable && recoveryUntil == nil && !needsApplication
     }
@@ -87,7 +84,7 @@ struct LockedRecoveryState: Equatable, Sendable {
     }
 }
 
-/// The locked gate's recovery sheet: pass status and use, and the OS route that always works.
+/// The locked gate's recovery sheet: reason, pass status/next eligible time, and the OS route.
 struct LockedRecoveryView: View {
     @State private var state = LockedRecoveryState.make(active: nil, hasRecord: true, pass: nil, now: Date())
     @State private var refreshID = UUID()
@@ -98,23 +95,45 @@ struct LockedRecoveryView: View {
         ZStack {
             FlintBrand.ground.ignoresSafeArea()
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("While Flint is locked").flintTitle(26).accessibilityAddTraits(.isHeader)
-                    Text(state.headline).flintSecondary(15).fixedSize(horizontal: false, vertical: true)
-                    Text(state.passLine)
-                        .font(FlintFont.text(13, weight: .medium))
-                        .foregroundStyle(FlintBrand.flame)
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("While Flint is locked")
+                        .flintTitle(28)
+                        .accessibilityAddTraits(.isHeader)
+
+                    FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                        Text("Current status")
+                            .flintEyebrow(FlintBrand.mist)
+                        Text(state.headline)
+                            .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                            .foregroundStyle(FlintBrand.bone)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                        Text(state.passLine)
+                            .font(FlintFont.text(14, weight: .medium, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.emberText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 4)
+                    }
+
                     Button(state.recoveryUntil == nil ? "Emergency Pass" : "Manage recovery") { showPass = true }
                         .buttonStyle(EmberButtonStyle())
-                    Text("To lift every Flint block yourself, turn off Flint's access in Settings → Screen Time. Flint can't prevent that, and it doesn't need your PIN.")
-                        .flintSecondary(13).fixedSize(horizontal: false, vertical: true)
+
+                    FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                        Text("iOS Settings route")
+                            .flintEyebrow(FlintBrand.mist)
+                        Text("To lift every Flint block yourself, turn off Flint's access in Settings → Screen Time. Flint can't prevent that, and it doesn't need your PIN.")
+                            .flintSecondary(14)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                    }
+
                     Button("Back to PIN", action: onClose).buttonStyle(BoneButtonStyle())
                 }
-                .padding(24)
+                .padding(20)
             }
             .scrollBounceBehaviorBasedOnSizeIfAvailable()
-            // VoiceOver stays inside the pass sheet while it's up.
             .accessibilityHidden(showPass)
+
             if showPass {
                 EmergencyPassSheet(
                     onKeep: { showPass = false },
@@ -123,12 +142,12 @@ struct LockedRecoveryView: View {
                         DispatchQueue.main.async {
                             UIAccessibility.post(notification: .announcement, argument: "Protection state updated.")
                         }
-                    }, redacted: true
+                    },
+                    redacted: true
                 )
             }
         }
         .accessibilityAction(.escape) { onClose() }
-        .preferredColorScheme(.dark)
         .onAppear { refresh() }
     }
 
@@ -143,7 +162,6 @@ struct LockedRecoveryView: View {
 }
 
 private extension View {
-    /// Rubber-banding only when content overflows (iOS 16.4+); a no-op earlier.
     @ViewBuilder func scrollBounceBehaviorBasedOnSizeIfAvailable() -> some View {
         if #available(iOS 16.4, *) {
             scrollBounceBehavior(.basedOnSize)

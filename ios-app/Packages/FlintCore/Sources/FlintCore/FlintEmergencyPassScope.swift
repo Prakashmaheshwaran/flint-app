@@ -17,6 +17,16 @@ enum FlintEmergencyPassScope {
     static func load(state: FlintLedgerState, at now: FlintLedgerInstant,
                      defaults: UserDefaults?, calendar: Calendar, migrating: Bool = true,
                      hasThresholdShield: (String) -> Bool = nativeThresholdShield) throws -> FlintPassScope {
+        guard let defaults, let scope = try FlintSleepPair.access(defaults, recover: migrating, readOnlyScope: !migrating, {
+            try loadLocked(state: state, at: now, defaults: defaults, calendar: calendar,
+                           migrating: migrating, hasThresholdShield: hasThresholdShield)
+        }) else { throw FlintEmergencyPassError.scopeUnavailable }
+        return scope
+    }
+
+    private static func loadLocked(state: FlintLedgerState, at now: FlintLedgerInstant,
+        defaults: UserDefaults?, calendar: Calendar, migrating: Bool,
+        hasThresholdShield: (String) -> Bool) throws -> FlintPassScope {
         guard let defaults,
               let schedules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults,
                 at: now.wall, migrating: migrating, ledgerState: { state }),
@@ -31,7 +41,8 @@ enum FlintEmergencyPassScope {
         let sessionClock = FlintClock(now: { now.wall }, monotonic: { now.monotonic },
             bootSessionID: { now.bootID }, calendar: { calendar })
         let storedSession: FlintActiveSession?
-        if let raw = defaults.object(forKey: "flint.activeSession") {
+        let sessionRecord = defaults.ruleObject("flint.activeSession")
+        if let raw = sessionRecord {
             guard let data = raw as? Data, let session = try? JSONDecoder().decode(FlintActiveSession.self, from: data),
                   session.contractVersion == nil || session.contractVersion == FlintActiveSession.currentContractVersion else {
                 throw FlintEmergencyPassError.scopeUnavailable
@@ -40,7 +51,7 @@ enum FlintEmergencyPassScope {
         } else { storedSession = nil }
         guard (state.version < 3 || state.sessionAuthority != nil),
               !FlintSessionAuthority.recordIsUnavailable(storedSession,
-                recordPresent: defaults.object(forKey: "flint.activeSession") != nil,
+                recordPresent: sessionRecord != nil,
                 authority: state.sessionAuthority, authorityVersion: state.sessionAuthorityVersion,
                 clock: sessionClock) else { throw FlintEmergencyPassError.scopeUnavailable }
         let active = FlintSessionAuthority.observedProjection(storedSession,
@@ -48,7 +59,7 @@ enum FlintEmergencyPassScope {
                 $0.isLogicallyExpired(clock: sessionClock) ? nil : $0
             }
         if let active {
-            if let object = defaults.object(forKey: "flint.activeSession.selection") {
+            if let object = defaults.ruleObject("flint.activeSession.selection") {
                 // A legacy owner restored behind an unapplied replacement still finds that
                 // replacement's snapshot. Its own targets are unknown either way, exactly as for
                 // a legacy owner with no snapshot, so a readable foreign snapshot is no scope
@@ -105,9 +116,55 @@ enum FlintEmergencyPassScope {
                 storeName: rule.storeName, activityName: rule.activityName, tier: rule.breakLevel,
                 trustedRuleTime: trustedTime(rule)))
         }
-        commitments.sort { $0.id < $1.id }
         var knownStores = ["flint", FlintWebRestrictionLifecycle.legacyStoreName] + schedules.map(\.storeName)
             + limits.map(\.storeName) + opens.map(\.storeName)
+        if let cycle = state.instagram, !cycle.installing, !cycle.retired, cycle.disabled != true {
+            guard let window = InstagramCycle.occurrence(now.wall, calendar: calendar) else {
+                throw FlintEmergencyPassError.scopeUnavailable
+            }
+            commitments.append(.init(id: InstagramCycle.ruleID, name: "Instagram preset", kind: .instagram,
+                naturalStart: window.start, naturalEnd: window.end, storeName: InstagramCycle.nightStore,
+                activityName: cycle.night, wasEnforcing: cycle.cooling || InstagramCycle.isNight(now.wall, calendar: calendar),
+                tier: .hardcore))
+            knownStores += [InstagramCycle.nightStore, InstagramCycle.cycleStore]
+        }
+        if let cooldowns = state.usageCooldowns {
+            for rule in cooldowns.rules where rule.enabled && !rule.retired {
+                knownStores.append(rule.storeName)
+                if rule.isActiveCooldown(at: now) {
+                    // Use persisted boundaries so independent wall/monotonic sampling jitter between
+                    // `preview()` and `use()` never changes the commitment revision digest.
+                    let persistedEnd = rule.cooldownEnd ?? rule.anchor.wall.addingTimeInterval(rule.cooldownDuration)
+                    let span = max(1, rule.cooldownDuration)
+                    let rawStart = min(rule.anchor.wall, persistedEnd.addingTimeInterval(-span))
+                    let start = persistedEnd.timeIntervalSince(rawStart) <= 26 * 3600
+                        ? rawStart
+                        : persistedEnd.addingTimeInterval(-span)
+                    let boundedEnd = max(persistedEnd, start.addingTimeInterval(1))
+                    commitments.append(.init(id: rule.commitmentID, name: rule.name, kind: .usageCooldown,
+                        naturalStart: start, naturalEnd: boundedEnd, storeName: rule.storeName,
+                        activityName: rule.meterActivity, wasEnforcing: true, tier: .hardcore))
+                }
+            }
+            knownStores += cooldowns.retiredStores
+        }
+        if let block = state.delayedBlock, !block.finished {
+            let phase = block.phase(at: now)
+            if phase.isActive {
+                let persistedEnd = block.blockEnd
+                let totalSpan = max(1, block.totalSeconds)
+                let rawStart = min(block.anchor.wall, persistedEnd.addingTimeInterval(-totalSpan))
+                let start = persistedEnd.timeIntervalSince(rawStart) <= 26 * 3600
+                    ? rawStart
+                    : persistedEnd.addingTimeInterval(-totalSpan)
+                let boundedEnd = max(persistedEnd, start.addingTimeInterval(1))
+                commitments.append(.init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
+                    naturalStart: start, naturalEnd: boundedEnd, storeName: FlintDelayedBlock.storeName,
+                    activityName: block.activityName, wasEnforcing: phase.isBlocking, tier: .hardcore))
+                knownStores.append(FlintDelayedBlock.storeName)
+            }
+        }
+        commitments.sort { $0.id < $1.id }
         // A crash after retiring a template can leave a positively identified last-good store.
         // Its retained receipt remains part of the global release scope; unknown receipts close
         // the preview rather than authorizing a blanket store sweep.
@@ -127,9 +184,20 @@ enum FlintEmergencyPassScope {
         // Checkpoints re-encode opaque Sets. Canonicalize known Set fields and exclude only
         // explicit pure bookkeeping; all other saved fields remain policy by default.
         var parts: [String] = []
+        if let cycle = state.instagram, !cycle.retired, !cycle.installing, cycle.disabled != true {
+            parts.append("\(cycle.night):\(cycle.generation):\(cycle.disableAt?.timeIntervalSince1970 ?? 0)")
+        }
+        if let cooldowns = state.usageCooldowns {
+            for rule in cooldowns.rules where rule.enabled && !rule.retired {
+                parts.append("cd:\(rule.id):\(rule.generation):\(rule.cooling):\(rule.usageMinutes):\(rule.cooldownMinutes)")
+            }
+        }
+        if let block = state.delayedBlock, !block.finished, block.phase(at: now).isActive {
+            parts.append("db:\(block.id):\(block.generation):\(block.blockStart.timeIntervalSince1970):\(block.blockEnd.timeIntervalSince1970)")
+        }
         for key in FlintRuleStoreKey.allCases.map(\.rawValue) + ["flint.activeSession", "flint.activeSession.selection", "flint.selection",
             "flint.sleepConfig", "flint.focusFilterConfig", "flint.pomodoroConfig", "flint.webRestrictions", FlintRetainedProtection.key] {
-            guard let object = defaults.object(forKey: key) else { parts.append("\(key)=absent"); continue }
+            guard let object = FlintSleepPair.object(key, in: defaults) else { parts.append("\(key)=absent"); continue }
             guard let data = object as? Data else {
                 // Global recovery releases Safari's native stores independently of readable
                 // desired web intent. Preserve the bad value; the web adapter reports health.

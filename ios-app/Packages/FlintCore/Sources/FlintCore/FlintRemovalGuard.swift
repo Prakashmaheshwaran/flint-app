@@ -12,9 +12,13 @@ public enum FlintRemovalGuard {
         let now = FlintLedgerInstant(clock: clock)
         var deny = false
         for owner in owners {
-            guard let cause = owner.cause, cause.isActive, cause.tier == .hardcore,
-                  owner.removalGuard == true, owner.passRecovered == false,
-                  owner.registration == .observed, cause.end != nil else { continue }
+            guard let cause = owner.cause, cause.isActive,
+                  (cause.tier == .hardcore && owner.removalGuard == true) || owner.allFiniteGuard != nil,
+                  owner.passRecovered == false, cause.end != nil else { continue }
+            guard owner.timeKnown else { return .keep }
+            guard owner.registration == .observed,
+                  (cause.tier == .hardcore && owner.removalGuard == true)
+                    || (owner.allFiniteGuard != nil && owner.finiteWakeVerified) else { continue }
             switch remaining(owner, at: now) {
             case .unavailable: return .keep
             case .uncertain: return .keep
@@ -29,13 +33,14 @@ public enum FlintRemovalGuard {
     /// deferred off separately, applying it before accepting the next occurrence.
     /// Registration loss does not erase an active commitment's weakening rights.
     public static func decidePreferenceChange(to enabled: Bool, owners: [FlintRemovalGuardOwner]?,
-                                              clock: FlintClock) -> FlintProtectionDecision {
+                                              clock: FlintClock, scope: FlintRemovalGuardScope = .hardcoreOnly) -> FlintProtectionDecision {
         if enabled { return .allow(confirm: true) } // New captures only; disclosure still required.
         guard let owners, owners.allSatisfy(isReadable) else { return .deny(.stateUnavailable) }
         let now = FlintLedgerInstant(clock: clock)
         var affected: [FlintCauseState] = []
         for owner in owners {
-            guard var cause = owner.cause, cause.isActive, owner.removalGuard == true,
+            guard var cause = owner.cause, cause.isActive,
+                  (scope == .hardcoreOnly ? owner.removalGuard == true : owner.allFiniteGuard != nil),
                   owner.passRecovered == false, cause.end != nil else { continue }
             guard case let .known(seconds) = remaining(owner, at: now) else {
                 return .deny(.stateUnavailable)
@@ -50,6 +55,7 @@ public enum FlintRemovalGuard {
             cause.legacyRights = false
             affected.append(cause)
         }
+        if scope == .allFiniteActiveBlocks, let end = affected.compactMap(\.end).max() { return .deferUntil(end) }
         return affected.isEmpty ? .allow(confirm: true) : FlintProtectionPolicy.decide(.toggleOff, for: affected)
     }
 

@@ -5,7 +5,7 @@ import CryptoKit
 /// local enforcement ledger, never in the published pass lifecycle payload (ADR-012 §11).
 public struct FlintPassCommitment: Codable, Equatable, Sendable, Identifiable {
     public enum Kind: String, Codable, Sendable {
-        case schedule, oneShot, sleep, timeLimit, openLimit
+        case schedule, oneShot, sleep, timeLimit, openLimit, instagram, usageCooldown, delayedBlock
     }
     public let id: String
     public let name: String
@@ -193,6 +193,35 @@ public struct FlintPassRecovery: Codable, Equatable, Sendable {
         let storePrefix: String
         let activityPrefix: String
         switch rule.kind {
+        case .instagram:
+            let prefix = InstagramCycle.prefix + "night."
+            return rule.id == InstagramCycle.ruleID && rule.tier == .hardcore
+                && rule.storeName == InstagramCycle.nightStore && rule.activityName.hasPrefix(prefix)
+                && UUID(uuidString: String(rule.activityName.dropFirst(prefix.count))) != nil
+                && rule.naturalEnd > rule.naturalStart
+                && rule.naturalEnd.timeIntervalSince(rule.naturalStart) <= 26 * 3600
+                && rule.hasValidTrustedRuleTime
+        case .usageCooldown:
+            let idPrefix = "usageCooldown:"
+            guard rule.id.hasPrefix(idPrefix), rule.tier == .hardcore else { return false }
+            let id = String(rule.id.dropFirst(idPrefix.count))
+            let activityPrefix = FlintUsageCooldownRule.activityPrefix + "m." + id + "."
+            return FlintUsageCooldownRule.isValidID(id)
+                && rule.storeName == FlintUsageCooldownRule.storePrefix + id
+                && rule.activityName.hasPrefix(activityPrefix)
+                && UUID(uuidString: String(rule.activityName.dropFirst(activityPrefix.count))) != nil
+                && rule.naturalEnd > rule.naturalStart
+                && rule.naturalEnd.timeIntervalSince(rule.naturalStart) <= 26 * 3600
+                && rule.hasValidTrustedRuleTime
+        case .delayedBlock:
+            let prefix = FlintDelayedBlock.activityPrefix
+            return rule.id == FlintDelayedBlock.commitmentID && rule.tier == .hardcore
+                && rule.storeName == FlintDelayedBlock.storeName
+                && rule.activityName.hasPrefix(prefix)
+                && UUID(uuidString: String(rule.activityName.dropFirst(prefix.count))) != nil
+                && rule.naturalEnd > rule.naturalStart
+                && rule.naturalEnd.timeIntervalSince(rule.naturalStart) <= 26 * 3600
+                && rule.hasValidTrustedRuleTime
         case .schedule, .oneShot, .sleep:
             idPrefix = "schedule:"; storePrefix = "flint."; activityPrefix = "flint.rule."
         case .timeLimit:
@@ -265,7 +294,15 @@ public struct FlintEmergencyPassStatus: Equatable, Sendable {
     public var needsApplication: Bool {
         recovery?.needsApplication(isRecovering: pass.isRecovering) ?? false
     }
+    /// True when a pass can be redeemed right now (unspent pass AND an active commitment).
     public var isAvailable: Bool { pass.eligibility == .available && !pass.isRecovering && !needsApplication }
+
+    /// True when the weekly pass itself is unspent and healthy (`.available` or `.nothingToRecover`),
+    /// distinct from `isAvailable`, which also requires an active commitment to recover from.
+    public var hasAvailablePass: Bool {
+        (pass.eligibility == .available || pass.eligibility == .nothingToRecover)
+            && !pass.isRecovering && !needsApplication
+    }
 
     public var label: String {
         if needsApplication { return "Saved recovery needs to finish applying" }
@@ -408,7 +445,7 @@ public final class FlintEmergencyPassController {
     /// duplicated or orphan carrier cannot truncate/extend recovery or spend another pass.
     /// An unreadable ledger never proves a carrier orphan: keep its last-good registration.
     public func handleRecoveryBoundary(activity: String) {
-        guard Self.isRecoveryActivity(activity) else { return }
+        guard Self.isRecoveryActivity(activity), env.clock.bootSessionID() != nil else { return }
         _ = serialized { () -> Result<Void, FlintEmergencyPassError> in
             guard let ledger = self.env.ledger(), case let .success(state) = ledger.peek(),
                   Self.hasValidRecovery(state) else { return .failure(.unavailable) }
@@ -424,7 +461,7 @@ public final class FlintEmergencyPassController {
     public func prepareForNewSession(focusOwnerID: String? = nil) -> Result<Void, FlintEmergencyPassError> {
         serialized {
             guard let ledger = self.env.ledger() else { return .failure(.unavailable) }
-            if case let .failure(error) = self.drain(ledger) { return .failure(error) }
+            if case let .failure(error) = self.prepareOrdinaryPolicyLocked(ledger) { return .failure(error) }
             guard case let .success(state) = ledger.peek(), Self.hasValidRecovery(state) else { return .failure(.unavailable) }
             let status = state.pass.status(at: .init(clock: self.env.clock), hasActiveCommitment: true)
             guard status.eligibility != .unavailable else { return .failure(.unavailable) }
@@ -451,18 +488,25 @@ public final class FlintEmergencyPassController {
     public func status() -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
         // The last durable atomic file remains readable while another process owns the
         // policy locks. Project a copy; display must not checkpoint/rewrite ledger.json.
-        guard let ledger = env.ledger(), case var .success(state) = ledger.peek() else { return .failure(.unavailable) }
+        guard let ledger = env.ledger(), case var .success(state) = ledger.peek() else {
+            FlintStorageDiagnostics.note("Pass ledger read failed"); return .failure(.unavailable)
+        }
         let now = FlintLedgerInstant(clock: env.clock)
         guard now.wall.timeIntervalSinceReferenceDate.isFinite, now.monotonic.isFinite, now.monotonic >= 0,
-              Self.hasValidRecovery(state) else { return .failure(.unavailable) }
+              Self.hasValidRecovery(state) else {
+            FlintStorageDiagnostics.note("Pass clock or recovery invalid"); return .failure(.unavailable)
+        }
         state.pass.checkpoint(at: now) // in-memory copy only, including uncertainty projection
-        guard Self.hasValidRecovery(state), state.pass.policyUsage != .unknown else { return .failure(.unavailable) }
+        guard Self.hasValidRecovery(state), state.pass.policyUsage != .unknown else {
+            FlintStorageDiagnostics.note("Pass history unavailable"); return .failure(.unavailable)
+        }
         guard let scope = try? env.readScope(state, now) else {
             // A new spend still requires the complete scope. Already committed recovery
             // and cooldown remain knowable from the ledger, so Resume/Retry stays reachable
             // even if a later rule/config read fails. Never infer Available from that gap.
             let known = Self.status(state, at: now, active: true)
             if case .coolingDown = known.pass.eligibility { return .success(known) }
+            FlintStorageDiagnostics.note("Pass scope unreadable")
             return .failure(.scopeUnavailable)
         }
         let status = Self.status(state, at: now, active: scope.hasActiveCommitment)
@@ -472,7 +516,8 @@ public final class FlintEmergencyPassController {
         }
         if now.bootID == nil {
             switch status.pass.eligibility {
-            case .available, .nothingToRecover: return .failure(.unavailable)
+            case .available, .nothingToRecover:
+                FlintStorageDiagnostics.note("Pass boot identity unavailable"); return .failure(.unavailable)
             default: break
             }
         }
@@ -521,7 +566,7 @@ public final class FlintEmergencyPassController {
     }
 
     private func useLocked(previewRevision: String, operationID: String) -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
-        guard !operationID.isEmpty, operationID.utf8.count <= 128, previewRevision.utf8.count <= 2048 else {
+        guard env.clock.bootSessionID() != nil, !operationID.isEmpty, operationID.utf8.count <= 128, previewRevision.utf8.count <= 2048 else {
             return .failure(.unavailable)
         }
         guard let ledger = env.ledger() else { return .failure(.unavailable) }
@@ -621,12 +666,58 @@ public final class FlintEmergencyPassController {
 
     /// Host startup/foreground and every monitor callback replay the committed desired state.
     /// In particular this runs synchronously in the extension at the recovery carrier end.
+    /// A policy transition needs proof that recovery effects finished, even on
+    /// systems where a new Emergency Pass cannot be timed safely.
+    func prepareOrdinaryPolicy() -> Result<Void, FlintEmergencyPassError> {
+        serialized {
+            guard let ledger = self.env.ledger() else { return .failure(.unavailable) }
+            return self.prepareOrdinaryPolicyLocked(ledger)
+        }
+    }
+
+    private func prepareOrdinaryPolicyLocked(_ ledger: FlintProtectionLedger) -> Result<Void, FlintEmergencyPassError> {
+        let now = FlintLedgerInstant(clock: env.clock)
+        if now.bootID != nil { return drain(ledger).map { _ in () } }
+
+        // Inspect the *stored* outbox before any time projection. A projection
+        // with no boot ID would zero recoveryRemaining, hiding a live pass.
+        // A transaction permits first-install migration, but never checkpoints
+        // an existing pass, completes an installation or replays effects here.
+        guard case .success = ledger.transaction({ state in
+            guard state.permitsBootlessPolicy(at: now) else { throw FlintEmergencyPassError.unavailable }
+        }), case let .success(saved) = ledger.peek(), saved.permitsBootlessPolicy(at: now) else {
+            return .failure(.unavailable)
+        }
+        guard (try? env.readScope(saved, now)) != nil else {
+            FlintStorageDiagnostics.note("Pass scope unreadable")
+            return .failure(.scopeUnavailable)
+        }
+        return .success(())
+    }
+
     public func reconcile() -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
         serialized { self.reconcileLocked() }
     }
 
     private func reconcileLocked() -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
         guard let ledger = env.ledger() else { return .failure(.unavailable) }
+        let now = FlintLedgerInstant(clock: env.clock)
+        if now.bootID == nil {
+            // Explicit recovery retry only (PC-59). Loss of boot identity closes
+            // access. Reapply protection for an already released pass, without
+            // expiring its durable clock, acknowledging work or replaying release.
+            guard case let .success(state) = ledger.peek(), state.hasValidPassRecovery,
+                  now.wall.timeIntervalSinceReferenceDate.isFinite, now.monotonic.isFinite, now.monotonic >= 0,
+                  let recovery = state.emergencyRecovery, recovery.resumePending,
+                  !recovery.needsApplication(isRecovering: true),
+                  let boot = recovery.acceptedAt.bootID, !boot.isEmpty, state.pass.checkpoint?.bootID == boot,
+                  state.pass.recoveryRemaining > 0, state.sessionAuthority?.latest?.phase != .installing,
+                  (try? env.readScope(state, now)) != nil else {
+                return .failure(.unavailable)
+            }
+            do { try env.resume(state, now) } catch { return .failure(.applying) }
+            return status()
+        }
         return drain(ledger)
     }
 
@@ -636,8 +727,9 @@ public final class FlintEmergencyPassController {
 
     private func resumeNowLocked() -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
         guard let ledger = env.ledger(), case .success = ledger.transaction({ state in
-            guard Self.hasValidRecovery(state) else { throw FlintEmergencyPassError.unavailable }
-            state.endRecovery(at: FlintLedgerInstant(clock: env.clock))
+            let now = FlintLedgerInstant(clock: env.clock)
+            guard now.bootID != nil, Self.hasValidRecovery(state) else { throw FlintEmergencyPassError.unavailable }
+            state.endRecovery(at: now)
         }) else { return .failure(.unavailable) }
         env.publish()
         return drain(ledger)
@@ -663,6 +755,29 @@ public final class FlintEmergencyPassController {
             var pending = Dictionary(uniqueKeysWithValues: recovery.disabledRules.map { ($0.id, $0) })
             for rule in exact { pending[rule.id] = rule }
             recovery.disabledRules = pending.values.sorted { $0.id < $1.id }
+            if exact.contains(where: { $0.kind == .instagram }) {
+                guard let cycle = state.instagram, exact.contains(where: { $0.activityName == cycle.night })
+                else { return .failure(.stalePreview) }
+                state.instagram?.disable()
+            }
+            let cooldownDisables = exact.filter { $0.kind == .usageCooldown }
+            if !cooldownDisables.isEmpty {
+                guard var cooldowns = state.usageCooldowns else { return .failure(.stalePreview) }
+                for item in cooldownDisables {
+                    guard let idx = cooldowns.rules.firstIndex(where: { $0.commitmentID == item.id && $0.meterActivity == item.activityName }) else {
+                        return .failure(.stalePreview)
+                    }
+                    cooldowns.rules[idx].disableByEmergencyPass(at: now)
+                }
+                state.usageCooldowns = cooldowns
+            }
+            if let delayedItem = exact.first(where: { $0.kind == .delayedBlock }) {
+                guard var block = state.delayedBlock, !block.finished, block.activityName == delayedItem.activityName else {
+                    return .failure(.stalePreview)
+                }
+                block.finishByEmergencyPass()
+                state.delayedBlock = block
+            }
             state.emergencyRecovery = recovery
             return .success(())
         }
@@ -704,18 +819,51 @@ public final class FlintEmergencyPassController {
             else { Thread.current.threadDictionary.removeObject(forKey: Self.transitionMarker) }
         }
         var result: Result<T, FlintEmergencyPassError>?
-        guard env.transition({ result = body() }) else { return .failure(.unavailable) }
+        guard env.transition({ result = body() }) else {
+            FlintStorageDiagnostics.note("Pass transition lock unavailable"); return .failure(.unavailable)
+        }
         return result ?? .failure(.unavailable)
     }
 
+    #if DEBUG
+    // Use only the failed attempt. Never re-read storage or display an error payload.
+    static func noteCheckpointFailure(_ result: Result<FlintLedgerState, FlintLedgerError>) {
+        switch result {
+        case .failure(.unavailable("ledger missing after initialization")):
+            FlintStorageDiagnostics.note("Pass ledger missing after initialization")
+        case .failure(.unavailable(let reason)) where reason.hasPrefix("cannot read ledger: "):
+            FlintStorageDiagnostics.note("Pass ledger unreadable")
+        case .failure(.unavailable(let reason)) where reason.hasPrefix("ledger schema ")
+            && reason.hasSuffix(" is newer than this build"):
+            FlintStorageDiagnostics.note("Pass ledger incompatible with this build")
+        case .failure(.unavailable("ledger is corrupt")),
+             .failure(.unavailable("Ordinary access state is unavailable")):
+            FlintStorageDiagnostics.note("Pass ledger corrupt")
+        default:
+            FlintStorageDiagnostics.note("Pass ledger checkpoint failed")
+        }
+    }
+    #endif
+
     private func drain(_ ledger: FlintProtectionLedger, expectedOperation: String? = nil,
                        observationRetries: Int = 2) -> Result<FlintEmergencyPassStatus, FlintEmergencyPassError> {
+        guard env.clock.bootSessionID() != nil else { return .failure(.unavailable) }
         env.prepareAcceptedSession()
         // A durable read-back precedes all effects even immediately after a reported commit.
-        guard case let .success(snapshot) = ledger.transaction({ state -> FlintLedgerState in
-            guard Self.hasValidRecovery(state) else { throw FlintEmergencyPassError.unavailable }
-            state.pass.checkpoint(at: FlintLedgerInstant(clock: env.clock)); return state
-        }), expectedOperation == nil || snapshot.emergencyRecovery?.operationID == expectedOperation else {
+        let checkpoint = ledger.transaction { state -> FlintLedgerState in
+            let instant = FlintLedgerInstant(clock: env.clock)
+            guard instant.bootID != nil,
+                  Self.hasValidRecovery(state), instant.monotonic.isFinite, instant.monotonic >= 0,
+                  instant.wall.timeIntervalSinceReferenceDate.isFinite else { throw FlintEmergencyPassError.unavailable }
+            state.pass.checkpoint(at: instant); return state
+        }
+        guard case let .success(snapshot) = checkpoint,
+              expectedOperation == nil || snapshot.emergencyRecovery?.operationID == expectedOperation else {
+            #if DEBUG
+            Self.noteCheckpointFailure(checkpoint)
+            #else
+            FlintStorageDiagnostics.note("Pass ledger checkpoint failed")
+            #endif
             return .failure(.unavailable)
         }
         guard Self.hasValidRecovery(snapshot) else { return .failure(.unavailable) }
@@ -770,6 +918,7 @@ public final class FlintEmergencyPassController {
             }
             if recovery.eventPending { env.emit(recovery) }
         } catch {
+            FlintStorageDiagnostics.note("Pass recovery effects incomplete")
             env.publish()
             return .failure(.applying)
         }

@@ -1,0 +1,148 @@
+import XCTest
+@testable import Flint
+@testable import FlintCore
+
+/// Regression tests for the You screen and Emergency Pass sheet status presentation.
+/// When no rules or sessions are active, pass eligibility is `.nothingToRecover`: the weekly pass
+/// is unspent and healthy (`hasAvailablePass == true`), even though it cannot be redeemed right
+/// now (`isAvailable == false`).
+final class SettingsEmergencyPassPresentationTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_793_206_800)
+
+    private func makeStatus(
+        eligibility: FlintPassEligibility,
+        recoveryRemaining: TimeInterval = 0,
+        nextAvailableAt: Date? = nil,
+        recoveryUntil: Date? = nil,
+        recovery: FlintPassRecovery? = nil,
+        timeUncertain: Bool = false
+    ) -> FlintEmergencyPassStatus {
+        FlintEmergencyPassStatus(
+            pass: FlintPassStatus(eligibility: eligibility, recoveryRemaining: recoveryRemaining),
+            nextAvailableAt: nextAvailableAt,
+            recoveryUntil: recoveryUntil,
+            recovery: recovery,
+            timeUncertain: timeUncertain
+        )
+    }
+
+    private func pendingRecovery() -> FlintPassRecovery {
+        let instant = FlintLedgerInstant(wall: now, monotonic: 1000, bootID: "boot-a")
+        let scope = FlintPassScope(revision: "rev-1", sessions: [], rules: [
+            .init(id: "schedule:test", name: "Work", kind: .schedule,
+                  naturalStart: now.addingTimeInterval(-60), naturalEnd: now.addingTimeInterval(3600),
+                  storeName: "flint.test", activityName: "flint.rule.test")
+        ], stores: ["flint.test"])
+        return FlintPassRecovery(operationID: "op-1", at: instant, scope: scope, carrierName: "flint.recovery.1")
+    }
+
+    func testNoActiveRulesNothingToRecoverShowsAvailableWithoutWarning() {
+        let status = makeStatus(eligibility: .nothingToRecover)
+        XCTAssertFalse(status.isAvailable, "redemption availability still requires an active commitment")
+        XCTAssertTrue(status.hasAvailablePass)
+        XCTAssertEqual(status.label, "Available")
+
+        let you = SettingsEmergencyPassPresentation(status: status)
+        XCTAssertEqual(you.shortValue, "Available")
+        XCTAssertTrue(you.checkOK, "no-active-rules unspent pass must not render a warning icon")
+        XCTAssertEqual(you.checkLabel, "Emergency Pass · Available")
+        XCTAssertEqual(you.actionDetail, "Available")
+        XCTAssertEqual(you.actionTrailing, "Available")
+
+        let sheet = EmergencyPassSheetTiles(status: status)
+        XCTAssertEqual(sheet.countValue, "1")
+        XCTAssertEqual(sheet.countLabel, "pass left this week")
+        XCTAssertTrue(sheet.isHighlighted)
+        XCTAssertEqual(sheet.nextPassValue, "Ready")
+    }
+
+    func testActiveCommitmentAvailableShowsAvailableWithoutWarning() {
+        let status = makeStatus(eligibility: .available)
+        XCTAssertTrue(status.isAvailable)
+        XCTAssertTrue(status.hasAvailablePass)
+
+        let you = SettingsEmergencyPassPresentation(status: status)
+        XCTAssertEqual(you.shortValue, "Available")
+        XCTAssertTrue(you.checkOK)
+        XCTAssertEqual(you.checkLabel, "Emergency Pass · Available")
+        XCTAssertEqual(you.actionTrailing, "Available")
+
+        let sheet = EmergencyPassSheetTiles(status: status)
+        XCTAssertEqual(sheet.countValue, "1")
+        XCTAssertEqual(sheet.countLabel, "pass left this week")
+        XCTAssertTrue(sheet.isHighlighted)
+        XCTAssertEqual(sheet.nextPassValue, "Ready")
+    }
+
+    func testNilAndUnavailableShowUnavailableWithWarning() {
+        for status in [nil, makeStatus(eligibility: .unavailable)] {
+            if let status {
+                XCTAssertFalse(status.isAvailable)
+                XCTAssertFalse(status.hasAvailablePass)
+            }
+            let you = SettingsEmergencyPassPresentation(status: status)
+            XCTAssertEqual(you.shortValue, "Unavailable")
+            XCTAssertFalse(you.checkOK)
+            XCTAssertEqual(you.checkLabel, "Emergency Pass · Protection state unavailable")
+            XCTAssertEqual(you.actionDetail, "Protection state unavailable")
+            XCTAssertEqual(you.actionTrailing, "Details")
+
+            let sheet = EmergencyPassSheetTiles(status: status)
+            XCTAssertEqual(sheet.countValue, "0")
+            XCTAssertEqual(sheet.countLabel, "passes left this week")
+            XCTAssertFalse(sheet.isHighlighted)
+            XCTAssertEqual(sheet.nextPassValue, "—")
+        }
+    }
+
+    func testCoolingDownShowsNextDateAndZeroRemaining() {
+        let next = now.addingTimeInterval(6 * 86_400)
+        let status = makeStatus(eligibility: .coolingDown(remaining: 6 * 86_400), nextAvailableAt: next)
+        XCTAssertFalse(status.isAvailable)
+        XCTAssertFalse(status.hasAvailablePass)
+
+        let expectedDay = next.formatted(.dateTime.month(.abbreviated).day())
+        let you = SettingsEmergencyPassPresentation(status: status)
+        XCTAssertEqual(you.shortValue, "Next \(expectedDay)")
+        XCTAssertFalse(you.checkOK)
+        XCTAssertTrue(you.checkLabel.hasPrefix("Emergency Pass · Next pass:"))
+        XCTAssertEqual(you.actionTrailing, "Details")
+
+        let sheet = EmergencyPassSheetTiles(status: status)
+        XCTAssertEqual(sheet.countValue, "0")
+        XCTAssertEqual(sheet.countLabel, "passes left this week")
+        XCTAssertFalse(sheet.isHighlighted)
+        XCTAssertEqual(sheet.nextPassValue, expectedDay)
+    }
+
+    func testRecoveringAndPendingApplicationNeverClaimAvailable() {
+        let next = now.addingTimeInterval(7 * 86_400)
+        let until = now.addingTimeInterval(3600)
+        let recovering = makeStatus(
+            eligibility: .coolingDown(remaining: 7 * 86_400),
+            recoveryRemaining: 3600,
+            nextAvailableAt: next,
+            recoveryUntil: until
+        )
+        XCTAssertFalse(recovering.hasAvailablePass)
+        let recoveringYou = SettingsEmergencyPassPresentation(status: recovering)
+        XCTAssertEqual(recoveringYou.shortValue, "Recovering")
+        XCTAssertFalse(recoveringYou.checkOK)
+        XCTAssertEqual(recoveringYou.actionTrailing, "Details")
+
+        let pending = makeStatus(
+            eligibility: .coolingDown(remaining: 7 * 86_400),
+            recoveryRemaining: 3600,
+            nextAvailableAt: next,
+            recoveryUntil: until,
+            recovery: pendingRecovery()
+        )
+        XCTAssertTrue(pending.needsApplication)
+        XCTAssertFalse(pending.hasAvailablePass)
+        let pendingYou = SettingsEmergencyPassPresentation(status: pending)
+        XCTAssertEqual(pendingYou.shortValue, "Needs attention")
+        XCTAssertFalse(pendingYou.checkOK)
+        XCTAssertEqual(pendingYou.checkLabel, "Emergency Pass · Saved recovery needs to finish applying")
+        XCTAssertEqual(pendingYou.actionTrailing, "Details")
+    }
+}

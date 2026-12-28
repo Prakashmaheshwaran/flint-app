@@ -4,20 +4,43 @@ import FlintCore
 
 @MainActor
 final class SchedulesViewModel: ObservableObject {
+    @Published private(set) var retry = RetryFeedback()
     @Published private(set) var rules: [FlintScheduleRule] = []
+    @Published private(set) var listFailure: String?
     /// Enabled rules iOS would not register — shown, never swallowed. See `armFailuresSection`.
     @Published private(set) var armFailures: [FlintScheduleArmFailure] = []
     @Published private(set) var health = FlintArmingHealth()
     @Published private(set) var observation: FlintProtectionObservation?
-    private let controller = FlintSchedulesController()
+    private var controller = FlintSchedulesController()
 
     init() {
         refresh()
     }
 
-    func refresh(armFailures: [FlintScheduleArmFailure]? = nil) {
-        rules = controller.rules()
+    func retrySchedules() {
+        #if DEBUG
+        let details = FlintStorageDiagnostics.capture { reloadSchedules() }
+        if listFailure != nil { retry.storageDetails = details }
+        #else
+        reloadSchedules()
+        #endif
+    }
+
+    private func reloadSchedules() {
+        controller = FlintSchedulesController()
+        controller.reload()
+        refresh(reportRetry: true)
+    }
+
+    func refresh(armFailures: [FlintScheduleArmFailure]? = nil, reportRetry: Bool = false) {
+        retry.clear()
+        let saved = controller.rulesIfAvailable()
+        rules = saved ?? []
         health = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
+        listFailure = health.scheduleListFailure(readFailed: saved == nil)
+        if reportRetry {
+            retry.report(TodayView.retryOutcome(readFailed: saved == nil, health: health))
+        }
         observation = FlintProtectionObservation.load()
         if let armFailures {
             self.armFailures = armFailures
@@ -53,42 +76,93 @@ final class SchedulesViewModel: ObservableObject {
     }
 }
 
-/// The Rules tab (M13): what rests now, schedules as ember-washed cards, limits, groups.
+/// The Rules tab: resting rail, full-width adaptive schedules, timing-grouped usage cooldowns,
+/// daily limits, adaptive groups, additional controls, and templates.
 struct RulesView: View {
+    @ObservedObject var auth: AuthorizationModel
+    var readRecoveryGate: () -> FlintPassRecoveryGate
+
+    @MainActor
+    init(
+        auth: AuthorizationModel? = nil,
+        readRecoveryGate: @escaping () -> FlintPassRecoveryGate = { FlintPassRecoveryGate.read() }
+    ) {
+        self.auth = auth ?? AuthorizationModel()
+        self.readRecoveryGate = readRecoveryGate
+    }
+
     @StateObject private var vm = SchedulesViewModel()
     @StateObject private var flow = RuleMutationFlow()
     @State private var showAdd = false
     @State private var editing: FlintScheduleRule?
     @State private var startingTemplate: FlintRoutinePreset?
     @State private var now = Date()
-    @State private var sleep = FlintSleepConfig.load()
-    @State private var limitCount = 0
-    @State private var openLimitCount = 0
+    @State private var sleep: FlintSleepConfig?
     @State private var limits: [FlintLimitRule] = []
+    @State private var openLimitCount = 0
+    @State private var cooldownRules: [FlintUsageCooldownRule] = []
+    @State private var cooldownStatuses: [String: FlintUsageCooldownRuleStatus] = [:]
     @State private var groups: [FlintAppGroup] = []
     @State private var activeSession = FlintSessionController().activeSession
     @State private var restingSelection: FamilyActivitySelection?
+    @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var liveGate: FlintLiveProtectionGate {
+        FlintLiveProtectionGate.evaluate(authorized: auth.status == .approved, recoveryGate: recoveryGate)
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    header
+            GeometryReader { geometry in
+                let gutter: CGFloat = geometry.size.width <= 380 ? 16 : 20
+                let usableWidth = max(240, geometry.size.width - gutter * 2)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        header
+                            .padding(.horizontal, gutter)
 
-                    if !restingTargets.isEmpty || activeSession != nil { restingSection.padding(.top, 24) }
-                    if !vm.armFailures.isEmpty { armFailures.padding(.top, 22) }
-                    schedulesSection.padding(.top, 28)
-                    limitsSection.padding(.top, 28)
-                    if !groups.isEmpty { groupsSection.padding(.top, 28) }
-                    alsoSection.padding(.top, 28)
-                    templatesSection.padding(.top, 28)
+                        if !liveGate.isEnforcing {
+                            liveGateBanner(liveGate)
+                                .padding(.horizontal, gutter)
+                        }
+
+                        if liveGate.isEnforcing && (restingSummary.totalCount > 0 || activeSession != nil) {
+                            restingSection(gutter: gutter)
+                        }
+
+                        if !vm.armFailures.isEmpty {
+                            armFailures
+                                .padding(.horizontal, gutter)
+                        }
+
+                        schedulesSection
+                            .padding(.horizontal, gutter)
+
+                        usageCooldownsSection
+                            .padding(.horizontal, gutter)
+
+                        limitsSection
+                            .padding(.horizontal, gutter)
+
+                        if !groups.isEmpty {
+                            groupsSection(usableWidth: usableWidth)
+                                .padding(.horizontal, gutter)
+                        }
+
+                        alsoSection
+                            .padding(.horizontal, gutter)
+
+                        templatesSection
+                            .padding(.horizontal, gutter)
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 32)
+                .background(FlintGroundBackground(fadeHeight: 220, glow: 0.11))
+                .flintTabBarInset()
             }
-            .background(FlintGroundBackground())
-            .flintTabBarInset()
             .toolbar(.hidden, for: .navigationBar)
             .sheet(isPresented: $showAdd) {
                 ScheduleEditor(rule: nil, onSave: { vm.save($0, confirmation: $1, creating: true) })
@@ -101,9 +175,24 @@ struct RulesView: View {
                 ScheduleEditor(rule: preset.draftRule(), asNew: true, onSave: { vm.save($0, confirmation: $1, creating: true) })
             }
             .onAppear(perform: refresh)
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    auth.refresh()
+                    refresh()
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in
-                vm.refresh()
-                now = Date()
+                auth.refresh()
+                refresh()
+            }
+            .task(id: expiryRefreshDate) {
+                guard let target = expiryRefreshDate else { return }
+                let delay = max(0.1, target.timeIntervalSinceNow)
+                let nanos = UInt64(min(delay, 86_400) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: nanos)
+                guard !Task.isCancelled else { return }
+                auth.refresh()
+                refresh()
             }
             .ruleMutationFlow(flow)
         }
@@ -112,98 +201,213 @@ struct RulesView: View {
     private func refresh() {
         vm.refresh()
         now = Date()
-        sleep = FlintSleepConfig.load()
+        recoveryGate = readRecoveryGate()
+        sleep = FlintSleepRulesController().editorSnapshot()?.config
         limits = FlintLimitsController().limits()
-        limitCount = limits.count
         openLimitCount = FlintOpenLimitsController().rules().count
+        let cooldownController = FlintUsageCooldownController()
+        cooldownRules = cooldownController.rules()
+        let statuses = cooldownController.statuses(at: now)
+        cooldownStatuses = Dictionary(uniqueKeysWithValues: statuses.map { ($0.id, $0) })
         groups = FlintGroupStore()?.loadAppGroups() ?? []
         activeSession = FlintSessionController().activeSession
-        // An Allow List session freezes the apps it keeps available, not blocked targets.
         restingSelection = activeSession?.isAllowList == true
             ? nil : activeSession.flatMap { FlintGroupStore()?.loadSessionSelection(sessionID: $0.id) }
     }
 
+    private var expiryRefreshDate: Date? {
+        var extra = FlintExpiryRefreshSchedule.scheduleDeadlines(in: vm.rules, at: now)
+        if let end = activeSession?.endsAt { extra.append(end) }
+        return FlintExpiryRefreshSchedule.nextRefreshDate(
+            now: now,
+            recoveryGate: recoveryGate,
+            cooldownEnds: FlintUsageCooldownSummary.rawExpiryDates(in: Array(cooldownStatuses.values)),
+            additionalDeadlines: extra
+        )
+    }
+
+    @ViewBuilder
+    private func liveGateBanner(_ gate: FlintLiveProtectionGate) -> some View {
+        switch gate {
+        case .enforcing:
+            EmptyView()
+        case .pausedUnauthorized:
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Screen Time access is off", systemImage: "exclamationmark.triangle")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    Text("Saved rules stay intact, but blocking is paused until Screen Time access is restored.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityIdentifier("rules.protection.banner")
+        case let .suspendedRecovery(until):
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Protection paused for recovery", systemImage: "shield.slash")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    Text("Emergency Pass suspended blocking until \(FlintDisplayText.clockTime(until)). Saved rules resume automatically if still scheduled.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityIdentifier("rules.protection.banner")
+        case .unavailable:
+            FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Protection state unavailable", systemImage: "exclamationmark.triangle")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    Text("Flint can’t verify whether protection is active or paused for recovery right now. Saved rules were not changed.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityIdentifier("rules.protection.banner")
+        }
+    }
+
     private var header: some View {
-        HStack(alignment: .center) {
-            Text("Rules").flintTitle(32).accessibilityAddTraits(.isHeader)
+        HStack(alignment: .center, spacing: 12) {
+            Text("Rules")
+                .flintTitle(32)
+                .accessibilityAddTraits(.isHeader)
             Spacer()
             Button { showAdd = true } label: {
-                Image(systemName: "plus").font(.system(size: 18, weight: .bold))
+                Image(systemName: "plus")
+                    .font(.system(size: 18, weight: .bold))
             }
             .buttonStyle(CircleIconButtonStyle(size: 44, ember: true))
             .accessibilityLabel("New schedule")
         }
-        .padding(.top, 8)
+        .padding(.top, 4)
     }
 
-    // MARK: Resting now
+    // MARK: Resting now (full-bleed horizontal rail, no outer crop)
 
-    private var restingTargets: [PickedTarget] {
-        // An Allow List session keeps its picks available and blocks everything else: there is
-        // no resting set to draw, and a concurrent schedule's picks must not stand in for it.
-        if activeSession?.isAllowList == true { return [] }
-        if let selection = restingSelection, !selection.flintPickedTargets.isEmpty {
-            return selection.flintPickedTargets
+    private var restingSummary: (targets: [PickedTarget], totalCount: Int) {
+        guard liveGate.isEnforcing else { return ([], 0) }
+        if activeSession?.isAllowList == true { return ([], 0) }
+        var selections: [FamilyActivitySelection] = []
+        if let selection = restingSelection {
+            selections.append(selection)
         }
-        if let current = FlintTodaySchedule.current(in: vm.rules, at: now) {
-            return current.selection.flintPickedTargets
+        for rule in vm.rules where rule.enabled && !rule.allowListMode && FlintTodaySchedule.current(in: [rule], at: now) != nil {
+            selections.append(rule.selection)
         }
-        return []
+        for rule in cooldownRules where FlintUsageCooldownRowState.resolve(
+            rule: rule,
+            status: cooldownStatuses[rule.id],
+            liveGate: liveGate
+        ).tone == .active {
+            if let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: rule.selectionData) {
+                selections.append(selection)
+            }
+        }
+        return FlintSelectionUnion.uniqueSummary(from: selections)
     }
 
     private var restingLine: String? {
+        guard liveGate.isEnforcing else { return nil }
         if let session = activeSession {
+            let name = FlintDisplayText.trimmedName(session.name, fallback: "Focus session")
             let left = session.endsAt.map { " · \(leftText(until: $0)) left" } ?? ""
-            return session.isAllowList ? "\(session.name) · allow list\(left)" : "\(session.name)\(left)"
+            return session.isAllowList ? "\(name) · allow list\(left)" : "\(name)\(left)"
         }
         if let current = FlintTodaySchedule.current(in: vm.rules, at: now) {
+            let name = FlintDisplayText.trimmedName(current.name, fallback: "Schedule")
             let left = current.endsAtToday(now: now).map { " · \(leftText(until: $0)) left" } ?? ""
-            return "\(current.name)\(left)"
+            return "\(name)\(left)"
+        }
+        if let cooling = cooldownRules.first(where: {
+            FlintUsageCooldownRowState.resolve(rule: $0, status: cooldownStatuses[$0.id], liveGate: liveGate).tone == .active
+        }), let end = cooldownStatuses[cooling.id]?.cooldownEnd {
+            let name = FlintDisplayText.trimmedName(cooling.name, fallback: "Usage cooldown")
+            return "\(name) · \(leftText(until: end)) left"
         }
         return nil
     }
 
-    private var restingSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                HStack(spacing: 5) {
-                    Text("Resting now").flintSection()
-                    Text("· \(restingCountText)")
-                        .font(FlintFont.text(16, weight: .medium))
-                        .foregroundStyle(FlintBrand.mist)
+    private func restingSection(gutter: CGFloat) -> some View {
+        let summary = restingSummary
+        let railLayout = FlintRestingRailLayout.visibleAndOverflow(
+            targetCount: summary.targets.count,
+            totalCount: summary.totalCount
+        )
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    restingTitle
+                    Spacer(minLength: 8)
+                    if let restingLine { restingSubtitle(restingLine) }
                 }
-                Spacer(minLength: 8)
-                if let restingLine {
-                    Text(restingLine)
-                        .font(FlintFont.text(12, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(FlintBrand.emberText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                VStack(alignment: .leading, spacing: 4) {
+                    restingTitle
+                    if let restingLine { restingSubtitle(restingLine) }
                 }
             }
-            .padding(.horizontal, 4)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
-                    ForEach(Array(restingTargets.prefix(12).enumerated()), id: \.offset) { _, target in
-                        FlintAppTile(target: target, size: 52, resting: true)
+            .padding(.horizontal, gutter)
+
+            if railLayout.visibleCount > 0 || railLayout.overflowCount > 0 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(Array(summary.targets.prefix(railLayout.visibleCount).enumerated()), id: \.offset) { _, target in
+                            FlintAppTile(target: target, size: 44, resting: true)
+                                .frame(width: 52, height: 52)
+                        }
+                        if railLayout.overflowCount > 0 {
+                            Text("+\(railLayout.overflowCount)")
+                                .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                                .monospacedDigit()
+                                .foregroundStyle(FlintBrand.emberText)
+                                .padding(.horizontal, 10)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(FlintBrand.card)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(FlintBrand.emberText.opacity(0.55), lineWidth: 1)
+                                )
+                                .frame(minWidth: 52, minHeight: 52)
+                        }
                     }
+                    .padding(.horizontal, gutter)
+                    .padding(.vertical, 6)
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(activeSession?.isAllowList == true
+                    ? "Allow list session, everything else blocked"
+                    : "\(FlintDisplayText.itemCount(summary.totalCount)) resting")
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(activeSession?.isAllowList == true
-                                ? "Allow list session, everything else blocked" : "\(restingTargets.count) items resting")
         }
     }
 
-    /// An Allow List session names the apps it keeps available, so it has no finite resting set
-    /// to count — say what it does instead of showing its exceptions as blocked.
+    private var restingTitle: some View {
+        HStack(spacing: 5) {
+            Text("Resting now").flintSection().accessibilityAddTraits(.isHeader)
+            Text("· \(restingCountText)")
+                .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.mist)
+        }
+    }
+
+    private func restingSubtitle(_ text: String) -> some View {
+        Text(text)
+            .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
+            .monospacedDigit()
+            .foregroundStyle(FlintBrand.emberText)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var restingCountText: String {
         activeSession?.isAllowList == true
             ? "everything else blocked"
-            : "\(restingTargets.count) \(restingTargets.count == 1 ? "item" : "items")"
+            : FlintDisplayText.itemCount(restingSummary.totalCount)
     }
 
     private func leftText(until date: Date) -> String {
@@ -214,45 +418,59 @@ struct RulesView: View {
         return m == 0 ? "\(h)h" : String(format: "%dh %02dm", h, m)
     }
 
-    // MARK: Schedules
+    // MARK: Schedules (full-width adaptive cards, independent switches, no duplicate +N)
 
     private var schedulesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Schedules").flintSection()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(FlintBrand.mist)
-                    .accessibilityHidden(true)
+            HStack(alignment: .center) {
+                Text("Schedules").flintSection().accessibilityAddTraits(.isHeader)
                 Spacer()
+                if !vm.rules.isEmpty {
+                    Text("\(vm.rules.filter(\.enabled).count) on")
+                        .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                        .foregroundStyle(FlintBrand.mist)
+                }
             }
             .padding(.horizontal, 4)
-            .accessibilityElement(children: .combine)
 
-            if vm.health.domains["schedules"]?.failures.contains(where: { $0.activityName == "schedules" }) == true {
-                Text("Saved schedules are unavailable. Existing protection was preserved.")
-                    .font(FlintFont.text(13))
-                    .foregroundStyle(FlintBrand.danger)
-            }
-
-            if vm.rules.isEmpty {
-                FlintCard(radius: 22, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
-                    Text("No schedules yet.")
-                        .font(FlintFont.text(15, weight: .semibold))
-                        .foregroundStyle(FlintBrand.bone)
-                    Text("Recurring blocks for work hours, study or bedtime — start from a template below or tap +.")
-                        .flintSecondary(13)
+            if let failure = vm.listFailure {
+                FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
+                    Text(failure)
+                        .font(FlintFont.text(13))
+                        .foregroundStyle(FlintBrand.danger)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(vm.rules) { rule in
-                            scheduleCard(rule)
-                        }
+                    Button("Retry schedules") {
+                        vm.retrySchedules()
+                        sleep = FlintSleepRulesController().editorSnapshot()?.config
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                    .padding(.top, 4)
+                    #if DEBUG
+                    if vm.retry.storageDetails != nil {
+                        DisclosureGroup("Details") { vm.retry.diagnosticText }
+                    }
+                    #endif
+                }
+            }
+            vm.retry.label
+
+            if vm.rules.isEmpty && vm.listFailure == nil {
+                FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                    Text("No schedules yet")
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.bone)
+                    Text("Recurring blocks for work hours, study, or overnight rest. Start from a template below or create one now.")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Add a schedule") { showAdd = true }
+                        .buttonStyle(GhostButtonStyle(height: 44))
+                        .padding(.top, 8)
+                }
+            } else if !vm.rules.isEmpty {
+                VStack(spacing: 12) {
+                    ForEach(vm.rules) { rule in
+                        scheduleCard(rule)
+                    }
                 }
             }
         }
@@ -261,92 +479,154 @@ struct RulesView: View {
     private func scheduleCard(_ rule: FlintScheduleRule) -> some View {
         let phase = rule.oneShotPhase(at: now)
         let current = FlintTodaySchedule.current(in: vm.rules, at: now)?.id == rule.id
-        let active = rule.enabled && current
+        let active = liveGate.isEnforcing && rule.enabled && current
         let finished = phase?.isFinished == true
-        let status = FlintRuleProtectionStatus.status(enabled: rule.enabled,
-            activityName: rule.monitorName, domain: "schedules", health: vm.health,
+        let status = FlintRuleProtectionStatus.status(
+            enabled: rule.enabled,
+            activityName: rule.monitorName,
+            domain: "schedules",
+            health: vm.health,
             observation: vm.observation,
-            authorized: AuthorizationCenter.shared.authorizationStatus == .approved)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
-                ZStack {
-                    Circle().fill(FlintBrand.bone(0.08))
-                    Image(systemName: "calendar")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(FlintBrand.bone)
-                }
-                .frame(width: 32, height: 32)
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(FlintBrand.stone)
-                ZStack {
-                    Circle().fill(active ? FlintBrand.ember.opacity(0.18) : FlintBrand.bone(0.08))
-                    Image(systemName: "lock")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(active ? FlintBrand.ember : FlintBrand.bone)
-                }
-                .frame(width: 32, height: 32)
-                Spacer(minLength: 8)
-                // A finished one-time session can't run again: editing its date is the way back.
-                if !finished {
-                    Toggle(rule.name, isOn: Binding(get: { rule.enabled }, set: { _ in
-                        flow.run(scope: rule.name, operation: { vm.toggle(rule, confirmation: $0) },
-                                 cancel: { vm.cancel(rule.id, confirmation: $0) })
-                    }))
-                    .toggleStyle(EmberToggleStyle())
-                    .labelsHidden()
-                    .scaleEffect(0.8, anchor: .trailing)
-                    .frame(width: 44, height: 34)
-                    .fixedSize()
-                }
-            }
-            .accessibilityHidden(false)
+            authorized: auth.status == .approved
+        )
+        let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
+        let cadence = scheduleSubtitle(rule, phase: phase)
+        let statePill = pillText(rule, phase: phase, current: current, status: status, liveGate: liveGate)
+        let picks = rule.selection.scheduleSelection(allowList: rule.allowListMode)
+        let total = picks.applicationTokens.count + picks.categoryTokens.count + picks.webDomainTokens.count
 
-            Button { editing = rule } label: {
-                VStack(alignment: .leading, spacing: 12) {
-                    FlintStatusPill(text: pillText(rule, phase: phase, current: current, status: status),
-                                    style: active ? .emberStrong : .quiet)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(rule.name)
-                            .font(FlintFont.text(16, weight: .semibold))
-                            .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.85)
-                        Text(scheduleSubtitle(rule, phase: phase))
-                            .font(FlintFont.text(12))
-                            .foregroundStyle(FlintBrand.mist)
-                            .lineLimit(2)
-                    }
-                    HStack(spacing: 6) {
-                        Text(rule.allowListMode ? "Allow" : "Block")
-                            .font(FlintFont.text(12))
-                            .foregroundStyle(FlintBrand.mist)
-                        FlintAppIconStack(targets: rule.selection.flintPickedTargets, size: 20,
-                                          border: FlintBrand.card, limit: 2)
-                        let total = rule.selection.applicationTokens.count + rule.selection.categoryTokens.count
-                            + rule.selection.webDomainTokens.count
-                        if total > 2 {
-                            Text("+\(total - 2)")
-                                .font(FlintFont.text(12, weight: .semibold))
-                                .foregroundStyle(FlintBrand.bone)
+        let iconName: String = {
+            if active { return "lock.fill" }
+            if !rule.enabled { return "pause.circle" }
+            if liveGate == .unavailable { return "exclamationmark.triangle" }
+            if !liveGate.isEnforcing { return "pause.circle" }
+            return "calendar"
+        }()
+
+        let titleAndState = VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(active ? FlintBrand.emberText : (rule.enabled ? FlintBrand.mist : FlintBrand.stone))
+                    .accessibilityHidden(true)
+                Text(displayName)
+                    .font(FlintFont.text(17, weight: .semibold, relativeTo: .headline))
+                    .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            FlintStatusPill(text: statePill, style: active ? .emberStrong : .quiet)
+        }
+
+        let showsInlineToggle = !finished && !typeSize.isAccessibilitySize
+
+        let editTarget = Button { editing = rule } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                titleAndState
+                    .padding(.trailing, showsInlineToggle ? 64 : 0)
+
+                Text("\(cadence) · \(levelLabel(rule.breakLevel))")
+                    .font(FlintFont.text(13, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.mist)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if total > 0 || rule.allowListMode {
+                    let scopeLabel = Text(rule.allowListMode ? "Allow" : "Block")
+                        .font(FlintFont.text(12, weight: .semibold, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.mist)
+                    let countText = Text(FlintDisplayText.itemCount(total))
+                        .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                        .foregroundStyle(FlintBrand.mist)
+                        .fixedSize()
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            scopeLabel
+                            if total > 0 {
+                                FlintAppIconStack(
+                                    targets: picks.flintPickedTargets,
+                                    size: 28,
+                                    border: FlintBrand.card,
+                                    limit: 5,
+                                    resting: active && !rule.allowListMode,
+                                    totalCount: total
+                                )
+                            }
+                            Spacer(minLength: 4)
+                            if total > 0 { countText }
                         }
-                        Spacer(minLength: 0)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                scopeLabel
+                                if total > 0 { countText }
+                            }
+                            if total > 0 {
+                                FlintAppIconStack(
+                                    targets: picks.flintPickedTargets,
+                                    size: 28,
+                                    border: FlintBrand.card,
+                                    limit: 4,
+                                    resting: active && !rule.allowListMode,
+                                    totalCount: total
+                                )
+                            }
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(rule.name), \(scheduleSubtitle(rule, phase: phase))")
-            .accessibilityHint("Opens the schedule editor")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(FlintVoiceOverCopy.scheduleCard(
+            rawName: rule.name,
+            stateText: statePill,
+            cadenceText: cadence,
+            itemCount: total,
+            allowList: rule.allowListMode
+        ))
+        .accessibilityHint("Opens the schedule editor")
+
+        let toggleControl = Toggle(
+            FlintVoiceOverCopy.scheduleSwitch(rawName: rule.name),
+            isOn: Binding(get: { rule.enabled }, set: { _ in
+                flow.run(scope: rule.name, operation: { vm.toggle(rule, confirmation: $0) },
+                         cancel: { vm.cancel(rule.id, confirmation: $0) })
+            })
+        )
+        .toggleStyle(EmberToggleStyle(showsLabel: false))
+        .fixedSize()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if finished {
+                editTarget
+            } else if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) {
+                    editTarget
+                    HStack {
+                        Text(rule.enabled ? "Enabled" : "Off")
+                            .font(FlintFont.text(13, weight: .medium, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.mist)
+                            .accessibilityHidden(true)
+                        Spacer()
+                        toggleControl
+                    }
+                }
+            } else {
+                ZStack(alignment: .topTrailing) {
+                    editTarget
+                    toggleControl
+                }
+            }
 
             if rule.protection?.requiresTierReview == true {
-                Text("Review migrated tier").font(.system(size: 11)).foregroundStyle(FlintBrand.ember)
+                Text("Review migrated tier")
+                    .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.emberText)
             }
             if rule.enabled, FlintSelectionValidation.needsAllowedApps(
                 applications: rule.selection.applicationTokens.count, allowList: rule.allowListMode) {
                 Label(FlintSelectionIssue.emptyAllowList.message, systemImage: "exclamationmark.triangle")
-                    .font(FlintFont.text(11)).foregroundStyle(FlintBrand.danger)
+                    .font(FlintFont.text(12))
+                    .foregroundStyle(FlintBrand.danger)
             }
             if let protection = rule.protection, protection.queuedChange != nil {
                 QueuedRuleChangeView(protection: protection) {
@@ -354,20 +634,23 @@ struct RulesView: View {
                 }
             }
         }
-        .padding(14)
-        .frame(width: 196, alignment: .leading)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(active
                     ? LinearGradient(stops: [
-                        .init(color: FlintBrand.ember.opacity(0.16), location: 0),
-                        .init(color: FlintBrand.ember.opacity(0.04), location: 0.6),
+                        .init(color: FlintBrand.ember.opacity(0.14), location: 0),
+                        .init(color: FlintBrand.ember.opacity(0.03), location: 0.55),
                         .init(color: FlintBrand.card, location: 1),
                     ], startPoint: .top, endPoint: .bottom)
                     : LinearGradient(colors: [FlintBrand.card, FlintBrand.card], startPoint: .top, endPoint: .bottom))
+                .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
         )
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .strokeBorder(active ? FlintBrand.ember.opacity(0.35) : FlintBrand.bone(0.08)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(active ? FlintBrand.emberText.opacity(0.65) : FlintBrand.border, lineWidth: active ? 1.5 : 1)
+        )
         .contextMenu {
             Button(role: .destructive) {
                 flow.run(scope: rule.name, operation: { vm.delete(rule, confirmation: $0) },
@@ -376,8 +659,14 @@ struct RulesView: View {
         }
     }
 
-    /// What the card says the rule does. A date-specific rule names its one date and never its
-    /// weekday, so it cannot read as a weekly recurrence.
+    private func levelLabel(_ level: BreakLevel) -> String {
+        switch level {
+        case .easy: "Easy"
+        case .harder: "Harder"
+        case .hardcore: "Hardcore"
+        }
+    }
+
     private func scheduleSubtitle(_ rule: FlintScheduleRule, phase: FlintOneShotPhase?) -> String {
         guard let phase else { return "\(Self.daysSummary(rule.schedule)) · \(timeRange(rule.schedule))" }
         let zone = FlintOneShotCopy.zone(rule)
@@ -386,22 +675,22 @@ struct RulesView: View {
     }
 
     private func pillText(_ rule: FlintScheduleRule, phase: FlintOneShotPhase?,
-                          current: Bool, status: FlintRuleProtectionStatus) -> String {
+                          current: Bool, status: FlintRuleProtectionStatus,
+                          liveGate: FlintLiveProtectionGate) -> String {
         if let phase {
             if phase.isFinished { return "Finished" }
             if !rule.enabled { return "Off" }
+            if let paused = liveGate.scheduleStatePill { return paused }
             if status == .needsAttention { return "Needs attention" }
             let zone = FlintOneShotCopy.zone(rule)
-            if phase.isActive { return "\(leftText(until: phase.window.end)) left" }
+            if phase.isActive { return "Active until \(FlintOneShotCopy.time(phase.window.end, zone: zone))" }
             return "Starts \(FlintOneShotCopy.dayAndTime(phase.window.start, zone: zone))"
         }
         if !rule.enabled { return "Off" }
+        if let paused = liveGate.scheduleStatePill { return paused }
         if status == .needsAttention { return "Needs attention" }
         if current {
-            if let end = rule.endsAtToday(now: now) {
-                return "\(leftText(until: end)) left"
-            }
-            return "Running now"
+            return "Active until \(FlintTodaySchedule.clock(rule.schedule.endHour, rule.schedule.endMinute))"
         }
         return "Next · \(FlintTodaySchedule.clock(rule.schedule.startHour, rule.schedule.startMinute))"
     }
@@ -410,15 +699,12 @@ struct RulesView: View {
         String(format: "%02d:%02d — %02d:%02d", s.startHour, s.startMinute, s.endHour, s.endMinute)
     }
 
-    /// Weekday numbering is `Calendar`'s (1 = Sunday … 7 = Saturday), but the rules are decoded
-    /// from the App Group, so an out-of-range day is possible and must not index off the end.
     static func daysSummary(_ s: FlintSchedule) -> String {
         let days = s.daysOfWeek
         if days.isEmpty || days.count == 7 { return "Every day" }
         if days == [2, 3, 4, 5, 6] { return "Weekdays" }
         if days == [1, 7] { return "Sat Sun" }
         let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        // Monday-first, like the editor.
         let ordered = days.sorted { ($0 + 5) % 7 < ($1 + 5) % 7 }
         let labels = ordered.compactMap { weekday in
             names.indices.contains(weekday - 1) ? names[weekday - 1] : nil
@@ -426,177 +712,376 @@ struct RulesView: View {
         return labels.isEmpty ? "No valid days" : labels.joined(separator: " ")
     }
 
-    /// An enabled rule whose window iOS refuses is a shield the user believes in and doesn't have.
-    /// Say so out loud, above the card that claims otherwise, and open the editor on a tap.
     private var armFailures: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
             Label("Needs attention", systemImage: "exclamationmark.triangle")
-                .font(FlintFont.text(13, weight: .semibold))
-                .foregroundStyle(FlintBrand.ember)
-            ForEach(vm.armFailures, id: \.ruleID) { failure in
+                .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.danger)
+            ForEach(Array(vm.armFailures.enumerated()), id: \.element.ruleID) { index, failure in
                 Button {
                     editing = vm.rules.first { $0.id == failure.ruleID }
                 } label: {
-                    FlintRow(title: failure.ruleName, subtitle: failure.message, chevron: true)
+                    FlintRow(title: FlintDisplayText.trimmedName(failure.ruleName, fallback: "Schedule"),
+                             subtitle: failure.message, chevron: true,
+                             showsDivider: index < vm.armFailures.count - 1)
                 }
                 .buttonStyle(.plain)
             }
-            Text("These schedules are switched on but their last arming attempt failed. Tap one to fix its window or its app/site selection.")
-                .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone)
+            Text("These schedules are switched on but their last arming attempt failed. Tap one to fix its window or selection.")
+                .font(FlintFont.text(12))
+                .foregroundStyle(FlintBrand.stone)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    // MARK: Limits
+    // MARK: Usage cooldowns (grouped by exact use/lock timing, individual rows, direct navigation)
 
-    private var limitsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            NavigationLink { LimitsView() } label: {
-                HStack(spacing: 4) {
-                    Text("Limits").flintSection()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(FlintBrand.mist)
+    private var usageCooldownsSection: some View {
+        let grouped = FlintUsageCooldownTimingGroup.group(cooldownRules)
+        return VStack(alignment: .leading, spacing: 12) {
+            NavigationLink { UsageCooldownsView(auth: auth, readRecoveryGate: readRecoveryGate) } label: {
+                HStack(spacing: 6) {
+                    Text("Usage cooldowns").flintSection().accessibilityAddTraits(.isHeader)
                     Spacer()
+                    Text(cooldownRules.isEmpty ? "Set up" : "All (\(cooldownRules.count))")
+                        .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    FlintChevron()
                 }
                 .padding(.horizontal, 4)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if limits.isEmpty && openLimitCount == 0 {
-                Text("No app limits yet. Cap daily usage, or cap opens per day.")
-                    .flintSecondary(13)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
-                NavigationLink { LimitsView() } label: {
-                    Text("Add a limit").frame(minHeight: 40)
+            if grouped.isEmpty {
+                FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                    Text("No usage cooldowns yet")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.bone)
+                    Text("Give distracting apps a short cumulative use budget followed by a strict cooldown lock.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                    NavigationLink { UsageCooldownsView(auth: auth, openAddOnAppear: true, readRecoveryGate: readRecoveryGate) } label: {
+                        Text("Add a usage cooldown")
+                    }
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                    .padding(.top, 8)
                 }
-                .buttonStyle(GhostButtonStyle(height: 40))
-                .padding(.horizontal, 4)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(limits) { limit in
-                            NavigationLink { LimitsView() } label: { limitCard(limit) }
-                                .buttonStyle(.plain)
-                        }
-                        if openLimitCount > 0 {
-                            NavigationLink { OpenLimitsView() } label: {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text("Open limits").font(FlintFont.text(14, weight: .semibold))
-                                        .foregroundStyle(FlintBrand.bone)
-                                    Text("\(openLimitCount) \(openLimitCount == 1 ? "rule" : "rules")")
-                                        .flintSecondary(12)
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(grouped) { group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(group.heading)
+                                .flintEyebrow(FlintBrand.mist)
+                                .padding(.horizontal, 4)
+                                .accessibilityLabel(group.spokenHeading)
+                                .accessibilityAddTraits(.isHeader)
+
+                            VStack(spacing: 0) {
+                                ForEach(Array(group.rules.enumerated()), id: \.element.id) { index, rule in
+                                    NavigationLink {
+                                        UsageCooldownsView(auth: auth, initialEditingRuleID: rule.id, readRecoveryGate: readRecoveryGate)
+                                    } label: {
+                                        cooldownSummaryRow(rule, showDivider: index < group.rules.count - 1)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .padding(14)
-                                .frame(width: 176, alignment: .leading)
-                                .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .strokeBorder(FlintBrand.bone(0.08)))
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
+                            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func cooldownSummaryRow(_ rule: FlintUsageCooldownRule, showDivider: Bool) -> some View {
+        let status = cooldownStatuses[rule.id]
+        let rowState = FlintUsageCooldownRowState.resolve(rule: rule, status: status, liveGate: liveGate)
+        let selection = (try? JSONDecoder().decode(FamilyActivitySelection.self, from: rule.selectionData))
+            ?? FamilyActivitySelection()
+        let total = selection.applicationTokens.count + selection.categoryTokens.count + selection.webDomainTokens.count
+        let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Usage cooldown")
+
+        let stateColor: Color = switch rowState.tone {
+        case .active: FlintBrand.emberText
+        case .issue: FlintBrand.danger
+        case .metering: FlintBrand.mist
+        case .off: FlintBrand.stone
+        }
+
+        return HStack(spacing: 12) {
+            if !selection.flintPickedTargets.isEmpty {
+                FlintAppIconStack(
+                    targets: selection.flintPickedTargets,
+                    size: 32,
+                    border: FlintBrand.card,
+                    limit: 1,
+                    resting: rowState.tone == .active,
+                    totalCount: total
+                )
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(rowState.tone == .active ? FlintBrand.ember.opacity(0.16) : (rowState.tone == .issue ? FlintBrand.danger.opacity(0.14) : FlintBrand.bone(0.06)))
+                    Image(systemName: rowState.tone == .active ? "lock.fill" : (rowState.tone == .issue ? "exclamationmark.triangle" : "timer"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(stateColor)
+                }
+                .frame(width: 32, height: 32)
+                .accessibilityHidden(true)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                    .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                    .foregroundStyle(rule.enabled ? FlintBrand.bone : FlintBrand.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(rowState.badgeText)
+                    .font(FlintFont.text(13, weight: rowState.tone == .active || rowState.tone == .issue ? .semibold : .regular, relativeTo: .subheadline))
+                    .foregroundStyle(stateColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            FlintChevron()
+        }
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .overlay(alignment: .bottom) {
+            if showDivider { FlintHairline() }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(FlintVoiceOverCopy.cooldownRow(rawName: rule.name, state: rowState, itemCount: total))
+        .accessibilityHint("Opens usage cooldown")
+    }
+
+    // MARK: Limits (daily time limits)
+
+    private var limitsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink { LimitsView() } label: {
+                HStack(spacing: 6) {
+                    Text("Limits").flintSection().accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Text(limits.isEmpty ? "Set up" : "All (\(limits.count))")
+                        .font(FlintFont.text(13, weight: .semibold, relativeTo: .subheadline))
+                        .foregroundStyle(FlintBrand.emberText)
+                    FlintChevron()
+                }
+                .padding(.horizontal, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if limits.isEmpty {
+                FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                    Text("No daily time limits yet")
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.bone)
+                    Text("Cap total daily minutes for an app, category, or site, then rest it until tomorrow.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                    NavigationLink { LimitsView() } label: {
+                        Text("Add a limit")
+                    }
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                    .padding(.top, 8)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(limits) { limit in
+                        NavigationLink { LimitsView() } label: { limitCard(limit) }
+                            .buttonStyle(.plain)
+                    }
                 }
             }
         }
     }
 
     private func limitCard(_ limit: FlintLimitRule) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                FlintAppIconStack(targets: limit.selection.flintPickedTargets, size: 32,
-                                  border: FlintBrand.card, limit: 1)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(limit.name)
-                        .font(FlintFont.text(14, weight: .semibold))
-                        .foregroundStyle(limit.enabled ? FlintBrand.bone : FlintBrand.faint)
-                        .lineLimit(1)
-                    Text("\(limit.thresholdMinutes) min a day")
-                        .font(FlintFont.text(12))
-                        .foregroundStyle(FlintBrand.mist)
-                        .monospacedDigit()
-                }
-                Spacer(minLength: 0)
+        let total = limit.selection.applicationTokens.count + limit.selection.categoryTokens.count + limit.selection.webDomainTokens.count
+        let displayName = FlintDisplayText.trimmedName(limit.name, fallback: "Daily limit")
+        return HStack(spacing: 12) {
+            if total > 0 {
+                FlintAppIconStack(
+                    targets: limit.selection.flintPickedTargets,
+                    size: 32,
+                    border: FlintBrand.card,
+                    limit: 2,
+                    totalCount: total
+                )
             }
-            FlintStatusPill(text: limit.enabled ? limit.breakLevel.rawValue.capitalized : "Off",
-                            style: .quiet)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                    .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                    .foregroundStyle(limit.enabled ? FlintBrand.bone : FlintBrand.faint)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("\(limit.thresholdMinutes) min/day · \(limit.enabled ? levelLabel(limit.breakLevel) : "Off")")
+                    .font(FlintFont.text(13, relativeTo: .subheadline))
+                    .foregroundStyle(FlintBrand.mist)
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 8)
+            FlintChevron()
         }
-        .padding(14)
-        .frame(width: 176, alignment: .leading)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: Groups
+    // MARK: Groups (1 full width, 2 equal columns >= 160pt, or list at accessibility sizes)
 
-    private var groupsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Groups").flintSection().padding(.horizontal, 4)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 16) {
+    private func groupsSection(usableWidth: CGFloat) -> some View {
+        let columns = FlintGroupsGridLayout.columnCount(
+            groupCount: groups.count,
+            availableWidth: usableWidth,
+            accessibilitySize: typeSize.isAccessibilitySize
+        )
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Groups")
+                .flintSection()
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columns),
+                spacing: 12
+            ) {
                 ForEach(groups) { group in
                     NavigationLink { AppsListView() } label: {
-                        VStack(spacing: 8) {
-                            FlintFolderTile(targets: group.selection.flintPickedTargets, size: 92)
-                            VStack(spacing: 1) {
-                                Text(group.name)
-                                    .font(FlintFont.text(13, weight: .semibold))
-                                    .foregroundStyle(FlintBrand.bone)
-                                    .lineLimit(1)
-                                Text("\(group.itemCount) \(group.itemCount == 1 ? "item" : "items")")
-                                    .font(FlintFont.text(11))
-                                    .foregroundStyle(FlintBrand.mist)
-                            }
-                        }
+                        groupCard(group, fullWidth: columns == 1)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(group.name), \(group.itemCount) items")
+                    .accessibilityLabel("\(FlintDisplayText.trimmedName(group.name, fallback: "Group")), \(FlintDisplayText.itemCount(group.itemCount))")
                 }
             }
-            .padding(.horizontal, 4)
         }
+    }
+
+    private func groupCard(_ group: FlintAppGroup, fullWidth: Bool) -> some View {
+        let displayName = FlintDisplayText.trimmedName(group.name, fallback: "Group")
+        return Group {
+            if fullWidth {
+                HStack(spacing: 14) {
+                    FlintFolderTile(targets: group.selection.flintPickedTargets, size: 56, corner: 16)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayName)
+                            .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                            .foregroundStyle(FlintBrand.bone)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(FlintDisplayText.itemCount(group.itemCount))
+                            .font(FlintFont.text(13, relativeTo: .subheadline))
+                            .foregroundStyle(FlintBrand.mist)
+                    }
+                    Spacer(minLength: 8)
+                    FlintChevron()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    FlintFolderTile(targets: group.selection.flintPickedTargets, size: 64, corner: 18)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(displayName)
+                            .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                            .foregroundStyle(FlintBrand.bone)
+                            .lineLimit(2)
+                        Text(FlintDisplayText.itemCount(group.itemCount))
+                            .font(FlintFont.text(12, relativeTo: .caption))
+                            .foregroundStyle(FlintBrand.mist)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 
     // MARK: Also + templates
 
+    private var sleepSubtitle: String {
+        guard let sleep else { return "Saved settings unavailable" }
+        guard sleep.enabled else { return "Off" }
+        return "\(FlintTodaySchedule.clock(sleep.schedule.startHour, sleep.schedule.startMinute)) — \(FlintTodaySchedule.clock(sleep.schedule.endHour, sleep.schedule.endMinute))"
+    }
+
     private var alsoSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Also").flintSection().padding(.horizontal, 4).padding(.bottom, 4)
-            NavigationLink { SleepModeView() } label: {
-                FlintRow(title: "Sleep",
-                         subtitle: sleep.enabled
-                            ? "\(FlintTodaySchedule.clock(sleep.schedule.startHour, sleep.schedule.startMinute)) — \(FlintTodaySchedule.clock(sleep.schedule.endHour, sleep.schedule.endMinute))"
-                            : "Off",
-                         chevron: true)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Also")
+                .flintSection()
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 0) {
+                NavigationLink { OpenLimitsView() } label: {
+                    FlintRow(
+                        title: "Open limits",
+                        subtitle: openLimitCount == 0 ? "Cap opens per day instead of minutes" : "\(openLimitCount) \(openLimitCount == 1 ? "rule" : "rules")",
+                        chevron: true
+                    )
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink { SleepModeView() } label: {
+                    if #available(iOS 17.4, *) {
+                        FlintRow(title: "Sleep", subtitle: sleepSubtitle, chevron: true)
+                    } else {
+                        FlintRow(title: "Sleep", subtitle: sleepSubtitle, chevron: true, showsDivider: false)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if #available(iOS 17.4, *) {
+                    NavigationLink { InstagramPresetView() } label: {
+                        FlintRow(
+                            title: "Instagram preset",
+                            subtitle: "5 minutes on · 25 minutes off · nightly block",
+                            chevron: true,
+                            showsDivider: false
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .buttonStyle(.plain)
-            NavigationLink { OpenLimitsView() } label: {
-                FlintRow(title: "Open limits",
-                         subtitle: openLimitCount == 0 ? "None yet" : "\(openLimitCount) \(openLimitCount == 1 ? "rule" : "rules")",
-                         chevron: true)
-            }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         }
     }
 
     private var templatesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Start from a template").flintSection().padding(.horizontal, 4).padding(.bottom, 4)
-            ForEach(FlintRoutinePreset.library) { preset in
-                Button { startingTemplate = preset } label: {
-                    FlintRow(title: preset.name, subtitle: preset.description, chevron: true)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Start from a template")
+                .flintSection()
+                .padding(.horizontal, 4)
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 0) {
+                ForEach(Array(FlintRoutinePreset.library.enumerated()), id: \.element.id) { index, preset in
+                    Button { startingTemplate = preset } label: {
+                        FlintRow(title: preset.name, subtitle: preset.description, chevron: true,
+                                 showsDivider: index < FlintRoutinePreset.library.count - 1)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 16)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         }
     }
 }
 
-/// Add / edit a schedule rule (M14). `asNew: true` treats `rule` as a prefilled draft (a routine
-/// template): the editor titles itself "New schedule" and mints a fresh id on save instead of
+/// Add / edit a schedule rule. `asNew: true` treats `rule` as a prefilled draft (a routine
+/// template): the editor titles itself "Schedule" and mints a fresh id on save instead of
 /// overwriting the draft's throwaway id.
 struct ScheduleEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -620,13 +1105,14 @@ struct ScheduleEditor: View {
     @State private var selection: FamilyActivitySelection
     @State private var showPicker = false
     @State private var editingTime: TimeField?
+    @StateObject private var deletionGuard = RuleDeletionGuardMonitor()
+    @State private var showDeletionGuardSheet = false
+    @Environment(\.scenePhase) private var scenePhase
 
     private enum TimeField: Identifiable { case start, end; var id: Self { self } }
 
-    /// A rule is either today's weekly schedule or one dated, non-repeating session.
     private enum ScheduleMode: Hashable { case repeats, oneTime }
 
-    /// The times a one-time window is authored in (and shown back in): the rule's saved zone.
     private let zone: TimeZone
 
     init(rule: FlintScheduleRule?, asNew: Bool = false,
@@ -644,17 +1130,12 @@ struct ScheduleEditor: View {
         let now = Date()
         _mode = State(initialValue: rule?.oneShot == nil ? .repeats : .oneTime)
         _name = State(initialValue: rule?.name ?? "")
-        // Drop days the chips below can't represent (they toggle 1…7 only). A rule decoded from
-        // the App Group with a weekday of 8 would otherwise fail validation with no way to fix it:
-        // Save stays disabled and no chip can clear the offending day.
         _days = State(initialValue: (rule?.schedule.daysOfWeek ?? []).filter(FlintSchedule.weekdayRange.contains))
         _breakLevel = State(initialValue: rule?.breakLevel ?? .easy)
         _allowList = State(initialValue: rule?.allowListMode ?? false)
         _selection = State(initialValue: rule?.selection ?? FamilyActivitySelection())
         let cal = Calendar.current
         if let window = rule?.oneShot {
-            // A dated window keeps its own day and times in its saved zone, even after a device
-            // time-zone change. Pending, active and finished rules are all editable here.
             let day = savedCalendar.dateComponents([.year, .month, .day], from: window.start)
             let startTime = savedCalendar.dateComponents([.hour, .minute], from: window.start)
             let endTime = savedCalendar.dateComponents([.hour, .minute], from: window.end)
@@ -672,7 +1153,6 @@ struct ScheduleEditor: View {
         }
     }
 
-    /// A saved zone (Gregorian) for one-time dates and times; weekly rules keep the device calendar.
     private var oneShotCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
@@ -681,11 +1161,8 @@ struct ScheduleEditor: View {
 
     private var timeCalendar: Calendar { isOneTime ? oneShotCalendar : .current }
     private var isOneTime: Bool { mode == .oneTime }
-    /// The mode control appears only while authoring: an existing rule keeps the kind it was saved
-    /// with, so a weekly schedule can never be converted into a one-time session or back.
     private var showsModeControl: Bool { original == nil }
 
-    /// Monday-first chips; values are `Calendar` weekdays (1 = Sunday).
     private let weekdays: [(day: Int, short: String, full: String)] = [
         (2, "M", "Monday"), (3, "T", "Tuesday"), (4, "W", "Wednesday"), (5, "T", "Thursday"),
         (6, "F", "Friday"), (7, "S", "Saturday"), (1, "S", "Sunday"),
@@ -708,7 +1185,7 @@ struct ScheduleEditor: View {
                                 .tracking(-0.5)
                                 .foregroundStyle(FlintBrand.bone)
                                 .frame(minHeight: 44)
-                                .overlay(alignment: .bottom) { FlintHairline(opacity: 0.14) }
+                                .overlay(alignment: .bottom) { FlintHairline(opacity: 0.2) }
                         }
                         .padding(.horizontal, 4)
                         .padding(.top, 16)
@@ -723,7 +1200,6 @@ struct ScheduleEditor: View {
                             dateCard.padding(.top, 14)
                         }
 
-                        // Side by side, the clock digits break at accessibility sizes.
                         (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
                             timeCard("Starts", start) { editingTime = .start }
                             timeCard("Ends", end) { editingTime = .end }
@@ -754,26 +1230,34 @@ struct ScheduleEditor: View {
                                     FlintChevron()
                                 }
                                 if selectionCount == 0 {
-                                    Text("Tap to choose what rests with Apple’s picker")
+                                    Text(allowList ? "Tap to choose allowed apps" : "Tap to choose what rests with Apple’s picker")
                                         .font(FlintFont.text(12))
                                         .foregroundStyle(FlintBrand.mist)
                                 } else {
-                                    FlintAppIconStack(targets: selection.flintPickedTargets, size: 32,
-                                                      border: FlintBrand.card, limit: 6)
+                                    FlintAppIconStack(
+                                        targets: displayedSelection.flintPickedTargets,
+                                        size: 32,
+                                        border: FlintBrand.card,
+                                        limit: 6,
+                                        totalCount: selectionCount
+                                    )
                                 }
                             }
-                            .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+                            .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 20)
 
                         if let issue = selectionIssue {
-                            Text(issue.message(for: allowList ? .allowList : .blockList)).font(FlintFont.text(13))
-                                .foregroundStyle(FlintBrand.danger).padding(.top, 8)
+                            Text(issue.message(for: allowList ? .allowList : .blockList))
+                                .font(FlintFont.text(13))
+                                .foregroundStyle(FlintBrand.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 8)
                         }
 
                         Toggle(isOn: $allowList) {
@@ -791,7 +1275,9 @@ struct ScheduleEditor: View {
 
                         if allowList {
                             Text("Only individually picked apps stay open. Website and category picks are ignored; websites remain blocked.")
-                                .flintSecondary(12).padding(.top, 8)
+                                .flintSecondary(12)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 8)
                         }
 
                         Text("Break level")
@@ -802,17 +1288,31 @@ struct ScheduleEditor: View {
                         FlintSegmented(options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
                                        selection: $breakLevel)
                             .padding(.top, 10)
-                        Text(levelNote).flintSecondary().lineSpacing(3).padding(.top, 10).padding(.horizontal, 4)
+                        Text(levelNote)
+                            .flintSecondary()
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 10)
+                            .padding(.horizontal, 4)
 
-                        if let onDelete {
-                            Button("Delete schedule") {
-                                flow.run(scope: name, operation: onDelete,
-                                    cancel: { ticket in if let existingID { FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket) } },
-                                    onSaved: { dismiss() })
+                        if let onDelete, let existingID {
+                            let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? (original?.name ?? "Schedule") : name
+                            RuleDeletionActionRow(
+                                presentation: deletionGuard.presentation(
+                                    itemName: displayName,
+                                    itemType: "schedule",
+                                    stableID: existingID
+                                )
+                            ) {
+                                if deletionGuard.status == .allowed {
+                                    flow.run(scope: displayName, operation: onDelete,
+                                        cancel: { ticket in FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket) },
+                                        onSaved: { dismiss() })
+                                } else {
+                                    showDeletionGuardSheet = true
+                                }
                             }
-                            .font(FlintFont.text(14, weight: .semibold))
-                            .foregroundStyle(FlintBrand.danger)
-                            .frame(maxWidth: .infinity, minHeight: 44)
                             .padding(.top, 24)
                         }
                     }
@@ -828,8 +1328,32 @@ struct ScheduleEditor: View {
                             time: field == .start ? $start : $end,
                             timeZone: timeCalendar.timeZone)
         }
-        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showDeletionGuardSheet) {
+            if let existingID {
+                let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (original?.name ?? "Schedule") : name
+                RuleDeletionGuardSheet(
+                    presentation: deletionGuard.presentation(
+                        itemName: displayName,
+                        itemType: "schedule",
+                        stableID: existingID
+                    ),
+                    onCheckAgain: {
+                        deletionGuard.refresh()
+                        if deletionGuard.status == .allowed { showDeletionGuardSheet = false }
+                    },
+                    onOpenEmergencyPass: { dismiss() },
+                    onDismiss: { showDeletionGuardSheet = false }
+                )
+            }
+        }
         .ruleMutationFlow(flow)
+        .onAppear { deletionGuard.refresh() }
+        .onChange(of: scenePhase) { if $0 == .active { deletionGuard.refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in deletionGuard.refresh() }
+        .onChange(of: deletionGuard.status) { status in
+            if showDeletionGuardSheet && status == .allowed { showDeletionGuardSheet = false }
+        }
     }
 
     private func timeCard(_ label: String, _ time: Date, action: @escaping () -> Void) -> some View {
@@ -843,43 +1367,41 @@ struct ScheduleEditor: View {
                     .foregroundStyle(FlintBrand.bone)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+            .padding(16)
             .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(label) \(time.formatted(date: .omitted, time: .shortened))")
     }
 
-    /// A dated session: one calendar day, or the next day when the end is at/before the start.
     private var dateCard: some View {
         DatePicker(selection: $date, in: earliestDate..., displayedComponents: .date) {
             Text("Date").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
         }
         .datePickerStyle(.compact)
         .environment(\.timeZone, zone)
-        .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         .accessibilityLabel("Date, \(FlintOneShotCopy.day(date, zone: zone))")
     }
 
-    /// Today in the saved zone; a finished rule opened for a new date keeps its own day selectable
-    /// instead of being silently clamped forward.
     private var earliestDate: Date {
         let today = oneShotCalendar.startOfDay(for: Date())
         let saved = original?.oneShot.map { oneShotCalendar.startOfDay(for: $0.start) }
         return min(today, saved ?? today)
     }
 
-    /// The weekly shape: saved-zone note, window issue/overnight note, and the weekday chips.
     @ViewBuilder private var weeklyTiming: some View {
         Text("Times use \(original?.protection?.timeZoneID ?? TimeZone.current.identifier).")
             .font(FlintFont.text(12)).foregroundStyle(FlintBrand.stone).padding(.top, 6)
         if let issue = draftSchedule.issues.first {
-            Text(issue.message).font(FlintFont.text(13)).foregroundStyle(FlintBrand.danger).padding(.top, 8)
+            Text(issue.message).font(FlintFont.text(13)).foregroundStyle(FlintBrand.danger)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 8)
         } else if draftSchedule.isOvernight {
             Text("Runs overnight, ending the next morning.").flintSecondary().padding(.top, 8)
         }
@@ -910,7 +1432,7 @@ struct ScheduleEditor: View {
                         .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .fill(on ? FlintBrand.ember : FlintBrand.card))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(on ? FlintBrand.ember : FlintBrand.bone(0.10)))
+                            .strokeBorder(on ? FlintBrand.emberText.opacity(0.6) : FlintBrand.controlBorder.opacity(0.6)))
                         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -953,10 +1475,12 @@ struct ScheduleEditor: View {
         FlintOneShotCopy.day(oneShotCalendar.date(byAdding: .day, value: 1, to: date) ?? date, zone: zone)
     }
 
+    private var displayedSelection: FamilyActivitySelection { selection.scheduleSelection(allowList: allowList) }
+
     private var selectionSummary: String {
-        let counts = SelectionCounts(apps: selection.applicationTokens.count,
-                                     categories: selection.categoryTokens.count,
-                                     sites: selection.webDomainTokens.count)
+        let counts = SelectionCounts(apps: displayedSelection.applicationTokens.count,
+                                     categories: displayedSelection.categoryTokens.count,
+                                     sites: displayedSelection.webDomainTokens.count)
         return counts.total == 0 ? "nothing yet" : counts.summary
     }
 
@@ -969,18 +1493,15 @@ struct ScheduleEditor: View {
     private var levelNote: String {
         switch breakLevel {
         case .easy: "You can end it whenever you like."
-        case .harder: "No early stop. Each break waits a few minutes first."
+        case .harder: "Ending early takes a wait and confirmation."
         case .hardcore: "Active protection stays until this occurrence ends. Weakening changes can be saved for afterwards. An available Emergency Pass is a separate recovery option."
         }
     }
 
     private var selectionCount: Int {
-        selection.applicationTokens.count + selection.categoryTokens.count + selection.webDomainTokens.count
+        displayedSelection.applicationTokens.count + displayedSelection.categoryTokens.count + displayedSelection.webDomainTokens.count
     }
 
-    /// The weekly window the pickers currently describe. The time pickers only ever yield real
-    /// times, so in practice the reachable issues are a zero-length window and one under
-    /// DeviceActivity's 15-minute floor — both of which used to save, toggle on, and block nothing.
     private var draftSchedule: FlintSchedule {
         let cal = Calendar.current
         return FlintSchedule(
@@ -992,7 +1513,6 @@ struct ScheduleEditor: View {
         )
     }
 
-    /// The dated window the pickers describe, resolved in the saved zone (ADR-012 §9 endpoints).
     private var draftOneShotWindow: FlintRuleWindow? {
         let day = oneShotCalendar.dateComponents([.year, .month, .day], from: date)
         return FlintOneShotSchedule.window(year: day.year ?? 0, month: day.month ?? 0, day: day.day ?? 0,
@@ -1007,7 +1527,6 @@ struct ScheduleEditor: View {
         timeCalendar.component(.hour, from: end) * 60 + timeCalendar.component(.minute, from: end)
     }
 
-    /// The authored wall length. Equal times mean the next day, which is a day long.
     private var oneShotWallMinutes: Int {
         let minutes = (endMinuteOfDay - startMinuteOfDay + FlintSchedule.minutesPerDay) % FlintSchedule.minutesPerDay
         return minutes == 0 ? FlintSchedule.minutesPerDay : minutes
@@ -1015,9 +1534,6 @@ struct ScheduleEditor: View {
 
     private var overnight: Bool { endMinuteOfDay <= startMinuteOfDay }
 
-    /// The authoring gate for a one-time window. A saved start is never re-judged as "in the
-    /// past": an active commitment's start has passed by definition and its tier's edit gate
-    /// still decides whether the change may apply now.
     private var oneShotIssue: FlintOneShotIssue? {
         guard isOneTime else { return nil }
         guard let window = draftOneShotWindow else {
@@ -1036,8 +1552,6 @@ struct ScheduleEditor: View {
         FlintSelectionValidation.issue(for: selection, context: allowList ? .allowList : .blockList)
     }
 
-    /// Only authoring picks a kind. Switching to a one-time session whose default start already
-    /// passed moves the date to tomorrow so Save isn't dead on arrival; the date stays editable.
     private var modeSelection: Binding<ScheduleMode> {
         Binding(get: { mode }, set: { next in
             mode = next
@@ -1053,8 +1567,6 @@ struct ScheduleEditor: View {
         let rule = FlintScheduleRule(
             id: existingID ?? String(UUID().uuidString.prefix(8)),
             name: name.isEmpty ? "Schedule" : name,
-            // The mirror keeps one weekday for validation/copy; activation for a one-shot always
-            // reads `oneShot`, never this weekly shape.
             schedule: window.map { FlintOneShotSchedule.mirrorSchedule(for: $0, zone: zone) } ?? draftSchedule,
             breakLevel: breakLevel,
             selection: selection,
@@ -1068,8 +1580,7 @@ struct ScheduleEditor: View {
     }
 }
 
-/// A wheel time picker in a short night sheet. `timeZone` is the rule's saved zone for a
-/// one-time window, so the wheel shows the times that will be saved.
+/// A wheel time picker in a short adaptive sheet.
 struct TimePickerSheet: View {
     let title: String
     @Binding var time: Date
@@ -1095,7 +1606,6 @@ struct TimePickerSheet: View {
             .padding(.horizontal, 24)
         }
         .presentationDetents([.height(320)])
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -1114,12 +1624,10 @@ enum FlintOneShotCopy {
         "\(day(date, zone: zone)) \(time(date, zone: zone))"
     }
 
-    /// "Thu 20 Nov · 09:00 — 17:00"
     static func detail(_ window: FlintRuleWindow, zone: TimeZone) -> String {
         "\(day(window.start, zone: zone)) · \(time(window.start, zone: zone)) — \(time(window.end, zone: zone))"
     }
 
-    /// "One time · Thu 20 Nov · 09:00 — 17:00"
     static func summary(_ window: FlintRuleWindow, zone: TimeZone) -> String {
         "One time · \(detail(window, zone: zone))"
     }
@@ -1146,8 +1654,6 @@ enum FlintOneShotCopy {
 }
 
 extension FlintScheduleRule {
-    /// The end of the occurrence running now (or of the next one later today), for time-left copy.
-    /// A date-specific window has exactly one end and never rolls into another day.
     func endsAtToday(now: Date = Date(), clock: FlintClock = .system) -> Date? {
         if let phase = oneShotPhase(at: now, clock: clock) {
             return phase.isActive ? phase.window.end : nil

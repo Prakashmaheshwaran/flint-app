@@ -29,6 +29,8 @@ final class FlintFixtureUITests: XCTestCase {
     func testInsightsUnavailableAtAccessibilitySize() throws { try insights(accessibility: true) }
     func testLegalDocumentsAtDefaultSize() throws { try legalDocuments(accessibility: false) }
     func testLegalDocumentsAtAccessibilitySize() throws { try legalDocuments(accessibility: true) }
+    func testDualRemovalGuardAndFocusFilterAtDefaultSize() throws { try dualRemovalGuardAndFocusFilter(accessibility: false) }
+    func testDualRemovalGuardAndFocusFilterAtAccessibilitySize() throws { try dualRemovalGuardAndFocusFilter(accessibility: true) }
 
     private func launch(accessibility: Bool, approved: Bool = true, onboarded: Bool = true) {
         app = XCUIApplication()
@@ -76,9 +78,12 @@ final class FlintFixtureUITests: XCTestCase {
         try reveal(app.buttons["Start focus"])
         try tap(app.buttons["Start focus"])
         XCTAssertTrue(app.staticTexts["Start focus"].waitForExistence(timeout: 5))
+        let sheetScroll = app.scrollViews["startFocus.scroll"].firstMatch
+        XCTAssertTrue(sheetScroll.waitForExistence(timeout: 5))
         try tap(app.buttons["25 minutes"])
         let begin = app.buttons["Begin 25 minutes"]
-        try reveal(begin)
+        try reveal(begin, in: sheetScroll)
+        XCTAssertTrue(begin.isHittable)
         XCTAssertFalse(begin.isEnabled, "An empty selection must never start a session")
         XCTAssertTrue(app.staticTexts["Choose what rests first."].exists)
         try tap(app.buttons["Close"])
@@ -241,6 +246,29 @@ final class FlintFixtureUITests: XCTestCase {
         capture("legal-open-source-licenses")
     }
 
+    /// Verifies both independent App deletion switches in You and the Shortcuts & Focus Filter
+    /// screen render cleanly at Default and AX5 sizes without clipping or overlap.
+    private func dualRemovalGuardAndFocusFilter(accessibility: Bool) throws {
+        launch(accessibility: accessibility)
+        try tap(app.buttons["You"])
+        let effective = app.staticTexts["settings.removalGuard.effectiveStatus"]
+        try revealAboveTabBar(effective)
+        let hardcoreToggle = app.switches["settings.removalGuard.toggle"]
+        try revealAboveTabBar(hardcoreToggle)
+        let allFiniteToggle = app.switches["settings.removalGuard.allFinite.toggle"]
+        try revealAboveTabBar(allFiniteToggle)
+        capture(accessibility ? "you-dual-removal-guard-ax5" : "you-dual-removal-guard-default")
+
+        let focusRow = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Shortcuts and Focus modes'")).firstMatch
+        try revealAboveTabBar(focusRow)
+        try tap(focusRow)
+        let header = app.staticTexts["Focus Filter"]
+        XCTAssertTrue(header.waitForExistence(timeout: 5))
+        let tier = app.otherElements["focusFilter.strictness"].firstMatch
+        if tier.exists { try reveal(tier) }
+        capture(accessibility ? "focus-filter-ax5" : "focus-filter-default")
+    }
+
     /// The floating tab bar overlays the bottom of the scroll view, so a row can report
     /// hittable while its center sits behind the bar (a default-size run tapped Insights).
     /// After `reveal`, drag a bounded number of times until the row clears the bar.
@@ -281,6 +309,7 @@ final class FlintFixtureUITests: XCTestCase {
 
     /// Bounded scrolling reveals offscreen content; assertions and taps are never retried.
     private func reveal(_ element: XCUIElement, direction: ScrollDirection = .up,
+                        in scrollView: XCUIElement? = nil,
                         file: StaticString = #filePath, line: UInt = #line) throws {
         XCTAssertTrue(element.waitForExistence(timeout: 5), file: file, line: line)
         var scrollBudget = 64
@@ -288,25 +317,42 @@ final class FlintFixtureUITests: XCTestCase {
         var stationaryScrolls = 0
         while true {
             if element.isHittable { return }
-            // A presented editor leaves its underlying tab in the AX tree. Use
-            // the frontmost hittable scroll view, not that covered tab's view.
-            guard let scroll = app.scrollViews.allElementsBoundByIndex.last(where: { $0.isHittable }) else {
-                XCTFail("No visible scroll container for \(element)", file: file, line: line)
-                throw FixtureFailure.offscreen
-            }
-            // SwiftUI can expose the sheet's full frame while the keyboard covers
-            // its lower portion. A default swipe then starts on the keyboard and
-            // never scrolls the form. Keep both gesture endpoints above it.
             let window = app.frame
-            var viewport = scroll.frame.intersection(window)
             let keyboard = app.keyboards.firstMatch
-            if keyboard.exists {
-                let bottom = min(viewport.maxY, keyboard.frame.minY)
-                viewport.size.height = max(0, bottom - viewport.minY)
-            }
-            guard !viewport.isNull, viewport.height >= 100 else {
-                XCTFail("No usable scroll viewport for \(element)", file: file, line: line)
-                throw FixtureFailure.offscreen
+            let viewport: CGRect
+            if let explicit = scrollView {
+                guard explicit.exists, explicit.isHittable else {
+                    XCTFail("No visible scroll container for \(element)", file: file, line: line)
+                    throw FixtureFailure.offscreen
+                }
+                guard let candidate = usableViewport(for: explicit, in: window, keyboard: keyboard) else {
+                    XCTFail("No usable scroll viewport for \(element)", file: file, line: line)
+                    throw FixtureFailure.offscreen
+                }
+                viewport = candidate
+            } else {
+                // A presented editor leaves its underlying tab in the AX tree, and a sheet
+                // or tab can include nested horizontal rails shorter than 100pt. Use the
+                // frontmost hittable scroll view with a usable vertical viewport.
+                var sawHittable = false
+                var matchedViewport: CGRect?
+                for scroll in app.scrollViews.allElementsBoundByIndex.reversed() {
+                    guard scroll.isHittable else { continue }
+                    sawHittable = true
+                    if let candidate = usableViewport(for: scroll, in: window, keyboard: keyboard) {
+                        matchedViewport = candidate
+                        break
+                    }
+                }
+                guard sawHittable else {
+                    XCTFail("No visible scroll container for \(element)", file: file, line: line)
+                    throw FixtureFailure.offscreen
+                }
+                guard let candidate = matchedViewport else {
+                    XCTFail("No usable scroll viewport for \(element)", file: file, line: line)
+                    throw FixtureFailure.offscreen
+                }
+                viewport = candidate
             }
             let targetFrame = element.frame
             if scrollCount == 0 {
@@ -340,6 +386,20 @@ final class FlintFixtureUITests: XCTestCase {
         }
         XCTFail("Element remained offscreen after \(scrollCount) drags: \(element)", file: file, line: line)
         throw FixtureFailure.offscreen
+    }
+
+    private func usableViewport(for scroll: XCUIElement, in window: CGRect,
+                                keyboard: XCUIElement) -> CGRect? {
+        // SwiftUI can expose the sheet's full frame while the keyboard covers
+        // its lower portion. A default swipe then starts on the keyboard and
+        // never scrolls the form. Keep both gesture endpoints above it.
+        var viewport = scroll.frame.intersection(window)
+        if keyboard.exists {
+            let bottom = min(viewport.maxY, keyboard.frame.minY)
+            viewport.size.height = max(0, bottom - viewport.minY)
+        }
+        guard !viewport.isNull, viewport.height >= 100 else { return nil }
+        return viewport
     }
 
     private func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) throws {

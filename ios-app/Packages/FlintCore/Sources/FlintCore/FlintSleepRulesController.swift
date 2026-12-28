@@ -8,45 +8,93 @@ public final class FlintSleepRulesController {
     public static let nightID = "sleep.night"
     public static let morningID = "sleep.morning"
     static let key = "flint.sleepConfig"
-    private let env: FlintRuleReloadEnvironment
-    public init(defaults: UserDefaults? = .flintGroup) {
-        var env = FlintRuleReloadEnvironment.live; env.defaults = defaults; self.env = env
+    // Resolve once per operation. A retained editor must not pin a failed suite
+    // or container lookup, or switch stores midway through a locked save.
+    private let resolve: () -> FlintRuleReloadEnvironment
+    public init() { resolve = { .live } }
+    public init(defaults: UserDefaults?) {
+        resolve = {
+            var env = FlintRuleReloadEnvironment.live
+            env.defaults = defaults
+            return env
+        }
     }
-    init(environment: FlintRuleReloadEnvironment) { env = environment }
+    init(environment: FlintRuleReloadEnvironment) { resolve = { environment } }
+    init(resolve: @escaping () -> FlintRuleReloadEnvironment) { self.resolve = resolve }
+
+    /// Only a verified absence of both the config and Sleep windows permits a new draft.
+    public func editorSnapshot() -> (config: FlintSleepConfig, rules: [FlintScheduleRule])? {
+        let env = resolve()
+        return FlintRuleStoreLock.withLock(environment: env) { () -> (FlintSleepConfig, [FlintScheduleRule])? in
+            guard let defaults = env.defaults else { return nil }
+            return FlintSleepPair.access(defaults, recover: true) { () -> (FlintSleepConfig, [FlintScheduleRule])? in
+                guard let all = env.observedRules(FlintScheduleRule.self) else { return nil }
+                do {
+                    let config = try self.savedConfig(defaults, rules: all, environment: env)
+                    return (config ?? .default, all.filter { $0.id == Self.nightID || $0.id == Self.morningID })
+                } catch { FlintStorageDiagnostics.note("Sleep configuration validation failed"); return nil }
+            } ?? nil
+        } ?? nil
+    }
+
+    private func savedConfig(_ defaults: UserDefaults, rules: [FlintScheduleRule],
+                             environment env: FlintRuleReloadEnvironment) throws -> FlintSleepConfig? {
+        let config = try FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults)
+        guard FlintRuleRecovery.available(Self.key + ".original.adr012", defaults: defaults,
+                                          directory: env.recoveryDirectory),
+              config != nil || (!rules.contains { $0.id.hasPrefix("sleep.") }
+                && defaults.ruleObject(Self.key + ".original.adr012") == nil) else {
+            throw FlintEmergencyPassError.scopeUnavailable
+        }
+        return config
+    }
 
     @discardableResult
     public func save(_ draft: FlintSleepConfig, confirmation: FlintRuleConfirmation? = nil,
                      origin: FlintRuleMutationOrigin = .background) -> FlintRuleMutationResult {
-        FlintRuleStoreLock.withLock(environment: env) {
+        saveWithReceipt(draft, confirmation: confirmation, origin: origin).result
+    }
+
+    public static let unconfirmedSave = "Sleep may have been saved. Your draft is here. Reopen Sleep to check before saving again."
+
+    public func saveWithReceipt(_ draft: FlintSleepConfig, confirmation: FlintRuleConfirmation?,
+                                origin: FlintRuleMutationOrigin) -> (result: FlintRuleMutationResult, config: FlintSleepConfig?) {
+        let env = resolve()
+        guard let defaults = env.defaults else { return (.unavailable, nil) }
+        var verified: FlintSleepConfig?
+        func saveLocked() -> FlintRuleMutationResult {
             guard draft.contractVersion == nil || draft.contractVersion == 12,
                   draft.revision.map({ $0 > 0 }) ?? true else { return .unavailable }
-            guard let defaults = self.env.defaults,
-                  FlintRuleRecovery.available(Self.key + ".original.adr012", defaults: defaults,
-                    directory: self.env.recoveryDirectory),
-                  let all = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules,
-                    from: defaults, at: self.env.clock.now(), recoveryDirectory: self.env.recoveryDirectory) else { return .unavailable }
+            guard let all = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules,
+                    from: defaults, at: env.clock.now(), recoveryDirectory: env.recoveryDirectory) else { return .unavailable }
             let previous: FlintSleepConfig?
-            if let raw = defaults.object(forKey: Self.key) {
-                guard let data = raw as? Data, let config = try? JSONDecoder().decode(FlintSleepConfig.self, from: data),
-                      config.contractVersion == nil || config.contractVersion == 12,
-                      (config.contractVersion == nil && config.revision == nil)
-                        || (config.contractVersion == 12 && (config.revision ?? 0) > 0) else { return .unavailable }
-                previous = config
-            } else {
-                guard defaults.object(forKey: Self.key + ".initialized") == nil,
-                      !all.contains(where: { $0.id.hasPrefix("sleep.") }) else { return .unavailable }
-                previous = nil
+            do { previous = try self.savedConfig(defaults, rules: all, environment: env) }
+            catch { return .unavailable }
+            // Compare inside both locks, before creating tickets or staging any
+            // changes. The placeholder and the first publication both say "1".
+            let current = previous.map { FlintSleepConfig.Origin.stored($0.revision) } ?? .absent
+            guard draft.origin == current, previous == nil || draft.revision == previous?.revision else {
+                return .staleRevision
             }
-            guard draft.revision == previous?.revision || previous == nil else { return .staleRevision }
+            guard (previous?.revision ?? 0) < Int.max else { return .unavailable }
             if draft.enabled, draft.sleepAssist != .off, let issue = draft.schedule.issues.first { return .invalid(issue.message) }
             let oldNight = all.first { $0.id == Self.nightID }
             let oldMorning = all.first { $0.id == Self.morningID }
             let legacy = draft.contractVersion == nil
-            let nightTier = draft.nightBreakLevel ?? (legacy ? oldNight?.breakLevel : nil)
+            let nightTier = draft.nightBreakLevel ?? (legacy || oldNight?.enabled == true ? oldNight?.breakLevel : nil)
                 ?? (legacy ? (draft.sleepAssist == .fullAssist ? .hardcore : .harder)
                     : (draft.sleepAssist == .fullAssist ? .harder : .easy))
-            let morningTier = draft.morningBreakLevel ?? (legacy ? oldMorning?.breakLevel : nil) ?? (legacy ? .hardcore : .harder)
-            let selection = FlintGroupStore()?.loadAppGroups().first { $0.id == draft.allowGroupID }?.selection ?? FamilyActivitySelection()
+            let morningTier = draft.morningBreakLevel ?? (legacy || oldMorning?.enabled == true ? oldMorning?.breakLevel : nil)
+                ?? (legacy ? .hardcore : .harder)
+            guard let groups = FlintGroupStore(projectionDefaults: defaults).loadAppGroupsIfAvailable() else { return .unavailable }
+            let selected = groups.first { $0.id == draft.allowGroupID }
+            let nightWindow = draft.enabled && draft.sleepAssist != .off ? draft.schedule : nil
+            let morningWindow = Self.morningWindow(draft)
+            if (nightWindow != nil || morningWindow != nil),
+               draft.allowGroupID != nil, selected == nil, draft.allowGroupID != previous?.allowGroupID {
+                return .staleRevision
+            }
+            let selection = selected?.selection ?? FamilyActivitySelection()
             var mutations: [FlintRuleArbiter.Mutation<FlintScheduleRule>] = []
             func add(_ id: String, _ old: FlintScheduleRule?, _ window: FlintSchedule?, _ tier: BreakLevel, _ name: String) {
                 if let window {
@@ -55,40 +103,60 @@ public final class FlintSleepRulesController {
                     mutations.append(.init(id: id, proposed: rule, action: .edit, expectedRevision: old?.revision ?? 1))
                 } else if let old { mutations.append(.init(id: id, proposed: nil, action: .delete, expectedRevision: old.revision)) }
             }
-            add(Self.nightID, oldNight, draft.enabled && draft.sleepAssist != .off ? draft.schedule : nil, nightTier, "Sleep Mode")
-            add(Self.morningID, oldMorning, Self.morningWindow(draft), morningTier, "Morning Assist")
+            add(Self.nightID, oldNight, nightWindow, nightTier, "Sleep Mode")
+            add(Self.morningID, oldMorning, morningWindow, morningTier, "Morning Assist")
             // R-26: Sleep takes its allowed apps from a saved group, so its refusal says where to
             // choose them. Any save that keeps a window needs them (the arbiter checks each enabled
-            // window too); turning Sleep off removes both windows and is never blocked by this.
+            // window too). Removing a window is subject to the global deletion veto.
             if mutations.contains(where: { $0.proposed?.enabled == true }),
-               self.env.validateSelection(selection, .allowList) == .emptyAllowList {
+               env.validateSelection(selection, .allowList) == .emptyAllowList {
                 return .invalid(Self.allowedAppsRequired)
             }
+            // Defaults govern proposed windows. An inactive window keeps the
+            // user's exact choice, including absence, even during legacy migration.
+            var saved = draft
+            saved.prepareForPublication(revision: (previous?.revision ?? 0) + 1)
+            if nightWindow != nil { saved.nightBreakLevel = nightTier }
+            if morningWindow != nil { saved.morningBreakLevel = morningTier }
             let context = [String(draft.revision ?? 0), draft.enabled.description, draft.sleepAssist.rawValue,
                 draft.morningAssist.rawValue, draft.allowGroupID ?? "none", String(draft.morningAssistMinutes),
-                nightTier.rawValue, morningTier.rawValue, draft.schedule.daysOfWeek.sorted().map(String.init).joined(separator: ",")]
+                saved.nightBreakLevel?.rawValue ?? "none", saved.morningBreakLevel?.rawValue ?? "none",
+                draft.schedule.daysOfWeek.sorted().map(String.init).joined(separator: ",")]
                 .joined(separator: "|")
-            if previous?.contractVersion == nil, let original = defaults.data(forKey: Self.key) {
+            if previous?.contractVersion == nil, let original = FlintSleepPair.configData(in: defaults) {
                 guard FlintRuleRecovery.retain(original, key: Self.key + ".original.adr012",
-                    defaults: defaults, directory: self.env.recoveryDirectory) else { return .unavailable }
+                    defaults: defaults, directory: env.recoveryDirectory) else { return .unavailable }
             }
-            let result = mutations.isEmpty ? FlintRuleMutationResult.applied
-                : FlintRuleArbiter(environment: self.env).mutate(mutations, confirmation: confirmation, context: context, origin: origin)
-            guard result.didSave else { return result }
-            var saved = draft
-            saved.revision = (previous?.revision ?? 0) + 1; saved.contractVersion = 12
-            saved.nightBreakLevel = nightTier; saved.morningBreakLevel = morningTier
             guard let data = try? JSONEncoder().encode(saved) else { return .unavailable }
-            defaults.set(data, forKey: Self.key)
-            guard defaults.flintSynchronize() else { return .unavailable }
-            defaults.set(1, forKey: Self.key + ".initialized")
-            return defaults.flintSynchronize() ? result : .unavailable
+            let outcome: FlintRuleMutationResult
+            if mutations.isEmpty {
+                guard env.acceptSave(), Self.persist(data, in: defaults) else { return .unavailable }
+                outcome = .applied
+            } else {
+                outcome = FlintRuleArbiter(environment: env).mutate(mutations, confirmation: confirmation,
+                    context: context, origin: origin, sleepData: data)
+            }
+            guard outcome.didSave else { return outcome }
+            // The rename already committed. Never roll back protection or
+            // automatically retry when only the final observation failed.
+            guard FlintSleepPair.verifiesPublished(saved, in: defaults) else { return .invalid(Self.unconfirmedSave) }
+            verified = saved
+            return outcome
+        }
+        let result = FlintRuleStoreLock.withLock(environment: env) {
+            FlintSleepPair.access(defaults, recover: true, saveLocked) ?? .unavailable
         } ?? .unavailable
+        return (result, result.didSave ? verified : nil)
+    }
+
+    /// Called under the rule lock, before the arbiter retires any previous registration.
+    static func persist(_ data: Data, in defaults: UserDefaults) -> Bool {
+        FlintSleepPair.access(defaults) { FlintSleepPair.commit(data, in: defaults) } == true
     }
 
     public func cancel(confirmation: FlintRuleConfirmation? = nil) {
         guard let confirmation else { return }
-        let arbiter = FlintRuleArbiter(environment: env)
+        let arbiter = FlintRuleArbiter(environment: resolve())
         _ = arbiter.cancel(FlintScheduleRule.self, id: Self.nightID, confirmation: confirmation)
         _ = arbiter.cancel(FlintScheduleRule.self, id: Self.morningID, confirmation: confirmation)
     }

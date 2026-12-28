@@ -1,5 +1,6 @@
 #if canImport(AppIntents) && canImport(FamilyControls) && canImport(ManagedSettings) && canImport(DeviceActivity)
 import AppIntents
+import FamilyControls
 import FlintCore
 
 /// A whole Pomodoro focus/rest chain: one commitment spanning every focus round and the planned
@@ -44,21 +45,123 @@ struct StartPomodoroIntent: AppIntent {
         }
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let saved = FlintPomodoroConfig.load()
+    enum ValidatedInput: Equatable {
+        case chain(FlintPomodoroPlan)
+        case singleRound(FlintPomodoroConfig)
+    }
+
+    /// Pure validation reused by `perform()` and unit tests: rejects non-positive or out-of-range
+    /// focus minutes, explicit non-positive/out-of-range rounds (while preserving omitted rounds as
+    /// 1), out-of-range rest inputs, and unpaired/out-of-range long-rest inputs before any
+    /// arithmetic or single-round fallback.
+    static func validateInput(
+        focusMinutes: Int,
+        restMinutes: Int?,
+        rounds: Int?,
+        longRestMinutes: Int?,
+        longRestEvery: Int?,
+        saved: FlintPomodoroConfig
+    ) throws -> ValidatedInput {
+        guard focusMinutes > 0, focusMinutes <= FlintShortcutsRunner.maxSessionMinutes else {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        let resolvedRounds = rounds ?? 1
+        guard (1...FlintPomodoroPlan.roundsRange.upperBound).contains(resolvedRounds) else {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if (longRestMinutes != nil) != (longRestEvery != nil) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if let restMinutes, !FlintPomodoroPlan.restRange.contains(restMinutes) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if let longRestMinutes, !FlintPomodoroPlan.longRestRange.contains(longRestMinutes) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if let longRestEvery, !(2...(FlintPomodoroPlan.roundsRange.upperBound - 1)).contains(longRestEvery) {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        if resolvedRounds == 1 {
+            guard longRestMinutes == nil, longRestEvery == nil else {
+                throw FlintShortcutsError.invalidPomodoroPlan
+            }
+            let effectiveRest = restMinutes
+                ?? (FlintPomodoroPlan.restRange.contains(saved.breakMinutes)
+                    ? saved.breakMinutes
+                    : FlintPomodoroConfig.standard.breakMinutes)
+            let config = FlintPomodoroConfig(
+                focusMinutes: focusMinutes,
+                breakMinutes: effectiveRest,
+                rounds: 1,
+                longRestMinutes: nil,
+                longRestEvery: nil
+            )
+            return .singleRound(config)
+        }
         let config = FlintPomodoroConfig(
             focusMinutes: focusMinutes,
             breakMinutes: restMinutes ?? saved.breakMinutes,
-            rounds: rounds ?? 1,
+            rounds: resolvedRounds,
             longRestMinutes: longRestMinutes,
-            longRestEvery: longRestMinutes == nil ? nil : (longRestEvery ?? saved.longRestEvery)
+            longRestEvery: longRestEvery
+        )
+        guard let plan = FlintPomodoroPlan(config: config) else {
+            throw FlintShortcutsError.invalidPomodoroPlan
+        }
+        return .chain(plan)
+    }
+
+    static func prepareValidated(
+        focusMinutes: Int,
+        restMinutes: Int?,
+        rounds: Int?,
+        longRestMinutes: Int?,
+        longRestEvery: Int?,
+        appGroupID: String?,
+        requestID: String?,
+        saved: FlintPomodoroConfig = FlintPomodoroConfig.load(),
+        controller: FlintSessionController = FlintSessionController(),
+        selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil
+    ) throws -> (ValidatedInput, FlintShortcutsRunner.PreparedStart) {
+        let validated = try validateInput(
+            focusMinutes: focusMinutes,
+            restMinutes: restMinutes,
+            rounds: rounds,
+            longRestMinutes: longRestMinutes,
+            longRestEvery: longRestEvery,
+            saved: saved
+        )
+        let level = BreakLevel.easy
+        switch validated {
+        case let .chain(plan):
+            let prepared = try FlintShortcutsRunner.prepare(
+                FlintShortcutsRunner.pomodoroRequest(plan, appGroupID: appGroupID, breakLevel: level),
+                source: .pomodoro, requestID: requestID, pomodoro: plan,
+                controller: controller, selectionResolver: selectionResolver)
+            return (validated, prepared)
+        case let .singleRound(config):
+            let request = FlintShortcutsRunner.pomodoroRoundRequest(config, appGroupID: appGroupID, breakLevel: level)
+            let prepared = try FlintShortcutsRunner.prepare(
+                request, source: .pomodoro, requestID: requestID,
+                controller: controller, selectionResolver: selectionResolver)
+            return (validated, prepared)
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let (validated, prepared) = try Self.prepareValidated(
+            focusMinutes: focusMinutes,
+            restMinutes: restMinutes,
+            rounds: rounds,
+            longRestMinutes: longRestMinutes,
+            longRestEvery: longRestEvery,
+            appGroupID: appGroup?.id,
+            requestID: requestID
         )
         let level = BreakLevel.easy
         do {
-            if let plan = FlintPomodoroPlan(config: config) {
-                let prepared = try FlintShortcutsRunner.prepare(
-                    FlintShortcutsRunner.pomodoroRequest(plan, appGroupID: appGroup?.id, breakLevel: level),
-                    source: .pomodoro, requestID: requestID, pomodoro: plan)
+            switch validated {
+            case let .chain(plan):
                 _ = try await startConfirmingIfNeeded(
                     { try FlintShortcutsRunner.start(prepared, confirmed: $0) },
                     hardcore: level == .hardcore, minutes: plan.totalMinutes, replaying: prepared.replaying)
@@ -66,18 +169,13 @@ struct StartPomodoroIntent: AppIntent {
                     return .result(dialog: "This Pomodoro chain is already running.")
                 }
                 return .result(dialog: "Pomodoro started: \(plan.rounds) rounds of \(plan.focusMinutes) minutes with \(Self.restText(plan)) rests. \(plan.totalMinutes) minutes in all.")
+            case let .singleRound(config):
+                _ = try await startConfirmingIfNeeded(
+                    { try FlintShortcutsRunner.start(prepared, confirmed: $0) },
+                    hardcore: level == .hardcore, minutes: config.focusMinutes, replaying: prepared.replaying)
+                if prepared.replaying { return .result(dialog: "This request’s focus session is already running.") }
+                return .result(dialog: "Focus session started. Blocking for \(config.focusMinutes) minutes.")
             }
-            // A chain the plan bounds reject is refused with its limits rather than silently run
-            // as something else; only a single round is an ordinary focus session.
-            guard config.rounds <= 1 else { throw FlintShortcutsError.invalidPomodoroPlan }
-            let request = FlintShortcutsRunner.pomodoroRoundRequest(config, appGroupID: appGroup?.id,
-                                                                   breakLevel: level)
-            let prepared = try FlintShortcutsRunner.prepare(request, source: .pomodoro, requestID: requestID)
-            _ = try await startConfirmingIfNeeded(
-                { try FlintShortcutsRunner.start(prepared, confirmed: $0) },
-                hardcore: level == .hardcore, minutes: config.focusMinutes, replaying: prepared.replaying)
-            if prepared.replaying { return .result(dialog: "This request's focus session is already running.") }
-            return .result(dialog: "Focus session started. Blocking for \(config.focusMinutes) minutes.")
         } catch FlintSessionError.startAlreadyEnded(_, _) {
             return .result(dialog: "This request already ended. It wasn't started again.")
         }

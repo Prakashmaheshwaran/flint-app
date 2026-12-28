@@ -9,7 +9,7 @@ enum FlintAppearance {
         let bone = FlintBrand.boneUI
         let nav = UINavigationBarAppearance()
         nav.configureWithTransparentBackground()
-        nav.backgroundColor = UIColor(FlintBrand.ground).withAlphaComponent(0.92)
+        nav.backgroundColor = FlintBrand.groundUI.withAlphaComponent(0.92)
         nav.shadowColor = .clear
         if let display = UIFont(name: "ShipporiMincho-Regular", size: 30) {
             nav.largeTitleTextAttributes = [.font: display, .foregroundColor: bone]
@@ -31,8 +31,8 @@ enum FlintAppearance {
         UISwitch.appearance().onTintColor = FlintBrand.emberUI
 
         let segmented = UISegmentedControl.appearance()
-        segmented.selectedSegmentTintColor = UIColor(FlintBrand.segment)
-        segmented.backgroundColor = UIColor(FlintBrand.bone(0.05))
+        segmented.selectedSegmentTintColor = FlintBrand.segmentUI
+        segmented.backgroundColor = FlintBrand.boneUI.withAlphaComponent(0.05)
         if let font = UIFont(name: "HankenGrotesk-Medium", size: 14) {
             segmented.setTitleTextAttributes([.font: font, .foregroundColor: bone], for: .selected)
             segmented.setTitleTextAttributes([.font: font, .foregroundColor: FlintBrand.mistUI], for: .normal)
@@ -41,7 +41,7 @@ enum FlintAppearance {
 }
 
 extension View {
-    /// Night-palette treatment for `Form`/`List` screens: ground behind, quiet card rows,
+    /// Adaptive treatment for `Form`/`List` screens: ground behind, quiet card rows,
     /// Hanken Grotesk body, ember controls.
     func flintForm() -> some View {
         self

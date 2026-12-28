@@ -138,23 +138,17 @@ final class FlintUserDefaultsSynchronizeFallbackTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode([FlintSession].self, from: raw), [session])
     }
 
-    /// The initialization receipt's never-used proof write goes through the same seam: the exact
-    /// sequence `prepareLegacyDomains` performs must read back on the App Group domain, so an
-    /// upgrading install no longer fails initialization on iOS 27.
-    func testNeverUsedProofReadsBackOnTheAppGroupDomain() throws {
-        guard let shared = UserDefaults.flintGroup else {
-            throw XCTSkip("test host has no App Group container")
-        }
+    /// Legacy suites flush the proof to defaults. The live indexed path below
+    /// must never rely on this projection or modify the host's real quota.
+    func testNeverUsedProofReadsBackOnLegacyDefaults() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let defaults = h.defaults
+        var env = h.environment
+        env.installationEvidence = { true }
         let key = FlintRuleStoreKey.openLimits.neverUsed
-        let previous = shared.object(forKey: key)
-        defer {
-            if let previous { shared.set(previous, forKey: key) }
-            else { shared.removeObject(forKey: key) }
-        }
-        shared.set(FlintRuleInitialization.neverUsedProof, forKey: key)
-        XCTAssertTrue(shared.flintSynchronize(),
-            "the receipt write must flush successfully, or initialization refuses to start")
-        XCTAssertEqual(shared.data(forKey: key), FlintRuleInitialization.neverUsedProof)
+        XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: env))
+        XCTAssertEqual(defaults.data(forKey: key), FlintRuleInitialization.neverUsedProof)
+        XCTAssertEqual(defaults.ruleObject(key) as? Data, FlintRuleInitialization.neverUsedProof)
     }
 
     /// An explicitly named suite must never be redirected to the App Group domain.
@@ -170,22 +164,99 @@ final class FlintUserDefaultsSynchronizeFallbackTests: XCTestCase {
             "a named suite never writes the App Group domain")
     }
 
-    /// A migrated production call site: the removal-guard preference round-trips through the
-    /// real App Group domain, and a store whose flush genuinely fails still reports unavailable
-    /// so the anti-removal preference can never claim success when nothing landed.
+    #if DEBUG
+    private final class IndexedSuite: UserDefaults, FlintRuleIndexFixture {
+        let pairDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        func permits(_ step: FlintSleepPair.Step) -> Bool { true }
+    }
+
+    func testUpgradeWritesIndexedNeverUsedProofOverStaleLegacyProjection() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let indexed = try XCTUnwrap(IndexedSuite(suiteName: h.suite))
+        try FileManager.default.createDirectory(at: indexed.pairDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: indexed.pairDirectory) }
+        var env = h.environment
+        env.defaults = indexed
+        let key = FlintRuleStoreKey.openLimits.neverUsed
+        let stale = Data("legacy".utf8)
+        indexed.set(stale, forKey: key)
+        XCTAssertEqual(indexed.ruleObject(key) as? Data, stale)
+        // Existing sibling evidence routes through per-domain upgrade initialization.
+        XCTAssertTrue(indexed.commitRuleValues([FlintProtectionLedger.initializedMarkerKey: 1.0]))
+        XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: env))
+        let values = try XCTUnwrap(FlintRuleIndex.access(in: indexed.pairDirectory))
+        XCTAssertEqual(values[key] as? Data, FlintRuleInitialization.neverUsedProof)
+        XCTAssertEqual(values[FlintRuleStoreKey.openLimits.rawValue] as? Data, Data("[]".utf8))
+        XCTAssertEqual(indexed.ruleObject(key) as? Data, FlintRuleInitialization.neverUsedProof)
+        XCTAssertEqual(indexed.data(forKey: key), stale)
+    }
+
+    func testBootlessPolicyInitializesIndexedRulesBeforeReadingScope() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let indexed = try XCTUnwrap(IndexedSuite(suiteName: h.suite))
+        try FileManager.default.createDirectory(at: indexed.pairDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: indexed.pairDirectory) }
+        var env = h.environment
+        env.defaults = indexed
+        let clock = FlintClock(now: { h.now }, monotonic: { h.monotonic },
+                               bootSessionID: { nil }, calendar: { h.clock.calendar() })
+        env.clock = clock
+        let ledger = FlintProtectionLedger(directory: h.directory.appendingPathComponent("ledger"),
+            clock: clock, initializedMarker: { h.marker }, setInitializedMarker: { h.marker = $0 },
+            migrate: { $0.importLegacyPass(.absent, at: $1) })
+        env.ledger = { ledger }
+        func opens() -> [FlintOpenLimitRule]? {
+            FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: indexed,
+                at: h.now, migrating: false, recoveryDirectory: h.recoveryDirectory,
+                nativeActivities: [], ledgerState: { nil })
+        }
+        XCTAssertNil(opens())
+        var reads = 0
+        let controller = FlintEmergencyPassController(environment: .init(
+            ledger: { ledger }, clock: clock, scope: { _, instant in
+                reads += 1
+                XCTAssertNil(instant.bootID)
+                let schedules = FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules,
+                    from: indexed, at: h.now, migrating: false, recoveryDirectory: h.recoveryDirectory,
+                    nativeActivities: [], ledgerState: { nil })
+                let limits = FlintDesiredRules.load(FlintLimitRule.self, key: .limits,
+                    from: indexed, at: h.now, migrating: false, recoveryDirectory: h.recoveryDirectory,
+                    nativeActivities: [], ledgerState: { nil })
+                guard schedules?.isEmpty == true, limits?.isEmpty == true, opens()?.isEmpty == true
+                else { throw FlintEmergencyPassError.scopeUnavailable }
+                return .init(revision: "fresh", sessions: [], rules: [], stores: [])
+            }, registerCarrier: { _, _, _ in XCTFail() }, terminate: { _, _ in XCTFail() },
+            release: { _ in XCTFail() }, resume: { _, _ in XCTFail() }, emit: { _ in XCTFail() },
+            transition: { work in
+                FlintRuleStoreLock.withLock(environment: env) { work(); return true } ?? false
+            }))
+        try controller.prepareOrdinaryPolicy().get()
+        XCTAssertEqual(reads, 1)
+        XCTAssertTrue(indexed.commitRuleValues([FlintRuleStoreKey.openLimits.rawValue: Data("bad".utf8)]))
+        XCTAssertThrowsError(try controller.prepareOrdinaryPolicy().get())
+        XCTAssertEqual(reads, 2)
+    }
+    #endif
+
+    /// Exercise the shared storage path without changing the host's removal preference.
     func testRemovalGuardStoreRoundTripsAndStillFailsLoudly() throws {
         typealias Preference = FlintRemovalGuardPreference
         let enabled = Preference(enabled: true, disclosedAt: Date(timeIntervalSince1970: 1_800_000_000),
                                  disclosureVersion: Preference.currentDisclosureVersion)
-        guard let shared = UserDefaults.flintGroup else {
-            throw XCTSkip("test host has no App Group container")
+        if let shared = UserDefaults.flintGroup {
+            XCTAssertTrue(Preference.Store.defaults(forSuite: FlintGroupStore.appGroupID) === shared)
         }
-        let previous = shared.object(forKey: Preference.key)
-        defer {
-            if let previous { shared.set(previous, forKey: Preference.key) }
-            else { shared.removeObject(forKey: Preference.key) }
-        }
-        let store = Preference.Store(defaults: shared)
+        #if DEBUG
+        // Restoring a UserDefaults key would leave the indexed preference enabled.
+        let suite = name("removal-index")
+        let indexed = try XCTUnwrap(IndexedSuite(suiteName: suite))
+        cleanups.append((suite, indexed))
+        try FileManager.default.createDirectory(at: indexed.pairDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: indexed.pairDirectory) }
+        let store = Preference.Store(defaults: indexed)
+        #else
+        let store = Preference.Store(defaults: try recording("removal"))
+        #endif
         try store.save(enabled)
         XCTAssertEqual(store.load(), .value(enabled, currentDisclosureVersion: Preference.currentDisclosureVersion))
         XCTAssertTrue(store.load().captureForNewCommitment)

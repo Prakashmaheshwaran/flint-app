@@ -63,20 +63,21 @@ final class FlintShieldConfiguration: ShieldConfigurationDataSource {
               let ledger = FlintProtectionLedger.appGroup(),
               case let .success(state) = ledger.peek() else { return nil }
         let inputs = FlintProtectionStatus.currentInputs(now: now, defaults: defaults, ledgerPass: state.pass)
+        guard let scopes = coverage(for: inputs) else { return nil }
         return FlintProtectionStatus.contributors(for: targetKey, inputs: inputs,
-                                                  coverageByCauseID: coverage(for: inputs))
+                                                  coverageByCauseID: scopes)
     }
 
     private func coverage(for inputs: FlintProtectionStatusBuilder.Inputs)
-        -> [String: FlintProtectionStatus.TargetScope] {
-        guard let group = FlintGroupStore() else { return [:] }
+        -> [String: FlintProtectionStatus.TargetScope]? {
+        guard let group = FlintGroupStore(), let rules = group.loadRules() else { return nil }
         let selection = inputs.activeSession.flatMap { group.loadSessionSelection(sessionID: $0.session.id) }
         // Read the session's own frozen selection and its recorded mode — never the mutable
         // picker — so an Allow List session's kept apps never read as blocked by it.
         return FlintProtectionStatus.coverageScopes(for: .init(
             protection: inputs, sessionSelection: selection,
             sessionAllowListMode: inputs.activeSession?.session.isAllowList ?? false,
-            schedules: group.loadRules(), timeLimits: group.loadLimits(),
+            schedules: rules, timeLimits: group.loadLimits(),
             openLimits: FlintOpenLimitRule.loadAll()
         ))
     }

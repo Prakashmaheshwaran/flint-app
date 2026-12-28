@@ -18,6 +18,21 @@ struct SleepModeView: View {
     @ScaledMetric(relativeTo: .body) private var daySize = 44.0
 
     var body: some View {
+        Group {
+            if vm.hasDraft {
+                editor
+            } else {
+                ScrollView { status.padding(20) }
+                    .navigationTitle("Sleep")
+                    .background(SleepBackdrop())
+            }
+        }
+        .onAppear { vm.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
+        .ruleMutationFlow(vm.flow)
+    }
+
+    private var editor: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -29,8 +44,8 @@ struct SleepModeView: View {
                     .accessibilityLabel("Back")
                     Spacer()
                     Toggle("Sleep mode", isOn: $vm.config.enabled)
-                        .toggleStyle(EmberToggleStyle())
-                        .labelsHidden()
+                        .toggleStyle(EmberToggleStyle(showsLabel: false))
+                        .fixedSize()
                         .accessibilityLabel("Sleep mode")
                 }
                 .padding(.top, 8)
@@ -96,7 +111,7 @@ struct SleepModeView: View {
                     }
                     .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 10))
                     .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
                     .padding(.top, 10)
                 }
                 footnote(morningAssistFooter)
@@ -105,23 +120,38 @@ struct SleepModeView: View {
                 allowedApps.padding(.top, 10)
                 footnote(allowedAppsFooter)
 
-                Button("Save Sleep changes") { vm.applyNow() }
-                    .buttonStyle(EmberButtonStyle())
-                    .padding(.top, 24)
-
                 goodToKnow.padding(.top, 24)
-                savedProtection.padding(.top, 24)
+                if !vm.readFailed { savedProtection.padding(.top, 24) }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 40)
         }
         .background(SleepBackdrop())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 8) {
+                if let message = vm.saveMessage {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(FlintBrand.bone)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("sleep.save.result")
+                }
+                Button(action: vm.applyNow) {
+                    Text("Save Sleep changes")
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(EmberButtonStyle())
+                .disabled(vm.readFailed || vm.needsReopen)
+                .accessibilityIdentifier("sleep.save")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .background(FlintBrand.ground)
+        }
         .flintTabBarInset()
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
-        .onAppear { vm.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
-        .ruleMutationFlow(vm.flow)
     }
 
     private var summaryLine: String {
@@ -165,7 +195,7 @@ struct SleepModeView: View {
                         .foregroundStyle(on ? FlintBrand.onEmber : FlintBrand.bone)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(on ? FlintBrand.ember : FlintBrand.bone(0.12)))
+                            .strokeBorder(on ? FlintBrand.ember : FlintBrand.controlBorder))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(SleepPresentation.weekdayName(weekday)))
@@ -179,16 +209,16 @@ struct SleepModeView: View {
     @ViewBuilder private var status: some View {
         if let issue = vm.protectionIssue {
             // Beside the Retry button the message broke mid-word at accessibility sizes.
-            let large = dynamicTypeSize.isAccessibilitySize
+            let large = dynamicTypeSize.isAccessibilitySize || vm.readFailed
             (large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
                 Label("Needs attention — \(issue)", systemImage: "exclamationmark.triangle")
                     .font(FlintFont.text(13)).foregroundStyle(FlintBrand.danger)
                     .fixedSize(horizontal: false, vertical: true)
                 if !large { Spacer(minLength: 8) }
-                Button("Retry") { vm.retryRegistration() }
-                    .buttonStyle(GhostButtonStyle(height: 36))
-                    .accessibilityLabel("Retry Sleep registration")
-                    .accessibilityInputLabels([Text("Retry"), Text("Retry Sleep registration")])
+                Button(vm.readFailed ? vm.retryLabel : "Retry") { vm.retryRegistration() }
+                    .buttonStyle(GhostButtonStyle(height: 44))
+                    .accessibilityLabel(vm.retryLabel)
+                    .accessibilityInputLabels([Text("Retry"), Text(vm.retryLabel)])
             }
         } else if let note = vm.allowListNote {
             Label("Needs attention — \(note) Sleep keeps running as saved until you change it.",
@@ -197,10 +227,10 @@ struct SleepModeView: View {
                 .fixedSize(horizontal: false, vertical: true)
         } else if vm.nightWindowActiveNow {
             Label("Bedtime window is scheduled now", systemImage: "moon.zzz.fill")
-                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.ember)
+                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.emberText)
         } else if vm.morningWindowActiveNow {
             Label("Morning wind-up is scheduled now", systemImage: "sunrise.fill")
-                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.ember)
+                .font(FlintFont.text(13)).foregroundStyle(FlintBrand.emberText)
         } else if vm.nightArmed || vm.morningArmed {
             Label("Sleep windows registered with iOS", systemImage: "moon.stars")
                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
@@ -208,6 +238,12 @@ struct SleepModeView: View {
             Text("No Sleep or morning shield is scheduled.")
                 .font(FlintFont.text(13)).foregroundStyle(FlintBrand.mist)
         }
+        vm.retry.label
+        #if DEBUG
+        if vm.retry.storageDetails != nil {
+            DisclosureGroup("Details") { vm.retry.diagnosticText }
+        }
+        #endif
     }
 
     private var allowedApps: some View {
@@ -232,8 +268,8 @@ struct SleepModeView: View {
                 }
                 Spacer(minLength: 8)
                 let group = vm.savedGroups.first { $0.id == vm.config.allowGroupID }
-                if let group, !group.selection.flintPickedTargets.isEmpty {
-                    FlintAppIconStack(targets: group.selection.flintPickedTargets, size: 26,
+                if let group, !group.selection.applicationTokens.isEmpty {
+                    FlintAppIconStack(targets: group.selection.scheduleSelection(allowList: true).flintPickedTargets, size: 26,
                                       border: FlintBrand.card, limit: 3)
                 } else {
                     FlintChevron()
@@ -242,7 +278,7 @@ struct SleepModeView: View {
             .padding(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.border))
         }
         .accessibilityLabel("Allowed during Sleep, \(allowedGroupName)")
     }
@@ -263,12 +299,12 @@ struct SleepModeView: View {
                     .font(FlintFont.text(12))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
-                Label("No soundscapes, sleep stories or meditations — Flint v1 is a blocking control by design.",
-                      systemImage: "speaker.slash")
+                Label("Sleep blocks your selected apps during your sleep window.",
+                      systemImage: "moon.zzz")
                     .font(FlintFont.text(12))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Shield enforcement needs Screen Time access on a real device — the Simulator verifies UI and scheduling logic only.")
+                Text("Allow Screen Time access so Flint can block apps.")
                     .font(FlintFont.text(12))
                     .foregroundStyle(FlintBrand.stone)
                     .fixedSize(horizontal: false, vertical: true)
@@ -276,7 +312,7 @@ struct SleepModeView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(FlintBrand.border))
         }
     }
 
@@ -346,25 +382,33 @@ struct SleepModeView: View {
     }
 }
 
-/// M11's night sky above the background with a few quiet stars.
+/// Adaptive Sleep backdrop: starry night sky in dark mode, warm quiet ground in light mode.
 struct SleepBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        ZStack(alignment: .top) {
-            Color(hex: 0x08090D)
-            LinearGradient(stops: [
-                .init(color: Color(hex: 0x07080C), location: 0),
-                .init(color: Color(hex: 0x0E1016), location: 0.5),
-                .init(color: Color(hex: 0x0B0B0E), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            Canvas { ctx, size in
-                for (x, y, r, a) in [(40.0, 140.0, 0.9, 0.5), (330.0, 120.0, 1.0, 0.45),
-                                     (360.0, 460.0, 0.8, 0.35), (24.0, 420.0, 0.7, 0.3),
-                                     (290.0, 70.0, 0.7, 0.35)] {
-                    ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
-                             with: .color(FlintBrand.bone.opacity(a)))
+        Group {
+            if colorScheme == .dark {
+                ZStack(alignment: .top) {
+                    Color(hex: 0x08090D)
+                    LinearGradient(stops: [
+                        .init(color: Color(hex: 0x07080C), location: 0),
+                        .init(color: Color(hex: 0x0E1016), location: 0.5),
+                        .init(color: FlintBrand.ground, location: 1),
+                    ], startPoint: .top, endPoint: .bottom)
+                    Canvas { ctx, _ in
+                        for (x, y, r, a) in [(40.0, 140.0, 0.9, 0.5), (330.0, 120.0, 1.0, 0.45),
+                                             (360.0, 460.0, 0.8, 0.35), (24.0, 420.0, 0.7, 0.3),
+                                             (290.0, 70.0, 0.7, 0.35)] {
+                            ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
+                                     with: .color(FlintBrand.bone.opacity(a)))
+                        }
+                    }
+                    .frame(height: 520)
                 }
+            } else {
+                FlintGroundBackground(fadeHeight: 240, glow: 0.10)
             }
-            .frame(height: 520)
         }
         .ignoresSafeArea()
         .accessibilityHidden(true)
@@ -376,31 +420,49 @@ struct SleepBackdrop: View {
 @MainActor
 final class SleepModeViewModel: ObservableObject {
 
-    @Published var config: FlintSleepConfig
+    @Published var config: FlintSleepConfig {
+        didSet { if config != oldValue && !needsReopen { saveMessage = nil } }
+    }
+    @Published private(set) var saveMessage: String?
+    @Published private(set) var needsReopen = false
     @Published private(set) var savedGroups: [FlintAppGroup]
     @Published private(set) var armingReport: FlintArmingHealth.DomainReport?
     @Published private(set) var effectiveRules: [FlintScheduleRule] = []
-    let flow = RuleMutationFlow()
+    @Published private(set) var hasDraft = false
+    @Published private(set) var readFailed = false
+    @Published private(set) var retry = RetryFeedback()
+    var retryLabel: String { readFailed ? "Retry loading Sleep settings" : "Retry Sleep registration" }
+    let flow = RuleMutationFlow(reportsSavedRetry: false)
 
-    private let controller = SleepModeController()
+    private let controller: SleepModeController
 
     /// The tiers last taken from the saved rules; a tier picked here since then is kept.
     private var adoptedTiers: FlintSleepRulesController.TierAdoption?
 
-    init() {
-        config = FlintSleepConfig.load()
-        savedGroups = FlintGroupStore()?.loadAppGroups() ?? []
+    typealias Snapshot = (config: FlintSleepConfig, rules: [FlintScheduleRule])
+    private let snapshot: () -> Snapshot?
+    private let groups: () -> [FlintAppGroup]
+    private let health: () -> FlintArmingHealth.DomainReport?
+
+    init(controller: SleepModeController = .init(),
+         snapshot: @escaping () -> Snapshot? = { FlintSleepRulesController().editorSnapshot() },
+         groups: @escaping () -> [FlintAppGroup] = { FlintGroupStore()?.loadAppGroups() ?? [] },
+         health: @escaping () -> FlintArmingHealth.DomainReport? = { FlintGroupStore()?.loadArmingHealth().domains["schedules"] }) {
+        self.controller = controller
+        self.snapshot = snapshot
+        self.groups = groups
+        self.health = health
+        config = .default // Hidden until a verified snapshot supplies a draft.
+        savedGroups = groups()
         adoptedTiers = nil
         refreshHealth()
-        adoptTiersInForce(force: true)
     }
 
     /// Refresh the preset list and saved protection. The draft only takes tiers now in force
     /// that the user hasn't changed during this visit; rules are never written.
     func refresh() {
-        savedGroups = FlintGroupStore()?.loadAppGroups() ?? []
+        savedGroups = groups()
         refreshHealth()
-        adoptTiersInForce(force: false)
     }
 
     /// R-27: show and save the tier in force, including one changed in Rules, so a Sleep save
@@ -414,14 +476,58 @@ final class SleepModeViewModel: ObservableObject {
 
     /// Keep the draft until the user accepts the arbiter's confirmation/wait/deferral.
     func applyNow() {
-        let snapshot = config
-        flow.run(scope: "Sleep and Morning Assist", operation: { [controller] in controller.apply(snapshot, confirmation: $0) },
-            cancel: { [controller] in controller.cancel(confirmation: $0) }, onSaved: {
-                self.config = FlintSleepConfig.load(); self.refreshHealth(); self.adoptTiersInForce(force: true)
+        guard hasDraft, !readFailed, !needsReopen else { return }
+        let draft = config
+        flow.run(scope: "Sleep and Morning Assist", canRetrySave: true,
+            operation: { [weak self] ticket in
+                self?.save(draft, confirmation: ticket) ?? .unavailable
+            },
+            cancel: { [controller] in controller.cancel(confirmation: $0) }, onSaved: { [weak self] in
+                guard let message = self?.saveMessage else { return }
+                UIAccessibility.post(notification: .announcement, argument: message)
             })
     }
 
+    private func save(_ draft: FlintSleepConfig, confirmation: FlintRuleConfirmation?) -> FlintRuleMutationResult {
+        saveMessage = nil
+        guard draft == config, !needsReopen else { return .staleRevision }
+        guard !readFailed else { return .unavailable }
+        let receipt = controller.apply(draft, confirmation: confirmation)
+        guard receipt.result.didSave else {
+            switch receipt.result {
+            case .deletionBlocked: saveMessage = "Protection prevented turning off Sleep."
+            case .invalid(FlintSleepRulesController.unconfirmedSave): return unconfirmed()
+            case .invalid(let reason): saveMessage = reason
+            case .staleRevision: saveMessage = "Settings changed. Reopen Sleep to review them."
+            case .unavailable, .authorizedButNotSaved: saveMessage = "Sleep wasn’t saved. Your draft is here."
+            case .denied: saveMessage = "Protection prevented this change."
+            default: break // The confirmation sheet owns waits and deferrals.
+            }
+            return receipt.result
+        }
+        guard let saved = receipt.config, let current = snapshot(), current.config == saved else {
+            return unconfirmed()
+        }
+        let queued = current.rules.contains { $0.protection?.queuedChange != nil }
+        if case .queued = receipt.result, !queued { return unconfirmed() }
+        retry.clear()
+        effectiveRules = current.rules
+        armingReport = health()
+        config = saved
+        adoptTiersInForce(force: true)
+        saveMessage = queued ? "Sleep changes queued. Current protection stays in effect."
+            : "Sleep settings saved. Revision \(saved.revision ?? 0)."
+        return receipt.result
+    }
+
+    private func unconfirmed() -> FlintRuleMutationResult {
+        needsReopen = true
+        saveMessage = FlintSleepRulesController.unconfirmedSave
+        return .invalid(FlintSleepRulesController.unconfirmedSave)
+    }
+
     func cancelQueued(_ rule: FlintScheduleRule, expected: FlintRuleProtection) {
+        if !needsReopen { saveMessage = nil }
         flow.run(scope: rule.name, operation: { _ in
             let result = FlintSchedulesController().cancelQueuedChange(rule.id, expected: expected)
             self.refresh()
@@ -453,6 +559,10 @@ final class SleepModeViewModel: ObservableObject {
     }
 
     var protectionIssue: String? {
+        if readFailed {
+            return hasDraft ? "Your draft is still here. Saved protection is unavailable. Retry before saving."
+                : "Flint couldn’t read saved Sleep settings or schedules. Retry before saving."
+        }
         if let unavailable = armingReport?.failures.first(where: { $0.activityName == "schedules" }) { return unavailable.reason }
         let enabled = effectiveRules.filter(\.enabled)
         let names = enabled.map(\.monitorName)
@@ -467,15 +577,44 @@ final class SleepModeViewModel: ObservableObject {
     }
 
     func refreshHealth() {
-        effectiveRules = FlintSchedulesController().rules().filter {
-            $0.id == SleepModeController.nightRuleID || $0.id == SleepModeController.morningRuleID
+        retry.clear()
+        guard let snapshot = snapshot() else {
+            if !needsReopen { saveMessage = nil }
+            readFailed = true
+            effectiveRules = []
+            armingReport = nil
+            return
         }
-        armingReport = FlintGroupStore()?.loadArmingHealth().domains["schedules"]
+        readFailed = false
+        if !needsReopen && (snapshot.config != config || snapshot.rules.map(\.protection?.queuedChange) != effectiveRules.map(\.protection?.queuedChange)) {
+            saveMessage = nil
+        }
+        armingReport = health()
+        effectiveRules = snapshot.rules
+        if !hasDraft { config = snapshot.config }
+        if !needsReopen { adoptTiersInForce(force: !hasDraft) }
+        hasDraft = true
     }
 
     func retryRegistration() {
+        #if DEBUG
+        let details = FlintStorageDiagnostics.capture { retrySavedSettings() }
+        if readFailed { retry.storageDetails = details }
+        #else
+        retrySavedSettings()
+        #endif
+    }
+
+    private func retrySavedSettings() {
+        if readFailed {
+            refresh()
+            retry.report(readFailed ? "Sleep settings are still unavailable." : "Sleep settings reloaded.")
+            return
+        }
         _ = FlintSchedulesController().reload()
-        refreshHealth()
+        refresh()
+        retry.report(readFailed ? "Sleep settings are unavailable." :
+            protectionIssue == nil ? "Sleep registration checked." : "Sleep registration still needs attention.")
     }
 
     var nightWindowActiveNow: Bool {

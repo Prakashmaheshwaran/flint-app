@@ -2,6 +2,7 @@ import Foundation
 #if canImport(FamilyControls) && canImport(DeviceActivity)
 import FamilyControls
 import DeviceActivity
+import ManagedSettings
 
 extension FlintProtectionStatusBuilder.RuleInput {
     /// Projects only rule metadata; the FamilyActivitySelection never crosses this boundary.
@@ -72,8 +73,34 @@ extension FlintProtectionStatus {
             self.loadLedgerState = loadLedgerState
         }
 
+        /// Maps FamilyControls authorization status into the projection's three-state input:
+        /// `true` = positively authorized, `false` = known permission loss (`not_authorized`),
+        /// `nil` = authorization could not be read (`state_unavailable`).
+        ///
+        /// In the host app, `.notDetermined` means access was not granted or was revoked back to
+        /// undetermined and must report `false` (`not_authorized`). In an `.appex` extension
+        /// (monitor, shield action, shield configuration), `AuthorizationCenter.shared.authorizationStatus`
+        /// can read `.notDetermined` before XPC hydration even while protection is approved and
+        /// actively enforcing; return `nil` there while keeping `.denied` as `false` (`not_authorized`).
+        static func resolveAuthorization(_ status: AuthorizationStatus, isExtension: Bool) -> Bool? {
+            if #available(iOS 26.4, *), status == .approvedWithDataAccess { return true }
+            switch status {
+            case .approved:
+                return true
+            case .denied:
+                return false
+            case .notDetermined:
+                return isExtension ? nil : false
+            @unknown default:
+                return nil
+            }
+        }
+
         public static var system: Self {
-            Self(authorized: { AuthorizationCenter.shared.authorizationStatus == .approved },
+            let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
+            return Self(authorized: {
+                resolveAuthorization(AuthorizationCenter.shared.authorizationStatus, isExtension: isExtension)
+            },
                  registeredActivities: { Set(DeviceActivityCenter().activities.map(\.rawValue)) }, clock: .system)
         }
     }
@@ -202,6 +229,47 @@ extension FlintProtectionStatus {
                 active: current != nil, enforcing: openEnforcing[rule.id] == true,
                 opensAllowed: rule.opensAllowed)
         }
+        let instant = FlintLedgerInstant(wall: now, monotonic: clock.monotonic(), bootID: clock.bootSessionID())
+        if let cycle = state?.instagram, !cycle.installing, !cycle.retired, cycle.disabled != true,
+           let window = InstagramCycle.occurrence(now, calendar: clock.calendar()) {
+            let end = cycle.shieldEnd(instant, calendar: clock.calendar())
+            let required = InstagramRegistration(cycle, calendar: clock.calendar(), now: now).required
+            rules.append(.init(id: InstagramCycle.ruleID, kind: .timeLimit, displayName: "Instagram preset",
+                tier: .hardcore, armed: !cycle.needsRepair && cycle.pending != true, observed: required.isSubset(of: activities),
+                currentWindow: .init(start: window.start, end: end ?? window.end),
+                active: true, thresholdReached: end != nil, nextBoundary: end))
+        }
+        if let cooldowns = state?.usageCooldowns {
+            for rule in cooldowns.enabledRules {
+                let cooling = rule.isActiveCooldown(at: instant)
+                let end = rule.projectedCooldownEnd(at: instant)
+                let fallbackEnd = rule.meterWindowEnd ?? now.addingTimeInterval(FlintUsageCooldownRule.postCooldownWindowSpan)
+                rules.append(.init(id: rule.commitmentID, kind: .timeLimit, displayName: rule.name,
+                    tier: .hardcore, enabled: true, armed: !rule.needsRepair && !rule.pending && !rule.wakeUnavailable,
+                    observed: activities.contains(rule.meterActivity),
+                    currentWindow: .init(start: min(rule.anchor.wall, now), end: end ?? fallbackEnd),
+                    active: true, thresholdReached: cooling, nextBoundary: end))
+            }
+        }
+        if let block = state?.delayedBlock, !block.finished {
+            let phase = block.phase(at: instant)
+            switch phase {
+            case let .grace(until, blockEnd):
+                rules.append(.init(id: FlintDelayedBlock.commitmentID, kind: .oneShotSchedule, displayName: block.scopeName,
+                    tier: .hardcore, enabled: true, armed: !block.needsRepair,
+                    observed: activities.contains(block.activityName),
+                    currentWindow: nil, nextWindow: .init(start: until, end: blockEnd),
+                    enforcing: false, nextBoundary: until))
+            case let .blocking(until):
+                rules.append(.init(id: FlintDelayedBlock.commitmentID, kind: .oneShotSchedule, displayName: block.scopeName,
+                    tier: .hardcore, enabled: true, armed: !block.needsRepair,
+                    observed: activities.contains(block.activityName),
+                    currentWindow: .init(start: min(block.blockStart, now), end: max(until, now.addingTimeInterval(1))),
+                    nextWindow: nil, enforcing: true, nextBoundary: until))
+            case .finished:
+                break
+            }
+        }
         // Legacy sessions predate origin tracking; absent origins retain the app UI default.
         // The end shown and published is the logical one: a same-boot wall jump moves it (§9).
         // A frozen chain plan identifies a Pomodoro parent regardless of the caller's default.
@@ -244,7 +312,6 @@ extension FlintProtectionStatus {
             ?? false) || rules.contains { $0.isActive(at: now) }
         // Every caller, including App detail and the shield, observes pending work from the
         // same read-only authority. A caller cannot turn a durable pending flag off.
-        let instant = FlintLedgerInstant(wall: now, monotonic: clock.monotonic(), bootID: clock.bootSessionID())
         let recovering = state?.pass.status(at: instant, hasActiveCommitment: true).isRecovering ?? false
         let pending = state?.hasValidPassRecovery == true
             && state?.emergencyRecovery?.needsApplication(isRecovering: recovering) == true
@@ -255,11 +322,23 @@ extension FlintProtectionStatus {
             FlintProtectionStatusSnapshot.Pass($0,
                 at: instant, hasActiveCommitment: hasActiveCommitment)
         } ?? pass
-        return .init(now: now, quotaCalendar: quotaCalendar, activeSession: session,
+        var result = FlintProtectionStatusBuilder.Inputs(now: now, quotaCalendar: quotaCalendar, activeSession: session,
             recordUnreadable: unreadable, rules: rules,
             authorized: environment.authorized(),
             pass: projectedPass, timeIntegrity: verdict, available: defaults != nil,
             timeIntegrityApplies: timeIntegrityApplies, recoveryApplying: applying)
+        if let data = state?.instagram?.token, let token = try? JSONDecoder().decode(ApplicationToken.self, from: data) {
+            result.instagramTarget = targetKey(for: token)
+        }
+        if let cooldowns = state?.usageCooldowns {
+            for rule in cooldowns.enabledRules {
+                result.usageCooldownSelections[rule.commitmentID] = rule.selectionData
+            }
+        }
+        if let block = state?.delayedBlock, !block.finished {
+            result.delayedBlockSelection = block.selectionData
+        }
+        return result
     }
 }
 #endif

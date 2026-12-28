@@ -3,6 +3,15 @@ import Foundation
 import FamilyControls
 #endif
 
+enum FlintScheduleChecks {
+    static let domain = "scheduleChecks"
+    static let failed = "Schedule check could not be queued. Retry schedules."
+    static let pending = "Schedule check pending. Flint will retry when storage is available."
+    static func owns(_ failure: FlintArmingHealth.Failure) -> Bool {
+        failure.activityName == "schedules" && (failure.reason == failed || failure.reason == pending)
+    }
+}
+
 /// Shared App Group I/O — the only way the host app and the system extensions exchange state.
 /// Stores the `Codable` `FamilyActivitySelection` (the user's opaque token picks) and the list
 /// of configured sessions. Named `ManagedSettingsStore`s auto-share on iOS 16+, but the
@@ -14,7 +23,6 @@ public final class FlintGroupStore {
         static let selection = "flint.selection"
         static let sessions = "flint.sessions"
         static let activeSession = "flint.activeSession"
-        static let rules = FlintRuleStoreKey.schedules.rawValue
         static let limits = FlintRuleStoreKey.limits.rawValue
         static let appGroups = "flint.appGroups"
         static let emergencyPassLastUsed = "flint.emergencyPass.lastUsed"
@@ -24,11 +32,17 @@ public final class FlintGroupStore {
         static let armingHealth = "flint.armingHealth"
     }
 
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
+    init(projectionDefaults: UserDefaults) { defaults = projectionDefaults }
+
+    #if DEBUG
+    init(fixture: UserDefaults & FlintRuleIndexFixture) { defaults = fixture }
+    #endif
 
     /// Returns nil if the App Group is misconfigured (entitlement missing) — fail loudly in dev.
     public init?(suiteName: String = FlintGroupStore.appGroupID) {
-        if suiteName == FlintGroupStore.appGroupID, let shared = UserDefaults.flintGroup {
+        if suiteName == FlintGroupStore.appGroupID {
+            guard let shared = UserDefaults.flintGroup else { return nil }
             defaults = shared
             return
         }
@@ -52,11 +66,11 @@ public final class FlintGroupStore {
     public func saveActiveSession(_ session: FlintActiveSession) {
         // An encoding failure keeps the previous record instead of erasing it (ADR-012 §8).
         guard let data = try? JSONEncoder().encode(session) else { return }
-        defaults.set(data, forKey: Key.activeSession)
+        defaults.storeSessionProjection(data, key: Key.activeSession)
     }
 
     public func loadActiveSession() -> FlintActiveSession? {
-        guard let data = defaults.data(forKey: Key.activeSession) else { return nil }
+        guard let data = defaults.ruleObject(Key.activeSession) as? Data else { return nil }
         return try? JSONDecoder().decode(FlintActiveSession.self, from: data)
     }
 
@@ -64,17 +78,17 @@ public final class FlintGroupStore {
     /// decode or has the wrong type — so unreadable state is never mistaken for "no session"
     /// (ADR-012 §8).
     public func hasActiveSessionRecord() -> Bool {
-        defaults.object(forKey: Key.activeSession) != nil
+        defaults.ruleObject(Key.activeSession) != nil
     }
 
     /// Whether this suite shows the protection ledger's initialization marker: evidence the shared
     /// state was actually read, not a locked or unavailable container reading as empty.
     public func isProtectionStateReadable() -> Bool {
-        defaults.object(forKey: FlintProtectionLedger.initializedMarkerKey) != nil
+        (try? FlintProtectionLedger.marker(in: defaults)) != nil
     }
 
     public func clearActiveSession() {
-        defaults.removeObject(forKey: Key.activeSession)
+        defaults.storeSessionProjection(nil, key: Key.activeSession)
     }
 
     // MARK: Emergency pass
@@ -123,13 +137,102 @@ public final class FlintGroupStore {
 
     // MARK: Arming health (what DeviceActivity actually accepted)
 
+    // Health is advisory. Its failures must neither block policy commits nor
+    // resurrect a previous successful report. Keep issue identities independent
+    // of the health blob so an older acknowledgement cannot erase a new issue.
+    private func healthValues() -> [String: Any]? {
+        guard defaults.usesRuleIndex else { return [:] }
+        guard let directory = FlintSleepPair.directory(defaults) else { return nil }
+        return FlintRuleIndex.snapshot(in: directory, file: .health)
+    }
+
+    @discardableResult
+    private func saveHealthValues(_ values: [String: Any]) -> Bool {
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults) else { return false }
+            return FlintRuleIndex.access(in: directory, file: .health, replacing: values) != nil
+        }
+        for (key, value) in values { defaults.set(value, forKey: key) }
+        return defaults.flintSynchronize()
+    }
+
     public func saveArmingHealth(_ health: FlintArmingHealth) {
-        defaults.set(try? JSONEncoder().encode(health), forKey: Key.armingHealth)
+        guard let bytes = try? JSONEncoder().encode(health),
+              saveHealthValues([Key.armingHealth: bytes]) else {
+            FlintStorageDiagnostics.note("Arming report not saved"); return
+        }
     }
 
     public func loadArmingHealth() -> FlintArmingHealth {
-        guard let data = defaults.data(forKey: Key.armingHealth) else { return FlintArmingHealth() }
-        return (try? JSONDecoder().decode(FlintArmingHealth.self, from: data)) ?? FlintArmingHealth()
+        let values = healthValues()
+        guard let values else {
+            return .init(domains: [FlintScheduleChecks.domain: .init(attempted: 0, failures: [
+                .init(activityName: "schedules", reason: FlintScheduleChecks.failed)
+            ])])
+        }
+        let raw = values[Key.armingHealth] ?? defaults.object(forKey: Key.armingHealth)
+        let stored = (raw as? Data).flatMap { try? JSONDecoder().decode(FlintArmingHealth.self, from: $0) }
+        var health = stored ?? FlintArmingHealth()
+        let domain = FlintScheduleChecks.domain
+        var report = health.domains[domain] ?? .init(attempted: 0, failures: [], updatedAt: .distantPast)
+        for (key, reason) in Self.checkKeys {
+            let issue = values[key] ?? defaults.object(forKey: key)
+            let failure = FlintArmingHealth.Failure(activityName: "schedules", reason: reason)
+            guard issue != nil || report.failures.contains(failure) else { continue }
+            let version = issue == nil ? Self.legacyVersion(report) : issue as? String
+            report.failures.removeAll { $0 == failure }
+            let resolved = values[key + ".resolved"] ?? defaults.object(forKey: key + ".resolved")
+            if stored == nil || version == nil || (resolved as? String) != version {
+                report.failures.append(failure)
+            }
+            health.domains[domain] = report
+        }
+        if raw != nil && stored == nil {
+            health.domains[domain] = .init(attempted: 0, failures: [
+                .init(activityName: "schedules", reason: FlintScheduleChecks.failed)
+            ])
+        }
+        return health
+    }
+
+    // Each producer writes one new identity, never a load/modify/save of the
+    // shared health blob. Acknowledging an older identity cannot hide a later
+    // failure, even when storage pressure prevents acquiring the directory lease.
+    private static let checkKeys = [
+        "flint.scheduleChecks.failed": FlintScheduleChecks.failed,
+        "flint.scheduleChecks.pending": FlintScheduleChecks.pending
+    ]
+
+    private static func legacyVersion(_ report: FlintArmingHealth.DomainReport) -> String {
+        "legacy-\(report.updatedAt.timeIntervalSinceReferenceDate.bitPattern)"
+    }
+
+    func reportScheduleCheck(queued: Bool) {
+        let key = queued ? "flint.scheduleChecks.pending" : "flint.scheduleChecks.failed"
+        if !saveHealthValues([key: UUID().uuidString]) { FlintStorageDiagnostics.note("Schedule warning write failed") }
+    }
+
+    func scheduleCheckVersions() -> [String: String]? {
+        guard defaults.ruleReadReady, let values = healthValues(),
+              let data = (values[Key.armingHealth] ?? defaults.object(forKey: Key.armingHealth)) as? Data,
+              let health = try? JSONDecoder().decode(FlintArmingHealth.self, from: data) else { return nil }
+        var versions: [String: String] = [:]
+        for (key, reason) in Self.checkKeys {
+            if let value = values[key] ?? defaults.object(forKey: key) {
+                guard let id = value as? String, UUID(uuidString: id) != nil else { return nil }
+                versions[key] = id
+            } else if let report = health.domains[FlintScheduleChecks.domain],
+                      report.failures.contains(.init(activityName: "schedules", reason: reason)) {
+                versions[key] = Self.legacyVersion(report)
+            }
+        }
+        return versions
+    }
+
+    func resolveScheduleChecks(_ versions: [String: String]) -> Bool {
+        guard !versions.isEmpty, scheduleCheckVersions() == versions else { return false }
+        let resolved = Dictionary(uniqueKeysWithValues: versions.map { ($0.key + ".resolved", $0.value) })
+        return saveHealthValues(resolved) && scheduleCheckVersions() == versions
     }
 
     // MARK: Selection (opaque tokens)
@@ -146,41 +249,96 @@ public final class FlintGroupStore {
 
     // MARK: Scheduled rules
 
+    public static var scheduleStorageReady: Bool { FlintSleepPair.ready(.flintGroup) }
+
     @discardableResult
     public func saveRules(_ rules: [FlintScheduleRule]) -> Bool {
+        // Live policy must go through the arbiter, including whole-array replacement.
+        guard defaults !== UserDefaults.flintGroup else { return false }
         guard let data = try? JSONEncoder().encode(rules) else { return false }
-        defaults.set(data, forKey: Key.rules)
-        return true
+        return FlintSleepPair.access(defaults) {
+            FlintSleepPair.commit(rules: data, in: defaults)
+        } == true
     }
 
-    public func loadRules() -> [FlintScheduleRule] {
-        guard let data = defaults.data(forKey: Key.rules) else { return [] }
-        return (try? JSONDecoder().decode([FlintScheduleRule].self, from: data)) ?? []
+    public func loadRules() -> [FlintScheduleRule]? {
+        FlintDesiredRules.load(FlintScheduleRule.self, key: .schedules, from: defaults, migrating: false)
     }
 
     // MARK: Time limits
 
     @discardableResult
     public func saveLimits(_ limits: [FlintLimitRule]) -> Bool {
+        guard defaults !== UserDefaults.flintGroup else { return false }
+        if defaults.usesRuleIndex { return FlintDesiredRules.save(limits, key: .limits, to: defaults) }
         guard let data = try? JSONEncoder().encode(limits) else { return false }
         defaults.set(data, forKey: Key.limits)
         return true
     }
 
     public func loadLimits() -> [FlintLimitRule] {
-        guard let data = defaults.data(forKey: Key.limits) else { return [] }
+        guard let data = defaults.ruleObject(Key.limits) as? Data else { return [] }
         return (try? JSONDecoder().decode([FlintLimitRule].self, from: data)) ?? []
+    }
+
+    public func limitsIfAvailable() -> [FlintLimitRule]? {
+        FlintDesiredRules.load(FlintLimitRule.self, key: .limits, from: defaults, migrating: false)
+    }
+
+    public func openLimitsIfAvailable() -> [FlintOpenLimitRule]? {
+        FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: defaults, migrating: false)
     }
 
     // MARK: Saved app groups (presets)
 
     public func saveAppGroups(_ groups: [FlintAppGroup]) {
-        defaults.set(try? JSONEncoder().encode(groups), forKey: Key.appGroups)
+        // Legacy convenience API may add/update presets, never delete by omission.
+        func save() {
+            guard let current = loadAppGroupsIfAvailable(), current.allSatisfy({ old in
+                groups.contains { $0.id == old.id && $0.revision == old.revision }
+            }) else { return }
+            _ = saveVerified(groups)
+        }
+        #if canImport(DeviceActivity) && canImport(ManagedSettings)
+        if defaults === UserDefaults.flintGroup {
+            _ = FlintRuleStoreLock.withLock(environment: .live, save)
+            return
+        }
+        #endif
+        save()
+    }
+
+    func saveVerified(_ groups: [FlintAppGroup]) -> Bool {
+        guard Set(groups.map(\.id)).count == groups.count, groups.allSatisfy({ !$0.id.isEmpty }),
+              let data = try? JSONEncoder().encode(groups) else { return false }
+        if defaults.usesRuleIndex {
+            return defaults.commitRuleValues([Key.appGroups: data]) && loadAppGroupsIfAvailable() == groups
+        }
+        let before = defaults.object(forKey: Key.appGroups)
+        defaults.set(data, forKey: Key.appGroups)
+        guard defaults.flintSynchronize(), loadAppGroupsIfAvailable() == groups else {
+            defaults.set(before, forKey: Key.appGroups)
+            defaults.flintSynchronize()
+            return false
+        }
+        return true
+    }
+
+    public func loadAppGroupsIfAvailable() -> [FlintAppGroup]? {
+        guard defaults.ruleReadReady else { return nil }
+        if !defaults.usesRuleIndex, !defaults.flintSynchronize() { return nil }
+        guard let raw = defaults.ruleObject(Key.appGroups) else { return [] }
+        guard let data = raw as? Data, let groups = try? JSONDecoder().decode([FlintAppGroup].self, from: data),
+              Set(groups.map(\.id)).count == groups.count, groups.allSatisfy({ !$0.id.isEmpty }) else { return nil }
+        return groups
     }
 
     public func loadAppGroups() -> [FlintAppGroup] {
-        guard let data = defaults.data(forKey: Key.appGroups) else { return [] }
-        return (try? JSONDecoder().decode([FlintAppGroup].self, from: data)) ?? []
+        Self.loadAppGroups(from: defaults)
+    }
+
+    static func loadAppGroups(from defaults: UserDefaults) -> [FlintAppGroup] {
+        FlintGroupStore(projectionDefaults: defaults).loadAppGroupsIfAvailable() ?? []
     }
     #endif
 }

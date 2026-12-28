@@ -149,11 +149,12 @@ final class FlintWebRestrictionCreationTests: XCTestCase {
                 var result = deleting
                     ? arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: nil)
                     : arbiter.setEnabled(FlintScheduleRule.self, id: old.id, enabled: false, revision: old.revision, confirmation: nil)
-                if tier == .easy {
+                if deleting {
+                    guard case .deletionBlocked = result else { return XCTFail() }
+                    XCTAssertEqual(f.writer.stores[old.storeName], f.config)
+                } else if tier == .easy {
                     if case let .confirmationRequired(ticket, _) = result {
-                        result = deleting
-                            ? arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: ticket)
-                            : arbiter.setEnabled(FlintScheduleRule.self, id: old.id, enabled: false, revision: old.revision, confirmation: ticket)
+                        result = arbiter.setEnabled(FlintScheduleRule.self, id: old.id, enabled: false, revision: old.revision, confirmation: ticket)
                     }
                     XCTAssertEqual(result, .applied)
                     XCTAssertTrue(f.writer.stores.isEmpty)

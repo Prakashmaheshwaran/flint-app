@@ -2,8 +2,8 @@ import SwiftUI
 import FamilyControls
 import FlintCore
 
-/// The Start focus sheet: how long, what rests (Apple's picker), how hard it is to leave.
-/// M04: minutes dial, presets, the app card and the one ember action.
+/// The Start focus sheet: selection -> duration presets/custom (or Pomodoro) -> strictness and
+/// release terms -> pinned Start focus action.
 struct StartFocusSheet: View {
     @ObservedObject var vm: SessionViewModel
     let onClose: () -> Void
@@ -16,62 +16,102 @@ struct StartFocusSheet: View {
     private let durations = [25, 45, 60, 90]
 
     var body: some View {
-        ZStack {
-            FlintBrand.ground.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 0) {
-                FlintSheetGrabber()
+        GeometryReader { geometry in
+            let gutter: CGFloat = geometry.size.width <= 380 ? 16 : 20
+            ZStack {
+                FlintBrand.ground.ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 0) {
+                    FlintSheetGrabber()
 
-                HStack(alignment: .center) {
-                    Text("Start focus")
-                        .flintTitle(32)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 12)
-                    Button(action: onClose) {
-                        Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
-                    }
-                    .buttonStyle(CircleIconButtonStyle(size: 44, filled: true))
-                    .accessibilityLabel("Close")
-                }
-                .padding(.top, 10)
-
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        modeToggle.padding(.top, 24)
-                        if vm.isPomodoro {
-                            pomodoroSection.padding(.top, 14)
-                        } else {
-                            durationPicker.padding(.top, 18)
-                            presets.padding(.top, 18)
-                        }
-                        modeControl.padding(.top, 22)
-                        blockRow.padding(.top, 10)
-                        if !vm.allowListMode, !vm.savedGroups.isEmpty || vm.selectionCount > 0 {
-                            groupChips.padding(.top, 12)
-                        }
-                        if vm.allowListMode {
-                            Text("Only individually picked apps stay open. Everything else Screen Time can block is blocked, including websites; category and website picks aren't kept open.")
-                                .flintSecondary(12)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .lineSpacing(3)
-                                .padding(.horizontal, 4)
-                                .padding(.top, 10)
-                        }
-                        Text("Break level").flintSection().padding(.top, 26).padding(.horizontal, 4)
-                        breakLevels.padding(.top, 10)
-                        Text(note(for: vm.breakLevel))
-                            .flintSecondary(13)
+                    HStack(alignment: .center, spacing: 12) {
+                        Text("Start focus")
+                            .flintTitle(30)
                             .fixedSize(horizontal: false, vertical: true)
-                            .lineSpacing(3)
-                            .padding(.horizontal, 4)
-                            .padding(.top, 10)
-                        if typeSize.isAccessibilitySize { footer.padding(.top, 18) }
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer(minLength: 12)
+                        Button(action: onClose) {
+                            Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
+                        }
+                        .buttonStyle(CircleIconButtonStyle(size: 44, filled: true))
+                        .accessibilityLabel("Close")
+                    }
+                    .padding(.horizontal, gutter)
+                    .padding(.top, 10)
+
+                    ScrollView(showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 20) {
+                            modeToggle
+                                .padding(.horizontal, gutter)
+                                .padding(.top, 14)
+
+                            if vm.isPomodoro {
+                                pomodoroSection
+                                    .padding(.horizontal, gutter)
+                            } else {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    durationPicker
+                                        .padding(.horizontal, gutter)
+                                    presets(gutter: gutter)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                modeControl
+                                    .padding(.horizontal, gutter)
+                                blockRow
+                                    .padding(.horizontal, gutter)
+                                if !vm.allowListMode, !vm.savedGroups.isEmpty || vm.selectionCount > 0 {
+                                    groupChips(gutter: gutter)
+                                }
+                                if let groupFeedback = vm.groupFeedback {
+                                    Text(groupFeedback)
+                                        .font(FlintFont.text(13, weight: .medium))
+                                        .foregroundStyle(FlintBrand.danger)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, gutter + 4)
+                                }
+                                if vm.allowListMode {
+                                    Text("Only individually picked apps stay open. Everything else Screen Time can block is blocked, including websites; category and website picks aren't kept open.")
+                                        .flintSecondary(12)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .lineSpacing(3)
+                                        .padding(.horizontal, gutter + 4)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("Break level")
+                                    .flintSection()
+                                    .padding(.horizontal, 4)
+                                    .accessibilityAddTraits(.isHeader)
+                                breakLevels
+                                Text(note(for: vm.breakLevel))
+                                    .flintSecondary(13)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .lineSpacing(3)
+                                    .padding(.horizontal, 4)
+                            }
+                            .padding(.horizontal, gutter)
+
+                            if typeSize.isAccessibilitySize {
+                                footer
+                                    .padding(.horizontal, gutter)
+                                    .padding(.top, 6)
+                            }
+                        }
+                        .padding(.bottom, 20)
+                    }
+                    .accessibilityIdentifier("startFocus.scroll")
+
+                    if !typeSize.isAccessibilitySize {
+                        footer
+                            .padding(.horizontal, gutter)
+                            .padding(.top, 12)
+                            .padding(.bottom, 16)
+                            .background(FlintBrand.ground)
                     }
                 }
-
-                if !typeSize.isAccessibilitySize { footer.padding(.top, 12) }
             }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 16)
         }
         .presentationDragIndicator(.hidden)
         .familyActivityPicker(isPresented: $showPicker, selection: pickerSelection)
@@ -103,7 +143,21 @@ struct StartFocusSheet: View {
             Button("Save") { vm.saveSelectionAsGroup(name: groupName); groupName = "" }
             Button("Cancel", role: .cancel) { groupName = "" }
         }
-        .preferredColorScheme(.dark)
+        .sheet(item: Binding(
+            get: { vm.blockedGroupDeletion.map { GroupBlockedSheetItem(presentation: $0) } },
+            set: { if $0 == nil { vm.blockedGroupDeletion = nil } }
+        )) { item in
+            RuleDeletionGuardSheet(
+                presentation: item.presentation,
+                onCheckAgain: { vm.recheckBlockedGroupDeletion() },
+                onOpenEmergencyPass: {
+                    vm.blockedGroupDeletion = nil
+                    onClose()
+                },
+                onDismiss: { vm.blockedGroupDeletion = nil }
+            )
+        }
+        .onAppear { vm.refreshGroups() }
     }
 
     private var footer: some View {
@@ -142,10 +196,10 @@ struct StartFocusSheet: View {
         }
     }
 
-    // MARK: Duration (M04)
+    // MARK: Duration
 
     private var durationPicker: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 14) {
             HStack {
                 lessTime
                 Spacer(minLength: 8)
@@ -157,26 +211,28 @@ struct StartFocusSheet: View {
                                      count: typeSize.isAccessibilitySize ? 2 : 4), spacing: 8) {
                 ForEach(durations, id: \.self) { minutes in
                     Button("\(minutes)") { vm.durationMinutes = minutes }
-                        .buttonStyle(ChipButtonStyle(selected: vm.durationMinutes == minutes, height: 40, stretch: true))
+                        .buttonStyle(ChipButtonStyle(selected: vm.durationMinutes == minutes, height: 44, stretch: true))
                         .accessibilityLabel("\(minutes) minutes")
                         .accessibilityAddTraits(vm.durationMinutes == minutes ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 4)
         }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 
     private var durationValue: some View {
         VStack(spacing: 2) {
             Text("\(vm.durationMinutes)")
-                .font(FlintFont.display(88, relativeTo: .largeTitle))
-                .tracking(-2)
+                .font(FlintFont.display(72, relativeTo: .largeTitle))
+                .tracking(-1.8)
                 .monospacedDigit()
                 .foregroundStyle(FlintBrand.bone)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
             Text("MINUTES")
-                .font(FlintFont.text(12, weight: .semibold, relativeTo: .caption))
+                .font(FlintFont.text(11.5, weight: .semibold, relativeTo: .caption))
                 .tracking(2)
                 .foregroundStyle(FlintBrand.mist)
         }
@@ -188,7 +244,7 @@ struct StartFocusSheet: View {
         Button { vm.durationMinutes = max(5, vm.durationMinutes - 5) } label: {
             Image(systemName: "minus").font(.system(size: 17, weight: .medium))
         }
-        .buttonStyle(CircleIconButtonStyle(size: 52))
+        .buttonStyle(CircleIconButtonStyle(size: 48))
         .accessibilityLabel("Five minutes less")
     }
 
@@ -196,52 +252,64 @@ struct StartFocusSheet: View {
         Button { vm.durationMinutes = min(240, vm.durationMinutes + 5) } label: {
             Image(systemName: "plus").font(.system(size: 17, weight: .medium))
         }
-        .buttonStyle(CircleIconButtonStyle(size: 52))
+        .buttonStyle(CircleIconButtonStyle(size: 48))
         .accessibilityLabel("Five minutes more")
     }
 
-    // MARK: Presets (M04)
+    // MARK: Presets (full-bleed horizontal rail, no outer crop)
 
-    private var presets: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+    @ViewBuilder
+    private func presets(gutter: CGFloat) -> some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(presetChoices, id: \.name) { preset in
-                    Button {
-                        vm.durationMinutes = preset.minutes
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(preset.name)
-                            Text(minutesLabel(preset.minutes)).foregroundStyle(FlintBrand.mist)
-                        }
-                        .fixedSize()
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: vm.durationMinutes == preset.minutes, height: 38))
-                    .accessibilityLabel("\(preset.name), \(preset.minutes) minutes")
+                    presetChipButton(preset)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
+            .padding(.horizontal, gutter)
+            .padding(.vertical, 4)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(presetChoices, id: \.name) { preset in
+                        presetChipButton(preset)
+                    }
+                }
+                .padding(.horizontal, gutter)
+                .padding(.vertical, 6)
+            }
+            .accessibilityIdentifier("startFocus.presets")
         }
-        .scrollClipDisabledIfAvailable()
     }
 
-    private let presetChoices: [(name: String, minutes: Int)] = [("Deep study", 90), ("Commute", 30),
-                                                           ("Workout", 60), ("Reading", 30)]
+    private func presetChipButton(_ preset: (name: String, minutes: Int)) -> some View {
+        Button {
+            vm.durationMinutes = preset.minutes
+        } label: {
+            HStack(spacing: 5) {
+                Text(preset.name)
+                Text(minutesLabel(preset.minutes))
+                    .foregroundStyle(vm.durationMinutes == preset.minutes ? FlintBrand.onBone.opacity(0.75) : FlintBrand.mist)
+            }
+            .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+        }
+        .buttonStyle(ChipButtonStyle(selected: vm.durationMinutes == preset.minutes, height: 40))
+        .accessibilityLabel("\(preset.name), \(preset.minutes) minutes")
+    }
 
-    // MARK: Pomodoro (F01)
+    private let presetChoices: [(name: String, minutes: Int)] = [
+        ("Deep study", 90), ("Commute", 30), ("Workout", 60), ("Reading", 30)
+    ]
+
+    // MARK: Pomodoro
 
     private var modeToggle: some View {
-        HStack(spacing: 8) {
-            Button("Focus") { vm.isPomodoro = false }
-                .buttonStyle(ChipButtonStyle(selected: !vm.isPomodoro, height: 40, stretch: true))
-                .accessibilityLabel("Single focus session")
-                .accessibilityAddTraits(!vm.isPomodoro ? .isSelected : [])
-            Button("Pomodoro") { vm.isPomodoro = true }
-                .buttonStyle(ChipButtonStyle(selected: vm.isPomodoro, height: 40, stretch: true))
-                .accessibilityLabel("Pomodoro focus and rest chain")
-                .accessibilityAddTraits(vm.isPomodoro ? .isSelected : [])
-        }
-        .padding(.horizontal, 4)
+        FlintSegmented(
+            options: [(false, "Focus"), (true, "Pomodoro")],
+            selection: $vm.isPomodoro,
+            height: 40
+        )
+        .accessibilityLabel("Session type")
     }
 
     private var pomodoroSection: some View {
@@ -255,7 +323,6 @@ struct StartFocusSheet: View {
             }
             pomodoroRow("Rounds", value: vm.pomodoroRounds, unit: "", range: 2...8, step: 1) {
                 vm.pomodoroRounds = $0
-                // A long rest needs a round it can follow: every 2...(rounds - 1).
                 if $0 < 3 {
                     vm.pomodoroLongRestMinutes = nil
                     vm.pomodoroLongRestEvery = nil
@@ -265,28 +332,28 @@ struct StartFocusSheet: View {
             }
             if vm.pomodoroRounds > 2 { longRestControls }
             Text(pomodoroSummary)
-                .flintSecondary(12)
+                .flintSecondary(13)
                 .fixedSize(horizontal: false, vertical: true)
             Text("Rests are planned and part of this commitment: they can't be skipped, shortened or extended. Your break level applies to the whole chain, and stopping ends the remaining rounds.")
                 .flintSecondary(12)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("pomodoro.disclosure")
         }
-        .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(FlintBrand.card))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 
     private func pomodoroRow(_ title: String, value: Int, unit: String, range: ClosedRange<Int>,
                              step: Int, set: @escaping (Int) -> Void) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Text(title).font(FlintFont.text(15, weight: .semibold)).foregroundStyle(FlintBrand.bone)
             Spacer(minLength: 8)
             Button { set(max(range.lowerBound, value - step)) } label: {
                 Image(systemName: "minus").font(.system(size: 13, weight: .semibold))
             }
-            .buttonStyle(CircleIconButtonStyle(size: 36))
+            .buttonStyle(CircleIconButtonStyle(size: 44))
             .accessibilityLabel("Less \(title.lowercased())")
             Text(unit.isEmpty ? "\(value)" : "\(value) \(unit)")
                 .font(FlintFont.text(16, weight: .semibold))
@@ -296,7 +363,7 @@ struct StartFocusSheet: View {
             Button { set(min(range.upperBound, value + step)) } label: {
                 Image(systemName: "plus").font(.system(size: 13, weight: .semibold))
             }
-            .buttonStyle(CircleIconButtonStyle(size: 36))
+            .buttonStyle(CircleIconButtonStyle(size: 44))
             .accessibilityLabel("More \(title.lowercased())")
         }
         .accessibilityElement(children: .contain)
@@ -312,7 +379,7 @@ struct StartFocusSheet: View {
                 })) {
                 Text("Long rest").font(FlintFont.text(15, weight: .semibold)).foregroundStyle(FlintBrand.bone)
             }
-            .tint(FlintBrand.ember)
+            .toggleStyle(EmberToggleStyle())
             if vm.pomodoroLongRestMinutes != nil {
                 pomodoroRow("Long rest", value: vm.pomodoroLongRestMinutes ?? 15, unit: "min",
                             range: max(5, vm.pomodoroRestMinutes)...60, step: 5) {
@@ -337,20 +404,16 @@ struct StartFocusSheet: View {
         minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes)m"
     }
 
-    // MARK: Mode and apps (M04/M05)
+    // MARK: Mode and apps
 
-    /// Block list (what rests) or Allow List (what stays open). Both are immediate sessions with
-    /// the same tier rights; only the shield's shape differs.
     private var modeControl: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Mode").flintSection()
+            Text("Mode").flintSection().padding(.horizontal, 4)
             FlintSegmented(options: [(false, "Block list"), (true, "Allow list")], selection: $vm.allowListMode)
                 .accessibilityLabel("Session mode")
         }
-        .padding(.horizontal, 4)
     }
 
-    /// The picker edits Today's block-list selection, or the allow list's kept apps.
     private var pickerSelection: Binding<FamilyActivitySelection> {
         vm.allowListMode ? $vm.allowListSelection : $vm.selection
     }
@@ -362,11 +425,11 @@ struct StartFocusSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 5) {
                             Text(groupTitle)
-                                .font(FlintFont.text(15, weight: .semibold))
+                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                                 .foregroundStyle(FlintBrand.bone)
                             if let summary = countSummary {
                                 Text("· \(summary)")
-                                    .font(FlintFont.text(15, weight: .medium))
+                                    .font(FlintFont.text(15, weight: .medium, relativeTo: .subheadline))
                                     .foregroundStyle(FlintBrand.mist)
                             }
                         }
@@ -378,15 +441,21 @@ struct StartFocusSheet: View {
                     Spacer(minLength: 8)
                     FlintChevron()
                 }
-                if !vm.startSelection.flintPickedTargets.isEmpty {
-                    FlintAppIconStack(targets: vm.startSelection.flintPickedTargets, size: 36, limit: 6,
-                                      resting: !vm.allowListMode)
+                if vm.startSelectionCount > 0 {
+                    FlintAppIconStack(
+                        targets: vm.startSelection.flintPickedTargets,
+                        size: 36,
+                        border: FlintBrand.card,
+                        limit: 6,
+                        resting: false,
+                        totalCount: vm.startSelectionCount
+                    )
                 }
             }
-            .padding(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(FlintBrand.bone(0.08)))
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -397,7 +466,7 @@ struct StartFocusSheet: View {
 
     private var groupTitle: String {
         if vm.allowListMode { return "Apps to keep available" }
-        return vm.savedGroups.first { $0.selection == vm.selection }?.name ?? "What rests"
+        return vm.savedGroups.first { $0.selection == vm.selection }.map { FlintDisplayText.trimmedName($0.name, fallback: "What rests") } ?? "What rests"
     }
 
     private var countSummary: String? {
@@ -415,50 +484,62 @@ struct StartFocusSheet: View {
         return counts.total == 0 ? "\(kind), choose apps" : "\(kind), \(counts.spokenSummary)"
     }
 
-    private var groupChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(vm.savedGroups) { group in
-                    Button { vm.applyGroup(group) } label: {
-                        HStack(spacing: 8) {
-                            FlintAppIconStack(targets: group.selection.flintPickedTargets, size: 22, border: FlintBrand.card, limit: 2)
-                            Text(group.name)
-                                .font(FlintFont.text(13, weight: .semibold))
-                                .fixedSize()
-                            Text("\(group.itemCount)")
-                                .font(FlintFont.text(13, weight: .medium))
-                                .foregroundStyle(FlintBrand.mist)
-                        }
-                        .fixedSize()
+    @ViewBuilder
+    private func groupChips(gutter: CGFloat) -> some View {
+        let content = Group {
+            ForEach(vm.savedGroups) { group in
+                let name = FlintDisplayText.trimmedName(group.name, fallback: "Group")
+                Button { vm.applyGroup(group) } label: {
+                    HStack(spacing: 8) {
+                        FlintAppIconStack(
+                            targets: group.selection.flintPickedTargets,
+                            size: 22,
+                            border: FlintBrand.card,
+                            limit: 2,
+                            totalCount: group.itemCount
+                        )
+                        Text(name)
+                            .font(FlintFont.text(13, weight: .semibold))
+                            .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
                     }
-                    .buttonStyle(GroupChipButtonStyle(selected: group.selection == vm.selection))
-                    .accessibilityLabel("\(group.name), \(group.itemCount) \(group.itemCount == 1 ? "item" : "items")")
-                    .contextMenu {
-                        Button(role: .destructive) { vm.deleteGroup(group.id) } label: {
-                            Label("Delete group", systemImage: "trash")
-                        }
-                    }
+                    .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
                 }
-                if vm.selectionCount > 0 {
-                    Button("Save as group") { showSaveGroup = true }
-                        .font(FlintFont.text(13, weight: .semibold))
-                        .foregroundStyle(FlintBrand.mist)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 40)
-                        .overlay(Capsule().strokeBorder(FlintBrand.bone(0.22),
-                                                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                .buttonStyle(GroupChipButtonStyle(selected: group.selection == vm.selection))
+                .accessibilityLabel("\(name), \(FlintDisplayText.itemCount(group.itemCount))")
+                .contextMenu {
+                    Button(role: .destructive) { vm.deleteGroup(group) } label: {
+                        Label("Delete group", systemImage: "trash")
+                    }
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
+            if vm.selectionCount > 0 {
+                Button("Save as group") { showSaveGroup = true }
+                    .font(FlintFont.text(13, weight: .semibold))
+                    .foregroundStyle(FlintBrand.mist)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .overlay(Capsule().strokeBorder(FlintBrand.controlBorder,
+                                                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            }
         }
-        .scrollClipDisabledIfAvailable()
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) { content }
+                .padding(.horizontal, gutter)
+                .padding(.vertical, 4)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) { content }
+                    .padding(.horizontal, gutter)
+                    .padding(.vertical, 6)
+            }
+            .accessibilityIdentifier("startFocus.groups")
+        }
     }
 
-    // MARK: Break level (M04)
+    // MARK: Break level
 
     private var breakLevels: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             ForEach(BreakLevel.allCases, id: \.self) { level in
                 breakLevelRow(level)
             }
@@ -470,20 +551,18 @@ struct StartFocusSheet: View {
         return Button { vm.breakLevel = level } label: {
             HStack(spacing: 12) {
                 ZStack {
-                    Circle().strokeBorder(selected ? FlintBrand.ember : FlintBrand.bone(0.3), lineWidth: 1.5)
+                    Circle().strokeBorder(selected ? FlintBrand.emberText : FlintBrand.controlBorder, lineWidth: 1.5)
                         .frame(width: 20, height: 20)
-                    Circle().fill(selected ? FlintBrand.ember : .clear).frame(width: 10, height: 10)
+                    Circle().fill(selected ? FlintBrand.emberText : .clear).frame(width: 10, height: 10)
                 }
                 .accessibilityHidden(true)
-                // At accessibility sizes a trailing badge leaves the hint a few characters per
-                // line, so it moves under the copy.
                 let large = typeSize.isAccessibilitySize
                 VStack(alignment: .leading, spacing: large ? 6 : 2) {
                     Text(title(for: level))
-                        .font(FlintFont.text(15, weight: .semibold))
+                        .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                         .foregroundStyle(FlintBrand.bone)
                     Text(hint(for: level))
-                        .font(FlintFont.text(12))
+                        .font(FlintFont.text(13, relativeTo: .subheadline))
                         .foregroundStyle(FlintBrand.mist)
                         .fixedSize(horizontal: false, vertical: true)
                     if large { levelBadge(level, selected: selected) }
@@ -492,12 +571,12 @@ struct StartFocusSheet: View {
                 Spacer(minLength: 8)
                 if !large { levelBadge(level, selected: selected) }
             }
-            .padding(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+            .padding(14)
             .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(selected ? FlintBrand.ember.opacity(0.10) : FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(selected ? FlintBrand.ember.opacity(0.6) : FlintBrand.bone(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(selected ? FlintBrand.emberText.opacity(0.7) : FlintBrand.border, lineWidth: selected ? 1.5 : 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -510,7 +589,7 @@ struct StartFocusSheet: View {
             .font(FlintFont.text(11, weight: .semibold, relativeTo: .caption2))
             .foregroundStyle(selected ? FlintBrand.emberText : FlintBrand.mist)
             .padding(.horizontal, 8)
-            .frame(minHeight: 22)
+            .frame(minHeight: 24)
             .background(Capsule().fill(selected ? FlintBrand.ember.opacity(0.18) : FlintBrand.bone(0.06)))
             .fixedSize()
     }
@@ -526,8 +605,8 @@ struct StartFocusSheet: View {
     private func hint(for level: BreakLevel) -> String {
         switch level {
         case .easy: "Stop any time."
-        case .harder: "No early stop. Breaks wait a few minutes."
-        case .hardcore: "No breaks, no stop, can’t delete Flint until it ends."
+        case .harder: "Wait, then confirm to stop early."
+        case .hardcore: "No breaks. Runs until the set end unless you use Emergency Pass."
         }
     }
 
@@ -543,12 +622,12 @@ struct StartFocusSheet: View {
         switch level {
         case .easy: "You can end this session whenever you like."
         case .harder: "You can still stop early, after a wait: 1 minute the first time, then 5, then 15. Going back from the wait doesn't count."
-        case .hardcore: "Can’t be stopped early in Flint — it ends at its set time. The Emergency Pass (one every 7 days after you use it) is there if you really need out. While it runs, iOS also won't let apps be deleted. Screen Time access can always be turned off in iOS Settings."
+        case .hardcore: "To end Hardcore early, use an available Emergency Pass in You. App deletion is restricted only if you opted in and iOS applies the restriction. You can revoke Screen Time access in Settings."
         }
     }
 }
 
-/// The group chip from M05: two overlapping real icons, the name and its count.
+/// Group selection chip: two overlapping real icons and the name.
 struct GroupChipButtonStyle: ButtonStyle {
     var selected = false
     func makeBody(configuration: Configuration) -> some View {
@@ -556,21 +635,15 @@ struct GroupChipButtonStyle: ButtonStyle {
             .foregroundStyle(FlintBrand.bone)
             .padding(.leading, 8)
             .padding(.trailing, 14)
-            .frame(minHeight: 40)
-            .background(Capsule().fill(selected ? FlintBrand.ember.opacity(0.14) : FlintBrand.bone(0.05)))
-            .overlay(Capsule().strokeBorder(selected ? FlintBrand.ember.opacity(0.6) : FlintBrand.bone(0.12)))
+            .frame(minHeight: 44)
+            .background(Capsule().fill(selected ? FlintBrand.ember.opacity(0.14) : FlintBrand.card))
+            .overlay(Capsule().strokeBorder(selected ? FlintBrand.emberText.opacity(0.75) : FlintBrand.controlBorder.opacity(0.7)))
             .contentShape(Capsule())
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
-private extension View {
-    /// Let a horizontal chip strip bleed to the sheet edge without clipping its shadow/ring.
-    @ViewBuilder func scrollClipDisabledIfAvailable() -> some View {
-        if #available(iOS 17.0, *) {
-            scrollClipDisabled()
-        } else {
-            self
-        }
-    }
+private struct GroupBlockedSheetItem: Identifiable {
+    let id = UUID()
+    let presentation: RuleDeletionGuardPresentation
 }

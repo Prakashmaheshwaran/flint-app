@@ -63,6 +63,19 @@ extension FlintProtectionStatus {
         for rule in inputs.openLimits where activeIDs.contains(rule.id) {
             result[rule.id] = scope(rule.selection)
         }
+        if activeIDs.contains(InstagramCycle.ruleID), let target = inputs.protection.instagramTarget {
+            result[InstagramCycle.ruleID] = .only([target])
+        }
+        for (id, data) in inputs.protection.usageCooldownSelections where activeIDs.contains(id) {
+            if let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) {
+                result[id] = scope(selection)
+            }
+        }
+        if activeIDs.contains(FlintDelayedBlock.commitmentID),
+           let data = inputs.protection.delayedBlockSelection,
+           let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) {
+            result[FlintDelayedBlock.commitmentID] = scope(selection)
+        }
         return result
     }
 }

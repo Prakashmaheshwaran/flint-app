@@ -7,6 +7,7 @@ import FamilyControls
 /// user-saved selection, not a data-shipped preset; you re-pick once, then reuse.)
 public struct FlintAppGroup: Codable, Identifiable, Equatable {
     public var id: String
+    var revision: UUID?
     public var name: String
     public var selection: FamilyActivitySelection
 

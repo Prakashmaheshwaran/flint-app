@@ -12,6 +12,15 @@ private struct FakeProtectionLayer: FlintProtectionLayer {
 
 @MainActor
 final class FlintProtectionReconcilerTests: XCTestCase {
+    func testUnresolvedSleepPairBlocksPreparationNativeLayersAndPublication() async {
+        let engine = FlintProtectionReconciler(layers: [FakeProtectionLayer(domain: "schedules") { _ in
+            XCTFail("must preserve registrations")
+            return .init(attempted: 0, failures: [])
+        }], persist: { _ in XCTFail() }, storageReady: { false }, prepare: { XCTFail() }, publish: { XCTFail() })
+        let observation = await engine.reconcile(trigger: .launch)
+        XCTAssertEqual(observation.domains["schedules"]?.failures.count, 1)
+    }
+
     func testAsynchronousPreparationCompletesBeforeAnyLayerRuns() async {
         var calls: [String] = []
         let engine = FlintProtectionReconciler(layers: [FakeProtectionLayer(domain: "rules") { _ in

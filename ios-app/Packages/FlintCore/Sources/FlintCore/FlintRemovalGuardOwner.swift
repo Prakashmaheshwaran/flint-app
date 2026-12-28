@@ -19,7 +19,10 @@ public struct FlintRemovalGuardOwner: Equatable, Sendable {
     public let registration: Registration
     /// Frozen opt-in at acceptance. nil is a valid legacy/migrated absence, equivalent
     /// to false; adapters must not substitute the current preference for this field.
-    public let removalGuard: Bool?
+    public internal(set) var removalGuard: Bool?
+    public let hardcoreGeneration: UUID?
+    public internal(set) var finiteWakeVerified = true
+    public internal(set) var allFiniteGuard: UUID?
     /// A finite, same-boot deadline projected from reconciled logical remaining time.
     /// Wall is a display estimate only; never compare it with now to expire an owner.
     public let logicalEnd: FlintLedgerInstant?
@@ -31,7 +34,9 @@ public struct FlintRemovalGuardOwner: Equatable, Sendable {
     public let passRecovered: Bool?
 
     public init(cause: FlintCauseState?, registration: Registration, removalGuard: Bool?,
-                logicalEnd: FlintLedgerInstant?, timeKnown: Bool, passRecovered: Bool?) {
+                logicalEnd: FlintLedgerInstant?, timeKnown: Bool, passRecovered: Bool?, allFiniteGuard: UUID? = nil, hardcoreGeneration: UUID? = nil) {
+        self.hardcoreGeneration = hardcoreGeneration
+        self.allFiniteGuard = allFiniteGuard
         self.cause = cause
         self.registration = registration
         self.removalGuard = removalGuard

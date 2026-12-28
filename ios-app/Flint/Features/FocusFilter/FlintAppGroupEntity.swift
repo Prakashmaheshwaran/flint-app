@@ -28,20 +28,34 @@ struct FlintAppGroupEntity: AppEntity, Identifiable {
 
 /// Feeds the preset picker from the saved app groups in the shared App Group. Read-only — the user
 /// creates presets in Block Now; here they only choose among them.
+enum FlintAppGroupQueryError: LocalizedError, Equatable {
+    case unavailable
+
+    var errorDescription: String? {
+        "Flint couldn’t read your saved app groups right now. Open Flint to check."
+    }
+}
+
+/// Feeds the preset picker from the saved app groups in the shared App Group. Read-only — the user
+/// creates presets in Start focus; here they only choose among them.
 struct FlintAppGroupQuery: EntityQuery {
     init() {}
 
     func entities(for identifiers: [String]) async throws -> [FlintAppGroupEntity] {
+        let groups = try savedGroups()
         let wanted = Set(identifiers)
-        return savedGroups().filter { wanted.contains($0.id) }.map(FlintAppGroupEntity.init)
+        return groups.filter { wanted.contains($0.id) }.map(FlintAppGroupEntity.init)
     }
 
     func suggestedEntities() async throws -> [FlintAppGroupEntity] {
-        savedGroups().map(FlintAppGroupEntity.init)
+        try savedGroups().map(FlintAppGroupEntity.init)
     }
 
-    private func savedGroups() -> [FlintAppGroup] {
-        FlintGroupStore()?.loadAppGroups() ?? []
+    private func savedGroups() throws -> [FlintAppGroup] {
+        guard let groups = FlintSavedGroupReader.loadIfAvailable() else {
+            throw FlintAppGroupQueryError.unavailable
+        }
+        return groups
     }
 }
 
@@ -73,7 +87,7 @@ enum FocusFilterBreakLevel: String, AppEnum {
     static var caseDisplayRepresentations: [FocusFilterBreakLevel: DisplayRepresentation] = [
         .easy: DisplayRepresentation(title: "Easy", subtitle: "Stop anytime"),
         .harder: DisplayRepresentation(title: "Harder", subtitle: "A speed bump before you stop"),
-        .hardcore: DisplayRepresentation(title: "Hardcore", subtitle: "Can only end when the Focus does"),
+        .hardcore: DisplayRepresentation(title: "Hardcore", subtitle: "Runs until the set end unless you use Emergency Pass."),
     ]
 }
 #endif

@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import FamilyControls
 import DeviceActivity
 import ManagedSettings
@@ -7,6 +8,29 @@ import ManagedSettings
 /// Concrete controller/arbiter matrix, including Sleep's actual schedule representation.
 /// Fake adapters prove transactions and callback decisions, not physical Screen Time delivery.
 final class FlintRuleArbiterTests: XCTestCase {
+    func testTransitionReentrySharesOutermostCallbacksIncludingAliases() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let base = h.environment
+        let link = h.directory.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: h.directory)
+        var alias = base
+        alias.lockDirectory = link.appendingPathComponent("rules")
+        var outer = base
+        var events: [String] = []
+        outer.withTransitionBoundary = { work in
+            FlintRuleStoreLock.afterUnlock(environment: base) { events.append("before") }
+            _ = FlintRuleStoreLock.withLock(environment: alias) {
+                FlintRuleStoreLock.afterUnlock(environment: alias) { events.append("nested") }
+            }
+            work()
+            XCTAssertTrue(events.isEmpty)
+            return true
+        }
+        _ = FlintRuleStoreLock.withLock(environment: outer) {
+            FlintRuleStoreLock.afterUnlock(environment: base) { events.append("body") }
+        }
+        XCTAssertEqual(events, ["before", "nested", "body"])
+    }
     func testScheduleMatrixEveryRowTierAndActivityPC11To14() throws {
         try matrix(make: { tier, active in
             FlintScheduleRule(id: "schedule", name: "Work", schedule: .init(startHour: 9, endHour: 17),
@@ -19,6 +43,30 @@ final class FlintRuleArbiterTests: XCTestCase {
             FlintScheduleRule(id: "sleep.night", name: "Sleep", schedule: .init(startHour: 9, endHour: 17),
                 breakLevel: tier, allowListMode: true, enabled: active, protection: .init(timeZoneID: "UTC"))
         }, strengthen: { $0.schedule.endHour = 18 }, weaken: { $0.schedule.endHour = 16 })
+    }
+
+    func testBothLimitControllersSaveAndReloadUnderBootlessPassGate() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        var env = h.environment
+        env.clock.bootSessionID = { nil }
+        let clock = env.clock
+        let pass = FlintEmergencyPassController(environment: .init(ledger: { h.ledger }, clock: clock,
+            scope: { state, now in
+                try FlintEmergencyPassScope.load(state: state, at: now, defaults: h.defaults,
+                    calendar: clock.calendar(), migrating: false, hasThresholdShield: { _ in false })
+            }, registerCarrier: { _, _, _ in }, terminate: { _, _ in }, release: { _ in },
+            resume: { _, _ in }, emit: { _ in }, transition: { work in work(); return true }))
+        env.withTransitionBoundary = { work in
+            guard case .success = pass.prepareOrdinaryPolicy() else { return false }
+            work(); return true
+        }
+        env.recoveryGate = { FlintPassRecoveryGate.read(ledger: h.ledger, at: .init(clock: clock)) }
+        let time = FlintLimitRule(id: "time", name: "Time", thresholdMinutes: 30)
+        let open = FlintOpenLimitRule(id: "open", name: "Open", opensAllowed: 3)
+        XCTAssertEqual(FlintLimitsController(environment: env).upsert(time, creating: true), .applied)
+        XCTAssertEqual(FlintOpenLimitsController(environment: env).upsert(open, creating: true), .applied)
+        XCTAssertEqual(FlintLimitsController(environment: env).limits().map(\.id), ["time"])
+        XCTAssertEqual(FlintOpenLimitsController(environment: env).rules().map(\.id), ["open"])
     }
 
     func testTimeLimitMatrixIncludingUnspentBudgetPC15() throws {
@@ -58,7 +106,13 @@ final class FlintRuleArbiterTests: XCTestCase {
                     let result = request(nil)
                     let weakening = ["weaken", "off", "delete"].contains(row)
                     let context = "\(Rule.domain) \(tier) active=\(active) \(row)"
-                    if active && weakening && tier == .hardcore {
+                    if active && row == "delete" {
+                        guard case let .deletionBlocked(items, end, open) = result else { XCTFail(context); continue }
+                        XCTAssertEqual(items.map(\.name), [old.name]); XCTAssertFalse(open)
+                        XCTAssertEqual(end, old.occurrence(at: h.now, clock: h.clock)?.end)
+                        XCTAssertNil(h.load(Rule.self).first?.protection?.queuedChange)
+                        XCTAssertTrue(try h.ledger.peek().get().harder.isEmpty)
+                    } else if active && weakening && tier == .hardcore {
                         guard case let .deferRequired(ticket, end) = result else { XCTFail("\(context): \(result)"); continue }
                         XCTAssertEqual(end, old.occurrence(at: h.now, clock: h.clock)?.end, context)
                         XCTAssertEqual(request(ticket), .queued(until: end), context)
@@ -90,11 +144,13 @@ final class FlintRuleArbiterTests: XCTestCase {
 
     func testStaleConfirmationCannotReleaseNewRevisionPC10() throws {
         let h = try RuleHarness(); defer { h.clean() }
+        h.advance(6 * 3600) // outside the schedule
         let old = h.install(h.schedule(tier: .easy))
         let arbiter = FlintRuleArbiter(environment: h.environment)
         let ticket = try confirmation(arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: nil))
         var rename = old; rename.name = "New name"
         XCTAssertEqual(arbiter.upsert(rename), .applied)
+        h.cleared.removeAll()
         XCTAssertEqual(arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: ticket), .staleRevision)
         XCTAssertEqual(h.load(FlintScheduleRule.self).first?.name, "New name")
         XCTAssertTrue(h.cleared.isEmpty)
@@ -243,20 +299,23 @@ final class FlintRuleArbiterTests: XCTestCase {
         XCTAssertEqual(try h.ledger.read().get().harder[cause]?.committedCount, 0)
     }
 
-    func testQueuedDeleteAppliesInMonitorWithHostDeadAndDoesNotRestartPC11PC14() throws {
+    func testLegacyQueuedDeleteNeverAppliesOnMonitorOrHostRollover() throws {
         let h = try RuleHarness(); defer { h.clean() }
-        let old = h.install(h.schedule(tier: .hardcore))
-        let controller = FlintSchedulesController(environment: h.environment)
-        let ticket = try confirmation(controller.delete(old.id, revision: old.revision))
-        guard case let .queued(end) = controller.delete(old.id, revision: old.revision, confirmation: ticket, origin: .interactive) else { return XCTFail() }
-        h.advance(to: end)
-        let monitor = FlintRuleMonitor(environment: h.environment)
-        XCTAssertTrue(monitor.handle(.end, activity: old.activityName))
-        XCTAssertTrue(h.load(FlintScheduleRule.self).isEmpty)
-        let starts = h.center.starts.count
-        _ = controller.reload(); _ = controller.reload()
-        XCTAssertEqual(h.center.starts.count, starts)
-        XCTAssertTrue(h.cleared.contains(old.storeName))
+        var old = h.install(h.schedule(tier: .hardcore))
+        let window = try XCTUnwrap(old.protection?.occurrence)
+        let revision = old.revision
+        old.protection?.queuedChange = .init(action: .delete, baseRevision: revision,
+            window: window, snapshot: nil, fingerprint: "delete:work")
+        XCTAssertTrue(FlintDesiredRules.save([old], key: .schedules, to: h.defaults))
+        h.advance(86400)
+        _ = FlintRuleMonitor(environment: h.environment).handle(.start, activity: old.activityName)
+        _ = FlintSchedulesController(environment: h.environment).reload()
+        let retained = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
+        XCTAssertNil(retained.protection?.queuedChange)
+        XCTAssertEqual(retained.revision, revision + 1)
+        XCTAssertEqual(retained.activityName, old.activityName)
+        XCTAssertEqual(retained.protection?.occurrence?.start, window.start.addingTimeInterval(86400))
+        XCTAssertNotNil(h.center.held[.init(old.activityName)])
     }
 
     func testQueuedOpenOffPrecedesAdjacentDayInStartCallbackPC14PC16() throws {
@@ -318,10 +377,10 @@ final class FlintRuleArbiterTests: XCTestCase {
         rule.protection = metadata
         XCTAssertFalse(FlintDesiredRules.save([rule], key: .schedules, to: h.defaults))
         let corrupt = try JSONEncoder().encode([rule])
-        h.defaults.set(corrupt, forKey: FlintRuleStoreKey.schedules.rawValue)
+        try h.defaults.replacePairField("rules", with: corrupt)
         h.advance(3600)
         _ = FlintRuleMonitor(environment: h.environment).handle(.end, activity: rule.activityName)
-        XCTAssertEqual(h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), corrupt)
+        XCTAssertEqual(h.defaults.scheduleBytes, corrupt)
         XCTAssertTrue(h.cleared.isEmpty); XCTAssertTrue(h.center.stops.isEmpty)
     }
 
@@ -350,16 +409,14 @@ final class FlintRuleArbiterTests: XCTestCase {
         }
     }
 
-    func testUnavailableLedgerBlocksHarderButEasyDoesNotNeedLedger() throws {
+    func testUnavailableLedgerBlocksDeletionAtEveryTier() throws {
         for tier in [BreakLevel.easy, .harder] {
             let h = try RuleHarness(); defer { h.clean() }
             let old = h.install(h.schedule(tier: tier)); h.ledgerAvailable = false
             let arbiter = FlintRuleArbiter(environment: h.environment)
             let result = arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: nil)
-            if tier == .easy {
-                let ticket = try confirmation(result)
-                XCTAssertEqual(arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: ticket), .applied)
-            } else { XCTAssertEqual(result, .unavailable); XCTAssertTrue(h.cleared.isEmpty) }
+            XCTAssertEqual(result, .unavailable)
+            XCTAssertTrue(h.cleared.isEmpty)
         }
     }
 
@@ -452,6 +509,7 @@ final class FlintRuleArbiterTests: XCTestCase {
 
     func testSameIDRecreationMintsNewIncarnationAndRejectsOldConfirmationsAndCallbacksPC10PC64PC66() throws {
         let h = try RuleHarness(); defer { h.clean() }
+        h.advance(6 * 3600) // outside the schedule
         let old = h.install(h.schedule(tier: .easy))
         let arbiter = FlintRuleArbiter(environment: h.environment)
         let ticket = try confirmation(arbiter.delete(FlintScheduleRule.self, id: old.id,
@@ -487,12 +545,17 @@ final class FlintRuleArbiterTests: XCTestCase {
             revision: disabled.revision, confirmation: nil), .applied)
         let enabled = try XCTUnwrap(h.load(FlintLimitRule.self).first)
         XCTAssertEqual(enabled.protection?.incarnation, old.protection?.incarnation)
-        guard case let .waiting(deletion, remaining, _) = arbiter.delete(FlintLimitRule.self,
-            id: old.id, revision: enabled.revision, confirmation: nil) else { return XCTFail() }
+        guard case .deletionBlocked = arbiter.delete(FlintLimitRule.self, id: old.id,
+            revision: enabled.revision, confirmation: nil) else { return XCTFail() }
+        guard case let .waiting(secondOff, remaining, _) = arbiter.setEnabled(FlintLimitRule.self,
+            id: old.id, enabled: false, revision: enabled.revision, confirmation: nil) else { return XCTFail() }
         XCTAssertEqual(remaining, 300, "off/on cannot reset the current cause's committed count")
         h.advance(300)
-        XCTAssertEqual(arbiter.delete(FlintLimitRule.self, id: old.id,
-            revision: enabled.revision, confirmation: deletion), .applied)
+        XCTAssertEqual(arbiter.setEnabled(FlintLimitRule.self, id: old.id, enabled: false,
+            revision: enabled.revision, confirmation: secondOff), .applied)
+        let rev = try XCTUnwrap(h.load(FlintLimitRule.self).first).revision
+        let deletion = try confirmation(arbiter.delete(FlintLimitRule.self, id: old.id, revision: rev, confirmation: nil))
+        XCTAssertEqual(arbiter.delete(FlintLimitRule.self, id: old.id, revision: rev, confirmation: deletion), .applied)
         XCTAssertEqual(arbiter.upsert(old, creating: true), .applied)
         let recreated = try XCTUnwrap(h.load(FlintLimitRule.self).first)
         XCTAssertNotEqual(recreated.protection?.incarnation, old.protection?.incarnation)
@@ -504,9 +567,9 @@ final class FlintRuleArbiterTests: XCTestCase {
         let h = try RuleHarness(); defer { h.clean() }
         let old = h.install(h.schedule(tier: .hardcore))
         let arbiter = FlintRuleArbiter(environment: h.environment)
-        let ticket = try confirmation(arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: nil))
+        let ticket = try confirmation(arbiter.setEnabled(FlintScheduleRule.self, id: old.id, enabled: false, revision: old.revision, confirmation: nil))
         h.advance(86400)
-        XCTAssertEqual(arbiter.delete(FlintScheduleRule.self, id: old.id, revision: old.revision, confirmation: ticket), .staleRevision)
+        XCTAssertEqual(arbiter.setEnabled(FlintScheduleRule.self, id: old.id, enabled: false, revision: old.revision, confirmation: ticket), .staleRevision)
         XCTAssertNil(h.load(FlintScheduleRule.self).first?.protection?.queuedChange)
     }
 
@@ -561,17 +624,26 @@ final class FlintRuleArbiterTests: XCTestCase {
         let windowB = b.templateOccurrence(at: h.now)
         a.protection?.occurrence = windowA
         b.protection?.occurrence = windowB
+        FlintRuleOccurrenceClock.observe(&a, clock: h.clock)
+        FlintRuleOccurrenceClock.observe(&b, clock: h.clock)
         XCTAssertTrue(FlintDesiredRules.save([a, b], key: .openLimits, to: h.defaults))
         let causeA = FlintRuleArbiter.causeID(a, window: a.occurrence(at: h.now, clock: h.clock))
         let causeB = FlintRuleArbiter.causeID(b, window: b.occurrence(at: h.now, clock: h.clock))
         _ = h.ledger.transaction { $0.harder[causeB] = .init(committedCount: 2) }
         let controller = FlintOpenLimitsController(environment: h.environment)
-        guard case let .waiting(ticket, remaining: 900, required: 900) = controller.deleteBatch([a, b]) else { return XCTFail() }
+        guard case .deletionBlocked = controller.deleteBatch([a, b]) else { return XCTFail() }
+        XCTAssertNil(try h.ledger.read().get().harder[causeA])
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+        let off = [a, b].map { old -> FlintRuleArbiter.Mutation<FlintOpenLimitRule> in
+            var next = old; next.enabled = false
+            return .init(id: old.id, proposed: next, action: .turnOff, expectedRevision: old.revision)
+        }
+        guard case let .waiting(ticket, remaining: 900, required: 900) = arbiter.mutate(off, confirmation: nil) else { return XCTFail() }
         h.advance(900)
-        XCTAssertEqual(controller.deleteBatch([a, b], confirmation: ticket, origin: .interactive), .applied)
+        XCTAssertEqual(arbiter.mutate(off, confirmation: ticket), .applied)
         XCTAssertEqual(try h.ledger.read().get().harder[causeA]?.committedCount, 1)
         XCTAssertEqual(try h.ledger.read().get().harder[causeB]?.committedCount, 3)
-        XCTAssertEqual(controller.deleteBatch([a, b], confirmation: ticket), .staleRevision)
+        XCTAssertEqual(arbiter.mutate(off, confirmation: ticket), .staleRevision)
         XCTAssertEqual(try h.ledger.read().get().harder[causeB]?.committedCount, 3)
     }
 
@@ -614,6 +686,24 @@ func fictionalRuleToken<Token: Decodable>(_ sentinel: String) throws -> Token {
     return try JSONDecoder().decode(Token.self, from: data)
 }
 
+extension UserDefaults {
+    var scheduleBytes: Data? { FlintSleepPair.object(FlintRuleStoreKey.schedules.rawValue, in: self) as? Data }
+
+    /// Inject damage into the authoritative image while keeping its outer checksum valid.
+    func replacePairField(_ key: String, with value: Any?) throws {
+        let id = try XCTUnwrap(string(forKey: "flint.fixture.pairDirectory"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(id).appendingPathComponent("flint-sleep-pair.v2")
+        let bytes = try Data(contentsOf: file)
+        var record = try XCTUnwrap(PropertyListSerialization.propertyList(from: bytes.dropFirst(32),
+            format: nil) as? [String: Any])
+        var image = try XCTUnwrap(record["image"] as? [String: Any])
+        image[key] = value
+        record["image"] = image
+        let payload = try PropertyListSerialization.data(fromPropertyList: record, format: .binary, options: 0)
+        try (Data(SHA256.hash(data: payload)) + payload).write(to: file, options: .atomic)
+    }
+}
+
 final class RuleHarness {
     // cfprefsd retains a source per suite for the process lifetime. Bound the number of real
     // persistent suites while isolating simultaneously live harnesses and wiping every lease.
@@ -648,9 +738,10 @@ final class RuleHarness {
         }
         suite = available; Self.leased.insert(available); Self.poolLock.unlock()
         defaults = UserDefaults(suiteName: suite)!
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).\(UUID().uuidString)")
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         do {
             defaults.removePersistentDomain(forName: suite)
+            defaults.set(directory.lastPathComponent, forKey: "flint.fixture.pairDirectory")
             guard defaults.synchronize() else { throw HarnessError.unavailablePreferences }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {

@@ -96,7 +96,7 @@ public final class FlintOpenLimitsController {
     public func deleteBatch(_ rules: [FlintOpenLimitRule], confirmation: FlintRuleConfirmation? = nil,
                             origin: FlintRuleMutationOrigin = .background) -> FlintRuleMutationResult {
         FlintRuleArbiter(environment: environment).mutate(rules.map {
-            .init(id: $0.id, proposed: nil, action: .delete, expectedRevision: $0.protection?.revision ?? 0)
+            .init(id: $0.id, proposed: nil, action: .delete, expectedRevision: $0.revision, expectedIncarnation: $0.protection?.incarnation)
         } as [FlintRuleArbiter.Mutation<FlintOpenLimitRule>], confirmation: confirmation, origin: origin)
     }
 

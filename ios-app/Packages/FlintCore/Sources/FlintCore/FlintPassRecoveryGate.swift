@@ -52,6 +52,24 @@ extension FlintLedgerState.Pass {
 }
 
 extension FlintLedgerState {
+    /// Raw proof only. Projecting a missing boot first can erase a live interval.
+    func hasSettledPass(at now: FlintLedgerInstant) -> Bool {
+        guard now.wall.timeIntervalSinceReferenceDate.isFinite, now.monotonic.isFinite, now.monotonic >= 0,
+              hasValidPassRecovery, pass.policyUsage != .unknown, pass.recoveryRemaining == 0,
+              emergencyRecovery?.needsApplication(isRecovering: false) != true else { return false }
+        if pass.usage == .neverUsed {
+            return pass.cooldownRemaining == 0 && !operations.contains { $0.kind == "pass" }
+        }
+        guard pass.usage == .used, let checkpoint = pass.checkpoint,
+              checkpoint.wall.timeIntervalSinceReferenceDate.isFinite else { return false }
+        return emergencyRecovery != nil || !operations.contains { $0.kind == "pass" }
+    }
+
+    func permitsBootlessPolicy(at now: FlintLedgerInstant) -> Bool {
+        hasSettledPass(at: now)
+            && (sessionAuthority?.latest?.phase != .installing || sessionAuthority?.provesIdle == true)
+    }
+
     var hasValidPassRecovery: Bool {
         guard pass.hasValidRecoveryDurations,
               passLimitThresholds?.values.allSatisfy(\.isValid) ?? true else { return false }

@@ -102,6 +102,7 @@ final class FlintCompletionControllerIntegrationTests: XCTestCase {
     func testControllerArmingFailureDoesNotScheduleNotification() {
         registrar.refuses = true
         XCTAssertThrowsError(try start())
+        XCTAssertTrue(registrar.refused)
         drain()
         XCTAssertTrue(center.requests.isEmpty)
         XCTAssertNil(state.active)
@@ -137,8 +138,9 @@ private final class ControllerNotificationShield: FlintSessionShielding {
 
 private final class ControllerNotificationRegistrar: FlintSessionActivityRegistering {
     var refuses = false
+    var refused = false
     enum Refusal: Error { case denied }
-    func startMonitoring(_ name: String, plan: FlintSessionAutoClearPlan) throws { if refuses { throw Refusal.denied } }
+    func startMonitoring(_ name: String, plan: FlintSessionAutoClearPlan) throws { if refuses { refused = true; throw Refusal.denied } }
     func stopMonitoring(_ names: [String]) {}
     func registeredActivityNames() -> Set<String> { [] }
 }
@@ -152,9 +154,15 @@ private final class ControllerNotificationState: FlintSessionStateStoring {
     func clearActiveSession() { active = nil }
     func saveSelection(_ selection: FamilyActivitySelection) {}
     func loadSelection() -> FamilyActivitySelection? { nil }
-    func saveSessionSelection(_ selection: FamilyActivitySelection, sessionID: String) {}
-    func loadSessionSelection(sessionID: String) -> FamilyActivitySelection? { nil }
-    func clearSessionSelection() {}
+    private var frozen: (id: String, selection: FamilyActivitySelection)?
+    func saveSessionSelection(_ selection: FamilyActivitySelection, sessionID: String) {
+        frozen = (sessionID, selection)
+    }
+    func sessionSelectionOwner() -> String? { frozen?.id }
+    func loadSessionSelection(sessionID: String) -> FamilyActivitySelection? {
+        frozen?.id == sessionID ? frozen?.selection : nil
+    }
+    func clearSessionSelection() { frozen = nil }
     func emergencyPassLastUsed() -> Date? { passUsed }
     func recordEmergencyPassUse(_ date: Date) { passUsed = date }
 }

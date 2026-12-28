@@ -19,7 +19,7 @@ enum FlintRuleInitialization {
     static let neverUsedProof = Data("{\"schema\":1,\"neverUsed\":true}".utf8)
 
     static func receipt(in defaults: UserDefaults) -> Receipt {
-        guard let object = defaults.object(forKey: receiptKey) else { return .absent }
+        guard let object = defaults.ruleObject(receiptKey) else { return .absent }
         guard let data = object as? Data,
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               Set(fields.keys) == ["schema", "phase"],
@@ -45,7 +45,7 @@ enum FlintRuleInitialization {
     /// primary/legacy stores; any registered Flint activity or retained definition is separately
     /// evidence, including registrations whose desired-state key disappeared.
     static func externalEvidence() -> Bool {
-        if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: FlintGroupStore.appGroupID),
+        if let container = FlintGroupStore.container,
            ["FlintLedger", "FlintRules/Recovery"].contains(where: {
                FileManager.default.fileExists(atPath: container.appendingPathComponent($0).path)
            }) { return true }
@@ -62,7 +62,7 @@ enum FlintRuleInitialization {
     static func hasDomainEvidence(_ key: FlintRuleStoreKey, in defaults: UserDefaults,
                                   activities: Set<String>, ledger: FlintLedgerState?, directory: URL?) -> Bool {
         if [key.ownership, key.original, key.rawValue + ".quarantine.adr012"].contains(where: {
-            defaults.object(forKey: $0) != nil
+            defaults.ruleObject($0) != nil
         }) || activities.contains(where: { $0.hasPrefix(key.prefix) }) { return true }
         if case let .available(retained) = FlintRetainedProtection.load(from: defaults),
            retained.keys.contains(where: { $0.hasPrefix(key.prefix) }) { return true }
@@ -97,11 +97,18 @@ enum FlintRuleInitialization {
         }) { return true }
         return (ledger.emergencyRecovery?.scope.rules ?? []).contains { commitment in
             switch commitment.kind {
+            case .instagram, .usageCooldown, .delayedBlock: return false
             case .schedule, .oneShot, .sleep: return key == .schedules
             case .timeLimit: return key == .limits
             case .openLimit: return key == .openLimits
             }
         }
+    }
+
+    private static func record(_ data: Data, key: String, defaults: UserDefaults) -> Bool {
+        if defaults.usesRuleIndex { return defaults.commitRuleValues([key: data]) }
+        defaults.set(data, forKey: key)
+        return defaults.flintSynchronize() && defaults.data(forKey: key) == data
     }
 
     private static func prepareLegacyDomains(environment env: FlintRuleReloadEnvironment) -> Bool {
@@ -110,14 +117,12 @@ enum FlintRuleInitialization {
         // peek is read-only and acquires no ledger lock: initialization retains lock order.
         let ledger = env.ledger().flatMap { try? $0.peek().get() }
         for key in FlintRuleStoreKey.allCases {
-            guard defaults.object(forKey: key.marker) == nil else { continue }
-            if defaults.object(forKey: key.rawValue) != nil {
+            guard FlintSleepPair.object(key.marker, in: defaults) == nil else { continue }
+            if FlintSleepPair.object(key.rawValue, in: defaults) != nil {
                 // Prove ownership without changing source bytes or the migration marker.
                 // Open-credit recovery must still precede the ordinary migrating load.
-                if defaults.object(forKey: key.ownership) == nil {
-                    guard env.acceptSave() else { return false }
-                    defaults.set(ownership, forKey: key.ownership)
-                    guard defaults.flintSynchronize(), defaults.data(forKey: key.ownership) == ownership else { return false }
+                if defaults.ruleObject(key.ownership) == nil {
+                    guard env.acceptSave(), record(ownership, key: key.ownership, defaults: defaults) else { return false }
                 }
                 continue
             }
@@ -125,8 +130,11 @@ enum FlintRuleInitialization {
             if hasDomainEvidence(key, in: defaults, activities: activities, ledger: ledger, directory: env.recoveryDirectory) {
                 // Remember established ownership even if the OS later drops this registration
                 // (including after a wall edit). It cannot then masquerade as a never-used feature.
-                defaults.set(marker, forKey: key.marker)
-                guard defaults.flintSynchronize(), defaults.data(forKey: key.marker) == marker else { return false }
+                if key == .schedules, FlintSleepPair.hasRecord {
+                    guard FlintSleepPair.commit(marker: marker, in: defaults) else { return false }
+                    continue
+                }
+                guard record(marker, key: key.marker, defaults: defaults) else { return false }
                 continue
             }
             let saved: Bool
@@ -138,8 +146,7 @@ enum FlintRuleInitialization {
                 // the Open-credit import can tell this array from a user's deleted rules (a
                 // shipped install keeps its own saved `[]`, which takes the ownership branch
                 // above). A lost array write leaves only the closed established reading.
-                defaults.set(neverUsedProof, forKey: key.neverUsed)
-                guard defaults.flintSynchronize(), defaults.data(forKey: key.neverUsed) == neverUsedProof else { return false }
+                guard record(neverUsedProof, key: key.neverUsed, defaults: defaults) else { return false }
                 saved = FlintDesiredRules.save([FlintOpenLimitRule](), key: key, to: defaults)
             }
             guard saved else { return false }
@@ -150,7 +157,15 @@ enum FlintRuleInitialization {
     /// Must hold the initialization lock, before any session/pass operation can create ledger
     /// evidence. Existing installations are left untouched; their missing domains fail closed.
     static func prepare(environment env: FlintRuleReloadEnvironment) -> Bool {
-        guard let defaults = env.defaults, defaults.flintSynchronize() else { return false }
+        guard let defaults = env.defaults else { return false }
+        return FlintSleepPair.access(defaults, recover: true) {
+            prepareLocked(environment: env, defaults: defaults)
+        } == true
+    }
+
+    private static func prepareLocked(environment env: FlintRuleReloadEnvironment, defaults: UserDefaults) -> Bool {
+        // Check before touching even sibling domains or resuming a partial receipt.
+        guard FlintDesiredRules.sleepIntentIsReadable(in: defaults) else { return false }
         let state = receipt(in: defaults)
         switch state {
         case .complete: return true
@@ -158,6 +173,12 @@ enum FlintRuleInitialization {
         case .absent, .preparing: break
         }
         if state == .absent {
+            if FlintSleepPair.hasRecord { return prepareLegacyDomains(environment: env) }
+            if defaults.usesRuleIndex {
+                guard let directory = FlintSleepPair.directory(defaults),
+                      let entries = FlintRuleIndex.access(in: directory) else { return false }
+                if !entries.isEmpty { return prepareLegacyDomains(environment: env) }
+            }
             let activities = Set(env.center.activities.map(\.rawValue))
             let ledger = env.ledger().flatMap { try? $0.peek().get() }
             if FlintRuleStoreKey.allCases.contains(where: {
@@ -173,15 +194,27 @@ enum FlintRuleInitialization {
                 return prepareLegacyDomains(environment: env)
             }
             guard env.acceptSave() else { return false }
-            defaults.set(preparing, forKey: receiptKey)
-            guard defaults.flintSynchronize(), defaults.data(forKey: receiptKey) == preparing else { return false }
+            if !defaults.usesRuleIndex {
+                guard record(preparing, key: receiptKey, defaults: defaults) else { return false }
+            }
         }
+        guard !FlintSleepPair.hasRecord else { return false }
         for key in FlintRuleStoreKey.allCases {
             // Only this receipt's known empty partial after-image can be resumed.
-            if let object = defaults.object(forKey: key.rawValue), object as? Data != empty { return false }
-            if let object = defaults.object(forKey: key.marker), object as? Data != marker { return false }
+            if let object = defaults.ruleObject(key.rawValue), object as? Data != empty { return false }
+            if let object = defaults.ruleObject(key.marker), object as? Data != marker { return false }
         }
         guard env.acceptSave() else { return false }
+        if defaults.usesRuleIndex {
+            // No visible preparing generation: the receipt and every empty
+            // domain become visible at one rename, including legacy resumption.
+            var values = [receiptKey: complete]
+            for key in FlintRuleStoreKey.allCases {
+                values[key.rawValue] = empty
+                values[key.marker] = marker
+            }
+            return defaults.commitRuleValues(values)
+        }
         for key in FlintRuleStoreKey.allCases {
             defaults.set(empty, forKey: key.rawValue); defaults.set(marker, forKey: key.marker)
         }

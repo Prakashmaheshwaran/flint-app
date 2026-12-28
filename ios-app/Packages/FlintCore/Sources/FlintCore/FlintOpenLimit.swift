@@ -207,7 +207,7 @@ extension FlintOpenLimitRule {
     /// in `FlintModel` (`FlintGroupStore` is a locked shared file, so this vertical owns its own
     /// "flint.*" key against the same suite).
     public static func loadAll(from defaults: UserDefaults? = .flintGroup) -> [FlintOpenLimitRule] {
-        guard let data = defaults?.data(forKey: FlintOpenLimitStoreKey.rules),
+        guard let data = defaults?.ruleObject(FlintOpenLimitStoreKey.rules) as? Data,
               let rules = try? JSONDecoder().decode([FlintOpenLimitRule].self, from: data) else {
             return []
         }
@@ -216,7 +216,9 @@ extension FlintOpenLimitRule {
 
     @discardableResult
     public static func saveAll(_ rules: [FlintOpenLimitRule], to defaults: UserDefaults? = .flintGroup) -> Bool {
+        guard defaults !== UserDefaults.flintGroup else { return false }
         guard let defaults, let data = try? JSONEncoder().encode(rules) else { return false }
+        if defaults.usesRuleIndex { return FlintDesiredRules.save(rules, key: .openLimits, to: defaults) }
         defaults.set(data, forKey: FlintOpenLimitStoreKey.rules)
         return true
     }

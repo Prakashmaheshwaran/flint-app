@@ -7,7 +7,7 @@ import Darwin
 /// Files are immutable and retained indefinitely; normal rule/device cleanup never removes them.
 enum FlintRuleRecovery {
     static var directory: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: FlintGroupStore.appGroupID)?
+        FlintGroupStore.container?
             .appendingPathComponent("FlintRules/Recovery", isDirectory: true)
     }
 
@@ -34,18 +34,18 @@ enum FlintRuleRecovery {
     }
 
     static func available(_ key: String, defaults: UserDefaults, directory: URL?) -> Bool {
-        guard let object = defaults.object(forKey: key) else { return true }
+        guard let object = defaults.ruleObject(key) else { return true }
         return read(object, key: key, directory: directory) != nil
     }
 
     @discardableResult
     static func retain(_ object: Any, key: String, defaults: UserDefaults, directory: URL?) -> Bool {
-        if let existing = defaults.object(forKey: key) {
+        if let existing = defaults.ruleObject(key) {
             return read(existing, key: key, directory: directory) != nil
         }
         guard let bytes = object as? Data
                 ?? (try? PropertyListSerialization.data(fromPropertyList: object, format: .binary, options: 0)),
-              let directory else { return false }
+              let directory else { FlintStorageDiagnostics.note("Recovery storage unavailable"); return false }
         let hash = digest(bytes)
         let destination = file(key, digest: hash, in: directory)
         do {
@@ -57,20 +57,30 @@ enum FlintRuleRecovery {
                 let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 guard FileManager.default.createFile(atPath: temporary.path, contents: nil,
-                    attributes: [.posixPermissions: 0o600, .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else { return false }
+                    attributes: [.posixPermissions: 0o600, .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]) else {
+                    FlintStorageDiagnostics.note("Recovery file creation"); return false
+                }
                 let handle = try FileHandle(forWritingTo: temporary)
                 do {
                     try handle.write(contentsOf: bytes); try handle.synchronize(); try handle.close()
                 } catch { try? handle.close(); throw error }
-                guard rename(temporary.path, destination.path) == 0 else { return false }
+                guard rename(temporary.path, destination.path) == 0 else {
+                    FlintStorageDiagnostics.note("Recovery file rename", errno); return false
+                }
             }
             // Also sync an orphan from a crash between rename and marker before adopting it.
             let descriptor = open(directory.path, O_RDONLY)
-            guard descriptor >= 0 else { return false }
+            guard descriptor >= 0 else { FlintStorageDiagnostics.note("Recovery directory open", errno); return false }
             defer { close(descriptor) }
-            guard fsync(descriptor) == 0, try Data(contentsOf: destination) == bytes else { return false }
+            guard fsync(descriptor) == 0 else { FlintStorageDiagnostics.note("Recovery directory sync", errno); return false }
+            guard try Data(contentsOf: destination) == bytes else {
+                FlintStorageDiagnostics.note("Recovery file verification"); return false
+            }
             let reference = Reference(flintRuleRecoveryFile: 1, sha256: hash, byteCount: bytes.count)
             let fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(reference))
+            if defaults.usesRuleIndex {
+                return defaults.commitRuleValues([key: fields])
+            }
             defaults.set(fields, forKey: key)
             guard defaults.flintSynchronize(), let stored = defaults.object(forKey: key),
                   read(stored, key: key, directory: directory) == bytes else {
@@ -78,7 +88,7 @@ enum FlintRuleRecovery {
                 return false
             }
             return true
-        } catch { return false }
+        } catch { FlintStorageDiagnostics.note("Recovery file creation or verification", error: error); return false }
     }
 
     private static func file(_ key: String, digest: String, in directory: URL) -> URL {

@@ -249,20 +249,38 @@ final class FlintOpenCreditMigrationTests: XCTestCase {
         defaults.set(bytes, forKey: FlintLedgerState.legacyOpenCreditKey)
         let clock = FlintClock(now: { self.now }, monotonic: { 1000 }, bootSessionID: { "fixture-boot" }, calendar: { self.calendar })
         var marker: Date?
-        func handle() -> FlintProtectionLedger {
+        struct Crash: Error {}
+        func handle(abortImport: Bool = false) -> FlintProtectionLedger {
             FlintProtectionLedger(directory: directory, clock: clock, initializedMarker: { marker },
                 setInitializedMarker: { marker = $0 }, migrate: { state, at in
                     let raw = defaults.object(forKey: FlintLedgerState.legacyOpenCreditKey).map(FlintLegacyValue.value) ?? .absent
                     state.importLegacyOpenCredits(raw, targetKeys: ["app"], established: true,
                                                   at: at, calendar: self.calendar)
+                    if abortImport {
+                        XCTAssertEqual(state.openCredits.counters["app"]?.used, 2)
+                        throw Crash()
+                    }
                 })
         }
-        // Death before mutation/persist: migration-in-memory and marker are discarded.
-        struct Crash: Error {}
-        let aborted: Result<Void, FlintLedgerError> = handle().transaction { _ in throw Crash() }
+        // Interrupt the import itself, before the transaction publishes its baseline.
+        let aborted: Result<Void, FlintLedgerError> = handle(abortImport: true).transaction { _ in
+            XCTFail("An aborted import must not enter the caller")
+        }
         guard case .failure = aborted else { return XCTFail("expected abort") }
         XCTAssertNil(marker)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("ledger.json").path))
+
+        // A throwing caller runs after marker confirmation. Only the pending-import
+        // baseline can survive, never imported counters or the caller's edits.
+        let cancelled: Result<Void, FlintLedgerError> = handle().transaction { state in
+            XCTAssertEqual(state.openCredits.counters["app"]?.used, 2)
+            state.openCredits.counters["app"]?.used = 99
+            throw Crash()
+        }
+        XCTAssertThrowsError(try cancelled.get())
+        let baseline = try handle().peek().get()
+        XCTAssertEqual(marker, baseline.initializedAt)
+        XCTAssertNil(baseline.openCredits.counters["app"])
         XCTAssertEqual(try handle().read().get().openCredits.counters["app"]?.used, 2)
         // Death after atomic rename but before the external marker: existing file wins.
         marker = nil

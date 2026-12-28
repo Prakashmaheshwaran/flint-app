@@ -13,6 +13,7 @@ final class FlintRuleArbiter {
         let action: FlintQueuedRuleChange.Action
         let expectedRevision: Int
         var creating = false
+        var expectedIncarnation: String? = nil
     }
     private let env: FlintRuleReloadEnvironment
     init(environment: FlintRuleReloadEnvironment) { env = environment }
@@ -25,12 +26,8 @@ final class FlintRuleArbiter {
 
     func delete<Rule: FlintGatedRule>(_ type: Rule.Type, id: String, revision: Int,
                                      confirmation: FlintRuleConfirmation?, origin: FlintRuleMutationOrigin = .interactive) -> FlintRuleMutationResult {
-        withLock {
-            guard let all = self.load(type) else { return .unavailable }
-            guard all.contains(where: { $0.id == id }) else { return .staleRevision }
-            return self.mutate([Mutation<Rule>(id: id, proposed: nil, action: .delete,
-                expectedRevision: revision)], confirmation: confirmation, origin: origin)
-        }
+        mutate([Mutation<Rule>(id: id, proposed: nil, action: .delete,
+            expectedRevision: revision)], confirmation: confirmation, origin: origin)
     }
 
     func setEnabled<Rule: FlintGatedRule>(_ type: Rule.Type, id: String, enabled: Bool, revision: Int,
@@ -46,12 +43,47 @@ final class FlintRuleArbiter {
 
     func mutate<Rule: FlintGatedRule>(_ mutations: [Mutation<Rule>],
                                       confirmation: FlintRuleConfirmation?, context: String = "",
-                                      origin: FlintRuleMutationOrigin = .interactive) -> FlintRuleMutationResult {
+                                      origin: FlintRuleMutationOrigin = .interactive,
+                                      sleepData: Data? = nil) -> FlintRuleMutationResult {
         withLock {
+            let deleting = mutations.contains { $0.action == .delete || $0.proposed == nil }
+            if deleting {
+                // Never let the ordinary observation path repair an unknown clock
+                // and authorize destruction on that very same read.
+                let instant = FlintLedgerInstant(clock: self.env.clock)
+                guard let raw = FlintDesiredRules.load(Rule.self, key: Rule.domain, from: self.env.defaults,
+                    at: instant.wall, migrating: false, recoveryDirectory: self.env.recoveryDirectory),
+                      raw.allSatisfy({ rule in
+                          guard rule.enabled else { return true }
+                          guard let anchor = rule.protection?.timeAnchor else { return false }
+                          return anchor.isValid && anchor.bootID != nil && anchor.bootID == instant.bootID
+                              && anchor.monotonic <= instant.monotonic
+                      }) else { return .unavailable }
+            }
             guard !mutations.isEmpty, Set(mutations.map(\.id)).count == mutations.count,
                   self.applyQueued(Rule.self),
                   var all = self.load(Rule.self, freezing: true) else { return .unavailable }
             let original = all
+            if deleting {
+                for m in mutations {
+                    if m.proposed == nil, all.first(where: { $0.id == m.id })?.revision != m.expectedRevision {
+                        return .staleRevision
+                    }
+                    if let incarnation = m.expectedIncarnation,
+                       all.first(where: { $0.id == m.id })?.protection?.incarnation != incarnation { return .staleRevision }
+                }
+                if let veto = self.deletionVeto() { return veto }
+                guard mutations.allSatisfy({ ($0.proposed == nil) == ($0.action == .delete) }) else { return .unavailable }
+            }
+            // Check the requested end state before issuing a confirmation or
+            // queuing a change that cannot commit without the paired config.
+            if Rule.domain == .schedules, sleepData == nil,
+               mutations.contains(where: { $0.id == FlintSleepRulesController.nightID || $0.id == FlintSleepRulesController.morningID }) {
+                let remaining = all.filter { rule in !mutations.contains { $0.id == rule.id } }
+                guard self.matchesSleepIntent(remaining + mutations.compactMap(\.proposed)) else {
+                    return .invalid("Change Sleep windows in Sleep settings.")
+                }
+            }
             let now = self.env.clock.now()
             var decisions: [FlintProtectionDecision] = []
             var causes: [FlintCauseState] = []
@@ -196,10 +228,12 @@ final class FlintRuleArbiter {
             }
             let deferredUntil = deferredEnds.values.max()
             if let end = deferredUntil {
+                guard !deleting else { return .unavailable }
                 guard confirmation != nil, !raisesTier || confirmation?.confirmsTierIncrease == true else {
                     return policyDeferrals.isEmpty ? .nextOccurrenceRequired(ticket, until: end) : .deferRequired(ticket, until: end)
                 }
-                return self.acceptDeferredBatch(mutations, all: all, ends: deferredEnds, at: now)
+                return self.acceptDeferredBatch(mutations, all: all, ends: deferredEnds, at: now,
+                                                sleepData: sleepData)
             }
             if raisesTier, confirmation?.confirmsTierIncrease != true {
                 return .confirmationRequired(ticket, raisesTier: true)
@@ -267,11 +301,103 @@ final class FlintRuleArbiter {
             guard self.occurrencesUnchanged(mutations, original: original, since: now) else {
                 self.rollback(prepared, previous: previous); return .staleRevision
             }
-            guard self.save(all) else { self.rollback(prepared, previous: previous); return unavailableAfterAuthorization() }
+            if deleting {
+                guard let expectedOnDisk = FlintDesiredRules.load(Rule.self, key: Rule.domain,
+                    from: self.env.defaults, at: self.env.clock.now(), migrating: false,
+                    recoveryDirectory: self.env.recoveryDirectory),
+                      self.env.acceptSave() else {
+                    self.rollback(prepared, previous: previous); return .unavailable
+                }
+                guard let fresh = FlintDesiredRules.load(Rule.self, key: Rule.domain,
+                    from: self.env.defaults, at: self.env.clock.now(), migrating: false,
+                    recoveryDirectory: self.env.recoveryDirectory), fresh == expectedOnDisk else {
+                    self.rollback(prepared, previous: previous); return .staleRevision
+                }
+                let write: FlintRuleDeletionGuard.Publication
+                switch Rule.domain {
+                case .schedules:
+                    guard let schedules = all as? [FlintScheduleRule] else { self.rollback(prepared, previous: previous); return .unavailable }
+                    write = .schedules(schedules, sleepData)
+                case .limits:
+                    guard let limits = all as? [FlintLimitRule] else { self.rollback(prepared, previous: previous); return .unavailable }
+                    write = .limits(limits)
+                case .openLimits:
+                    guard let opens = all as? [FlintOpenLimitRule] else { self.rollback(prepared, previous: previous); return .unavailable }
+                    write = .opens(opens)
+                }
+                if let veto = self.deletionVeto(publishing: write) {
+                    self.rollback(prepared, previous: previous); return veto
+                }
+            } else if !self.save(all, sleepData: sleepData) {
+                self.rollback(prepared, previous: previous)
+                return unavailableAfterAuthorization()
+            }
             self.finish(prepared, replacing: previous)
             self.notify()
             return .applied
         }
+    }
+
+    private func deletionVeto(publishing write: FlintRuleDeletionGuard.Publication? = nil) -> FlintRuleMutationResult? {
+        switch FlintRuleDeletionGuard.locked(env, publishing: write) {
+        case .allowed: return nil
+        case .unavailable: return .unavailable
+        case let .blocked(items, end, open):
+            return .deletionBlocked(blockers: items, nextOpportunity: end, hasOpenEnded: open)
+        }
+    }
+
+    // Cancel every legacy deletion together, even if several Sleep windows belonged
+    // to one batch. Keep native activityRevision, counters, edit and off snapshots.
+    private func discardDeletes<R: FlintGatedRule>(_ rules: [R]) -> [R]? {
+        let deletes = rules.indices.filter { rules[$0].protection?.queuedChange?.action == .delete }
+        guard !deletes.isEmpty else { return rules }
+        guard let defaults = env.defaults else { return nil }
+        return FlintSleepPair.access(defaults) { () -> [R]? in
+            var restored = rules
+            var sleep: FlintSleepConfig?
+            let night = FlintSleepRulesController.nightID, morning = FlintSleepRulesController.morningID
+            if R.domain == .schedules, deletes.contains(where: { [night, morning].contains(rules[$0].id) }) {
+                do { sleep = try FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults) }
+                catch { return nil }
+                if var config = sleep {
+                    guard let revision = config.revision, revision < Int.max / 2 else { return nil }
+                    if !config.enabled {
+                        if !deletes.contains(where: { rules[$0].id == night }) { config.sleepAssist = .off }
+                        if config.morningAssist == .fullAssist { config.morningAssist = .off }
+                    }
+                    config.enabled = true; config.revision = revision + 1
+                    sleep = config
+                }
+            }
+            for i in deletes {
+                let old = rules[i]
+                guard var meta = old.protection, let queue = meta.queuedChange,
+                      queue.snapshot == nil, queue.baseRevision == meta.revision else { return nil }
+                if sleep != nil, old.id == night {
+                    if let mode = queue.previousNightAssist { sleep?.sleepAssist = mode }
+                    guard old.enabled, sleep?.sleepAssist != FlintSleepAssistLevel.off else { return nil }
+                    sleep?.nightBreakLevel = old.breakLevel
+                } else if sleep != nil, old.id == morning {
+                    guard old.enabled else { return nil }
+                    sleep?.morningAssist = .fullAssist; sleep?.morningBreakLevel = old.breakLevel
+                }
+                meta.queuedChange = nil; meta.revision += 1
+                restored[i].protection = meta
+            }
+            var data: Data?
+            if let sleep {
+                guard let schedules = restored as? [FlintScheduleRule], FlintDesiredRules.matchesSleep(sleep, rules: schedules),
+                      let encoded = try? JSONEncoder().encode(sleep) else { return nil }
+                data = encoded
+            }
+            guard self.env.acceptSave(),
+                  FlintDesiredRules.load(R.self, key: R.domain, from: defaults, at: self.env.clock.now(),
+                    migrating: false, recoveryDirectory: self.env.recoveryDirectory) == rules,
+                  FlintDesiredRules.save(restored, key: R.domain, to: defaults, sleepData: data) else { return nil }
+            self.notify()
+            return self.env.freezeOccurrences(restored)
+        } ?? nil
     }
 
     /// Called before native reconciliation AND by monitor start/end callbacks. A queued batch
@@ -279,7 +405,7 @@ final class FlintRuleArbiter {
     @discardableResult
     func applyQueued<Rule: FlintGatedRule>(_ type: Rule.Type) -> Bool {
         FlintRuleStoreLock.withLock(environment: env) {
-            guard var all = self.load(type) else { return false }
+            guard let loaded = self.load(type), var all = self.discardDeletes(loaded) else { return false }
             let now = self.env.clock.now()
             let due = all.filter { rule in
                 rule.protection?.queuedChange.map { FlintRuleOccurrenceClock.isOver($0.window, for: rule, clock: self.env.clock) } ?? false
@@ -301,6 +427,8 @@ final class FlintRuleArbiter {
                         // never weaken a newly active Hardcore occurrence on a later foreground.
                         let capture = retained.breakLevel == .hardcore && self.env.captureRemovalGuard(self.env.defaults)
                         retained.protection?.removalGuard = capture
+                        retained.protection?.hardcoreGeneration = capture ? FlintRemovalGuardSettings.hardcoreGeneration(self.env.defaults) : nil
+                        retained.protection?.allFiniteGuard = FlintRemovalGuardSettings.captureFinite(defaults: self.env.defaults, start: next.start)
                         retained.protection?.occurrence = next
                         var retry = FlintQueuedRuleChange(action: queue.action, baseRevision: queue.baseRevision,
                             window: next, snapshot: queue.snapshot, fingerprint: queue.fingerprint, batchID: queue.batchID)
@@ -336,7 +464,7 @@ final class FlintRuleArbiter {
             }
             for old in due {
                 guard let queue = old.protection?.queuedChange, queue.baseRevision == old.revision else { return failed() }
-                if queue.action == .delete { all.removeAll { $0.id == old.id }; continue }
+                guard queue.action != .delete else { return false }
                 guard let data = queue.snapshot, var next = try? JSONDecoder().decode(Rule.self, from: data),
                       next.id == old.id, next.revision == old.revision + 1, next.validationIssue == nil,
                       next.protection?.incarnation == old.protection?.incarnation,
@@ -349,8 +477,12 @@ final class FlintRuleArbiter {
                         next.breakLevel == .hardcore && self.env.captureRemovalGuard(self.env.defaults)
                     }
                     next.protection?.removalGuard = capture
+                    next.protection?.hardcoreGeneration = capture == true ? FlintRemovalGuardSettings.hardcoreGeneration(self.env.defaults) : nil
+                    next.protection?.allFiniteGuard = nextOccurrence.flatMap { FlintRemovalGuardSettings.captureFinite(defaults: self.env.defaults, start: $0.start) }
                 } else {
                     next.protection?.removalGuard = old.protection?.removalGuard
+                    next.protection?.hardcoreGeneration = old.protection?.hardcoreGeneration
+                    next.protection?.allFiniteGuard = old.protection?.allFiniteGuard
                 }
                 next.protection?.occurrence = nextOccurrence
                 guard self.prepare(next, replacing: old) else { return failed() }
@@ -370,11 +502,16 @@ final class FlintRuleArbiter {
     func cancelQueued<Rule: FlintGatedRule>(_ type: Rule.Type, id: String,
                                            expected: FlintRuleProtection) -> FlintRuleMutationResult {
         withLock {
-            guard var all = self.load(type) else { return .unavailable }
+            let deleting = expected.queuedChange?.action == .delete
+            // Cancellation must not migrate or persist a clock observation
+            // ahead of the paired commit, even if staging subsequently fails.
+            guard var all = deleting ? FlintDesiredRules.load(type, key: Rule.domain, from: self.env.defaults,
+                migrating: false, recoveryDirectory: self.env.recoveryDirectory) : self.load(type) else { return .unavailable }
             guard let index = all.firstIndex(where: { $0.id == id }),
                   var current = all[index].protection,
                   current.incarnation == expected.incarnation, current.revision == expected.revision,
                   let queue = expected.queuedChange, current.queuedChange == queue else { return .staleRevision }
+            if deleting { return self.discardDeletes(all) == nil ? .unavailable : .applied }
             // Removing a future weakening preserves the effective native revision and counters.
             // Match the stored queue itself; a discarded wait/confirmation ticket is irrelevant.
             current.queuedChange = nil; current.revision += 1
@@ -442,7 +579,9 @@ final class FlintRuleArbiter {
     }
 
     private func acceptDeferredBatch<Rule: FlintGatedRule>(_ mutations: [Mutation<Rule>], all original: [Rule],
-                                                         ends: [String: Date], at now: Date) -> FlintRuleMutationResult {
+                                                         ends: [String: Date], at now: Date,
+                                                         sleepData: Data?) -> FlintRuleMutationResult {
+        guard mutations.allSatisfy({ $0.action != .delete && $0.proposed != nil }) else { return .unavailable }
         var all = original
         let batchID = UUID().uuidString
         var preflight: [Rule] = []
@@ -493,7 +632,7 @@ final class FlintRuleArbiter {
         // All native preflights and revision fences succeeded; one domain write accepts every
         // member. Each active strict member keeps its own boundary, never a sibling's window.
         guard occurrencesUnchanged(mutations, original: original, since: now) else { return .staleRevision }
-        guard save(all), let end = ends.values.max() else { return .unavailable }
+        guard let end = ends.values.max(), save(all, sleepData: sleepData) else { return .unavailable }
         accepted = true
         finish(prepared, replacing: previous)
         notify()
@@ -539,9 +678,11 @@ final class FlintRuleArbiter {
             metadata.queuedChange = preserved
         }
         if metadata.occurrence?.identity != old?.protection?.occurrence?.identity {
+            metadata.allFiniteGuard = metadata.occurrence.flatMap { _ in FlintRemovalGuardSettings.captureFinite(defaults: env.defaults) }
             metadata.removalGuard = metadata.occurrence.map { _ in
                 next.breakLevel == .hardcore && env.captureRemovalGuard(env.defaults)
             }
+            metadata.hardcoreGeneration = metadata.removalGuard == true ? FlintRemovalGuardSettings.hardcoreGeneration(env.defaults) : nil
         }
         next.protection = metadata
         FlintRuleOccurrenceClock.observe(&next, clock: env.clock)
@@ -561,6 +702,7 @@ final class FlintRuleArbiter {
             window: .init(start: queue.window.start, end: end), snapshot: payload,
             fingerprint: queue.fingerprint, batchID: queue.batchID)
         result.failureReason = queue.failureReason
+        result.previousNightAssist = queue.previousNightAssist
         return result
     }
 
@@ -637,8 +779,20 @@ final class FlintRuleArbiter {
         }
     }
 
-    private func save<Rule: FlintGatedRule>(_ all: [Rule]) -> Bool {
-        env.acceptSave() && FlintDesiredRules.save(all, key: Rule.domain, to: env.defaults)
+    private func matchesSleepIntent<Rule: FlintGatedRule>(_ all: [Rule]) -> Bool {
+        guard let defaults = env.defaults, let schedules = all as? [FlintScheduleRule] else { return false }
+        return FlintDesiredRules.sleepIntentIsReadable(in: defaults, proposed: schedules)
+    }
+
+    private func save<Rule: FlintGatedRule>(_ all: [Rule], sleepData: Data? = nil) -> Bool {
+        if Rule.domain == .schedules, sleepData == nil {
+            guard let defaults = env.defaults else { return false }
+            return FlintSleepPair.access(defaults) {
+                self.matchesSleepIntent(all) && self.env.acceptSave()
+                    && FlintDesiredRules.save(all, key: Rule.domain, to: defaults)
+            } == true
+        }
+        return env.acceptSave() && FlintDesiredRules.save(all, key: Rule.domain, to: env.defaults, sleepData: sleepData)
     }
     private func load<Rule: FlintGatedRule>(_ type: Rule.Type, freezing: Bool = false) -> [Rule]? {
         guard let rules = env.observedRules(type) else { return nil }
@@ -649,8 +803,8 @@ final class FlintRuleArbiter {
     }
     private func notify() {
         env.ordinaryPolicyDidChange()
-        env.reconcileRemovalGuard()
         FlintRuleStoreLock.afterUnlock(environment: env) {
+            self.env.reconcileRemovalGuard()
             self.env.publishStatus()
             NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
         }

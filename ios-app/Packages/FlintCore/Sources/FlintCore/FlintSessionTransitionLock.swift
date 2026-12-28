@@ -19,21 +19,26 @@ public final class FlintSessionTransitionLock {
 
     /// The App Group lock; nil when the container is unavailable.
     public static func appGroup() -> FlintSessionTransitionLock? {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: FlintGroupStore.appGroupID) else { return nil }
+        guard let container = FlintGroupStore.container else {
+            FlintStorageDiagnostics.note("Session container unavailable"); return nil
+        }
         return FlintSessionTransitionLock(directory: container.appendingPathComponent("FlintLedger", isDirectory: true))
     }
 
     /// Acquire the lock, waiting up to `timeout` (default: this lock's); nil when it can't be
     /// had. Release the returned hold with `end()` (idempotent).
     public func acquire(timeout: TimeInterval? = nil) -> Hold? {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) }
+        catch { FlintStorageDiagnostics.note("Session directory creation", error: error); return nil }
+        let fd = FlintStorageLock.openFile(url, stage: "Session lock open")
         guard fd >= 0 else { return nil }
         let deadline = ProcessInfo.processInfo.systemUptime + (timeout ?? self.timeout)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            guard errno == EWOULDBLOCK || errno == EINTR,
-                  ProcessInfo.processInfo.systemUptime < deadline else { close(fd); return nil }
+            let code = errno
+            guard code == EWOULDBLOCK || code == EINTR,
+                  ProcessInfo.processInfo.systemUptime < deadline else {
+                FlintStorageDiagnostics.note("Session lock acquire", code); close(fd); return nil
+            }
             usleep(10_000)
         }
         return Hold(fd: fd)

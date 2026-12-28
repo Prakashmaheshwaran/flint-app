@@ -1,0 +1,192 @@
+import Foundation
+
+public enum InstagramAccess: Equatable, Sendable {
+    case checking, required, unavailable, ready
+
+    static func resolve(checked: Bool, authorized: Bool, available: Bool) -> Self {
+        guard checked else { return .checking }
+        guard authorized else { return .required }
+        return available ? .ready : .unavailable
+    }
+
+    public var permitsSetup: Bool { self == .ready }
+}
+
+/// DeviceActivity delivers starts on device use *within* the interval. The
+/// successor and its independent backup must both span a late return.
+struct InstagramRegistration {
+    static let limit = 20
+    // Recurring day/night + three dated windows + successor and backup
+    // while the exhausted meter is still live. The same peak applies at night.
+    static let peak = 7
+    struct Monitor: Equatable {
+        let name: String
+        let event: String?
+        let interval: DateInterval? // nil for repeating local boundaries
+        let daytime: Bool
+
+        /// A second threshold on the *existing* meter costs no additional
+        /// activity slot. If the extension dies after saving exhaustion, or
+        /// every replacement fails, another minute of use wakes repair.
+        /// Only the five-minute identity can ever start a cooldown.
+        var eventMinutes: [String: Int] {
+            guard let event else { return [:] }
+            return [event: 5, event + ".repair": 6]
+        }
+
+        init(_ name: String, event: String? = nil, start: Date? = nil, end: Date? = nil, daytime: Bool = false) {
+            self.name = name
+            self.event = event
+            self.daytime = daytime
+            if let start, let end {
+                interval = DateInterval(start: start, end: max(end, start.addingTimeInterval(900)))
+            } else { interval = nil }
+        }
+    }
+
+    struct Result {
+        let night: Bool
+        let meter: Bool
+        let wake: Bool
+        let ready: Bool
+        let keep: Set<String>
+        let canRetire: Bool
+    }
+
+    let night: Monitor
+    let daytime: Monitor
+    let meters: [Monitor]
+    let backup: Monitor?
+    let retry: Monitor?
+    let successorWakes: Bool
+    let owned: Set<String>
+    let essentialMeters: Int
+    let reservations: [Monitor]
+    let priorCleanup: Set<String>
+
+    init(_ cycle: InstagramCycle, calendar: Calendar, now: Date? = nil) {
+        owned = cycle.owned
+        priorCleanup = (cycle.cleanup ?? []).intersection(cycle.owned).subtracting(cycle.names).union(cycle.reservations)
+        reservations = cycle.reservations.map {
+            Monitor($0, start: cycle.windows?.last?.day, end: cycle.windows?.last?.end)
+        }
+        // When the first meter is already tomorrow's, it alone covers
+        // the next morning. Otherwise protect both today and tomorrow.
+        essentialMeters = (cycle.windows?.first?.day ?? .distantPast) > (now ?? cycle.anchor.wall) ? 1 : 2
+        night = Monitor(cycle.night)
+        // A user can skip the entire dated horizon and every night callback.
+        // This independent recurring start replenishes it on the next daytime use.
+        daytime = Monitor(cycle.daytime, daytime: true)
+        meters = (cycle.windows ?? []).map { Monitor($0.meter, event: $0.event, start: $0.start, end: $0.end) }
+        guard let wake = cycle.wake, let period = InstagramCycle.occurrence(wake, calendar: calendar),
+              let evening = calendar.date(bySettingHour: 22, minute: 30, second: 0, of: period.start) else {
+            backup = nil
+            retry = nil
+            successorWakes = false
+            return
+        }
+        let start = Date(timeIntervalSince1970: ceil(wake.timeIntervalSince1970))
+        let end = evening > wake ? evening : period.end
+        successorWakes = meters.first?.interval?.start == start
+        backup = Monitor(cycle.backup, start: start, end: end)
+        // During the day a fresh event retries failed registrations without Flint.
+        let retryStart = min(start, Date(timeIntervalSince1970: ceil((cycle.retryAnchor ?? cycle.anchor.wall).timeIntervalSince1970) + 60))
+        retry = Monitor(cycle.retry, event: cycle.retry + ".event", start: retryStart, end: end)
+    }
+
+    var required: Set<String> {
+        var result = Set(meters.prefix(essentialMeters).map(\.name))
+        result.formUnion([daytime.name, night.name])
+        if let backup { result.insert(backup.name) }
+        return result
+    }
+
+    /// Check before reserving any state, then sample again after registration
+    /// and immediately before publishing the prepared installation.
+    func setup(inventory: () -> Set<String>, reserve: () -> Bool,
+               ensure: (Monitor) -> Bool, prepare: () -> Bool,
+               finish: (Bool) -> Bool, stop: (Set<String>) -> Void) -> Bool {
+        let baseline = Set(meters.map(\.name)).union([night.name, daytime.name])
+        let held = Set(reservations.map(\.name))
+        let expected = baseline.union(held)
+        func fits(_ current: Set<String>) -> Bool {
+            expected.isSubset(of: current) && current.count <= Self.limit
+        }
+        let before = inventory()
+        guard meters.count == 3, before.isDisjoint(with: expected),
+              before.count <= Self.limit - Self.peak, reserve() else { return false }
+        let result = install(ensure)
+        // Hold the two spare slots with event-free future intervals through
+        // the ledger commit. Counting free slots alone races other registrars.
+        let ready = result.ready && result.keep == baseline && reservations.allSatisfy(ensure)
+            && fits(inventory()) && prepare() && fits(inventory())
+        let committed = finish(ready)
+        if !committed || !ready {
+            stop(expected.intersection(inventory()))
+            return false
+        }
+        stop(held)
+        return true
+    }
+
+    func retirements(_ result: Result, inventory: Set<String>) -> Set<String> {
+        let candidates = inventory.intersection(owned).subtracting(result.keep).subtracting(required)
+        if result.canRetire { return candidates }
+        // A spent retry may be superseded while both expiry registrations
+        // are still unavailable. Never discard the last recovery opportunity.
+        if let retry, result.keep.contains(retry.name) {
+            return candidates.filter { $0.hasPrefix(InstagramCycle.prefix + "retry.") }
+        }
+        return []
+    }
+
+    func install(_ ensure: (Monitor) -> Bool) -> Result {
+        var keep = Set<String>()
+        func attempt(_ item: Monitor) -> Bool {
+            guard ensure(item) else { return false }
+            keep.insert(item.name)
+            return true
+        }
+        let primary = meters.first.map(attempt) ?? false
+        let nightReady = attempt(night)
+        let dayReady = attempt(daytime)
+        let morning = meters.prefix(essentialMeters).dropFirst().map(attempt)
+        let backupReady = backup.map(attempt) ?? false
+        let wake = backup == nil || backupReady || (primary && successorWakes)
+        if (!wake || !primary), let retry { _ = attempt(retry) }
+        for item in meters.dropFirst(essentialMeters) { _ = attempt(item) }
+        let safe = nightReady && dayReady && primary && wake
+        return Result(night: nightReady, meter: primary, wake: wake,
+                      ready: safe && !morning.contains(false) && (backup == nil || backupReady),
+                      keep: keep, canRetire: safe)
+    }
+
+    /// The old callback is a recovery opportunity through installation, native
+    /// shield readback, and durable acknowledgement. Interruption leaves it live.
+    @discardableResult
+    func replace(inventory: Set<String>, ensure: (Monitor) -> Bool,
+                 project: (Result) -> Bool, commit: (Result) -> Bool,
+                 stop: (Set<String>) -> Void) -> Bool {
+        let pending = inventory.intersection(priorCleanup)
+        if !pending.isEmpty { stop(pending) }
+        let inventory = inventory.subtracting(pending)
+        let deficit = max(0, inventory.union(required).count - Self.limit)
+        let distant = meters.dropFirst(essentialMeters).reversed().map(\.name).filter(inventory.contains)
+        let reclaimed = Set(distant.prefix(deficit))
+        if !reclaimed.isEmpty { stop(reclaimed) }
+        let result = install(ensure)
+        guard project(result), commit(result) else { return false }
+        let retired = retirements(result, inventory: inventory.subtracting(reclaimed))
+        if !retired.isEmpty {
+            stop(retired)
+            // At five slots the verified successor is the expiry. Retire
+            // the spent meter only after readback + commit, then use the
+            // released slot for backup before attempting distant windows.
+            if !result.ready || !meters.allSatisfy({ result.keep.contains($0.name) }) {
+                let restored = install(ensure)
+                guard project(restored), commit(restored) else { return false }
+            }
+        }
+        return true
+    }
+}

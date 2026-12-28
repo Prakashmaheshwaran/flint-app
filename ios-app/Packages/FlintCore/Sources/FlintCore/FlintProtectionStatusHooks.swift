@@ -57,12 +57,52 @@ extension FlintProtectionStatus {
                                    sessionKind: active?.pomodoro != nil || active?.name == pomodoroSessionName
                                        ? .pomodoro : .session,
                                    environment: observation, recoveryApplying: recoveryApplying)
+        if writer != .host, inputs.authorized == nil,
+           let preserved = preservedHostSnapshot(in: defaults, for: inputs, now: now) {
+            return preserved
+        }
         let snapshot = FlintProtectionStatusBuilder.make(inputs).withWriter(writer.rawValue)
         // Compare with whatever is stored, valid or not: an unchanged unavailable projection
         // must not reload widgets either.
         let changed = storedSnapshot(in: defaults).map { !$0.hasSameContent(as: snapshot) } ?? true
         publish(snapshot, to: defaults, writer: writer, effects: changed ? effects : .silent)
         return snapshot
+    }
+
+    /// When an extension cannot read live Screen Time authorization (`authorized == nil`, e.g.
+    /// an unhydrated `.notDetermined` read in a cold `DeviceActivityMonitor` callback), keep a
+    /// still-valid host-published snapshot whose content matches every other current input.
+    /// Any state change, expiry, new degradation, or positive `.denied` (`authorized == false`)
+    /// still publishes immediately and never fabricates protection from a stale host snapshot.
+    private static func preservedHostSnapshot(
+        in defaults: UserDefaults?,
+        for inputs: FlintProtectionStatusBuilder.Inputs,
+        now: Date
+    ) -> FlintProtectionStatusSnapshot? {
+        guard let stored = load(now: now, from: defaults),
+              stored.writer == Writer.host.rawValue else { return nil }
+        var probe = inputs
+        probe.authorized = !stored.degradedReasons.contains("not_authorized")
+        if matchesStoredPass(stored.pass, probe.pass) {
+            probe.pass = stored.pass
+        }
+        let projected = FlintProtectionStatusBuilder.make(probe)
+        guard stored.hasSameContent(as: projected) else { return nil }
+        return stored
+    }
+
+    private static func matchesStoredPass(_ stored: FlintProtectionStatusSnapshot.Pass,
+                                          _ current: FlintProtectionStatusSnapshot.Pass) -> Bool {
+        func sameDate(_ lhs: Date?, _ rhs: Date?) -> Bool {
+            switch (lhs, rhs) {
+            case (nil, nil): return true
+            case let (a?, b?): return abs(a.timeIntervalSince(b)) <= 1
+            default: return false
+            }
+        }
+        return stored.eligibility == current.eligibility
+            && sameDate(stored.nextAvailableAt, current.nextAvailableAt)
+            && sameDate(stored.recoveryUntil, current.recoveryUntil)
     }
 
     static func storedSnapshot(in defaults: UserDefaults?) -> FlintProtectionStatusSnapshot? {
@@ -182,13 +222,16 @@ public enum FlintLimitThresholds {
     }
 
     private static func load(from defaults: UserDefaults) -> [String: Mark]? {
-        guard let raw = defaults.object(forKey: observationKey) else { return [:] }
+        guard let raw = defaults.ruleObject(observationKey) else { return [:] }
         guard let data = raw as? Data, let decoded = try? JSONDecoder().decode([String: Mark].self, from: data),
               decoded.allSatisfy({ !$0.key.isEmpty && $0.value.isValid }) else { return nil }
         return decoded
     }
 
     private static func save(_ marks: [String: Mark], to defaults: UserDefaults) {
-        if let data = try? JSONEncoder().encode(marks) { defaults.set(data, forKey: observationKey) }
+        guard let data = try? JSONEncoder().encode(marks) else { return }
+        if defaults.usesRuleIndex {
+            if !defaults.commitRuleValues([observationKey: data]) { FlintStorageDiagnostics.note("Limit observation unavailable") }
+        } else { defaults.set(data, forKey: observationKey) }
     }
 }

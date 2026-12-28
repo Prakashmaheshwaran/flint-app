@@ -29,22 +29,25 @@ struct StatsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
+        GeometryReader { geometry in
+            let gutter: CGFloat = geometry.size.width <= 380 ? 16 : 20
+            VStack(spacing: 0) {
+                header
+                    .padding(.horizontal, gutter)
+                    .padding(.top, 8)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    FocusHistorySection(history: history, range: range)
-                    screenTimeCard
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        FocusHistorySection(history: history, range: range)
+                        screenTimeCard
+                    }
+                    .padding(.horizontal, gutter)
+                    .padding(.top, 18)
+                    .padding(.bottom, 32)
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 20)
-                .padding(.bottom, 32)
             }
+            .flintTabBarInset()
         }
-        .flintTabBarInset()
         .onAppear { refresh(); history.refresh() }
         .onChange(of: scenePhase) { if $0 == .active { refresh(); history.refresh() } }
         .onChange(of: range) { _ in reloadReport() }
@@ -52,10 +55,10 @@ struct StatsView: View {
     }
 
     private var screenTimeCard: some View {
-        FlintCard(radius: 24, padding: EdgeInsets(top: 18, leading: 16, bottom: 16, trailing: 16)) {
+        FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Screen Time").flintTitle(24).accessibilityAddTraits(.isHeader)
+                    Text("Screen Time").flintTitle(22).accessibilityAddTraits(.isHeader)
                     Spacer()
                 }
                 screenTimeContent
@@ -73,7 +76,7 @@ struct StatsView: View {
                     .frame(minHeight: 500)
                 Button("Report help") { showReportHelp = true }
                     .font(FlintFont.text(14, weight: .semibold))
-                    .foregroundStyle(FlintBrand.bone)
+                    .foregroundStyle(FlintBrand.emberText)
                     .frame(minHeight: 44)
             }
         } else {
@@ -84,13 +87,13 @@ struct StatsView: View {
     private var header: some View {
         Group {
             if typeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     Text("Insights").flintTitle(32).accessibilityAddTraits(.isHeader)
                     rangePicker
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                HStack(alignment: .center) {
+                HStack(alignment: .center, spacing: 12) {
                     Text("Insights").flintTitle(32).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 12)
                     rangePicker.fixedSize()
@@ -101,24 +104,24 @@ struct StatsView: View {
 
     private var rangePicker: some View {
         FlintSegmented(options: [(InsightsRange.today, "Today"), (.week, "7 days")],
-                       selection: $range, height: 32, compact: true)
+                       selection: $range, height: 36, compact: true)
             .accessibilityIdentifier("insights.range")
     }
 
     private var unavailableContent: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(stateTitle)
-                .font(FlintFont.text(20, weight: .bold))
+                .font(FlintFont.text(18, weight: .bold, relativeTo: .headline))
                 .foregroundStyle(FlintBrand.bone)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text(stateDescription).flintSecondary(15)
+            Text(stateDescription).flintSecondary(14)
                 .fixedSize(horizontal: false, vertical: true)
 
             if availability == .needsAuthorization || availability == .needsSettings {
                 if InsightsAvailability.isSimulator {
                     Text("Simulator can’t provide Screen Time reports. View Insights on a physical iPhone or iPad.")
-                        .flintSecondary(14)
+                        .flintSecondary(13)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     AuthorizationControls(auth: auth, identifierPrefix: "insights.authorization", onApproved: refresh)
@@ -132,7 +135,7 @@ struct StatsView: View {
                         accessFeedback = "Screen Time access could not be confirmed. Try again after checking Settings."
                     }
                 }
-                .buttonStyle(GhostButtonStyle())
+                .buttonStyle(GhostButtonStyle(height: 44))
                 .disabled(auth.isRequesting)
                 .accessibilityIdentifier("insights.checkAccess")
                 if let accessFeedback {
@@ -183,9 +186,9 @@ struct StatsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Screen Time reports").flintTitle(28).accessibilityAddTraits(.isHeader)
                 Text("If no report appears, try reloading or choosing another range. You can also check Flint’s Screen Time access in Settings and return here.")
-                    .flintSecondary(16)
+                    .flintSecondary(15)
                 Text("Screen Time supplies the report. A blank report doesn’t mean you had no activity.")
-                    .flintSecondary(16)
+                    .flintSecondary(15)
                 Button("Reload report") {
                     refresh()
                     showReportHelp = false
@@ -201,18 +204,17 @@ struct StatsView: View {
     }
 }
 
-/// Insights' ambient decoration. `RootView` hosts it behind the clipped tab content, so it can
-/// paint the top safe-area band without imposing its 470 pt height on a short viewport.
+/// Adaptive top glow for Insights; stays light-friendly in light mode and warm-dark in dark mode.
 struct InsightsBackdrop: View {
     var body: some View {
-        ZStack(alignment: .top) {
-            LinearGradient(stops: [
-                .init(color: Color(hex: 0x0A0C11), location: 0),
-                .init(color: FlintBrand.ground, location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            RadialGradient(colors: [FlintBrand.ember.opacity(0.12), FlintBrand.ember.opacity(0)],
-                           center: .top, startRadius: 0, endRadius: 240)
-        }
-        .frame(height: 240)
+        RadialGradient(
+            colors: [FlintBrand.ember.opacity(0.11), FlintBrand.ember.opacity(0)],
+            center: .top,
+            startRadius: 0,
+            endRadius: 220
+        )
+        .frame(height: 220)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

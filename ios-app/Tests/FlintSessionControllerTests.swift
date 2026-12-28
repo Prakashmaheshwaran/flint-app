@@ -539,6 +539,23 @@ final class FlintSessionControllerTests: XCTestCase {
     }
 
     // Isolates the start-side drain before validateStartGate calls the pass scope reader.
+    func testFocusStartAndReopenUseSettledPassWithoutBootIdentity() throws {
+        clock.boot = nil
+        try ledger().transaction { $0.importLegacyPass(.absent, at: .init(clock: clock.flintClock)) }.get()
+        let pass = strictPassController()
+        func make() -> FlintSessionController {
+            controller(reconcilePass: { (try? pass.prepareOrdinaryPolicy().get()) != nil },
+                prepareStart: { pass.prepareForNewSession(focusOwnerID: $0) },
+                recoveryGate: { FlintPassRecoveryGate.read(ledger: self.ledger(), at: .init(clock: self.clock.flintClock)) })
+        }
+        let session = try start(make(), minutes: 30, source: .focusFilter, origin: .focusFilter)
+        XCTAssertNil(session.bootSessionID)
+        XCTAssertEqual(make().reconcile().outcome, .running)
+        XCTAssertEqual(make().activeSession?.id, session.id)
+        XCTAssertEqual(pass.preview(), .failure(.unavailable))
+        XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+    }
+
     func testStartPreparationDrainsBeforeTheRealPassPreparationReadsItsScope() throws {
         enum Crash: Error { case afterAcceptance }
         try ledger().transaction { $0.importLegacyPass(.absent, at: .init(clock: clock.flintClock)) }.get()

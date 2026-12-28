@@ -914,7 +914,10 @@ final class FlintWebRestrictionEditorTests: XCTestCase {
             case "removeBlock": draft.blockedDomains = []
             default: draft.allowedDomains += ["extra.example"]
             }
-            XCTAssertEqual(h.editor().save(draft, requestID: kind, confirmed: true), .protected(until: h.active?.endsAt), kind)
+            let outcome = h.editor().save(draft, requestID: kind, confirmed: true)
+            if kind == "removeBlock" {
+                guard case .deletionBlocked = outcome else { return XCTFail() }
+            } else { XCTAssertEqual(outcome, .protected(until: h.active?.endsAt), kind) }
         }
         XCTAssertEqual(h.writes, 0)
         XCTAssertTrue(try h.ledger().read().get().harder.isEmpty, "blocked batches start no waits")
@@ -1269,7 +1272,8 @@ private final class WebEditorHarness {
     func advance(_ seconds: TimeInterval) { now = now.addingTimeInterval(seconds); monotonic += seconds }
     func session(_ tier: BreakLevel, end: Date? = nil) -> FlintActiveSession {
         .init(name: "Focus", startedAt: now.addingTimeInterval(-60), endsAt: end ?? now.addingTimeInterval(3600),
-              breakLevel: tier, monitorName: "flint.session", contractVersion: FlintActiveSession.currentContractVersion)
+              breakLevel: tier, monitorName: "flint.session", monotonicStart: monotonic - 60,
+              bootSessionID: "web-boot", contractVersion: FlintActiveSession.currentContractVersion)
     }
     func rule(_ tier: BreakLevel) -> FlintScheduleRule {
         .init(id: "sleep.night", name: "Sleep", schedule: .init(daysOfWeek: [2], startHour: 22, endHour: 7),
@@ -1277,7 +1281,7 @@ private final class WebEditorHarness {
     }
     func ledger() -> FlintProtectionLedger {
         .init(directory: directory, clock: clock, initializedMarker: { [self] in marker },
-              setInitializedMarker: { [self] in marker = $0 })
+              setInitializedMarker: { [self] in marker = $0 }, migrate: { $0.importLegacyPass(.absent, at: $1) })
     }
     func editor() -> FlintWebRestrictionEditor {
         .init(read: { [self] in readOverride ?? .available(config) }, snapshot: { [self] in

@@ -1,0 +1,227 @@
+import Foundation
+#if canImport(DeviceActivity) && canImport(FamilyControls)
+import DeviceActivity
+import FamilyControls
+#endif
+
+/// Pure registration planner and 20-monitor capacity ledger for recurring cumulative-use cooldowns
+/// and delayed grace-then-block timers. Unit-tested without Screen Time.
+public enum FlintUsageCooldownRegistration {
+    /// Apple's undocumented per-app `DeviceActivityCenter` monitor limit.
+    public static let osMonitorLimit = 20
+
+    public struct MonitorSpec: Equatable, Sendable {
+        public enum ScheduleKind: Equatable, Sendable {
+            /// Repeating all-day schedule (`00:00:00 → 23:59:59`, `repeats: true`).
+            case dailyRepeating
+            /// Dated one-shot schedule `[start, end)` (`repeats: false`), optional `warningMinutes`.
+            case datedOneShot(start: Date, end: Date, warningMinutes: Int?)
+        }
+
+        public let name: String
+        public let schedule: ScheduleKind
+        public let ruleID: String?
+        public let selectionData: Data?
+        /// Event name → threshold minutes (`includesPastActivity = false`). Empty for wake-only/heartbeat monitors.
+        public let eventMinutes: [String: Int]
+
+        public init(name: String, schedule: ScheduleKind, ruleID: String? = nil,
+                    selectionData: Data? = nil, eventMinutes: [String: Int] = [:]) {
+            self.name = name
+            self.schedule = schedule
+            self.ruleID = ruleID
+            self.selectionData = selectionData
+            self.eventMinutes = eventMinutes
+        }
+    }
+
+    public struct CapacityReport: Equatable, Sendable {
+        public let limit: Int
+        public let unrelatedCount: Int
+        public let steadyOwnedCount: Int
+        public let singleTransitionPeak: Int
+        public let simultaneousAllRulesPeak: Int
+        public let currentUnionCount: Int
+
+        public var fitsSteady: Bool { unrelatedCount + steadyOwnedCount <= limit }
+        public var fitsSingleTransition: Bool { unrelatedCount + singleTransitionPeak <= limit }
+        public var fitsAllSimultaneous: Bool { unrelatedCount + simultaneousAllRulesPeak <= limit }
+        public var fitsCurrentUnion: Bool { currentUnionCount <= limit }
+    }
+
+    /// Desired monitor specs for all enabled cooldown rules (1 slot/rule + 1 shared repeating heartbeat).
+    public static func cooldownSpecs(for state: FlintUsageCooldownState) -> [MonitorSpec] {
+        let enabled = state.enabledRules
+        guard !enabled.isEmpty else { return [] }
+        var specs: [MonitorSpec] = enabled.map { rule in
+            let schedule: MonitorSpec.ScheduleKind
+            if let start = rule.meterWindowStart, let end = rule.meterWindowEnd {
+                let safeStart = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: start)
+                let safeEnd = FlintSessionAutoClearPlan.wholeSecond(
+                    atOrAfter: max(end, safeStart.addingTimeInterval(FlintSessionAutoClearPlan.minimumInterval))
+                )
+                schedule = .datedOneShot(start: safeStart, end: safeEnd, warningMinutes: nil)
+            } else {
+                schedule = .dailyRepeating
+            }
+            return MonitorSpec(
+                name: rule.meterActivity,
+                schedule: schedule,
+                ruleID: rule.id,
+                selectionData: rule.selectionData,
+                eventMinutes: [
+                    rule.thresholdEvent: rule.usageMinutes,
+                    rule.repairEvent: rule.usageMinutes + 1,
+                ]
+            )
+        }
+        // One shared repeating daily heartbeat across ALL cooldown rules (1 slot total) so any
+        // dated window whose `intervalDidEnd` was missed while powered off is healed on next use.
+        specs.append(MonitorSpec(name: FlintUsageCooldownRule.heartbeatActivity, schedule: .dailyRepeating))
+        return specs
+    }
+
+    /// Desired monitor spec for an active delayed grace-then-block timer (0 idle, 1 active).
+    ///
+    /// Anchors directly to `block.blockStart` and `block.blockEnd` in BOTH `.grace` and `.blocking`
+    /// so the registered `DeviceActivitySchedule` stays invariant across `intervalDidStart` and
+    /// foreground reconciles (preventing re-registration churn or shifting `paddedEnd`).
+    public static func delayedBlockSpec(for block: FlintDelayedBlock?, at now: FlintLedgerInstant) -> MonitorSpec? {
+        guard let block, !block.finished else { return nil }
+        guard block.phase(at: now).isActive else { return nil }
+        let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: block.blockStart)
+        let span = block.blockEnd.timeIntervalSince(block.blockStart)
+        if span >= FlintSessionAutoClearPlan.minimumInterval {
+            let end = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: block.blockEnd)
+            return MonitorSpec(name: block.activityName,
+                               schedule: .datedOneShot(start: start, end: end, warningMinutes: nil))
+        }
+        let paddedEnd = start.addingTimeInterval(FlintSessionAutoClearPlan.minimumInterval)
+        let lead = Int((FlintSessionAutoClearPlan.minimumInterval - max(0, span)) / 60)
+        return MonitorSpec(name: block.activityName,
+                           schedule: .datedOneShot(start: start, end: paddedEnd, warningMinutes: lead > 0 ? lead : nil))
+    }
+
+    /// Compute capacity impact across cooldown rules + delayed block against live OS inventory.
+    /// Never assumes unrelated activities can be stopped to make room.
+    public static func capacity(
+        cooldowns: FlintUsageCooldownState,
+        delayedBlock: FlintDelayedBlock?,
+        at now: FlintLedgerInstant,
+        inventory: Set<String>,
+        limit: Int = osMonitorLimit
+    ) -> CapacityReport {
+        let cdSpecs = cooldownSpecs(for: cooldowns)
+        let dbSpec = delayedBlockSpec(for: delayedBlock, at: now)
+        let desiredNames = Set(cdSpecs.map(\.name)).union(dbSpec.map { [$0.name] } ?? [])
+        let owned = cooldowns.ownedActivities.union(delayedBlock?.ownedNames ?? [])
+        let unrelated = inventory.subtracting(owned)
+        let enabledRuleCount = cooldowns.enabledRules.count
+        let heartbeatCount = enabledRuleCount > 0 ? 1 : 0
+        let delayedCount = dbSpec == nil ? 0 : 1
+        let steadyOwned = enabledRuleCount + heartbeatCount + delayedCount
+        let singlePeak = steadyOwned + (enabledRuleCount > 0 ? 1 : 0)
+        let allPeak = steadyOwned + enabledRuleCount
+        let currentUnion = inventory.union(desiredNames).count
+        return CapacityReport(
+            limit: limit,
+            unrelatedCount: unrelated.count,
+            steadyOwnedCount: steadyOwned,
+            singleTransitionPeak: singlePeak,
+            simultaneousAllRulesPeak: allPeak,
+            currentUnionCount: currentUnion
+        )
+    }
+
+    /// Exact safe retirement set: stops ONLY owned activities that are no longer desired,
+    /// and ONLY when their owning rule's replacement is already verified in `observed`
+    /// (or the rule is disabled/retired/deleted).
+    public static func cooldownRetirements(
+        state: FlintUsageCooldownState,
+        observed: Set<String>
+    ) -> Set<String> {
+        let desired = Set(cooldownSpecs(for: state).map(\.name))
+        var retire = Set<String>()
+        // Retired activities from deleted rules can always be stopped.
+        retire.formUnion(observed.intersection(state.retiredActivities).subtracting(desired))
+        for rule in state.rules {
+            let candidates = observed.intersection(rule.ownedNames).subtracting(desired)
+            if !rule.enabled || rule.retired {
+                retire.formUnion(candidates)
+            } else if observed.contains(rule.meterActivity) && !rule.pending {
+                retire.formUnion(candidates)
+            }
+        }
+        if state.enabledRules.isEmpty && observed.contains(FlintUsageCooldownRule.heartbeatActivity) {
+            retire.insert(FlintUsageCooldownRule.heartbeatActivity)
+        }
+        return retire.filter { $0.hasPrefix(FlintUsageCooldownRule.activityPrefix) }
+    }
+
+    public static func delayedBlockRetirements(
+        block: FlintDelayedBlock?,
+        observed: Set<String>,
+        at now: FlintLedgerInstant
+    ) -> Set<String> {
+        guard let block else { return [] }
+        let desired = delayedBlockSpec(for: block, at: now).map { Set([$0.name]) } ?? []
+        let candidates = observed.intersection(block.ownedNames).subtracting(desired)
+        if block.finished || desired.isEmpty {
+            return candidates
+        }
+        // Only retire a displaced delayed-block activity once the replacement is observed.
+        guard desired.isSubset(of: observed) else { return [] }
+        return candidates
+    }
+
+    #if canImport(DeviceActivity) && canImport(FamilyControls)
+    static func deviceActivitySchedule(for spec: MonitorSpec, calendar: Calendar) -> DeviceActivitySchedule {
+        switch spec.schedule {
+        case .dailyRepeating:
+            return DeviceActivitySchedule(
+                intervalStart: DateComponents(hour: 0, minute: 0, second: 0),
+                intervalEnd: DateComponents(hour: 23, minute: 59, second: 59),
+                repeats: true
+            )
+        case let .datedOneShot(start, end, warningMinutes):
+            let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+            let warning = warningMinutes.map { DateComponents(minute: $0) }
+            return DeviceActivitySchedule(
+                intervalStart: calendar.dateComponents(fields, from: start),
+                intervalEnd: calendar.dateComponents(fields, from: end),
+                repeats: false,
+                warningTime: warning
+            )
+        }
+    }
+
+    @available(iOS 17.4, *)
+    static func deviceActivityEvents(for spec: MonitorSpec) -> [DeviceActivityEvent.Name: DeviceActivityEvent]? {
+        guard !spec.eventMinutes.isEmpty else { return [:] }
+        guard let data = spec.selectionData,
+              let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) else {
+            return nil
+        }
+        // Dated one-shot intervals start cleanly at the cycle start (now + 2s or cooldownEnd),
+        // so `includesPastActivity: true` avoids Apple's iOS 17.4+ `includesPastActivity: false`
+        // threshold bug (FB18061981) without ever counting pre-cycle usage.
+        let includePast: Bool
+        if case .datedOneShot = spec.schedule {
+            includePast = true
+        } else {
+            includePast = false
+        }
+        var result: [DeviceActivityEvent.Name: DeviceActivityEvent] = [:]
+        for (eventName, minutes) in spec.eventMinutes {
+            result[.init(eventName)] = DeviceActivityEvent(
+                applications: selection.applicationTokens,
+                categories: selection.categoryTokens,
+                webDomains: selection.webDomainTokens,
+                threshold: DateComponents(minute: max(1, minutes)),
+                includesPastActivity: includePast
+            )
+        }
+        return result
+    }
+    #endif
+}

@@ -27,6 +27,10 @@ final class FlintMonitor: DeviceActivityMonitor {
     override func intervalDidStart(for activity: DeviceActivityName) {
         super.intervalDidStart(for: activity)
         defer { FlintRemovalGuardReconciler.reconcile() }
+        if routeInstagram(activity) { return }
+        if routeUsageCooldown(activity, callback: .intervalDidStart) { return }
+        if routeDelayedBlock(activity, edge: .start) { return }
+        if routeSchedule(.start, activity) { return }
         guard FlintEmergencyPassController.prepareForMonitorCallback(activity: activity.rawValue) else { return }
         if FlintSessionController.isPomodoroCarrier(activity.rawValue) {
             FlintSessionController().handlePomodoroCarrier(.intervalDidStart, activity: activity.rawValue)
@@ -56,6 +60,10 @@ final class FlintMonitor: DeviceActivityMonitor {
     override func intervalDidEnd(for activity: DeviceActivityName) {
         super.intervalDidEnd(for: activity)
         defer { FlintRemovalGuardReconciler.reconcile() }
+        if routeInstagram(activity) { return }
+        if routeUsageCooldown(activity, callback: .intervalDidEnd) { return }
+        if routeDelayedBlock(activity, edge: .end) { return }
+        if routeSchedule(.end, activity) { return }
         guard FlintEmergencyPassController.prepareForMonitorCallback(activity: activity.rawValue) else {
             if FlintSessionController.isSessionActivity(activity.rawValue) {
                 FlintSessionController().handleMonitorEvent(.intervalDidEnd, activity: activity.rawValue)
@@ -93,6 +101,8 @@ final class FlintMonitor: DeviceActivityMonitor {
     override func intervalWillEndWarning(for activity: DeviceActivityName) {
         super.intervalWillEndWarning(for: activity)
         defer { FlintRemovalGuardReconciler.reconcile() }
+        if routeInstagram(activity) { return }
+        if routeDelayedBlock(activity, edge: .warning) { return }
         guard FlintEmergencyPassController.prepareForMonitorCallback(activity: activity.rawValue) else {
             if FlintSessionController.isSessionActivity(activity.rawValue) {
                 FlintSessionController().handleMonitorEvent(.intervalWillEndWarning, activity: activity.rawValue)
@@ -121,6 +131,8 @@ final class FlintMonitor: DeviceActivityMonitor {
     ) {
         super.eventDidReachThreshold(event, activity: activity)
         defer { FlintRemovalGuardReconciler.reconcile() }
+        if routeInstagram(activity, event: event) { return }
+        if routeUsageCooldown(activity, event: event) { return }
         // Preserve exact positive usage evidence before any transition-lock/replay early return.
         _ = FlintEmergencyPassController().noteTimeLimitThreshold(activity: activity.rawValue, event: event.rawValue)
         guard FlintEmergencyPassController.prepareForMonitorCallback(activity: activity.rawValue) else { return }
@@ -128,6 +140,40 @@ final class FlintMonitor: DeviceActivityMonitor {
         // the event alone could let a delayed old activity shield a replacement (R-21).
         guard FlintRuleMonitor().handle(.threshold(event.rawValue), activity: activity.rawValue) else { return }
         publishStatus()
+    }
+
+    // Register contention before waiting for the pass gate. A deferred check must
+    // still reconcile the pass inside its own live session transition.
+    private func routeSchedule(_ edge: FlintRuleMonitor.Callback, _ activity: DeviceActivityName) -> Bool {
+        guard activity.rawValue.hasPrefix("flint.rule.") else { return false }
+        FlintRuleMonitor().handle(edge, activity: activity.rawValue) {
+            FlintEmergencyPassController.prepareForMonitorCallback(activity: activity.rawValue)
+        }
+        publishStatus()
+        return true
+    }
+
+    private func routeInstagram(_ activity: DeviceActivityName, event: DeviceActivityEvent.Name? = nil) -> Bool {
+        guard #available(iOS 17.4, *), FlintInstagram.handles(activity.rawValue) else { return false }
+        FlintInstagram.reconcile(activity: activity.rawValue, event: event?.rawValue)
+        return true
+    }
+
+    private func routeUsageCooldown(
+        _ activity: DeviceActivityName,
+        event: DeviceActivityEvent.Name? = nil,
+        callback: FlintUsageCooldownTrace.Kind = .eventDidReachThreshold
+    ) -> Bool {
+        guard FlintUsageCooldownController.handles(activity.rawValue) else { return false }
+        FlintUsageCooldownTrace.callback(callback, activity: activity.rawValue, event: event?.rawValue)
+        FlintUsageCooldownController().reconcile(activity: activity.rawValue, event: event?.rawValue)
+        return true
+    }
+
+    private func routeDelayedBlock(_ activity: DeviceActivityName, edge: FlintDelayedBlockController.CallbackEdge) -> Bool {
+        guard FlintDelayedBlockController.handles(activity.rawValue) else { return false }
+        FlintDelayedBlockController().reconcile(activity: activity.rawValue, edge: edge)
+        return true
     }
 
     /// Re-publish the shared status projection widgets and the shield read (ADR-012 §11: no

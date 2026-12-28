@@ -6,6 +6,7 @@ import CryptoKit
 /// A denied edit stays a UI draft; this type does not claim to queue future changes.
 public final class FlintWebRestrictionEditor {
     public enum Outcome: Equatable, Sendable {
+        case deletionBlocked(blockers: [FlintDeletionBlocker], nextOpportunity: Date?, hasOpenEnded: Bool)
         case saved
         case protected(until: Date?)
         case waiting(seconds: TimeInterval)
@@ -118,6 +119,28 @@ public final class FlintWebRestrictionEditor {
         guard snapshot.rules.allSatisfy(FlintWebRestrictionChildren.knows) else {
             return .unavailable
         }
+        let deleting = previous.map { Self.removesBlock(from: $0, to: candidate) } ?? false
+        func deletionVeto(publishing write: FlintRuleDeletionGuard.Publication? = nil) -> Outcome? {
+            guard deleting else { return nil }
+            let gate: FlintDeletionGuardState
+            if let env = FlintRuleStoreLock.currentEnvironment {
+                gate = FlintRuleDeletionGuard.locked(env, publishing: write)
+            } else {
+                guard let ledger = ledger() else { return .unavailable }
+                let input = FlintRuleDeletionGuard.Snapshot(session: snapshot.session, present: snapshot.session != nil,
+                                                            schedules: snapshot.rules)
+                gate = (try? ledger.transaction { state in
+                    input.project(state, at: FlintLedgerInstant(clock: clock), calendar: clock.calendar())
+                }.get()) ?? .unavailable
+            }
+            switch gate {
+            case .allowed: return nil
+            case .unavailable: return .unavailable
+            case let .blocked(items, end, open):
+                return .deletionBlocked(blockers: items, nextOpportunity: end, hasOpenEnded: open)
+            }
+        }
+        if let veto = deletionVeto() { return veto }
         let now = clock.now()
         let live = FlintWebRestrictionChildren.causes(snapshot, clock: clock)
         if let children, !children.observe(snapshot, global: previous, clock: clock) { return .unavailable }
@@ -201,12 +224,24 @@ public final class FlintWebRestrictionEditor {
         guard read() == previousRead, self.snapshot().map({ Self.samePolicy($0, snapshot) }) == true,
               children?.read() == childRead,
               affected.allSatisfy({ $0.end.map { self.clock.now() < $0 } ?? true }) else { return .unavailable }
+        if deleting, FlintRuleStoreLock.currentEnvironment != nil, let children {
+            guard let data = children.prepareDeletion(candidate, snapshot: snapshot, clock: clock),
+                  read() == previousRead, children.read() == childRead else { return .unavailable }
+            return deletionVeto(publishing: .web(candidate, data)) ?? .saved
+        }
+        if let veto = deletionVeto() { return veto }
         if children?.saveAuthorized(candidate, snapshot: snapshot, clock: clock) ?? persist(candidate) { return .saved }
         if !harder.isEmpty {
             let end = harder.compactMap(\.end).max().map { " Existing protection stays until \($0.formatted(date: .abbreviated, time: .shortened))." } ?? ""
             return .invalid("Change authorized but not saved — try again." + end)
         }
         return .unavailable
+    }
+
+    static func removesBlock(from old: FlintWebRestrictions, to new: FlintWebRestrictions) -> Bool {
+        let blocked = Set(old.normalizedBlockedDomains)
+        let exceptions = Set(new.normalizedAllowedDomains).subtracting(old.normalizedAllowedDomains)
+        return !blocked.isSubset(of: new.normalizedBlockedDomains) || !blocked.isDisjoint(with: exceptions)
     }
 
     public static func weakensContent(_ old: FlintWebRestrictions, _ new: FlintWebRestrictions) -> Bool {

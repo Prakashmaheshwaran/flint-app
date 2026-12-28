@@ -11,7 +11,7 @@ struct StopSessionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         try FlintShortcutsRunner.stopActiveSession()
-        return .result(dialog: "Focus ended — your apps are unblocked.")
+        return .result(dialog: "Your focus session ended. Other rules may still block apps.")
     }
 }
 #endif

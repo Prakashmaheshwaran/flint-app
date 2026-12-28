@@ -1,17 +1,19 @@
 # Shortcuts / Siri — App Intents (`I-SHORTCUTS`)
 
-Flint's Siri & Shortcuts surface. Three [App Intents](https://developer.apple.com/documentation/appintents),
-auto-discovered by iOS from the app binary — **no separate extension target** (ADR-005/006 fix the
-target count at 5; App Intents ship inside the host app).
+Flint's Siri & Shortcuts surface. Four deterministic [App Intents](https://developer.apple.com/documentation/appintents)
+(no on-device or cloud AI/LLM models), auto-discovered by iOS from the app binary — **no separate
+extension target** (ADR-005/006 fix the target count at 5; App Intents ship inside the host app).
 
 | File | What it is |
 |---|---|
-| `StartSessionIntent.swift` | "Start a Flint session" — timed Block Now over a saved selection or app-group. |
-| `StartPomodoroIntent.swift` | "Start Pomodoro Focus Round" — one timed focus round. |
-| `StopSessionIntent.swift` | "Stop my Flint session" — asks to end the block under the same tier rules as the app (see below). |
+| `StartSessionIntent.swift` | "Start Focus Session" — timed or Easy open-ended block over a saved selection or app group. |
+| `StartPomodoroIntent.swift` | "Start Pomodoro" — single focus round or validated 2–8 round focus/rest chain. |
+| `StartDelayedBlockIntent.swift` | "Start Delayed Block" — optional wall-clock grace followed by a strict delayed block over a schedule or app group. |
+| `StopSessionIntent.swift` | "Stop Focus Session" — asks to end the active focus session under the same tier rules as the app (other rules may still block apps). |
 | `FlintShortcuts.swift` | `AppShortcutsProvider` — Siri phrases + Shortcuts-app seeding. |
-| `FlintShortcutsRunner.swift` | The seam to `FlintCore`: resolve a selection → drive `FlintSessionController`. |
-| `FlintAppGroupEntity.swift` | Surfaces saved app-groups (presets) as a Shortcuts entity. |
+| `FlintShortcutsRunner.swift` | Validation and seam to `FlintCore`: validate inputs → resolve saved group/selection without silent fallback → drive `FlintSessionController`. |
+| `FlintBlockScopeEntity.swift` | Surfaces block-list schedules and app groups as Shortcuts entities for `StartDelayedBlockIntent`. |
+| `FlintAppGroupEntity.swift` | Surfaces saved app groups (presets) as a Shortcuts entity. |
 | `SessionBreakLevel.swift` | `AppEnum` bridge for `BreakLevel` (keeps `AppIntents` out of `FlintCore`). |
 
 ## How it wires up (and what it deliberately doesn't)

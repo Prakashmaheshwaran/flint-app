@@ -1,10 +1,57 @@
 import SwiftUI
 import FlintCore
 
+/// Announce from the tap handler, never from a view update or a background refresh.
+struct RetryFeedback: Equatable {
+    private(set) var attempt = 0
+    private(set) var message: String?
+
+    #if DEBUG
+    var storageDetails: String?
+
+    @ViewBuilder var diagnosticText: some View {
+        if let storageDetails {
+            Text("Storage check: \(storageDetails)")
+                .font(.callout)
+                .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+        }
+    }
+    #endif
+
+    mutating func clear() {
+        message = nil
+        #if DEBUG
+        storageDetails = nil
+        #endif
+    }
+
+    @MainActor mutating func report(_ outcome: String, announce: @MainActor (String) -> Void = { text in
+        UIAccessibility.post(notification: .announcement, argument: NSAttributedString(
+            string: text, attributes: [.accessibilitySpeechQueueAnnouncement: true]))
+    }) {
+        attempt += 1
+        let text = "Retry \(attempt): \(outcome)"
+        message = text
+        announce(text)
+    }
+
+    @ViewBuilder var label: some View {
+        if let message {
+            Text(message).font(.callout).foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+        }
+    }
+}
+
 /// All rule editors render the arbiter's result. Display time never authorizes a mutation;
 /// even a matured wait returns to the persisted gate for a final explicit confirmation.
 @MainActor
 final class RuleMutationFlow: ObservableObject {
+    private let reportsSavedRetry: Bool
+    init(reportsSavedRetry: Bool = true) { self.reportsSavedRetry = reportsSavedRetry }
     @Published var isPresented = false
     @Published private(set) var result: FlintRuleMutationResult = .unavailable
     private(set) var scope = "Rule"
@@ -13,15 +60,66 @@ final class RuleMutationFlow: ObservableObject {
     private var cancellation: (FlintRuleConfirmation?) -> Void = { _ in }
     private var ticket: FlintRuleConfirmation?
     private var saved: () -> Void = {}
+    private(set) var canRetrySave = false
+    @Published private(set) var retry = RetryFeedback()
 
-    func run(scope: String, operation: @escaping (FlintRuleConfirmation?) -> FlintRuleMutationResult,
+    func run(scope: String, canRetrySave: Bool = false,
+             operation: @escaping (FlintRuleConfirmation?) -> FlintRuleMutationResult,
              cancel: @escaping (FlintRuleConfirmation?) -> Void = { _ in }, onSaved: @escaping () -> Void = {}) {
         self.scope = scope; self.operation = operation; cancellation = cancel; saved = onSaved
+        self.canRetrySave = canRetrySave
+        retry = RetryFeedback()
         ticket = nil
         accept(operation(nil))
     }
-    func confirm(_ ticket: FlintRuleConfirmation) { if let operation { accept(operation(ticket)) } }
-    func checkAgain() { if let operation { accept(operation(nil)) } }
+    func confirm(_ ticket: FlintRuleConfirmation) {
+        guard let operation else { return }
+        let retrying: Bool
+        if case .authorizedButNotSaved = result { retrying = true } else { retrying = false }
+        if !retrying { retry = RetryFeedback() }
+        accept(operation(ticket))
+        if retrying { reportRetry() }
+    }
+    func checkAgain() {
+        if case .deletionBlocked = result {
+            // Re-check live protection without ever auto-executing a deletion when protection ends.
+            Task {
+                let evaluated = await Task.detached(priority: .userInitiated) {
+                    FlintRuleDeletionGuard.evaluate()
+                }.value
+                switch evaluated {
+                case .allowed:
+                    cancel()
+                    UIAccessibility.post(notification: .announcement,
+                                         argument: "Protection ended. You can try deleting again.")
+                case .unavailable:
+                    self.result = .unavailable
+                case let .blocked(blockers, nextOpportunity, hasOpenEnded):
+                    self.result = .deletionBlocked(blockers: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded)
+                }
+            }
+            return
+        }
+        guard let operation else { return }
+        let retrying = canRetrySave && result == .unavailable
+        accept(operation(nil))
+        if retrying { reportRetry() }
+    }
+    private func reportRetry() {
+        if result.didSave && !reportsSavedRetry {
+            retry.clear()
+            return
+        }
+        switch result {
+        case .deletionBlocked: retry.report("Rules can’t be deleted while protection is active.")
+        case .invalid(FlintSleepRulesController.unconfirmedSave): retry.report(FlintSleepRulesController.unconfirmedSave)
+        case .applied: retry.report("Changes saved.")
+        case .queued: retry.report("Changes queued.")
+        case .unavailable, .authorizedButNotSaved: retry.report("Still unable to save. Your draft was kept.")
+        case .confirmationRequired, .deferRequired, .nextOccurrenceRequired: retry.report("Review and confirm your changes.")
+        default: retry.report("Changes weren’t saved. Review the details.")
+        }
+    }
     func cancel() { cancellation(ticket); operation = nil; cancellation = { _ in }; ticket = nil; isPresented = false }
     private func accept(_ result: FlintRuleMutationResult) {
         self.result = result; checkedAt = Date()
@@ -51,7 +149,7 @@ struct QueuedRuleChangeView: View {
         if let queued = protection.queuedChange {
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(queued.summary) · after \(queued.window.end.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(FlintBrand.ember)
+                    .font(.caption).foregroundStyle(FlintBrand.emberText)
                 if let reason = queued.failureReason { Text(reason).font(.caption) }
                 Button("Cancel queued change", action: cancel).font(.caption).frame(minHeight: 44)
             }
@@ -62,7 +160,11 @@ struct QueuedRuleChangeView: View {
 private struct RuleMutationPresenter: ViewModifier {
     @ObservedObject var flow: RuleMutationFlow
     func body(content: Content) -> some View {
-        content.sheet(isPresented: Binding(get: { flow.isPresented }, set: { if !$0 { flow.cancel() } })) {
+        content.safeAreaInset(edge: .top) {
+            if !flow.isPresented, flow.result.didSave, flow.retry.message != nil {
+                flow.retry.label.padding(.horizontal).background(FlintBrand.card)
+            }
+        }.sheet(isPresented: Binding(get: { flow.isPresented }, set: { if !$0 { flow.cancel() } })) {
             RuleMutationSheet(flow: flow)
         }
     }
@@ -70,25 +172,69 @@ private struct RuleMutationPresenter: ViewModifier {
 
 private struct RuleMutationSheet: View {
     @ObservedObject var flow: RuleMutationFlow
+    @State private var emergencyPassStatus: FlintEmergencyPassStatus?
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text(flow.scope).font(.title2).bold()
-                    content
-                    Button("Go back", role: .cancel) { flow.cancel() }.frame(minHeight: 44)
+            if case let .deletionBlocked(blockers, nextOpportunity, hasOpenEnded) = flow.result {
+                let isSleep = flow.scope == "Sleep and Morning Assist"
+                RuleDeletionGuardContent(
+                    presentation: RuleDeletionGuardPresentation(
+                        itemName: flow.scope,
+                        itemType: isSleep ? "sleep" : "rule",
+                        stableID: flow.scope,
+                        status: .blocked(from: blockers, nextOpportunity: nextOpportunity, hasOpenEnded: hasOpenEnded),
+                        customHeading: isSleep ? "Can’t turn off Sleep" : nil,
+                        customLead: isSleep ? "Turning this off would remove an active Sleep or Morning Assist window." : nil
+                    ),
+                    passSummary: RuleDeletionGuardPresentation.passSummary(from: emergencyPassStatus),
+                    onCheckAgain: {
+                        refreshPass()
+                        flow.checkAgain()
+                    },
+                    onEmergencyPass: {
+                        flow.cancel()
+                        NotificationCenter.default.post(name: .flintOpenEmergencyPass, object: nil)
+                    },
+                    onBack: { flow.cancel() }
+                )
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Back") { flow.cancel() }
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(24)
+                .onAppear { refreshPass() }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text(flow.scope).font(.title2).bold()
+                        flow.retry.label
+                        content
+                        Button("Go back", role: .cancel) { flow.cancel() }.frame(minHeight: 44)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(24)
+                }
+                .navigationTitle("Rule change")
+                .navigationBarTitleDisplayMode(.inline)
             }
-            .navigationTitle("Rule change")
-            .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
     }
 
+    private func refreshPass() {
+        Task {
+            emergencyPassStatus = await Task.detached(priority: .userInitiated) {
+                try? FlintEmergencyPassController().status().get()
+            }.value
+        }
+    }
+
     @ViewBuilder private var content: some View {
         switch flow.result {
+        case .deletionBlocked:
+            EmptyView()
         case let .confirmationRequired(ticket, raisesTier):
             preview(ticket)
             Text(raisesTier
@@ -139,7 +285,12 @@ private struct RuleMutationSheet: View {
             Text("This rule changed while you were editing. Go back and reopen its latest version before confirming.")
         case let .invalid(reason): Text(reason)
         case .unavailable:
-            Text("Rule changes are unavailable. Your draft and existing protection were kept. Go back and try again.")
+            if flow.canRetrySave {
+                Text("Sleep changes couldn’t be saved. Your draft and existing protection were kept.")
+                Button("Try again") { flow.checkAgain() }.buttonStyle(.borderedProminent)
+            } else {
+                Text("Rule changes are unavailable. Your draft and existing protection were kept. Go back and try again.")
+            }
         case .applied, .queued: EmptyView()
         }
     }

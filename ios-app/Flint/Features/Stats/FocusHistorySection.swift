@@ -1,8 +1,8 @@
 import SwiftUI
 import FlintCore
 
-/// App-owned focus sessions, laid out as M12's comparison card and week strip.
-/// Screen Time report content remains in its own extension.
+/// App-owned focus sessions: period total, labelled comparison chart with spoken values,
+/// week strip, and dated duration rows. Unavailable data stays distinct from zero.
 struct FocusHistorySection: View {
     @ObservedObject var history: FocusHistoryModel
     var range: InsightsRange = .week
@@ -19,17 +19,19 @@ struct FocusHistorySection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            FlintCard(radius: 24, padding: EdgeInsets(top: 18, leading: 16, bottom: 16, trailing: 16)) {
-                VStack(alignment: .leading, spacing: 18) {
+            FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+                VStack(alignment: .leading, spacing: 16) {
+                    if hasValues {
+                        periodHeader
+                    }
                     comparison
                     if hasValues {
-                        Rectangle().fill(FlintBrand.bone(0.08)).frame(height: 1)
+                        FlintHairline()
                         bars
                         Text("Measured on this phone. Nothing is uploaded.")
                             .font(FlintFont.text(12))
                             .foregroundStyle(FlintBrand.stone)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let summary = history.summary, summary.availability == .degraded {
                         Text(FocusHistoryText.degraded).flintSecondary(13)
@@ -39,27 +41,51 @@ struct FocusHistorySection: View {
             }
             .accessibilityIdentifier("history.section")
 
-            weekSection
+            if !allDays.isEmpty {
+                weekSection
+            }
+            if hasValues {
+                datedRowsSection
+            }
         }
     }
 
-    // MARK: Sentence
+    // MARK: Total & sentence
+
+    private var periodHeader: some View {
+        let total = FocusHistoryText.total(days)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(range == .week ? "7-day focused total" : "Focused today")
+                .flintEyebrow(FlintBrand.mist)
+            Text(FocusHistoryText.duration(total))
+                .flintNumber(36)
+        }
+        .accessibilityElement(children: .combine)
+    }
 
     @ViewBuilder private var comparison: some View {
         if let summary = history.summary {
             if summary.availability == .unavailable {
-                Text("Focus history unavailable")
-                    .font(FlintFont.text(17, weight: .semibold))
-                    .foregroundStyle(FlintBrand.mist)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Focus history unavailable")
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.bone)
+                    Text("Flint couldn’t read past sessions right now. This doesn’t mean you had zero focus time.")
+                        .flintSecondary(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else if summary.availability == .empty {
-                Text("No focus sessions yet. Start one from Today and it will show up here.")
-                    .font(FlintFont.text(17, weight: .semibold))
-                    .foregroundStyle(FlintBrand.mist)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("No focus sessions yet")
+                        .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
+                        .foregroundStyle(FlintBrand.bone)
+                    Text("Start a focus session from Today and your recorded time will show up here.")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Text(sentence)
-                    .font(FlintFont.text(17, weight: .semibold))
+                    .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(FlintBrand.bone)
                     .lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -67,7 +93,7 @@ struct FocusHistorySection: View {
             }
         } else {
             Text("Loading focus history…")
-                .font(FlintFont.text(17, weight: .semibold))
+                .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                 .foregroundStyle(FlintBrand.mist)
         }
     }
@@ -99,7 +125,6 @@ struct FocusHistorySection: View {
         FocusHistoryText.duration(days.last?.focusedSeconds)
     }
 
-    /// Mean of the days before today that have data; nil when there is nothing to compare.
     private var average: TimeInterval? {
         let prior = allDays.dropLast().compactMap(\.focusedSeconds)
         guard !prior.isEmpty else { return nil }
@@ -120,7 +145,7 @@ struct FocusHistorySection: View {
         return HStack(alignment: .bottom, spacing: 16) {
             barColumn(value: today, peak: peak, label: "Focused today", ember: true)
             if let averageValue {
-                barColumn(value: averageValue, peak: peak, label: "Your 7-day average", ember: false)
+                barColumn(value: averageValue, peak: peak, label: "7-day average", ember: false)
             }
             if range == .today, averageValue == nil {
                 Text("Focus a few days to see your average.")
@@ -128,39 +153,42 @@ struct FocusHistorySection: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.top, 6)
+        .padding(.top, 4)
         .frame(maxWidth: .infinity)
     }
 
     private func barColumn(value: TimeInterval?, peak: TimeInterval, label: String, ember: Bool) -> some View {
-        let fraction = max(0.02, min(1, (value ?? 0) / peak))
+        let fraction = max(0.04, min(1, (value ?? 0) / peak))
         return VStack(spacing: 10) {
             VStack {
                 Spacer(minLength: 0)
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(ember
                         ? LinearGradient(stops: [
                             .init(color: FlintBrand.emberTop, location: 0),
-                            .init(color: FlintBrand.ember, location: 0.55),
-                            .init(color: FlintBrand.ember.opacity(0.25), location: 1),
+                            .init(color: FlintBrand.ember, location: 0.65),
+                            .init(color: FlintBrand.ember.opacity(0.45), location: 1),
                         ], startPoint: .top, endPoint: .bottom)
                         : LinearGradient(stops: [
-                            .init(color: FlintBrand.bone.opacity(0.22), location: 0),
-                            .init(color: FlintBrand.bone.opacity(0.10), location: 0.6),
-                            .init(color: FlintBrand.bone.opacity(0.03), location: 1),
+                            .init(color: FlintBrand.controlBorder.opacity(0.65), location: 0),
+                            .init(color: FlintBrand.controlBorder.opacity(0.30), location: 1),
                         ], startPoint: .top, endPoint: .bottom))
-                    .frame(width: 64, height: max(8, 120 * fraction))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(ember ? FlintBrand.emberText.opacity(0.5) : FlintBrand.border)
+                    )
+                    .frame(width: 60, height: max(10, 112 * fraction))
             }
-            .frame(height: 140, alignment: .bottom)
+            .frame(height: 124, alignment: .bottom)
             VStack(spacing: 2) {
                 Text(FocusHistoryText.duration(value))
-                    .font(FlintFont.display(24, relativeTo: .title2))
+                    .font(FlintFont.display(22, relativeTo: .title2))
                     .monospacedDigit()
                     .foregroundStyle(ember ? FlintBrand.bone : FlintBrand.mist)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Text(label)
-                    .font(FlintFont.text(12))
+                    .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.mist)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -171,47 +199,96 @@ struct FocusHistorySection: View {
         .accessibilityLabel("\(label), \(FocusHistoryText.duration(value))")
     }
 
-    // MARK: Week
+    // MARK: Week chart
 
     private var weekSection: some View {
         let week = Array(allDays.suffix(7))
         let peak = max(1, week.compactMap(\.focusedSeconds).max() ?? 1)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Focus this week").flintSection()
-                Spacer()
-                Text("focused time").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
-            }
-            .padding(.horizontal, 4)
-            HStack(alignment: .bottom, spacing: 8) {
-                ForEach(week) { day in
-                    let isToday = Calendar.current.isDateInToday(day.start)
-                    let height = day.focusedSeconds.map { max(4, 40 * min(1, ($0 / peak))) }
-                    if let height {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(isToday ? FlintBrand.ember : FlintBrand.bone(0.18))
-                            .frame(height: height)
-                            .frame(maxWidth: .infinity)
-                            .accessibilityLabel("\(day.start.formatted(date: .abbreviated, time: .omitted)), \(FocusHistoryText.duration(day.focusedSeconds))")
-                    } else {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .strokeBorder(FlintBrand.bone(0.2), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-                            .frame(height: 4)
-                            .frame(maxWidth: .infinity)
-                            .accessibilityLabel("\(day.start.formatted(date: .abbreviated, time: .omitted)), no data")
+        return FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Focus this week").flintSection().accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Text("daily total").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
+                }
+                HStack(alignment: .bottom, spacing: 8) {
+                    ForEach(week) { day in
+                        let isToday = Calendar.current.isDateInToday(day.start)
+                        let height = day.focusedSeconds.map { max(6, 48 * min(1, ($0 / peak))) }
+                        VStack(spacing: 6) {
+                            Spacer(minLength: 0)
+                            if let height {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(isToday ? FlintBrand.ember : FlintBrand.controlBorder.opacity(0.6))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(isToday ? FlintBrand.emberText.opacity(0.55) : .clear)
+                                    )
+                                    .frame(height: height)
+                            } else {
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .strokeBorder(FlintBrand.controlBorder, style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                                    .frame(height: 5)
+                            }
+                            Text(day.start.formatted(.dateTime.weekday(.narrow)))
+                                .font(FlintFont.text(11, weight: isToday ? .bold : .medium, relativeTo: .caption2))
+                                .foregroundStyle(isToday ? FlintBrand.bone : FlintBrand.stone)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(dayAccessibilityLabel(day))
                     }
                 }
-            }
-            .frame(height: 40, alignment: .bottom)
-            HStack(spacing: 8) {
-                ForEach(week) { day in
-                    let isToday = Calendar.current.isDateInToday(day.start)
-                    Text(day.start.formatted(.dateTime.weekday(.narrow)))
-                        .font(FlintFont.text(11, weight: isToday ? .bold : .regular))
-                        .foregroundStyle(isToday ? FlintBrand.bone : FlintBrand.stone)
-                        .frame(maxWidth: .infinity)
-                }
+                .frame(height: 70, alignment: .bottom)
             }
         }
+    }
+
+    // MARK: Dated duration rows
+
+    @ViewBuilder
+    private var datedRowsSection: some View {
+        let rows = Array(days.reversed())
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Daily breakdown")
+                    .flintSection()
+                    .padding(.horizontal, 4)
+                    .accessibilityAddTraits(.isHeader)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, day in
+                        let isToday = Calendar.current.isDateInToday(day.start)
+                        let dateTitle = isToday ? "Today" : day.start.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                        let durationText = FocusHistoryText.duration(day.focusedSeconds)
+                        HStack(spacing: 12) {
+                            Text(dateTitle)
+                                .font(FlintFont.text(15, weight: isToday ? .semibold : .regular, relativeTo: .body))
+                                .foregroundStyle(FlintBrand.bone)
+                            Spacer(minLength: 8)
+                            Text(durationText)
+                                .font(FlintFont.text(14, weight: .semibold, relativeTo: .subheadline))
+                                .monospacedDigit()
+                                .foregroundStyle(day.focusedSeconds == nil ? FlintBrand.stone : (isToday ? FlintBrand.emberText : FlintBrand.mist))
+                        }
+                        .padding(.vertical, 12)
+                        .frame(minHeight: 48)
+                        .overlay(alignment: .bottom) {
+                            if index < rows.count - 1 { FlintHairline() }
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+            }
+        }
+    }
+
+    private func dayAccessibilityLabel(_ day: FlintHistoryDay) -> String {
+        let date = day.start.formatted(date: .abbreviated, time: .omitted)
+        guard let seconds = day.focusedSeconds else { return "\(date), no data" }
+        return "\(date), \(FocusHistoryText.duration(seconds))"
     }
 }

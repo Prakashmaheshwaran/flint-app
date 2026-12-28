@@ -100,7 +100,7 @@ final class FlintSelectionValidationTests: XCTestCase {
         XCTAssertEqual(result, .applied)
         XCTAssertEqual(Set(h.load(FlintScheduleRule.self).map(\.id)),
                        [FlintSleepRulesController.nightID, FlintSleepRulesController.morningID])
-        let saved = FlintSleepConfig.load(from: h.defaults)
+        let saved = try XCTUnwrap(FlintSleepConfig.load(from: h.defaults))
 
         var env = h.environment
         env.validateSelection = { FlintSelectionValidation.issue(for: $0, context: $1) }
@@ -149,10 +149,13 @@ final class FlintSelectionValidationTests: XCTestCase {
         _ = h.install(night)
         let saved = FlintSleepConfig(enabled: true, schedule: night.schedule, sleepAssist: .windDown,
             nightBreakLevel: .easy)
-        h.defaults.set(try JSONEncoder().encode(saved), forKey: FlintSleepRulesController.key)
-        var retimed = saved; retimed.schedule = .init(startHour: 23, endHour: 7)
+        XCTAssertTrue(FlintSleepRulesController.persist(try JSONEncoder().encode(saved), in: h.defaults))
+        let stored = try XCTUnwrap(controller.editorSnapshot()).config
+        var retimed = stored; retimed.schedule = .init(startHour: 23, endHour: 7)
         XCTAssertEqual(controller.save(retimed), .invalid(FlintSleepRulesController.allowedAppsRequired))
-        var off = saved; off.enabled = false
+        var off = stored; off.enabled = false
+        guard case .deletionBlocked = controller.save(off) else { return XCTFail() }
+        h.advance(6 * 3600)
         assertOrdinaryOutcome(controller.save(off))
     }
 

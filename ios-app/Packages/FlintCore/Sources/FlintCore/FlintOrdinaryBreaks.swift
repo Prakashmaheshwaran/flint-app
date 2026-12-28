@@ -166,10 +166,19 @@ public enum FlintOrdinaryBreaks {
 
     static func filteredSelection(_ selection: FamilyActivitySelection, storeName: String,
                                   allowList: Bool = false) -> FamilyActivitySelection {
-        guard case let .success(state)? = FlintProtectionLedger.appGroup()?.peek(),
-              let grants = state.ordinaryGrants, grants.isValid else { return selection }
+        verifiedSelection(selection, storeName: storeName, allowList: allowList) ?? selection
+    }
+
+    /// Writers retain the unfiltered policy on a failed read. A health check cannot
+    /// use that fallback as evidence of the intended ordinary-break exceptions.
+    static func verifiedSelection(_ selection: FamilyActivitySelection, storeName: String,
+                                  allowList: Bool) -> FamilyActivitySelection? {
+        guard case let .success(state)? = FlintProtectionLedger.appGroup()?.peek() else { return nil }
+        guard let grants = state.ordinaryGrants else { return selection }
+        guard grants.isValid else { return nil }
+        guard !grants.records.isEmpty else { return selection }
         let now = FlintLedgerInstant(clock: .system)
-        guard let context = context(state, at: now) else { return selection }
+        guard let context = context(state, at: now) else { return nil }
         let center = DeviceActivityCenter()
         return filteredSelection(selection, storeName: storeName, allowList: allowList,
             records: grants.records, context: context, at: now,
@@ -364,6 +373,10 @@ public enum FlintOrdinaryBreaks {
         }
     }
 
+    static func projectedSessionID(in store: FlintGroupStore? = FlintGroupStore()) -> String? {
+        store?.loadActiveSession()?.id
+    }
+
     /// Restore the owner's frozen policy, including an existing untimed Easy commitment.
     /// An expired finite owner is never recreated; reboot re-anchoring belongs to session reconcile.
     /// Every session reuses the `flint` store, so a session owner is restored only while it is
@@ -374,7 +387,7 @@ public enum FlintOrdinaryBreaks {
     /// current commitment blocks (R2p2-N02). The current session's own reconcile repairs its store.
     static func restoreUnavailableAuthorities(_ records: [FlintOrdinaryGrantState.Record], at now: FlintLedgerInstant,
                                              writer: ((String) -> FlintRuleShieldWriting)? = nil,
-                                             currentSessionID: () -> String? = { FlintGroupStore()?.loadActiveSession()?.id },
+                                             currentSessionID: () -> String? = { projectedSessionID() },
                                              sessionAuthority: () -> FlintSessionAuthority? = {
                                                  (try? FlintProtectionLedger.appGroup()?.peek().get())?.sessionAuthority
                                              }) throws {

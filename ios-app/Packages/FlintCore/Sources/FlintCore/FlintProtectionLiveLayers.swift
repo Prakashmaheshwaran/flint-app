@@ -65,10 +65,16 @@ extension FlintProtectionReconciler {
             return group.loadArmingHealth().domains["openLimits"] ?? missingReport("openLimits")
         },
         FlintWebProtectionLayer(),
+        FlintLiveProtectionLayer(domain: "usageCooldowns") { _ in
+            FlintUsageCooldownController().reconcile()
+        },
+        FlintLiveProtectionLayer(domain: "delayedBlock") { _ in
+            FlintDelayedBlockController().reconcile()
+        },
         FlintLiveProtectionLayer(domain: "removalGuard") { _ in
             removalGuardReport(FlintRemovalGuardReconciler.reconcile())
         }
-    ], prepare: {
+    ], storageReady: { FlintSleepPair.ready(.flintGroup, recover: true) }, prepare: {
         // Establish positive rule initialization before session/pass startup creates its own
         // protection evidence. Existing installations and unavailable domains are untouched.
         if !FlintRuleStoreLock.prepareInitialization(environment: .live, timeout: 0) {
@@ -78,12 +84,15 @@ extension FlintProtectionReconciler {
                 _ = FlintRuleStoreLock.prepareInitialization(environment: .live)
             }.value
         }
+        if #available(iOS 17.4, *) {
+            await Task.detached(priority: .utility) { FlintInstagram.reconcile() }.value
+        }
     }, publish: {
         // The host initializes the ledger (and runs its one-time legacy pass import) so
         // read-only peeks — extensions, the shield, App detail — find it (ADR-012 §8, §12).
         // Only before its durable initialization marker exists (first launch of this build): a
         // normal launch takes no ledger lock here, and a corrupt ledger isn't re-read each time.
-        if UserDefaults.flintGroup?.object(forKey: FlintProtectionLedger.initializedMarkerKey) == nil {
+        if FlintGroupStore()?.isProtectionStateReadable() != true {
             _ = FlintProtectionLedger.appGroup()?.read()
         }
         FlintProtectionStatus.publishAfterCommit(writer: .host)
@@ -92,7 +101,7 @@ extension FlintProtectionReconciler {
     static func removalGuardReport(_ report: FlintRemovalGuardReconciler.Report) -> FlintArmingHealth.DomainReport {
         .init(enabled: report.decision == .deny ? 1 : 0, attempted: report.decision == .keep ? 0 : 1,
             armed: report.applied && report.decision == .deny ? 1 : 0,
-            failures: report.decision != .keep && !(report.applied && report.migrated)
+            failures: report.decision != .keep && !(report.applied && report.migrated && report.offFinalized)
                 ? [.init(activityName: "removalGuard",
                     reason: "Removal guard state could not be applied. The previous setting was retained.")] : [])
     }
