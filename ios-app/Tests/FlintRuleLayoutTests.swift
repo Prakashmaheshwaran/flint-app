@@ -173,3 +173,17 @@ final class FlintRuleLayoutTests: XCTestCase {
         return image.size
     }
 }
+
+extension FlintRuleLayoutTests {
+    func testLimitRecoveryPauseAndPendingActionsScaleToAccessibilitySizes() throws {
+        let states: [RuleRecoveryStatus] = [.paused(Date(timeIntervalSince1970: 1_793_206_800)), .applying]
+        for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
+            for (index, state) in states.enumerated() {
+                let banner = RuleRecoveryBanner(recovery: state, retry: {})
+                let regular = try capture(banner, name: "Pass\(index)", width: width, scheme: scheme)
+                let largest = try capture(banner, name: "Pass\(index)", width: width, scheme: scheme, size: .accessibility5)
+                XCTAssertGreaterThan(largest.height, regular.height)
+            }
+        }
+    }
+}

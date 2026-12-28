@@ -298,6 +298,7 @@ struct RulesView: View {
                     Text("Flint can’t verify whether protection is active or paused for recovery right now. Saved rules were not changed.")
                         .flintSecondary(13)
                         .fixedSize(horizontal: false, vertical: true)
+                    RuleEmergencyAccess(refresh: refresh)
                 }
             }
             .accessibilityIdentifier("rules.protection.banner")

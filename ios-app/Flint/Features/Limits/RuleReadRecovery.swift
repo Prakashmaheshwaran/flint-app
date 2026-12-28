@@ -45,6 +45,7 @@ struct RuleReadFailureCard: View {
                 .buttonStyle(GhostButtonStyle(height: 44))
                 .accessibilityLabel(list.retryLabel)
                 .padding(.top, 8)
+            RuleEmergencyAccess(refresh: retry).padding(.top, 8)
         }
     }
 }

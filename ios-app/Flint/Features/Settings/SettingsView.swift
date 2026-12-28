@@ -20,6 +20,7 @@ struct SettingsView: View {
     @State private var openSetupAfterAuthentication = false
     @State private var armingHealth = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
     @State private var authStatus = AuthorizationCenter.shared.authorizationStatus
+    @Environment(\.scenePhase) private var settingsPhase
     @State private var passStatus: FlintEmergencyPassStatus?
     @State private var passRefreshID = UUID()
     @State private var showPass = false
@@ -80,6 +81,13 @@ struct SettingsView: View {
                     openEmergencyPass = false
                     showPass = true
                 }
+            }
+            .onChange(of: settingsPhase) { if $0 == .active { refresh() } }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in refresh() }
+            .task(id: recovery.deadline) {
+                guard let deadline = recovery.deadline else { return }
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, min(86_400, deadline.timeIntervalSinceNow)) * 1e9))
+                if !Task.isCancelled { refresh() }
             }
             .onChange(of: openEmergencyPass) { pending in
                 guard pending else { return }
@@ -336,6 +344,7 @@ struct SettingsView: View {
         appLock.refresh()
         armingHealth = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         authStatus = AuthorizationCenter.shared.authorizationStatus
+        passStatus = nil
         let request = UUID(); passRefreshID = request
         Task {
             let result = await FlintEmergencyPassController.displayStatus()
@@ -362,14 +371,20 @@ struct SettingsView: View {
     }
 
     private var stale: Bool { observation?.isStale() ?? true }
-    private var healthy: Bool {
+    private var recovery: RuleRecoveryStatus { RuleRecoveryStatus(passStatus) }
+    private var healthy: Bool { evidenceHealthy && recovery == .enforcing }
+    private var evidenceHealthy: Bool {
         let currentFailures = health.domains.flatMap { domain, report in
             report.failures.filter {
                 domain != "session" || $0.activityName == "session"
                     || (activeSession != nil && $0.activityName != "session.lastAttempt")
             }
         }
-        return authStatus.flintAllowsScreenTime && currentFailures.isEmpty && !stale
+        let invalidReport = health.domains.values.contains {
+            $0.recordUnreadable == true || $0.rearmFailed == true || $0.notAuthorized == true
+                || ($0.suspendedUntil != nil && recovery == .enforcing)
+        }
+        return !invalidReport && authStatus.flintAllowsScreenTime && currentFailures.isEmpty && !stale
             && !FlintSessionHealthPresentation.hasCurrentIssue(health: sessionHealth, active: activeSession,
                                                                report: health.domains["session"])
     }
@@ -504,8 +519,7 @@ struct SettingsView: View {
             }
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(passStatus?.pass.isRecovering == true ? "Protection suspended for recovery"
-                    : healthy ? "Protection is healthy" : "Protection needs attention")
+                Text(recovery.headline(healthy: evidenceHealthy))
                     .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(FlintBrand.bone)
                     .fixedSize(horizontal: false, vertical: true)
@@ -542,21 +556,13 @@ struct SettingsView: View {
     private var enabledRuleCount: Int? {
         let store = FlintGroupStore()
         guard let schedules = store?.loadRules()?.filter(\.enabled).count else { return nil }
-        let limits = (store?.loadLimits() ?? []).filter(\.enabled).count
-        let opens = FlintOpenLimitRule.loadAll().filter(\.enabled).count
+        guard let limits = FlintLimitsController().limitsIfAvailable()?.filter(\.enabled).count,
+              let opens = FlintOpenLimitsController().rulesIfAvailable()?.filter(\.enabled).count else { return nil }
         guard let cooldowns = FlintUsageCooldownController().rulesIfAvailable()?.filter(\.enabled).count else { return nil }
         return schedules + limits + opens + cooldowns
     }
 
-    private var checkedLine: String {
-        guard let observation else { return "Never checked" }
-        let minutes = Int(max(0, Date().timeIntervalSince(observation.observedAt)) / 60)
-        if minutes < 1 { return "Checked just now" }
-        if minutes == 1 { return "Checked a minute ago" }
-        if minutes < 60 { return "Checked \(minutes) minutes ago" }
-        let hours = minutes / 60
-        return hours == 1 ? "Checked an hour ago" : "Checked \(hours) hours ago"
-    }
+    private var checkedLine: String { RuleRecoveryStatus.checkedLine(observation?.observedAt) }
 
     private var authorizationShort: String {
         if authStatus.flintAllowsScreenTime { return "Allowed" }
@@ -568,9 +574,7 @@ struct SettingsView: View {
     }
 
     private var backgroundShort: String {
-        if observation == nil { return "Not checked" }
-        if stale { return "Check needed" }
-        return healthy ? "Running" : "Needs attention"
+        recovery.background(healthy: evidenceHealthy, checked: observation != nil, stale: stale)
     }
 
     private var passPresentation: SettingsEmergencyPassPresentation {

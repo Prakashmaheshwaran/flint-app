@@ -8,6 +8,8 @@ final class LimitsViewModel: RuleReadSource {
     @Published private(set) var limits: [FlintLimitRule] = []
     @Published private(set) var health = FlintArmingHealth()
     @Published private(set) var observation: FlintProtectionObservation?
+    @Published private(set) var recovery = RuleRecoveryStatus.unavailable
+    private var statusRequest = UUID()
     private let injectedController: FlintLimitsController?
     // Resolve live storage again on retry if the shared container was missing at launch.
     private var controller: FlintLimitsController { injectedController ?? FlintLimitsController() }
@@ -23,6 +25,14 @@ final class LimitsViewModel: RuleReadSource {
         limits = saved ?? []
         health = FlintGroupStore()?.loadArmingHealth() ?? FlintArmingHealth()
         observation = FlintProtectionObservation.load()
+        let id = UUID()
+        statusRequest = id
+        recovery = .unavailable
+        Task { [weak self] in
+            let result = await FlintEmergencyPassController.displayStatus()
+            guard let self, self.statusRequest == id else { return }
+            self.recovery = RuleRecoveryStatus(try? result.get())
+        }
     }
     func save(_ limit: FlintLimitRule, confirmation: FlintRuleConfirmation? = nil, creating: Bool = false) -> FlintRuleMutationResult {
         guard !readFailed else { return .unavailable }
@@ -60,6 +70,9 @@ struct LimitsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 RuleListHeader(title: "App limits", addLabel: "New time limit", isAvailable: !vm.readFailed) {
                     showAdd = true
+                }
+                if !vm.readFailed {
+                    RuleRecoveryBanner(recovery: vm.recovery, retry: vm.refresh)
                 }
 
                 VStack(alignment: .leading, spacing: 12) {
@@ -141,6 +154,12 @@ struct LimitsView: View {
                 .modifier(RuleEditorReadGuard(vm: vm, list: .timeLimits, retry: vm.refresh))
         }
         .ruleMutationFlow(flow)
+        .task(id: vm.recovery.deadline) {
+            guard let deadline = vm.recovery.deadline else { return }
+            try? await Task.sleep(nanoseconds: UInt64(max(0.1, min(86_400, deadline.timeIntervalSinceNow)) * 1e9))
+            if !Task.isCancelled { vm.refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in vm.refresh() }
         .onAppear { refreshAndOpen() }
         .onChange(of: scenePhase) { if $0 == .active { refreshAndOpen() } }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in refreshAndOpen() }
@@ -175,14 +194,14 @@ struct LimitsView: View {
                         .foregroundStyle(FlintBrand.emberText)
                 }
                 if active {
-                    Text(FlintRuleProtectionStatus.status(
+                    Text(vm.recovery.caption(FlintRuleProtectionStatus.status(
                         enabled: limit.enabled,
                         activityName: limit.activityName,
                         domain: "limits",
                         health: vm.health,
                         observation: vm.observation,
                         authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
-                    ).label)
+                    )))
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.stone)
                 }

@@ -178,3 +178,46 @@ final class SettingsEmergencyPassPresentationTests: XCTestCase {
         XCTAssertTrue(activeRow.text.hasPrefix("Delayed Block: 1 enabled · 1 attempted · 1 armed"))
     }
 }
+
+extension SettingsEmergencyPassPresentationTests {
+    func testPassStatusTakesPriorityOverRegisteredLimitsAndHealthyBackground() {
+        let until = now.addingTimeInterval(300)
+        let active = makeStatus(eligibility: .coolingDown(remaining: 3600),
+                                recoveryRemaining: 300, recoveryUntil: until)
+        let paused = RuleRecoveryStatus(active, now: now)
+        XCTAssertEqual(paused.deadline, until)
+        XCTAssertEqual(paused.background(healthy: true, checked: true, stale: false), "Paused for recovery")
+        XCTAssertEqual(paused.caption(.registered), "Paused for recovery")
+        XCTAssertTrue(paused.caption(.needsAttention).contains("Needs attention"))
+        XCTAssertEqual(paused.caption(.off), "Off")
+        XCTAssertTrue(paused.headline(healthy: false).contains("Needs attention"))
+        XCTAssertEqual(RuleRecoveryStatus(active, now: until), .unavailable)
+        XCTAssertEqual(RuleRecoveryStatus(makeStatus(eligibility: .available)), .enforcing)
+        XCTAssertEqual(RuleRecoveryStatus.enforcing.caption(.registered), "Registered with iOS")
+    }
+
+    func testPendingReleaseResumeAndMissingEvidenceNeverReportRunning() {
+        for remaining in [0.0, 60.0] {
+            let pending = makeStatus(eligibility: .coolingDown(remaining: 100),
+                                     recoveryRemaining: remaining,
+                                     recoveryUntil: now.addingTimeInterval(remaining), recovery: pendingRecovery())
+            let status = RuleRecoveryStatus(pending, now: now)
+            XCTAssertEqual(status, .applying)
+            XCTAssertEqual(status.background(healthy: true, checked: true, stale: false), "Recovery pending")
+            XCTAssertFalse(status.caption(.registered).contains("Registered"))
+        }
+        XCTAssertEqual(RuleRecoveryStatus(nil), .unavailable)
+        XCTAssertEqual(RuleRecoveryStatus(makeStatus(eligibility: .unavailable)), .unavailable)
+        XCTAssertEqual(RuleRecoveryStatus.unavailable.background(healthy: true, checked: true, stale: false), "Unavailable")
+        XCTAssertEqual(RuleRecoveryStatus.enforcing.background(healthy: true, checked: true, stale: false), "Running")
+    }
+
+    func testHealthTimestampsCannotClaimFreshnessForCorruptOrFutureDates() {
+        for bad in [now.addingTimeInterval(100), Date(timeIntervalSince1970: -1e25),
+                    Date(timeIntervalSince1970: .nan), Date(timeIntervalSince1970: -.infinity)] {
+            XCTAssertEqual(RuleRecoveryStatus.checkedLine(bad, now: now), "Check time unavailable")
+        }
+        XCTAssertEqual(RuleRecoveryStatus.checkedLine(now.addingTimeInterval(-65), now: now), "Checked a minute ago")
+        XCTAssertEqual(RuleRecoveryStatus.checkedLine(nil, now: now), "Never checked")
+    }
+}

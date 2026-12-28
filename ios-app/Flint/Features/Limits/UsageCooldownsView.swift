@@ -229,10 +229,8 @@ struct UsageCooldownsView: View {
                     Text("A cooldown ends automatically. You can’t pause or end it early. Other blocks keep their own end times.")
                         .flintSecondary(14)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("For emergencies, look for Emergency Pass in You.")
-                        .flintSecondary(14)
-                        .fixedSize(horizontal: false, vertical: true)
                     if !vm.readFailed {
+                        RuleEmergencyAccess(refresh: refreshState).padding(.top, 8)
                         Button(vm.busy ? "Checking…" : "Check again") { vm.checkAgain() }
                             .buttonStyle(GhostButtonStyle(height: 44))
                             .disabled(vm.busy)
