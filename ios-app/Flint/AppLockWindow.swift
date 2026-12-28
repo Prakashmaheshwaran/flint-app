@@ -59,12 +59,58 @@ struct AppLockWindow: UIViewRepresentable {
         }
     }
 
+    /// UIKit owns both siblings. SwiftUI can replace its internal subviews without
+    /// moving the privacy cover underneath a PIN field or exposing it to VoiceOver.
+    @MainActor
+    final class GateContainer: UIViewController {
+        private let content: UIViewController
+        let curtain = UIView()
+
+        init(content: UIViewController) {
+            self.content = content
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("Use init(content:)") }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = FlintBrand.groundUI
+            addChild(content)
+            content.view.frame = view.bounds
+            content.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(content.view)
+            content.didMove(toParent: self)
+
+            curtain.frame = view.bounds
+            curtain.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            curtain.backgroundColor = FlintBrand.groundUI
+            curtain.isAccessibilityElement = true
+            curtain.accessibilityViewIsModal = true
+            curtain.accessibilityLabel = String(localized: "Flint is hidden")
+            view.addSubview(curtain)
+            cover(true)
+        }
+
+        func cover(_ visible: Bool) {
+            loadViewIfNeeded()
+            if visible { view.bringSubviewToFront(curtain) }
+            curtain.isHidden = !visible
+            content.view.accessibilityElementsHidden = visible
+            content.view.isUserInteractionEnabled = !visible
+        }
+
+        override var childForStatusBarStyle: UIViewController? { content }
+        override var childForStatusBarHidden: UIViewController? { content }
+    }
+
     @MainActor
     final class Coordinator {
         private let lock: FlintAppLock
         private weak var sourceWindow: UIWindow?
         private var gateWindow: UIWindow?
-        private var privacyCurtain: UIView?
+        private var awaitingFirstPhase = false
         private var observation: AnyCancellable?
         private var notifications: [NSObjectProtocol] = []
 
@@ -89,28 +135,26 @@ struct AppLockWindow: UIViewRepresentable {
             window.backgroundColor = FlintBrand.groundUI
             window.accessibilityViewIsModal = true
             let host = UIHostingController(rootView: GateContent(lock: lock))
-            window.rootViewController = host
+            window.rootViewController = GateContainer(content: host)
             gateWindow = window
             syncAppearance()
-
-            // UIKit snapshots shortly after didEnterBackground. Cover synchronously in
-            // willDeactivate, without waiting for SwiftUI's next render or an animation.
-            let curtain = UIView(frame: host.view.bounds)
-            curtain.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            curtain.backgroundColor = FlintBrand.groundUI
-            curtain.isAccessibilityElement = true
-            curtain.accessibilityLabel = String(localized: "Flint is hidden")
-            host.view.addSubview(curtain)
-            privacyCurtain = curtain
 
             observe(UIScene.willDeactivateNotification, scene: scene, phase: .inactive)
             observe(UIScene.didEnterBackgroundNotification, scene: scene, phase: .background)
             observe(UIScene.willEnterForegroundNotification, scene: scene, phase: .inactive)
             observe(UIScene.didActivateNotification, scene: scene, phase: .active)
-            let phase: FlintAppLock.Phase = scene.activationState == .foregroundActive ? .active
-                : scene.activationState == .background ? .background : .inactive
-            lock.transition(to: phase)
+            // didMoveToWindow runs inside a SwiftUI update. Obscure a protected first
+            // frame immediately, then publish only the current scene after that update.
+            // Real scene notifications below still cover and re-lock synchronously.
+            awaitingFirstPhase = true
             render(lock.state)
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.gateWindow === window, let scene = window.windowScene,
+                      self.awaitingFirstPhase else { return }
+                self.awaitingFirstPhase = false
+                self.lock.transition(to: .init(sceneActivationState: scene.activationState))
+                self.render(self.lock.state)
+            }
             // @Published emits before storage changes. Window/key/keyboard operations can
             // synchronously trigger lifecycle callbacks, so never run them in that willSet.
             // Read the latest committed state when delivered, not a queued stale phase.
@@ -125,7 +169,8 @@ struct AppLockWindow: UIViewRepresentable {
                 forName: name, object: scene, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, self.gateWindow?.windowScene === scene else { return }
+                    self.awaitingFirstPhase = false
                     let observed = FlintAppLock.Phase(sceneActivationState: scene.activationState)
                     self.lock.transition(to: phase, ifSceneIs: observed)
                     self.render(self.lock.state)
@@ -136,16 +181,15 @@ struct AppLockWindow: UIViewRepresentable {
         private func render(_ state: FlintAppLock.State) {
             guard let window = gateWindow, let source = sourceWindow else { return }
             syncAppearance()
-            source.accessibilityElementsHidden = state.isProtected
-            source.isUserInteractionEnabled = !state.isProtected
-            privacyCurtain?.isHidden = state.phase == .active
-            if state.isProtected {
+            let covered = awaitingFirstPhase || state.phase != .active
+            let protected = state.isProtected || (state.pinIsSet && covered)
+            source.accessibilityElementsHidden = protected
+            source.isUserInteractionEnabled = !protected
+            (window.rootViewController as? GateContainer)?.cover(covered)
+            if protected {
                 if window.isHidden { source.endEditing(true) }
                 window.isHidden = false
-                if state.phase == .active && !window.isKeyWindow { window.makeKey() }
-                if let curtain = privacyCurtain {
-                    window.rootViewController?.view.bringSubviewToFront(curtain)
-                }
+                if !covered && !window.isKeyWindow { window.makeKey() }
                 window.layoutIfNeeded()
             } else {
                 guard !window.isHidden else { return }
@@ -166,7 +210,7 @@ struct AppLockWindow: UIViewRepresentable {
             gateWindow?.isHidden = true
             if wasKey { sourceWindow?.makeKey() }
             gateWindow = nil
-            privacyCurtain = nil
+            awaitingFirstPhase = false
             sourceWindow = nil
         }
     }

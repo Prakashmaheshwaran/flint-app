@@ -44,7 +44,7 @@ public final class FlintAppLock: ObservableObject {
             next.isLocked = next.pinIsSet
             changeAuthorization = nil
         }
-        state = next
+        if next != state { state = next }
     }
 
     /// Applies a lifecycle report after cross-checking it against the scene's live
@@ -66,7 +66,7 @@ public final class FlintAppLock: ObservableObject {
         refresh()
         var next = state
         next.phase = .active
-        state = next
+        if next != state { state = next }
     }
 
     /// A changed/removed record cannot leave stale authentication or a stale gate behind.

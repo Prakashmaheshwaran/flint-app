@@ -1,5 +1,7 @@
 import XCTest
+import SwiftUI
 import FlintCore
+@testable import Flint
 
 final class FlintAppLockTests: XCTestCase {
     @MainActor
@@ -12,6 +14,52 @@ final class FlintAppLockTests: XCTestCase {
             store.setPINRecord(hash: FlintPIN.hash(pin, salt: "test-salt"), salt: "test-salt")
         }
         body(FlintAppLock(store: store), store)
+    }
+
+    @MainActor func testPrivacyCoverIsAboveTheHostAndHidesItsInputAndAccessibilityOnResize() async throws {
+        let host = UIHostingController(rootView: Text("Test content"))
+        let container = AppLockWindow.GateContainer(content: host)
+        container.loadViewIfNeeded()
+        let curtain = container.curtain
+        XCTAssertTrue(host.parent === container)
+        XCTAssertTrue(curtain.superview === container.view)
+        XCTAssertTrue(curtain.isAccessibilityElement)
+        XCTAssertTrue(curtain.accessibilityViewIsModal)
+        XCTAssertEqual(curtain.accessibilityLabel, "Flint is hidden")
+        for size in [CGSize(width: 375, height: 812), CGSize(width: 874, height: 402)] {
+            container.view.frame = CGRect(origin: .zero, size: size)
+            container.view.layoutIfNeeded()
+            XCTAssertEqual(curtain.frame, container.view.bounds)
+            XCTAssertEqual(host.view.frame, container.view.bounds)
+            XCTAssertTrue(container.view.subviews.last === curtain)
+            XCTAssertFalse(curtain.isHidden)
+            XCTAssertTrue(host.view.accessibilityElementsHidden)
+            XCTAssertFalse(host.view.isUserInteractionEnabled)
+            container.cover(false)
+            XCTAssertTrue(curtain.isHidden)
+            XCTAssertFalse(host.view.accessibilityElementsHidden)
+            XCTAssertTrue(host.view.isUserInteractionEnabled)
+            container.cover(true)
+        }
+    }
+
+    @MainActor func testDuplicateLifecycleEventsKeepPrivacyWithoutRedrawingTheGate() async throws {
+        try withLock(pin: "2468") { lock, _ in
+            var changes = 0
+            let observer = lock.$state.dropFirst().sink { _ in changes += 1 }
+            defer { observer.cancel() }
+            lock.transition(to: .inactive)
+            XCTAssertEqual(changes, 0)
+            lock.transition(to: .active)
+            lock.transition(to: .active)
+            XCTAssertEqual(changes, 1)
+            XCTAssertTrue(lock.unlock(with: "2468"))
+            lock.transition(to: .background)
+            lock.transition(to: .background)
+            XCTAssertTrue(lock.state.isProtected)
+            XCTAssertTrue(lock.isLocked)
+            XCTAssertEqual(changes, 3)
+        }
     }
 
     @MainActor func testColdLaunchAndWrongPIN() async throws {
