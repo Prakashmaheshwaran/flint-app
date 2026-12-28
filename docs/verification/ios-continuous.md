@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `067f55d` passed 2,023 simulator tests with zero failures (2,024 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `9ae955b` passed 2,038 simulator tests with zero failures (2,039 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ The app and five extensions built in the unsigned iPhone 17 simulator environmen
 | Widgets, Live Activity and shields | Pomodoro planned-rest state and stale bounds, backward-compatible ActivityKit Codable decode, Emergency Pass end-time preservation, hosted Glance widget and activity view layout, and strict-plus-Easy (including Pro cooldown) shield overlap wording; Lock Screen redaction hooks and Live Activity rendering remain physical-device-only | FlintGlanceTests, ShieldCopyTests |
 | Instagram retry lifecycle | Scarce-capacity multi-pass retirement after failed commit or projection, foreign same-prefix monitor isolation, callback admission and window-rollover preservation of displaced retries | InstagramRetryLifecycleTests, InstagramCycleTests |
 | Focus session anti-bypass | iOS 27 `boottime:` same-boot monotonic protection across wall-clock jumps and true-reboot fallback, Allow List Pomodoro mode preservation across rests and carrier repair, strict authority commitment checkpoints and denial of weakening Pomodoro replacements over continuous Hardcore blocks | FlintSessionAntiBypassTests, FlintBootIdentityVerdictTests, FlintSessionAuthorityProjectionTests |
+| Ordinary breaks, open credit and pass anti-bypass | Validated iOS 27 `boottime:` handling across NTP jitter, wall jumps and reboots without extending releases or breaking Codable wire compatibility, fail-closed `.unavailable` versus `.suspended` break recovery gates, Hardcore ledger-timer break context coverage, Open Credit contributor and retained-protection store resolution, and lock-safe read-only Sleep pair access | FlintBreaksCreditAntiBypassTests, FlintOrdinaryBreakServiceTests, FlintOpenCreditServiceTests, FlintEmergencyPassControllerTests |
 
 Six delayed-block regression cases failed before their fixes. After the changes the focused suite and the full run passed. The earlier launch warnings about attaching a subview directly to a SwiftUI host and publishing lock changes during a view update were absent on the next focused and full runs.
 
@@ -63,7 +64,9 @@ Ten new/updated Focus Session and Pomodoro anti-bypass tests plus one delayed-bl
 
 Seven additional Focus Session authority hotfix regression tests reproduced 28 assertion failures on `7cdfb7c` before the fix (covering post-reboot iOS 27 `boottime:` crash recovery, fail-closed corrupt future `saved.monotonic`, shifted `boottime:` tampered zero-remaining rejection, same-boot shifted ledger-outage recovery, interrupted Pomodoro carrier-repair `clockRearmCount` recovery, single-charge wall-ahead Pomodoro re-arm accounting, and bounded deferred reconcile). After integrating `067f55d`, all 20 tests in `FlintSessionAntiBypassTests` and all 9 tests in `FlintBootIdentityVerdictTests` passed, and the full iOS gate passed 2,023 tests (2,024 executed) with one signed-host skip, zero failures and zero runtime UI warnings.
 
-Independent review remains open for the Focus Session authority hotfix at `067f55d` and interrupted preset recovery (Scout closed `52ec586` and `3b4b1cf`). Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
+Five pre-fix Ordinary Breaks, Open Credit and Emergency Pass clock regression tests reproduced 25 assertion failures on `0f90a37` before the fix. After independent code review and integrating `9ae955b`, all 15 tests in `FlintBreaksCreditAntiBypassTests` passed, and the full iOS gate passed 2,038 tests (2,039 executed) with one signed-host skip, zero failures and zero runtime UI warnings. The checks cover validated iOS 27 `boottime:` release and NTP tolerance, fail-closed `.unavailable` versus `.suspended` break gates, Hardcore ledger timer break context, Open Credit contributor and retained stores, and lock-safe read-only Sleep pair reads.
+
+Independent review closed `9ae955b` and remains open for the Focus Session authority hotfix follow-up and interrupted preset recovery (Scout closed `52ec586` and `3b4b1cf`). Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
