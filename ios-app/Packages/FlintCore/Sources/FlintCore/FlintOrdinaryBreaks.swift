@@ -313,7 +313,12 @@ public enum FlintOrdinaryBreaks {
         gate: { FlintPassRecoveryGate.read() },
         reportFailure: { recordHealthFailure($0, reason: $1) }, reportRecovery: { clearHealthFailures(activeActivities: $0) },
         history: FlintProtectionHistoryProjection.liveBreakAppend,
-        publish: { FlintProtectionStatus.publishAfterCommit() })
+        publish: {
+            FlintProtectionStatus.publishAfterCommit()
+            if Bundle.main.bundleURL.pathExtension == "app" {
+                FlintCompletionNotifier.shared.reconcileBreakWarnings()
+            }
+        })
     }
 
     static func recordHealthFailure(_ name: String, reason: String, in group: FlintGroupStore? = FlintGroupStore()) {

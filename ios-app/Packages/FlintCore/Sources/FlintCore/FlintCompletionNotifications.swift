@@ -33,20 +33,23 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
     public static let shared = FlintCompletionNotifier()
     public static let preferenceKey = "flint.notifications.sessionCompletionEnabled"
     public static let identifierPrefix = "flint.session.complete."
-    private let center: FlintNotificationCenter
-    private let defaults: UserDefaults
-    private let isHost: Bool
-    private let clock: () -> Date
+    let center: FlintNotificationCenter
+    let defaults: UserDefaults
+    let isHost: Bool
+    let clock: () -> Date
     private let history: FlintHistoryStore
-    private let queue = DispatchQueue(label: "app.flint.completionNotifications")
+    let headsUpEnvironment: FlintHeadsUpNotificationEnvironment
+    let queue = DispatchQueue(label: "app.flint.completionNotifications")
     private var generations: [String: UUID] = [:]
     private var terminalSessions: Set<String> = []
+    let headsUp = FlintHeadsUpState()
 
     public init(center: FlintNotificationCenter = FlintSystemNotificationCenter(), defaults: UserDefaults = .standard,
                 isHost: Bool = Bundle.main.bundleURL.pathExtension == "app", clock: @escaping () -> Date = Date.init,
-                history: FlintHistoryStore = .shared) {
+                history: FlintHistoryStore = .shared,
+                headsUp: FlintHeadsUpNotificationEnvironment = .live) {
         self.center = center; self.defaults = defaults; self.isHost = isHost; self.clock = clock
-        self.history = history
+        self.history = history; self.headsUpEnvironment = headsUp
         if isHost { queue.async { [self] in reconcilePending() } }
     }
 
@@ -103,6 +106,8 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
                 if route.isEarly { cancel(session.id) }
             case let .superseded(session, _, _):
                 terminalSessions.insert(session.id); cancel(session.id)
+            case .passUsed, .globalPassUsed:
+                handlePassUsedForHeadsUp()
             default: break
             }
         }
@@ -157,19 +162,27 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
 
     private func reconcilePending() {
         let recoveringOptOut = !isEnabled
+        let recoveringBreakOptOut = !isBreakEndingEnabled
+        let recoveringPreBlockOptOut = !isPreBlockEnabled
         terminalSessions.formUnion(persistedTerminalIDs())
         center.pendingIdentifiers { [weak self] identifiers in
             guard let self else { return }
             self.queue.async {
                 self.terminalSessions.formUnion(self.persistedTerminalIDs())
                 let stale = identifiers.filter { identifier in
-                    guard identifier.hasPrefix(Self.identifierPrefix) else { return false }
-                    let sessionID = String(identifier.dropFirst(Self.identifierPrefix.count))
-                    // Recover an opt-out whose asynchronous removal was interrupted by exit.
-                    // A new start after re-enabling owns a generation and must survive an
-                    // older enumeration; a preference that is still Off cancels everything.
-                    return !self.isEnabled || self.terminalSessions.contains(sessionID) ||
-                        (recoveringOptOut && self.generations[sessionID] == nil)
+                    if identifier.hasPrefix(Self.identifierPrefix) {
+                        let sessionID = String(identifier.dropFirst(Self.identifierPrefix.count))
+                        // Recover an opt-out whose asynchronous removal was interrupted by exit.
+                        // A new start after re-enabling owns a generation and must survive an
+                        // older enumeration; a preference that is still Off cancels everything.
+                        return !self.isEnabled || self.terminalSessions.contains(sessionID) ||
+                            (recoveringOptOut && self.generations[sessionID] == nil)
+                    }
+                    return self.isStaleHeadsUpIdentifierOnStartup(
+                        identifier,
+                        recoveringBreakOptOut: recoveringBreakOptOut,
+                        recoveringPreBlockOptOut: recoveringPreBlockOptOut
+                    )
                 }
                 if !stale.isEmpty { self.center.cancel(stale) }
             }
@@ -179,6 +192,14 @@ public final class FlintCompletionNotifier: FlintSessionEventSink, @unchecked Se
     /// Test seam: drains queued decisions and their synchronous-double callback follow-ups.
     /// OS callbacks deliberately held by a test must be released before calling this.
     func drainForTesting(_ completion: @escaping () -> Void) {
-        queue.async { [self] in queue.async { [self] in queue.async { completion() } } }
+        queue.async { [self] in
+            queue.async { [self] in
+                queue.async { [self] in
+                    queue.async { [self] in
+                        queue.async { completion() }
+                    }
+                }
+            }
+        }
     }
 }

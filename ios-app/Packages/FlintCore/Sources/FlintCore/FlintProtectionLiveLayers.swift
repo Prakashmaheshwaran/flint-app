@@ -125,6 +125,9 @@ extension FlintProtectionReconciler {
             _ = FlintProtectionLedger.appGroup()?.read()
         }
         FlintProtectionStatus.publishAfterCommit(writer: .host)
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            FlintCompletionNotifier.shared.reconcileHeadsUpWarnings()
+        }
     })
 
     static func removalGuardReport(_ report: FlintRemovalGuardReconciler.Report) -> FlintArmingHealth.DomainReport {

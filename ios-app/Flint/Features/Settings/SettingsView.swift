@@ -972,16 +972,50 @@ struct SettingsEmergencyPassPresentation: Equatable {
 
 @MainActor
 final class CompletionNotificationSettingsModel: ObservableObject {
+    static let breakEndingAccessibilityID = "settings.notifications.breakEnding.toggle"
+    static let preBlockAccessibilityID = "settings.notifications.preBlock.toggle"
+    static let settingsLinkAccessibilityID = "settings.completionNotifications.settings"
+
     @Published private(set) var status: UNAuthorizationStatus?
     @Published private(set) var isRequesting = false
     @Published private(set) var enabled = true
+    @Published private(set) var breakEndingEnabled = false
+    @Published private(set) var preBlockEnabled = false
     private let notifier: FlintCompletionNotifier
 
-    init(notifier: FlintCompletionNotifier = .shared) { self.notifier = notifier }
+    init(notifier: FlintCompletionNotifier = .shared) {
+        self.notifier = notifier
+        self.enabled = notifier.isEnabled
+        self.breakEndingEnabled = notifier.isBreakEndingEnabled
+        self.preBlockEnabled = notifier.isPreBlockEnabled
+    }
 
     var allowed: Bool { status.map(FlintCompletionNotifier.isAuthorized) == true }
+    var canToggle: Bool { Self.canToggle(status: status, isRequesting: isRequesting) }
+    var breakEndingIsOn: Bool { allowed && breakEndingEnabled }
+    var preBlockIsOn: Bool { allowed && preBlockEnabled }
     var statusText: String { Self.statusText(status: status, enabled: enabled) }
     var showsSettingsLink: Bool { Self.showsSettingsLink(status: status) }
+
+    static func canToggle(status: UNAuthorizationStatus?, isRequesting: Bool) -> Bool {
+        guard let status, !isRequesting else { return false }
+        return FlintCompletionNotifier.isAuthorized(status) || status == .notDetermined
+    }
+
+    static func breakEndingHint(status: UNAuthorizationStatus?, canToggle: Bool) -> String {
+        if !canToggle && status == .denied {
+            return "Unavailable while iOS notifications are off. Use Open iOS Settings below."
+        }
+        return "Off by default. Sends a local alert 1 minute before a 5-minute break ends."
+    }
+
+    static func preBlockHint(status: UNAuthorizationStatus?, canToggle: Bool) -> String {
+        if !canToggle && status == .denied {
+            return "Unavailable while iOS notifications are off. Use Open iOS Settings below."
+        }
+        return "Off by default. Sends a local alert 5 minutes before a scheduled block starts."
+    }
+
     static func statusText(status: UNAuthorizationStatus?, enabled: Bool) -> String {
         guard let status else { return "Checking…" }
         switch status {
@@ -1005,7 +1039,14 @@ final class CompletionNotificationSettingsModel: ObservableObject {
         notifier.authorizationStatus { [weak self] status in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.status = status; self.enabled = self.notifier.isEnabled
+                let previouslyAllowed = self.allowed
+                self.status = status
+                self.enabled = self.notifier.isEnabled
+                self.breakEndingEnabled = self.notifier.isBreakEndingEnabled
+                self.preBlockEnabled = self.notifier.isPreBlockEnabled
+                if !previouslyAllowed && self.allowed && (self.breakEndingEnabled || self.preBlockEnabled) {
+                    self.notifier.reconcileHeadsUpWarnings()
+                }
             }
         }
     }
@@ -1021,6 +1062,50 @@ final class CompletionNotificationSettingsModel: ObservableObject {
         }
     }
     func setEnabled(_ value: Bool) { enabled = value; notifier.setEnabled(value) }
+
+    func setBreakEndingEnabled(_ value: Bool) {
+        guard canToggle else { return }
+        if !value {
+            breakEndingEnabled = false
+            notifier.setBreakEndingEnabled(false)
+            return
+        }
+        if allowed {
+            breakEndingEnabled = true
+            notifier.setBreakEndingEnabled(true)
+        } else if status == .notDetermined {
+            isRequesting = true
+            notifier.enableBreakEndingWithPermission { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isRequesting = false
+                    self.refresh()
+                }
+            }
+        }
+    }
+
+    func setPreBlockEnabled(_ value: Bool) {
+        guard canToggle else { return }
+        if !value {
+            preBlockEnabled = false
+            notifier.setPreBlockEnabled(false)
+            return
+        }
+        if allowed {
+            preBlockEnabled = true
+            notifier.setPreBlockEnabled(true)
+        } else if status == .notDetermined {
+            isRequesting = true
+            notifier.enablePreBlockWithPermission { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isRequesting = false
+                    self.refresh()
+                }
+            }
+        }
+    }
 }
 
 struct CompletionNotificationSettingsRow: View {
@@ -1029,8 +1114,8 @@ struct CompletionNotificationSettingsRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let leading = HStack(alignment: .center, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
                 Image(systemName: "bell")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(FlintBrand.emberText)
@@ -1040,34 +1125,86 @@ struct CompletionNotificationSettingsRow: View {
                     Text("Notifications")
                         .font(FlintFont.text(16, weight: .semibold, relativeTo: .headline))
                         .foregroundStyle(FlintBrand.bone)
-                    Text("A quiet nudge when a session ends.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Local alerts on this iPhone. Never shows app or site names.")
                         .font(FlintFont.text(13, relativeTo: .subheadline))
                         .foregroundStyle(FlintBrand.mist)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            if typeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 10) {
-                    leading
-                    trailingControl
+            Rectangle().fill(FlintBrand.border).frame(height: 1)
+
+            settingRow(
+                title: "Session ended",
+                subtitle: "A quiet nudge when a session ends."
+            ) {
+                trailingControl
+            }
+
+            Rectangle().fill(FlintBrand.border).frame(height: 1)
+
+            settingRow(
+                title: "Break ending warning",
+                subtitle: "1 minute before a 5-minute break ends."
+            ) {
+                Toggle(isOn: Binding(
+                    get: { notifications.breakEndingIsOn },
+                    set: notifications.setBreakEndingEnabled
+                )) {
+                    Text("Break ending warning")
                 }
-            } else {
-                HStack(alignment: .center, spacing: 12) {
-                    leading
-                    Spacer(minLength: 8)
-                    trailingControl
+                .toggleStyle(EmberToggleStyle(showsLabel: false))
+                .disabled(!notifications.canToggle)
+                .fixedSize()
+                .accessibilityIdentifier(CompletionNotificationSettingsModel.breakEndingAccessibilityID)
+                .accessibilityLabel("Break ending warning")
+                .accessibilityHint(CompletionNotificationSettingsModel.breakEndingHint(
+                    status: notifications.status,
+                    canToggle: notifications.canToggle
+                ))
+            }
+
+            Rectangle().fill(FlintBrand.border).frame(height: 1)
+
+            settingRow(
+                title: "Upcoming schedule warning",
+                subtitle: "5 minutes before a scheduled block starts."
+            ) {
+                Toggle(isOn: Binding(
+                    get: { notifications.preBlockIsOn },
+                    set: notifications.setPreBlockEnabled
+                )) {
+                    Text("Upcoming schedule warning")
                 }
+                .toggleStyle(EmberToggleStyle(showsLabel: false))
+                .disabled(!notifications.canToggle)
+                .fixedSize()
+                .accessibilityIdentifier(CompletionNotificationSettingsModel.preBlockAccessibilityID)
+                .accessibilityLabel("Upcoming schedule warning")
+                .accessibilityHint(CompletionNotificationSettingsModel.preBlockHint(
+                    status: notifications.status,
+                    canToggle: notifications.canToggle
+                ))
             }
 
             if notifications.showsSettingsLink {
-                Link("Open notification settings", destination: URL(string: UIApplication.openSettingsURLString)!)
-                    .font(FlintFont.text(14, weight: .semibold))
-                    .foregroundStyle(FlintBrand.emberText)
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("settings.completionNotifications.settings")
+                VStack(alignment: .leading, spacing: 6) {
+                    if notifications.status == .denied {
+                        Text("Notifications are off in iOS Settings.")
+                            .font(FlintFont.text(13, weight: .medium))
+                            .foregroundStyle(FlintBrand.mist)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Link("Open iOS Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
+                        .font(FlintFont.text(14, weight: .semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .frame(minHeight: 44, alignment: .leading)
+                        .accessibilityIdentifier(CompletionNotificationSettingsModel.settingsLinkAccessibilityID)
+                }
             }
-            Text("Optional. Applies to sessions you start after turning this on.")
+
+            Text("Optional and local-only. Schedule warnings refresh when you open Flint (up to 16 upcoming starts) and are not guaranteed after long offline periods.")
                 .font(FlintFont.text(12))
                 .foregroundStyle(FlintBrand.stone)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1078,6 +1215,40 @@ struct CompletionNotificationSettingsRow: View {
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
         .onAppear { notifications.refresh() }
         .onChange(of: scenePhase) { if $0 == .active { notifications.refresh() } }
+    }
+
+    @ViewBuilder
+    private func settingRow<Control: View>(
+        title: String,
+        subtitle: String,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        let copy = VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(FlintFont.text(15, weight: .medium, relativeTo: .body))
+                .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(subtitle)
+                .font(FlintFont.text(13, relativeTo: .subheadline))
+                .foregroundStyle(FlintBrand.mist)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    copy
+                    control()
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    copy
+                    Spacer(minLength: 8)
+                    control()
+                }
+            }
+        }
+        .frame(minHeight: 44, alignment: .leading)
     }
 
     @ViewBuilder private var trailingControl: some View {
