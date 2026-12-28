@@ -749,22 +749,31 @@ public final class FlintUsageCooldownController {
                 lastShieldWrites[storeName] = entry
                 let matches: Bool
                 switch target {
-                case .preserve: matches = true
+                case .preserve:
+                    // Unreadable state or unavailable pass gate cannot verify that the
+                    // OS shield matches. Preserve existing shields, mark exit unsettled,
+                    // and record a repair/retired-store receipt for recovery.
+                    matches = false
                 case .clear: matches = entry.verified && entry.data == nil
                 case .apply(let selection): matches = entry.verified && entry.data == selection
                 }
                 guard !matches else { continue }
                 settled = false
                 // Never perform an OS write under the ledger lock. Save retry intent
-                // only for the exact current owner, or the now-orphaned store.
+                // only for the exact current owner, or the now-orphaned store, and bump
+                // revision so an in-flight clear cannot ABA-erase the receipt.
                 _ = ledger.transaction { state in
                     var current = state.usageCooldowns ?? FlintUsageCooldownState()
                     guard current.ownsRetainedResources else { return }
                     if let index = current.rules.firstIndex(where: { $0.id == entry.ruleID }) {
                         current.rules[index].needsRepair = true
+                        if !current.rules[index].enabled || current.rules[index].retired {
+                            current.rules[index].pending = true
+                        }
                     } else {
                         current.retiredStores.insert(storeName)
                     }
+                    current.bumpRevision()
                     state.usageCooldowns = current
                 }
             }
@@ -776,6 +785,7 @@ public final class FlintUsageCooldownController {
                 return ledger.transaction { state -> FlintLedgerState in
                     let now = FlintLedgerInstant(clock: env.clock)
                     guard var cooldowns = state.usageCooldowns, cooldowns.ownsRetainedResources else { return state }
+                    let beforeAdvance = cooldowns
                     for index in cooldowns.rules.indices {
                         let rule = cooldowns.rules[index]
                         guard rule.hasValidTiming else {
@@ -801,6 +811,9 @@ public final class FlintUsageCooldownController {
                             cooldowns.rules[index].allFiniteGuard = capture
                         }
                     }
+                    if cooldowns != beforeAdvance {
+                        cooldowns.bumpRevision()
+                    }
                     state.usageCooldowns = cooldowns
                     return state
                 }
@@ -818,7 +831,7 @@ public final class FlintUsageCooldownController {
 
             // Check ownership against the entire record before isolating malformed timers.
             // Compare the full snapshot at every write, including untouched siblings.
-            let savedCooldowns = snapshot.usageCooldowns ?? FlintUsageCooldownState()
+            var savedCooldowns = snapshot.usageCooldowns ?? FlintUsageCooldownState()
             var cooldowns = savedCooldowns
             cooldowns.rules.removeAll { !$0.hasValidTiming }
             let isolated = cooldowns.rules.count != savedCooldowns.rules.count
@@ -838,6 +851,7 @@ public final class FlintUsageCooldownController {
             // Clear any retired stores from deleted rules first.
             var failures: [FlintArmingHealth.Failure] = []
             var clearedStores = Set<String>()
+            var committedClearedStores = Set<String>()
             for storeName in cooldowns.retiredStores {
                 if env.applyShield(storeName, nil) {
                     clearedStores.insert(storeName)
@@ -871,6 +885,7 @@ public final class FlintUsageCooldownController {
                         current.rules[idx].needsRepair = true
                         current.rules[idx].usageRegistered = false
                     }
+                    current.bumpRevision()
                     state.usageCooldowns = current
                     return true
                 }
@@ -926,6 +941,10 @@ public final class FlintUsageCooldownController {
                                   current.enabled, !current.retired, !current.cooling, !current.pending else { continue }
                             cd.rules[idx].resetMeter(at: resetNow)
                         }
+                        if !clearedStores.isEmpty {
+                            cd.retiredStores.subtract(clearedStores)
+                        }
+                        cd.bumpRevision()
                         state.usageCooldowns = cd
                     }
                     continue
@@ -936,17 +955,34 @@ public final class FlintUsageCooldownController {
             let preInventory = env.registeredActivities()
             let specs = FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns)
             let desiredNames = Set(specs.map(\.name))
+            let pendingOrphans = unverifiedOrphanStores(in: savedCooldowns)
             // A newly cleared store still owns its meter until the clear is committed.
-            // At capacity, commit first and rebuild from a fresh snapshot. Otherwise a
-            // healthy sibling could lose its shield before the slot becomes available.
-            if attempt < 2, !clearedStores.isEmpty,
-               preInventory.union(desiredNames).count > FlintUsageCooldownRegistration.osMonitorLimit,
-               !cooldowns.retiredActivities.isDisjoint(with: preInventory) {
-                _ = ledger.transaction { state in
-                    guard state.usageCooldowns == savedCooldowns else { return }
-                    state.usageCooldowns?.retiredStores.subtract(clearedStores)
+            // At capacity, commit the verified clear inline (without consuming a contention
+            // attempt) whenever it actually unblocks a retired activity in `preInventory`.
+            if !clearedStores.isEmpty,
+               preInventory.union(desiredNames).count > FlintUsageCooldownRegistration.osMonitorLimit {
+                let alreadyReleasable = cooldowns.releasableActivities(preservingStores: pendingOrphans)
+                let newlyFreeable = cooldowns.releasableActivities(
+                    afterClearing: clearedStores,
+                    preservingStores: pendingOrphans
+                ).subtracting(alreadyReleasable)
+                    .intersection(preInventory)
+                    .subtracting(desiredNames)
+                if !newlyFreeable.isEmpty {
+                    let committedClear: FlintUsageCooldownState? = (try? ledger.transaction { state -> FlintUsageCooldownState? in
+                        guard var current = state.usageCooldowns, current == savedCooldowns else { return nil }
+                        current.retiredStores.subtract(clearedStores)
+                        current.bumpRevision()
+                        state.usageCooldowns = current
+                        return current
+                    }.get()) ?? nil
+                    guard let committedClear else { continue }
+                    committedClearedStores.formUnion(clearedStores)
+                    clearedStores.removeAll()
+                    savedCooldowns = committedClear
+                    cooldowns = committedClear
+                    cooldowns.rules.removeAll { !$0.hasValidTiming }
                 }
-                continue
             }
             // Keep every remaining wake for an unconfirmed release or an unreconciled
             // write from an earlier attempt. Recheck the ledger before stopping so a
@@ -954,7 +990,6 @@ public final class FlintUsageCooldownController {
             if let latestPre = try? ledger.peek().get(),
                let latestPreCooldowns = latestPre.usageCooldowns,
                latestPreCooldowns == savedCooldowns {
-                let pendingOrphans = unverifiedOrphanStores(in: savedCooldowns)
                 let clearedRetirements = cooldowns.releasableActivities(preservingStores: pendingOrphans)
                 let preCleanup = cooldowns.enabledRules.reduce(into: clearedRetirements) { $0.formUnion($1.cleanup) }
                     .intersection(preInventory)
@@ -1048,6 +1083,7 @@ public final class FlintUsageCooldownController {
                 guard env.isAuthorizedForEnforcement(),
                       matches(state, at: FlintLedgerInstant(clock: env.clock)),
                       var current = state.usageCooldowns else { return nil }
+                let beforeCommit = current
                 for idx in current.rules.indices {
                     let rule = current.rules[idx]
                     guard rule.hasValidTiming else { continue }
@@ -1070,6 +1106,9 @@ public final class FlintUsageCooldownController {
                 }
                 current.retiredStores.subtract(clearedStores)
                 current.retiredActivities.formIntersection(afterInventory)
+                if current != beforeCommit || !failures.isEmpty {
+                    current.bumpRevision()
+                }
                 state.usageCooldowns = current
                 return current
             }
@@ -1080,7 +1119,9 @@ public final class FlintUsageCooldownController {
             if let committedState {
                 var verifiedTimers = committedState
                 verifiedTimers.rules.removeAll { !$0.hasValidTiming }
-                let handled = Set(verifiedTimers.rules.map(\.storeName)).union(clearedStores)
+                let handled = Set(verifiedTimers.rules.map(\.storeName))
+                    .union(clearedStores)
+                    .union(committedClearedStores)
                 let repaired = reconcileTouchedShieldsOnExit(excluding: handled)
                 if !repaired {
                     failures.append(.init(activityName: "usageCooldowns", reason: "Couldn’t verify a previous shield update."))
@@ -1119,6 +1160,9 @@ public final class FlintUsageCooldownController {
                                 current.rules[idx].displaced.formIntersection(finalInventory)
                             }
                             current.retiredActivities.formIntersection(finalInventory)
+                            if current != stopBaseline {
+                                current.bumpRevision()
+                            }
                             state.usageCooldowns = current
                         }
                     }

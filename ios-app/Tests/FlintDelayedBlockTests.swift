@@ -4979,3 +4979,388 @@ extension FlintDelayedBlockTests {
         XCTAssertTrue(registered.keys.allSatisfy { !$0.hasPrefix(FlintDelayedBlock.activityPrefix) })
     }
 }
+
+extension FlintDelayedBlockTests {
+    func testCooldownStateDecodesLegacyJSONWithoutRevision() throws {
+        let legacyJSON = Data("""
+        {"rules":[],"retiredActivities":["flint.cooldown.m.deadbeef.11111111-1111-1111-1111-111111111111"],"retiredStores":["flint.cd.deadbeef"]}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(FlintUsageCooldownState.self, from: legacyJSON)
+        XCTAssertTrue(decoded.rules.isEmpty)
+        XCTAssertEqual(decoded.retiredStores, ["flint.cd.deadbeef"])
+        XCTAssertEqual(decoded.revision, 0)
+        XCTAssertTrue(decoded.hasValidStructure)
+    }
+
+    func testLostCounterCapacityClearAndCooldownExpirySucceedWithoutExhaustingRetries() throws {
+        // Finding 1: 1 metering rule (lost OS event) + 1 cooling rule (1s left) + 1 deleted
+        // rule in retiredStores/retiredActivities, filled to 20/20; clock advances 2s inside
+        // ensureMonitor for the rotated metering rule so cooling expires before Step 3 matches.
+        let normal = cooldownController()
+        var meterSel = FamilyActivitySelection()
+        meterSel.applicationTokens = [try fictionalRuleToken("f1-meter")]
+        var coolSel = FamilyActivitySelection()
+        coolSel.applicationTokens = [try fictionalRuleToken("f1-cool")]
+        var removedSel = FamilyActivitySelection()
+        removedSel.applicationTokens = [try fictionalRuleToken("f1-removed")]
+
+        let metering = try normal.addRule(name: "Metering", selection: meterSel, usageMinutes: 10, cooldownMinutes: 25).get()
+        let coolingInit = try normal.addRule(name: "Cooling", selection: coolSel, usageMinutes: 5, cooldownMinutes: 25).get()
+        let removedInit = try normal.addRule(name: "Removed", selection: removedSel, usageMinutes: 5, cooldownMinutes: 25).get()
+
+        advance(seconds: 300)
+        XCTAssertTrue(normal.reconcile(activity: coolingInit.meterActivity, event: coolingInit.thresholdEvent).failures.isEmpty)
+        XCTAssertTrue(normal.reconcile(activity: removedInit.meterActivity, event: removedInit.thresholdEvent).failures.isEmpty)
+        // Advance to 1s before `cooling`'s 25m (1500s) cooldown expires.
+        advance(seconds: 1499)
+
+        let active = try XCTUnwrap(normal.rulesIfAvailable())
+        let meterRule = try XCTUnwrap(active.first { $0.id == metering.id })
+        let coolRule = try XCTUnwrap(active.first { $0.id == coolingInit.id })
+        let removedRule = try XCTUnwrap(active.first { $0.id == removedInit.id })
+        XCTAssertTrue(coolRule.cooling && coolRule.isActiveCooldown(at: instant()))
+        XCTAssertFalse(meterRule.cooling)
+
+        try ledger().transaction {
+            $0.usageCooldowns = .init(
+                rules: [meterRule, coolRule],
+                retiredActivities: [removedRule.meterActivity],
+                retiredStores: [removedRule.storeName]
+            )
+        }.get()
+        unrelatedActivities = Set((0..<(monitorCapacityLimit - registered.count)).map { "f1.other.\($0)" })
+        XCTAssertEqual(allInventory().count, monitorCapacityLimit)
+
+        var env = makeEnv()
+        let hasEvent = env.hasMonitorEvent
+        var droppedEventOnce = false
+        env.hasMonitorEvent = { activity, event in
+            if activity == meterRule.meterActivity && event == meterRule.thresholdEvent && !droppedEventOnce {
+                droppedEventOnce = true
+                return false
+            }
+            return hasEvent(activity, event)
+        }
+        let ensure = env.ensureMonitor
+        var advancedPastDeadline = false
+        env.ensureMonitor = { spec, cal in
+            let ok = ensure(spec, cal)
+            if ok && spec.ruleID == meterRule.id && spec.name != meterRule.meterActivity && !advancedPastDeadline {
+                advancedPastDeadline = true
+                self.advance(seconds: 2)
+            }
+            return ok
+        }
+
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(droppedEventOnce)
+        XCTAssertTrue(advancedPastDeadline)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertEqual(report.armed, 2)
+        XCTAssertNil(shields[coolRule.storeName])
+        XCTAssertNil(shields[removedRule.storeName])
+        XCTAssertNil(registered[removedRule.meterActivity])
+        let saved = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertTrue(saved.retiredStores.isEmpty)
+        XCTAssertTrue(saved.retiredActivities.isEmpty)
+    }
+
+    func testCapacityClearCommitSurvivesTwoPriorContentionRetriesAndSkipsNoSlotPartialClear() throws {
+        // Part A (Finding 2): Attempt 2 must still run inline capacity clear-commit after 2
+        // concurrent edits before capacity clear-commit so the healthy cooling sibling keeps its shield.
+        let pair = try startCooldowns(2)
+        let removed = pair[0]
+        let active = pair[1]
+        try ledger().transaction {
+            $0.usageCooldowns = .init(
+                rules: [active],
+                retiredActivities: [removed.meterActivity],
+                retiredStores: [removed.storeName]
+            )
+        }.get()
+        registered.removeValue(forKey: active.meterActivity)
+        unrelatedActivities = Set((0..<(monitorCapacityLimit - registered.count)).map { "f2a.other.\($0)" })
+        XCTAssertEqual(allInventory().count, monitorCapacityLimit)
+
+        var env = makeEnv()
+        let readInventory = env.registeredActivities
+        var injectedEdits = 0
+        env.registeredActivities = {
+            let observed = readInventory()
+            if injectedEdits < 2 {
+                injectedEdits += 1
+                _ = self.ledger().transaction { state in
+                    state.usageCooldowns?.rules[0].name = "ConcurrentEdit \(injectedEdits)"
+                }
+            }
+            return observed
+        }
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertEqual(injectedEdits, 2)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertEqual(report.armed, 1)
+        XCTAssertEqual(shields[active.storeName], active.selectionData)
+        XCTAssertNotNil(registered[active.meterActivity])
+        XCTAssertNil(registered[removed.meterActivity])
+        let savedA = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertTrue(savedA.retiredStores.isEmpty && savedA.retiredActivities.isEmpty)
+
+        // Part B (Finding 2 imprecise predicate): when `clearedStores` unblocks 0 activities in
+        // `preInventory`, do NOT trigger a pointless capacity clear-commit retry.
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.f2b.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        unrelatedActivities = ["flint.rule.sample-schedule"]
+
+        let trio = try startCooldowns(3)
+        let failedRemoved = trio[0]
+        let absentRemoved = trio[1]
+        let activeB = trio[2]
+        // `absentRemoved`'s meter is already gone from OS inventory; `failedRemoved`'s meter is still registered.
+        registered.removeValue(forKey: absentRemoved.meterActivity)
+        registered.removeValue(forKey: activeB.meterActivity)
+        try ledger().transaction {
+            $0.usageCooldowns = .init(
+                rules: [activeB],
+                retiredActivities: [failedRemoved.meterActivity, absentRemoved.meterActivity],
+                retiredStores: [failedRemoved.storeName, absentRemoved.storeName]
+            )
+        }.get()
+        unrelatedActivities = Set((0..<(monitorCapacityLimit - registered.count)).map { "f2b.other.\($0)" })
+        XCTAssertEqual(allInventory().count, monitorCapacityLimit)
+
+        var envB = makeEnv()
+        let applyB = envB.applyShield
+        var failedClearAttempts = 0
+        envB.applyShield = { store, data in
+            if store == failedRemoved.storeName && data == nil {
+                failedClearAttempts += 1
+                return false
+            }
+            return applyB(store, data)
+        }
+        let reportB = FlintUsageCooldownController(environment: envB).reconcile()
+        XCTAssertFalse(reportB.failures.isEmpty)
+        // Without a spurious capacity clear-commit retry, `failedRemoved.storeName` is attempted only once.
+        XCTAssertEqual(failedClearAttempts, 1)
+        let savedB = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertEqual(savedB.retiredStores, [failedRemoved.storeName])
+        XCTAssertEqual(savedB.retiredActivities, [failedRemoved.meterActivity])
+        XCTAssertNotNil(registered[failedRemoved.meterActivity])
+    }
+
+    func testRevisionPreventsRetiredStoreAndDisabledRuleRepairABA() throws {
+        // Part A (Finding 3, at-capacity `retiredStores` ABA before capacity clear-commit):
+        // Worker B clears `removed.storeName`, then before Worker B's capacity clear-commit
+        // Worker A's stale apply re-shields `removed.storeName` and fails to clear it.
+        let pair = try startCooldowns(2)
+        let removed = pair[0]
+        var active = pair[1]
+        active.usageRegistered = false
+        active.wakeUnavailable = true
+        active.needsRepair = true
+        try ledger().transaction {
+            $0.usageCooldowns = .init(
+                rules: [active],
+                retiredActivities: [removed.meterActivity],
+                retiredStores: [removed.storeName]
+            )
+        }.get()
+        registered.removeValue(forKey: active.meterActivity)
+        unrelatedActivities = Set((0..<(monitorCapacityLimit - registered.count)).map { "f3a.other.\($0)" })
+        XCTAssertEqual(allInventory().count, monitorCapacityLimit)
+
+        var envBAtCap = makeEnv()
+        let applyBAtCap = envBAtCap.applyShield
+        let readInvAtCap = envBAtCap.registeredActivities
+        var racedAtCap = false
+        envBAtCap.registeredActivities = {
+            if !racedAtCap {
+                racedAtCap = true
+                // Stale apply lands and Worker A fails to clear the reinstated store.
+                _ = applyBAtCap(removed.storeName, removed.selectionData)
+                var envA = self.makeEnv()
+                let applyA = envA.applyShield
+                envA.applyShield = { store, data in
+                    if store == removed.storeName && data == nil { return false }
+                    return applyA(store, data)
+                }
+                _ = FlintUsageCooldownController(environment: envA).reconcile()
+            }
+            return readInvAtCap()
+        }
+        envBAtCap.applyShield = { store, data in
+            if racedAtCap && store == removed.storeName && data == nil { return false }
+            return applyBAtCap(store, data)
+        }
+        let reportAtCap = FlintUsageCooldownController(environment: envBAtCap).reconcile()
+        XCTAssertTrue(racedAtCap)
+        XCTAssertFalse(reportAtCap.failures.isEmpty)
+        let savedAtCap = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertTrue(
+            shields[removed.storeName] == nil
+                || (savedAtCap.retiredStores.contains(removed.storeName) && registered[removed.meterActivity] != nil)
+        )
+        XCTAssertEqual(savedAtCap.retiredStores, [removed.storeName])
+        XCTAssertNotNil(registered[removed.meterActivity])
+        XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[removed.storeName])
+        XCTAssertNil(registered[removed.meterActivity])
+
+        // Part B (Finding 3, below-capacity `retiredStores` ABA before Step 5):
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.f3b.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        unrelatedActivities = ["flint.rule.sample-schedule"]
+
+        let solo = try XCTUnwrap(startCooldowns(1).first)
+        registered.removeValue(forKey: FlintUsageCooldownRule.heartbeatActivity)
+        try ledger().transaction {
+            $0.usageCooldowns = .init(
+                rules: [],
+                retiredActivities: [solo.meterActivity],
+                retiredStores: [solo.storeName]
+            )
+        }.get()
+
+        var envBBelow = makeEnv()
+        let applyBBelow = envBBelow.applyShield
+        let readInvBelow = envBBelow.registeredActivities
+        var racedBelow = false
+        envBBelow.registeredActivities = {
+            if !racedBelow {
+                racedBelow = true
+                _ = applyBBelow(solo.storeName, solo.selectionData)
+                var envA = self.makeEnv()
+                let applyA = envA.applyShield
+                envA.applyShield = { store, data in
+                    if store == solo.storeName && data == nil { return false }
+                    return applyA(store, data)
+                }
+                _ = FlintUsageCooldownController(environment: envA).reconcile()
+            }
+            return readInvBelow()
+        }
+        envBBelow.applyShield = { store, data in
+            if racedBelow && store == solo.storeName && data == nil { return false }
+            return applyBBelow(store, data)
+        }
+        let reportBelow = FlintUsageCooldownController(environment: envBBelow).reconcile()
+        XCTAssertTrue(racedBelow)
+        XCTAssertFalse(reportBelow.failures.isEmpty)
+        let savedBelow = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertEqual(savedBelow.retiredStores, [solo.storeName])
+        XCTAssertNotNil(registered[solo.meterActivity])
+        XCTAssertTrue(cooldownController().reconcile(activity: solo.meterActivity).failures.isEmpty)
+        XCTAssertNil(shields[solo.storeName])
+        XCTAssertNil(registered[solo.meterActivity])
+
+        // Part C (Finding 3, disabled rule already at `needsRepair == true` ABA before Step 5):
+        try? FileManager.default.removeItem(at: directory)
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("FlintDelayedBlockTests.f3c.\(UUID())")
+        marker = nil
+        shields = [:]
+        registered = [:]
+        unrelatedActivities = ["flint.rule.sample-schedule"]
+
+        let disabledInit = try XCTUnwrap(startCooldowns(1).first)
+        registered.removeValue(forKey: FlintUsageCooldownRule.heartbeatActivity)
+        try ledger().transaction { state in
+            state.usageCooldowns?.rules[0].retireForCleanup(at: instant())
+            state.usageCooldowns?.rules[0].needsRepair = true
+        }.get()
+
+        var envBDisabled = makeEnv()
+        let applyBDisabled = envBDisabled.applyShield
+        let readInvDisabled = envBDisabled.registeredActivities
+        var clearedOnce = false
+        var racedDisabled = false
+        envBDisabled.applyShield = { store, data in
+            if store == disabledInit.storeName && data == nil {
+                if racedDisabled { return false }
+                clearedOnce = true
+            }
+            return applyBDisabled(store, data)
+        }
+        envBDisabled.registeredActivities = {
+            if clearedOnce && !racedDisabled {
+                racedDisabled = true
+                _ = applyBDisabled(disabledInit.storeName, disabledInit.selectionData)
+                var envA = self.makeEnv()
+                let applyA = envA.applyShield
+                envA.applyShield = { store, data in
+                    if store == disabledInit.storeName && data == nil { return false }
+                    return applyA(store, data)
+                }
+                _ = FlintUsageCooldownController(environment: envA).reconcile()
+            }
+            return readInvDisabled()
+        }
+        let reportDisabled = FlintUsageCooldownController(environment: envBDisabled).reconcile()
+        XCTAssertTrue(racedDisabled)
+        XCTAssertFalse(reportDisabled.failures.isEmpty)
+        let savedDisabled = try XCTUnwrap(ledger().peek().get().usageCooldowns?.rules.first)
+        XCTAssertTrue(savedDisabled.needsRepair)
+        XCTAssertTrue(savedDisabled.pending)
+        XCTAssertNotNil(registered[disabledInit.meterActivity])
+        XCTAssertTrue(cooldownController().reconcile(activity: disabledInit.meterActivity).failures.isEmpty)
+        XCTAssertNil(shields[disabledInit.storeName])
+        XCTAssertNil(registered[disabledInit.meterActivity])
+    }
+
+    func testPreserveOnUnavailablePassGatePersistsOrphanReceiptForRecovery() throws {
+        // Finding 4: cooling rule deleted with `retiredStores == []` while `pass.usage = .unknown`
+        // and a stale apply lands last; exit reconcile must persist `retiredStores` (never drop
+        // the receipt on `.preserve`) so the next reconcile after pass recovery clears the shield.
+        let rule = try XCTUnwrap(startCooldowns().first)
+        registered.removeValue(forKey: FlintUsageCooldownRule.heartbeatActivity)
+
+        var env = makeEnv()
+        let ensure = env.ensureMonitor
+        env.ensureMonitor = { spec, cal in
+            guard spec.name != FlintUsageCooldownRule.heartbeatActivity else { return false }
+            return ensure(spec, cal)
+        }
+        let apply = env.applyShield
+        var raced = false
+        env.applyShield = { store, data in
+            if store == rule.storeName && data != nil && !raced {
+                raced = true
+                _ = apply(store, nil)
+                _ = self.ledger().transaction { state in
+                    state.usageCooldowns = .init(
+                        rules: [],
+                        retiredActivities: [rule.meterActivity],
+                        retiredStores: []
+                    )
+                    state.pass.usage = .unknown
+                }
+            }
+            return apply(store, data)
+        }
+
+        let report = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(raced)
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertEqual(shields[rule.storeName], rule.selectionData)
+        XCTAssertNotNil(registered[rule.meterActivity])
+        let saved = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertEqual(saved.retiredStores, [rule.storeName])
+        XCTAssertEqual(saved.retiredActivities, [rule.meterActivity])
+
+        // Once Emergency Pass state recovers, the next reconcile must clear the orphaned shield
+        // and retire the surviving meter cleanly.
+        try ledger().transaction { $0.pass.usage = .neverUsed }.get()
+        let recovered = cooldownController().reconcile(activity: rule.meterActivity)
+        XCTAssertTrue(recovered.failures.isEmpty)
+        XCTAssertNil(shields[rule.storeName])
+        XCTAssertNil(registered[rule.meterActivity])
+        let finished = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        XCTAssertTrue(finished.retiredStores.isEmpty)
+        XCTAssertTrue(finished.retiredActivities.isEmpty)
+    }
+}

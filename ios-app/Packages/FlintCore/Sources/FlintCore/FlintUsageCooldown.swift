@@ -472,11 +472,47 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
     public var retiredActivities: Set<String>
     /// Exact store names whose deleted rule needs one final `clearAllSettings`.
     public var retiredStores: Set<String>
+    /// Monotonic revision bumped on state mutations and repair/reinstatement receipts so
+    /// same-store `retiredStores` or `needsRepair` updates cannot suffer CAS ABA.
+    public var revision: UInt64
 
-    public init(rules: [FlintUsageCooldownRule] = [], retiredActivities: Set<String> = [], retiredStores: Set<String> = []) {
+    private enum CodingKeys: String, CodingKey {
+        case rules, retiredActivities, retiredStores, revision
+    }
+
+    public init(
+        rules: [FlintUsageCooldownRule] = [],
+        retiredActivities: Set<String> = [],
+        retiredStores: Set<String> = [],
+        revision: UInt64 = 0
+    ) {
         self.rules = rules
         self.retiredActivities = retiredActivities
         self.retiredStores = retiredStores
+        self.revision = revision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rules = try c.decode([FlintUsageCooldownRule].self, forKey: .rules)
+        retiredActivities = try c.decode(Set<String>.self, forKey: .retiredActivities)
+        retiredStores = try c.decode(Set<String>.self, forKey: .retiredStores)
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(rules, forKey: .rules)
+        try c.encode(retiredActivities, forKey: .retiredActivities)
+        try c.encode(retiredStores, forKey: .retiredStores)
+        if revision != 0 {
+            try c.encode(revision, forKey: .revision)
+        }
+    }
+
+    mutating func bumpRevision() {
+        revision &+= 1
+        if revision == 0 { revision = 1 }
     }
 
     public var enabledRules: [FlintUsageCooldownRule] {
@@ -489,8 +525,11 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
 
     // Store and meter names encode the same exact rule ID. Releasing one
     // retired store must not stop another owner's last opportunity to retry.
-    func releasableActivities(preservingStores preserved: Set<String> = []) -> Set<String> {
-        let blocked = retiredStores.union(preserved)
+    func releasableActivities(
+        afterClearing cleared: Set<String> = [],
+        preservingStores preserved: Set<String> = []
+    ) -> Set<String> {
+        let blocked = retiredStores.subtracting(cleared).union(preserved)
         return retiredActivities.filter { name in
             guard let id = meterOwner(name) else { return false }
             return !blocked.contains(FlintUsageCooldownRule.storePrefix + id)
