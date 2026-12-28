@@ -100,7 +100,7 @@ struct BlockedStatusPresentation: Equatable {
         case .recovery:
             return "Paused for Emergency Pass"
         case .unavailable:
-            return "Some rule records are unavailable"
+            return headline
         case .degraded:
             return "Some rules need a check"
         case let .overlapping(count):
@@ -146,7 +146,7 @@ struct BlockedStatusPresentation: Equatable {
 
         guard let snapshot = input.snapshot else {
             state = .unavailable
-            headline = "Protection state is unavailable"
+            headline = "Can’t check blocks"
             bodyCopy = Self.unavailableBody(domains: domains)
             rows = []
             ordinaryBreakEnd = nil
@@ -213,7 +213,7 @@ struct BlockedStatusPresentation: Equatable {
             showsEmergencyPass = true
         } else if isUnavailable {
             state = .unavailable
-            headline = domains.isEmpty ? "Protection state is unavailable" : "Some rule records are unavailable"
+            headline = domains.isEmpty ? "Can’t check blocks" : "Some rules can’t be read"
             bodyCopy = Self.unavailableBody(domains: domains)
             ordinaryBreakEnd = nil
             showsCheckAgain = true
@@ -459,6 +459,18 @@ struct BlockedStatusSheet: View {
 
 /// Pure renderable body for `BlockedStatusSheet` so unit tests can inspect synthetic layouts offscreen.
 struct BlockedStatusContent: View {
+    static let outerHorizontalMargin: CGFloat = 20
+    static let sectionHeadingInset: CGFloat = 4
+    static let summaryCardHorizontalPadding: CGFloat = 16
+
+    static var summaryHeadlineFont: Font {
+        FlintFont.text(17, weight: .bold, relativeTo: .headline)
+    }
+
+    static var accessibleSectionHeadingFont: Font {
+        FlintFont.text(13, weight: .semibold, relativeTo: .subheadline)
+    }
+
     let presentation: BlockedStatusPresentation
     let onCheckAgain: () -> Void
     let onOpenRules: () -> Void
@@ -488,19 +500,27 @@ struct BlockedStatusContent: View {
 
             actionsSection
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, Self.outerHorizontalMargin)
         .padding(.top, 12)
         .padding(.bottom, 28)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var summaryCard: some View {
-        FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
-            Label(presentation.headline, systemImage: summarySymbol)
-                .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
-                .foregroundStyle(isIssueState ? FlintBrand.emberText : FlintBrand.bone)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+        FlintCard(
+            radius: 20,
+            padding: EdgeInsets(
+                top: 16,
+                leading: Self.summaryCardHorizontalPadding,
+                bottom: 16,
+                trailing: Self.summaryCardHorizontalPadding
+            )
+        ) {
+            BlockedStatusSummaryHeading(
+                headline: presentation.headline,
+                symbol: summarySymbol,
+                isIssue: isIssueState
+            )
 
             Text(presentation.bodyCopy)
                 .flintSecondary(14)
@@ -528,10 +548,7 @@ struct BlockedStatusContent: View {
 
     private var activeRulesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Rules that may apply")
-                .flintEyebrow(FlintBrand.mist)
-                .padding(.horizontal, 4)
-                .accessibilityAddTraits(.isHeader)
+            BlockedStatusSectionHeading(title: "Rules that may apply")
 
             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -583,10 +600,7 @@ struct BlockedStatusContent: View {
 
     private var attentionSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Needs attention")
-                .flintEyebrow(FlintBrand.mist)
-                .padding(.horizontal, 4)
-                .accessibilityAddTraits(.isHeader)
+            BlockedStatusSectionHeading(title: "Needs attention")
 
             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                 if !presentation.missingDomains.isEmpty {
@@ -606,10 +620,7 @@ struct BlockedStatusContent: View {
 
     private var actionsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("What you can do next")
-                .flintEyebrow(FlintBrand.mist)
-                .padding(.horizontal, 4)
-                .accessibilityAddTraits(.isHeader)
+            BlockedStatusSectionHeading(title: "What you can do next")
 
             VStack(spacing: 0) {
                 NavigationLink {
@@ -682,5 +693,78 @@ struct BlockedStatusContent: View {
         default:
             return false
         }
+    }
+}
+
+/// Summary card heading for `BlockedStatusContent`. Keeps a standard `Label` at normal sizes and
+/// moves the decorative symbol above a full-width leading headline at accessibility sizes.
+struct BlockedStatusSummaryHeading: View {
+    static let accessibilitySymbolSpacing: CGFloat = 8
+
+    let headline: String
+    let symbol: String
+    let isIssue: Bool
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var color: Color {
+        isIssue ? FlintBrand.emberText : FlintBrand.bone
+    }
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: Self.accessibilitySymbolSpacing) {
+                Image(systemName: symbol)
+                    .font(BlockedStatusContent.summaryHeadlineFont)
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+
+                Text(headline)
+                    .font(BlockedStatusContent.summaryHeadlineFont)
+                    .foregroundStyle(color)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Label(headline, systemImage: symbol)
+                .font(BlockedStatusContent.summaryHeadlineFont)
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
+/// Section heading for `BlockedStatusContent`. Keeps the quiet uppercase eyebrow at normal sizes
+/// and switches to sentence-case semibold without tracking, leading-aligned and wrapping, at
+/// accessibility sizes.
+struct BlockedStatusSectionHeading: View {
+    let title: String
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text(title)
+                    .font(BlockedStatusContent.accessibleSectionHeadingFont)
+                    .foregroundStyle(FlintBrand.mist)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            } else {
+                Text(title)
+                    .flintEyebrow(FlintBrand.mist)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+        .padding(.horizontal, BlockedStatusContent.sectionHeadingInset)
     }
 }

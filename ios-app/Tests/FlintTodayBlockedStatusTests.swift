@@ -270,6 +270,7 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
             let ax5 = measure(view, width: width, size: .accessibility5)
             XCTAssertGreaterThan(regular.height, 200)
             XCTAssertGreaterThan(ax5.height, regular.height)
+            XCTAssertLessThan(ax5.height, 50_000)
             XCTAssertLessThanOrEqual(regular.width, width + 0.5)
             XCTAssertLessThanOrEqual(ax5.width, width + 0.5)
         }
@@ -279,6 +280,308 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
             let large = try capture(view, name: "BlockedStatus", width: width, scheme: scheme, size: .accessibility5)
             XCTAssertGreaterThan(large.height, standard.height)
         }
+    }
+
+    func testSectionHeadingsKeepEyebrowAtNormalAndWrapSentenceCaseSemiboldAtAccessibility5() {
+        let headings = ["Rules that may apply", "Needs attention", "What you can do next"]
+        let outerInset = BlockedStatusContent.outerHorizontalMargin * 2
+        let headingInset = BlockedStatusContent.sectionHeadingInset * 2
+
+        // Normal size keeps the standard eyebrow and fits one line at 375pt.
+        let normalContentWidth: CGFloat = 375 - outerInset
+        let normalTextWidth: CGFloat = normalContentWidth - headingInset
+        for title in headings {
+            let intrinsicEyebrow = measureIntrinsic(
+                Text(title).flintEyebrow(FlintBrand.mist),
+                size: .large
+            )
+            let multilineEyebrow = measure(
+                Text(title)
+                    .flintEyebrow(FlintBrand.mist)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true),
+                width: normalTextWidth,
+                size: .large
+            )
+            let actualNormal = measure(
+                BlockedStatusSectionHeading(title: title),
+                width: normalContentWidth,
+                size: .large
+            )
+            XCTAssertLessThan(intrinsicEyebrow.width, normalTextWidth, title)
+            XCTAssertLessThanOrEqual(actualNormal.width, normalContentWidth + 0.5, title)
+            XCTAssertEqual(actualNormal.height, intrinsicEyebrow.height, accuracy: 1.0, title)
+            XCTAssertEqual(actualNormal.height, multilineEyebrow.height, accuracy: 1.0, title)
+        }
+
+        // Accessibility 5 uses sentence-case semibold without tracking, subtracting outer margin and
+        // heading inset once, and matching unframed multiline text at unconstrained height.
+        func unframedAccessibleTitle(_ title: String) -> some View {
+            Text(title)
+                .font(BlockedStatusContent.accessibleSectionHeadingFont)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        for title in headings {
+            let intrinsic = measureIntrinsic(
+                Text(title).font(BlockedStatusContent.accessibleSectionHeadingFont),
+                size: .accessibility5
+            )
+            for proposedWidth: CGFloat in [300, 335, 375] {
+                let contentWidth = proposedWidth - outerInset
+                let textWidth = contentWidth - headingInset
+                let expectedMultiline = measure(
+                    unframedAccessibleTitle(title),
+                    width: textWidth,
+                    size: .accessibility5
+                )
+                let actual = measure(
+                    BlockedStatusSectionHeading(title: title),
+                    width: contentWidth,
+                    size: .accessibility5
+                )
+                XCTAssertLessThanOrEqual(actual.width, contentWidth + 0.5, "\(title) @ \(proposedWidth)")
+                XCTAssertEqual(actual.height, expectedMultiline.height, accuracy: 1.0, "\(title) @ \(proposedWidth)")
+                if intrinsic.width > textWidth {
+                    XCTAssertGreaterThan(actual.height, intrinsic.height * 1.5, "\(title) @ \(proposedWidth)")
+                }
+            }
+        }
+
+        // Guaranteed narrow wrap: force textWidth strictly narrower than intrinsic width.
+        let wrappedTitle = "What you can do next"
+        let wrappedIntrinsic = measureIntrinsic(
+            Text(wrappedTitle).font(BlockedStatusContent.accessibleSectionHeadingFont),
+            size: .accessibility5
+        )
+        let narrowTextWidth = min(300 - outerInset - headingInset, floor(wrappedIntrinsic.width * 0.55))
+        let narrowProposedWidth = narrowTextWidth + outerInset + headingInset
+        let narrowContentWidth = narrowProposedWidth - outerInset
+        XCTAssertGreaterThan(wrappedIntrinsic.width, narrowTextWidth)
+        let narrowExpected = measure(
+            unframedAccessibleTitle(wrappedTitle),
+            width: narrowTextWidth,
+            size: .accessibility5
+        )
+        let narrowActual = measure(
+            BlockedStatusSectionHeading(title: wrappedTitle),
+            width: narrowContentWidth,
+            size: .accessibility5
+        )
+        XCTAssertGreaterThan(narrowExpected.height, wrappedIntrinsic.height * 1.5)
+        XCTAssertGreaterThan(narrowActual.height, wrappedIntrinsic.height * 1.5)
+        XCTAssertEqual(narrowActual.height, narrowExpected.height, accuracy: 1.0)
+        XCTAssertLessThanOrEqual(narrowActual.width, narrowContentWidth + 0.5)
+
+        // Exact-fit sentence-case/no-tracking guard: if uppercase, +2 tracking, or double inset
+        // crept in at AX5, this width (+4pt over sentence-case intrinsic width) would force a wrap.
+        let exactFitTextWidth = ceil(wrappedIntrinsic.width) + 4
+        let exactFitContentWidth = exactFitTextWidth + headingInset
+        let exactFitActual = measure(
+            BlockedStatusSectionHeading(title: wrappedTitle),
+            width: exactFitContentWidth,
+            size: .accessibility5
+        )
+        XCTAssertEqual(exactFitActual.height, wrappedIntrinsic.height, accuracy: 1.0)
+
+        // One-line control: short heading fits comfortably on one line at AX5 without extra height.
+        let controlTitle = "Next"
+        let controlIntrinsic = measureIntrinsic(
+            Text(controlTitle).font(BlockedStatusContent.accessibleSectionHeadingFont),
+            size: .accessibility5
+        )
+        let controlProposedWidth = max(375, ceil(controlIntrinsic.width) + outerInset + headingInset + 40)
+        let controlContentWidth = controlProposedWidth - outerInset
+        let controlTextWidth = controlContentWidth - headingInset
+        XCTAssertLessThan(controlIntrinsic.width, controlTextWidth)
+        let controlExpected = measure(
+            unframedAccessibleTitle(controlTitle),
+            width: controlTextWidth,
+            size: .accessibility5
+        )
+        let controlActual = measure(
+            BlockedStatusSectionHeading(title: controlTitle),
+            width: controlContentWidth,
+            size: .accessibility5
+        )
+        XCTAssertEqual(controlExpected.height, controlIntrinsic.height, accuracy: 1.0)
+        XCTAssertEqual(controlActual.height, controlIntrinsic.height, accuracy: 1.0)
+        XCTAssertEqual(controlActual.height, controlExpected.height, accuracy: 1.0)
+    }
+
+    func testSummaryHeadingKeepsLabelAtNormalAndStacksDecorativeSymbolAtAccessibility5() {
+        let outerInset = BlockedStatusContent.outerHorizontalMargin * 2
+        let cardInset = BlockedStatusContent.summaryCardHorizontalPadding * 2
+
+        // Normal size keeps the standard side-by-side Label.
+        let normalHeadline = "No Flint rules are active"
+        let normalSymbol = "checkmark.circle"
+        let normalTextWidth: CGFloat = 375 - outerInset - cardInset
+        let normalIntrinsicTitle = measureIntrinsic(
+            Text(normalHeadline).font(BlockedStatusContent.summaryHeadlineFont),
+            size: .large
+        )
+        let normalSymbolSize = measureIntrinsic(
+            Image(systemName: normalSymbol).font(BlockedStatusContent.summaryHeadlineFont),
+            size: .large
+        )
+        let standardLabel = measure(
+            Label(normalHeadline, systemImage: normalSymbol)
+                .font(BlockedStatusContent.summaryHeadlineFont)
+                .fixedSize(horizontal: false, vertical: true),
+            width: normalTextWidth,
+            size: .large
+        )
+        let actualNormal = measure(
+            BlockedStatusSummaryHeading(headline: normalHeadline, symbol: normalSymbol, isIssue: false),
+            width: normalTextWidth,
+            size: .large
+        )
+        XCTAssertEqual(actualNormal.height, standardLabel.height, accuracy: 1.0)
+        XCTAssertLessThan(
+            actualNormal.height,
+            normalSymbolSize.height + BlockedStatusSummaryHeading.accessibilitySymbolSpacing + normalIntrinsicTitle.height - 2.0
+        )
+
+        // Accessibility 5 places the hidden decorative symbol above full-width wrapping text.
+        let wrappedHeadline = "Some rules can’t be read"
+        let issueSymbol = "exclamationmark.triangle"
+        let axSymbolSize = measureIntrinsic(
+            Image(systemName: issueSymbol).font(BlockedStatusContent.summaryHeadlineFont),
+            size: .accessibility5
+        )
+        let axIntrinsicTitle = measureIntrinsic(
+            Text(wrappedHeadline).font(BlockedStatusContent.summaryHeadlineFont),
+            size: .accessibility5
+        )
+        let narrowSummaryWidth = min(300 - outerInset - cardInset, floor(axIntrinsicTitle.width * 0.55))
+        XCTAssertGreaterThan(axIntrinsicTitle.width, narrowSummaryWidth)
+        let axMultilineTitle = measure(
+            Text(wrappedHeadline)
+                .font(BlockedStatusContent.summaryHeadlineFont)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true),
+            width: narrowSummaryWidth,
+            size: .accessibility5
+        )
+        let actualAXWrapped = measure(
+            BlockedStatusSummaryHeading(headline: wrappedHeadline, symbol: issueSymbol, isIssue: true),
+            width: narrowSummaryWidth,
+            size: .accessibility5
+        )
+        XCTAssertGreaterThan(axMultilineTitle.height, axIntrinsicTitle.height * 1.5)
+        XCTAssertLessThanOrEqual(actualAXWrapped.width, narrowSummaryWidth + 0.5)
+        XCTAssertEqual(
+            actualAXWrapped.height,
+            axSymbolSize.height + BlockedStatusSummaryHeading.accessibilitySymbolSpacing + axMultilineTitle.height,
+            accuracy: 2.0
+        )
+
+        // One-line control at AX5 still stacks the symbol above the single-line title.
+        let controlHeadline = "Active"
+        let lockSymbol = "lock.fill"
+        let controlIntrinsicTitle = measureIntrinsic(
+            Text(controlHeadline).font(BlockedStatusContent.summaryHeadlineFont),
+            size: .accessibility5
+        )
+        let lockSymbolSize = measureIntrinsic(
+            Image(systemName: lockSymbol).font(BlockedStatusContent.summaryHeadlineFont),
+            size: .accessibility5
+        )
+        let controlSummaryWidth = max(375 - outerInset - cardInset, ceil(controlIntrinsicTitle.width) + 40)
+        let controlMultiline = measure(
+            Text(controlHeadline)
+                .font(BlockedStatusContent.summaryHeadlineFont)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true),
+            width: controlSummaryWidth,
+            size: .accessibility5
+        )
+        let actualAXControl = measure(
+            BlockedStatusSummaryHeading(headline: controlHeadline, symbol: lockSymbol, isIssue: false),
+            width: controlSummaryWidth,
+            size: .accessibility5
+        )
+        XCTAssertEqual(controlMultiline.height, controlIntrinsicTitle.height, accuracy: 1.0)
+        XCTAssertEqual(
+            actualAXControl.height,
+            lockSymbolSize.height + BlockedStatusSummaryHeading.accessibilitySymbolSpacing + controlIntrinsicTitle.height,
+            accuracy: 2.0
+        )
+    }
+
+    func testPartialRuleReadFailureStaysDistinctFromUnknownProtectionWithCaveatsIntact() {
+        let unknown = BlockedStatusPresentation.from(coverage: nil, now: baseNow)
+        XCTAssertEqual(unknown.state, .unavailable)
+        XCTAssertEqual(unknown.headline, "Can’t check blocks")
+        XCTAssertTrue(unknown.missingDomains.isEmpty)
+        XCTAssertTrue(unknown.rows.isEmpty)
+        XCTAssertEqual(unknown.honestyNote, BlockedStatusPresentation.honestySentence)
+        XCTAssertFalse(unknown.allowsQuietIdle)
+        XCTAssertTrue(unknown.showsEmergencyPass)
+
+        let end = baseNow.addingTimeInterval(3_600)
+        let partial = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .protected,
+                causes: [
+                    .init(id: "sched-1", kind: .recurringSchedule, displayName: "Workday", tier: .harder, end: end, enforcing: true),
+                    .init(id: "usageCooldown:c1", kind: .timeLimit, displayName: "Feeds", tier: .hardcore, end: end, enforcing: true),
+                ]
+            ),
+            unavailableSources: [.openLimits],
+            now: baseNow
+        ))
+        XCTAssertEqual(partial.state, .unavailable)
+        XCTAssertEqual(partial.headline, "Some rules can’t be read")
+        XCTAssertNotEqual(partial.headline, unknown.headline)
+        XCTAssertEqual(partial.entrySubtitle, partial.headline)
+        XCTAssertEqual(unknown.entrySubtitle, unknown.headline)
+        let cardTextWidth = 300 - 2 * (BlockedStatusContent.outerHorizontalMargin
+            + BlockedStatusContent.summaryCardHorizontalPadding)
+        for title in [partial.headline, unknown.headline] {
+            for word in title.split(separator: " ") {
+                let width = measureIntrinsic(Text(String(word)).font(BlockedStatusContent.summaryHeadlineFont),
+                                             size: .accessibility5).width
+                XCTAssertLessThanOrEqual(width, cardTextWidth, title)
+            }
+        }
+        XCTAssertEqual(partial.missingDomains, ["Open limits"])
+        XCTAssertEqual(partial.rows.count, 2)
+        XCTAssertTrue(partial.bodyCopy.contains("Open limits"))
+        XCTAssertTrue(partial.showsOverlapCallout)
+        XCTAssertEqual(partial.honestyNote, BlockedStatusPresentation.honestySentence)
+        XCTAssertFalse(partial.allowsQuietIdle)
+        XCTAssertTrue(partial.showsEmergencyPass)
+        XCTAssertTrue(partial.showsCheckAgain)
+
+        let recoveryUntil = baseNow.addingTimeInterval(1_200)
+        let activeRecovery = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .suspended,
+                causes: [],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: recoveryUntil)
+            ),
+            now: baseNow
+        ))
+        XCTAssertEqual(activeRecovery.state, .recovery(until: recoveryUntil))
+        XCTAssertTrue(activeRecovery.bodyCopy.contains("Apple Screen Time"))
+        XCTAssertEqual(activeRecovery.honestyNote, BlockedStatusPresentation.honestySentence)
+
+        let pendingRecovery = BlockedStatusPresentation(.init(
+            snapshot: makeSnapshot(
+                state: .suspended,
+                causes: [],
+                pass: .init(eligibility: .coolingDown, recoveryUntil: recoveryUntil),
+                degradedReasons: ["recovery_applying"]
+            ),
+            now: baseNow
+        ))
+        XCTAssertTrue(pendingRecovery.isApplyingRecovery)
+        XCTAssertEqual(pendingRecovery.state, .degraded)
+        XCTAssertEqual(pendingRecovery.headline, "Recovery needs to finish")
+        XCTAssertEqual(pendingRecovery.honestyNote, BlockedStatusPresentation.honestySentence)
     }
 
     func testTodayOverlapShowsDifferentDeadlinesAndARecoveryRoute() throws {
@@ -321,7 +624,12 @@ final class FlintTodayBlockedStatusTests: XCTestCase {
 
     private func measure<V: View>(_ view: V, width: CGFloat, size: DynamicTypeSize) -> CGSize {
         let host = UIHostingController(rootView: view.dynamicTypeSize(size))
-        return host.sizeThatFits(in: CGSize(width: width, height: 4_000))
+        return host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+    }
+
+    private func measureIntrinsic<V: View>(_ view: V, size: DynamicTypeSize) -> CGSize {
+        let host = UIHostingController(rootView: view.fixedSize().dynamicTypeSize(size))
+        return host.sizeThatFits(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
     }
 
     @discardableResult
