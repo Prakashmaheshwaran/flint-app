@@ -114,9 +114,34 @@ final class ShieldCopyTests: XCTestCase {
     }
 
     func testOngoingEasyContributorPreventsFiniteReleasePromise() {
-        let result = copy(contributors([rule("strict", name: "Laser Focus", tier: .hardcore)],
+        let hardcore = copy(contributors([rule("strict", name: "Laser Focus", tier: .hardcore)],
+                                         ongoingTier: .easy))
+        XCTAssertEqual(hardcore.subtitle,
+                       "Laser Focus and another rule are active. Notice the reach, then let it pass.")
+        XCTAssertFalse(hardcore.subtitle.contains("until you stop"))
+        XCTAssertFalse(hardcore.subtitle.contains("12:00"))
+
+        let harder = copy(contributors([rule("med", name: "Deep Work", tier: .harder)],
                                        ongoingTier: .easy))
-        XCTAssertEqual(result.subtitle, "Laser Focus, until you stop. Notice the reach, then let it pass.")
+        XCTAssertEqual(harder.subtitle,
+                       "Deep Work and another rule are active. Notice the reach, then let it pass.")
+        XCTAssertFalse(harder.subtitle.contains("until you stop"))
+        XCTAssertFalse(harder.subtitle.contains("12:00"))
+    }
+
+    func testFiniteEasyOverlappingOngoingEasyStillSaysUntilYouStop() {
+        let result = copy(contributors([rule("easy", name: "Light block", tier: .easy)],
+                                       ongoingTier: .easy))
+        XCTAssertEqual(result.subtitle,
+                       "Quiet time, until you stop. Notice the reach, then let it pass.")
+    }
+
+    func testLongStrictNameOverlappingOngoingEasyDropsOptionalReminder() {
+        let name = String(repeating: "Strict focus ", count: 5).trimmingCharacters(in: .whitespaces)
+        let result = copy(contributors([rule("strict", name: name, tier: .hardcore)],
+                                       ongoingTier: .easy))
+        XCTAssertEqual(result.subtitle, "\(name) and another rule are active.")
+        XCTAssertFalse(result.subtitle.contains("until you stop"))
     }
 
     func testUncertainCoverageDoesNotNameEvenAKnownContributor() {

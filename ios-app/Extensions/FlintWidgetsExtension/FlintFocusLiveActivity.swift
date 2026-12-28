@@ -13,13 +13,26 @@ struct FlintFocusLiveActivity: Widget {
             .foregroundStyle(FlintBrand.bone)
             .widgetURL(FlintGlancePresentation.openURL)
         } dynamicIsland: { context in
-            DynamicIsland {
+            let stale = needsCheck(context)
+            let resting = context.state.isPlannedRest && !stale
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label(context.state.cause, systemImage: "flame.fill").font(.headline)
+                    if resting {
+                        Label("Planned rest", systemImage: context.state.symbolName).font(.headline)
+                    } else {
+                        Label {
+                            Text(context.state.cause).privacySensitive()
+                        } icon: {
+                            Image(systemName: "flame.fill")
+                        }
+                        .font(.headline)
+                    }
                 }
-                DynamicIslandExpandedRegion(.trailing) { Text(context.state.tier).font(.caption) }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text(context.state.tier).font(.caption).privacySensitive()
+                }
                 DynamicIslandExpandedRegion(.center) {
-                    if needsCheck(context) { Text("Open Flint to check") }
+                    if stale { Text("Open Flint to check") }
                     else {
                         VStack {
                             Text(context.state.countdownLabel).font(.caption)
@@ -28,19 +41,34 @@ struct FlintFocusLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack(spacing: 3) {
-                        Text("Planned end")
-                        Text(context.state.endsAt, style: .time)
-                        Text("· Open Flint")
-                    }.font(.caption)
+                    if stale {
+                        Text("Open Flint").font(.caption)
+                    } else if resting {
+                        if let phaseEndsAt = context.state.phaseEndsAt {
+                            HStack(spacing: 3) {
+                                Text("Rest · focus resumes")
+                                Text(phaseEndsAt, style: .time)
+                                Text("· Open Flint")
+                            }.font(.caption)
+                        } else {
+                            Text("Pomodoro · planned rest · Open Flint").font(.caption)
+                        }
+                    } else {
+                        HStack(spacing: 3) {
+                            Text("Planned end")
+                            Text(context.state.endsAt, style: .time)
+                            Text("· Open Flint")
+                        }.font(.caption)
+                    }
                 }
             } compactLeading: {
-                Image(systemName: "flame.fill").foregroundStyle(FlintBrand.ember)
+                Image(systemName: resting ? context.state.symbolName : "flame.fill")
+                    .foregroundStyle(resting ? FlintBrand.mist : FlintBrand.ember)
             } compactTrailing: {
-                if needsCheck(context) { Image(systemName: "questionmark") }
+                if stale { Image(systemName: "questionmark") }
                 else {
                     HStack(spacing: 2) {
-                        if context.state.staleAt < context.state.endsAt {
+                        if context.state.showsCheckInIndicator {
                             Image(systemName: "arrow.clockwise").font(.system(size: 8))
                         }
                         countdown(context.state).frame(maxWidth: 55).font(.caption)
@@ -48,7 +76,7 @@ struct FlintFocusLiveActivity: Widget {
                     .accessibilityLabel(context.state.countdownLabel)
                 }
             } minimal: {
-                Image(systemName: needsCheck(context) ? "questionmark" : "flame.fill")
+                Image(systemName: stale ? "questionmark" : (resting ? context.state.symbolName : "flame.fill"))
             }
             .widgetURL(FlintGlancePresentation.openURL)
         }

@@ -229,8 +229,13 @@ struct ShieldCopy: Equatable {
         if enforcing.contains(where: { $0.end == nil }) {
             // An unknown end on a strict cause must not be described as stoppable.
             guard enforcing.allSatisfy({ $0.end != nil || $0.tier == .easy }) else { return nil }
-            short = String(localized: "\(strongest.displayName), until you stop.", locale: locale)
-            withReminder = String(localized: "\(strongest.displayName), until you stop. Notice the reach, then let it pass.", locale: locale)
+            if strongest.tier == .easy {
+                short = String(localized: "\(strongest.displayName), until you stop.", locale: locale)
+                withReminder = String(localized: "\(strongest.displayName), until you stop. Notice the reach, then let it pass.", locale: locale)
+            } else {
+                short = String(localized: "\(strongest.displayName) and another rule are active.", locale: locale)
+                withReminder = String(localized: "\(strongest.displayName) and another rule are active. Notice the reach, then let it pass.", locale: locale)
+            }
         } else {
             guard let end = enforcing.compactMap(\.end).max() else { return nil }
             let time = shortTime(end, locale: locale, timeZone: timeZone)

@@ -13,7 +13,7 @@ struct FlintGlanceInput: Equatable {
     struct Session: Equatable {
         enum Cause: String, CaseIterable { case manual, timer, pomodoro, other }
         /// A Pomodoro chain's phase, published only while its own boundary is still ahead.
-        enum Phase: String, CaseIterable { case focus, rest }
+        enum Phase: String, CaseIterable, Codable, Hashable { case focus, rest }
         let id: String
         let cause: Cause
         let tier: String
@@ -96,10 +96,12 @@ struct FlintGlancePresentation: Equatable {
         let valid = input.checkedAt.map { $0 <= date } == true
             && input.validUntil.map { $0 > date && $0 > (input.checkedAt ?? $0) } == true
         let expired = input.protectionEndsAt.map { $0 <= date } == true
-        let headlineExpired = input.headline?.endsAt.map { $0 <= date } == true
-        let sessionExpired = input.session.map { $0.endsAt <= date } == true
+        let headlineExpired = input.protection != .pass && (input.headline?.endsAt.map { $0 <= date } == true)
+        let sessionExpired = input.protection != .pass && (input.session.map { $0.endsAt <= date } == true)
         let nextStarted = input.next.map { $0.startsAt <= date } == true
-        let displayEnd = input.headline.map { $0.endsAt } ?? input.protectionEndsAt
+        let displayEnd = input.protection == .pass
+            ? input.protectionEndsAt
+            : (input.headline.map { $0.endsAt } ?? input.protectionEndsAt)
         // A Pomodoro phase is truthful only inside its own published boundary and the snapshot's
         // validity. Past it, no phase is claimed at all (design §8). A planned rest is not
         // enforcing, so it is shown with its own title rather than a false protection claim.
@@ -220,9 +222,29 @@ struct FlintGlanceActivityPlan: Equatable {
     let startedAt: Date
     let endsAt: Date
     let staleAt: Date
+    let phase: FlintGlanceInput.Session.Phase?
+    let phaseEndsAt: Date?
 
-    static func countdownLabel(endsAt: Date, staleAt: Date) -> String {
-        staleAt < endsAt ? "Check in" : "Planned time left"
+    init(sessionID: String, cause: String, tier: String, startedAt: Date, endsAt: Date,
+         staleAt: Date, phase: FlintGlanceInput.Session.Phase? = nil, phaseEndsAt: Date? = nil) {
+        self.sessionID = sessionID
+        self.cause = cause
+        self.tier = tier
+        self.startedAt = startedAt
+        self.endsAt = endsAt
+        self.staleAt = staleAt
+        self.phase = phase
+        self.phaseEndsAt = phaseEndsAt
+    }
+
+    static func countdownLabel(endsAt: Date, staleAt: Date,
+                               phase: FlintGlanceInput.Session.Phase? = nil,
+                               phaseEndsAt: Date? = nil) -> String {
+        if phase == .rest {
+            guard let phaseEndsAt else { return "Check in" }
+            return staleAt < phaseEndsAt ? "Check in" : "Planned rest left"
+        }
+        return staleAt < endsAt ? "Check in" : "Planned time left"
     }
 
     func mayRequest(lastRequestedSession: String?) -> Bool { lastRequestedSession != sessionID }
@@ -231,7 +253,8 @@ struct FlintGlanceActivityPlan: Equatable {
                      at date: Date) -> Self? {
         // A planned rest is not enforcing, but the chain is still the active commitment: keep
         // showing it while its own phase boundary is ahead (design §8).
-        let resting = input.session?.phase == .rest
+        let resting = input.protection == .idle
+            && input.session?.phase == .rest
             && (input.session?.phaseEndsAt.map { $0 > date } ?? false)
         guard optedIn, systemEnabled,
               [.armed, .enforcing].contains(input.protection) || resting,
@@ -242,10 +265,24 @@ struct FlintGlanceActivityPlan: Equatable {
               ["Easy", "Harder", "Hardcore"].contains(session.tier),
               session.startedAt <= date, session.endsAt > date,
               session.endsAt > session.startedAt else { return nil }
+        let activePhase: FlintGlanceInput.Session.Phase?
+        let activePhaseEndsAt: Date?
+        if let phase = session.phase, let phaseEnd = session.phaseEndsAt, phaseEnd > date {
+            activePhase = phase
+            activePhaseEndsAt = min(phaseEnd, session.endsAt)
+        } else {
+            activePhase = nil
+            activePhaseEndsAt = nil
+        }
+        var staleAt = min(valid, session.endsAt)
+        if activePhase == .rest, let phaseEnd = activePhaseEndsAt {
+            staleAt = min(staleAt, phaseEnd)
+        }
         return .init(sessionID: session.id,
                      cause: FlintGlancePresentation.sanitizedName(session.name ?? session.cause.rawValue.capitalized),
                      tier: session.tier, startedAt: session.startedAt,
-                     endsAt: session.endsAt, staleAt: min(valid, session.endsAt))
+                     endsAt: session.endsAt, staleAt: staleAt,
+                     phase: activePhase, phaseEndsAt: activePhaseEndsAt)
     }
 }
 

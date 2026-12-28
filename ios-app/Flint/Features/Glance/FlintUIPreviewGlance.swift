@@ -41,7 +41,8 @@ struct FlintUIPreviewGlance: View {
             if #available(iOS 16.1, *), let plan = FlintGlanceActivityPlan.make(input, optedIn: true, systemEnabled: true, at: now) {
                 Text("Live Activity content preview").font(.caption)
                 FlintFocusActivityView(state: .init(cause: plan.cause, tier: plan.tier, startedAt: plan.startedAt,
-                    endsAt: plan.endsAt, staleAt: plan.staleAt, needsCheck: false), needsCheck: false)
+                    endsAt: plan.endsAt, staleAt: plan.staleAt, needsCheck: false,
+                    phase: plan.phase, phaseEndsAt: plan.phaseEndsAt), needsCheck: false)
                     .background(FlintBrand.ground).clipShape(RoundedRectangle(cornerRadius: 18))
                 Button("Start fixture Live Activity") { requestFixture(plan) }
                     .buttonStyle(.bordered)
@@ -62,7 +63,8 @@ struct FlintUIPreviewGlance: View {
     private func requestFixture(_ plan: FlintGlanceActivityPlan) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let state = FlintFocusActivityAttributes.ContentState(cause: plan.cause, tier: plan.tier,
-            startedAt: plan.startedAt, endsAt: plan.endsAt, staleAt: plan.staleAt, needsCheck: false)
+            startedAt: plan.startedAt, endsAt: plan.endsAt, staleAt: plan.staleAt, needsCheck: false,
+            phase: plan.phase, phaseEndsAt: plan.phaseEndsAt)
         // A distinct fixture ID cannot be confused with a real protection occurrence.
         guard !Activity<FlintFocusActivityAttributes>.activities.contains(where: { $0.attributes.sessionID == "glance-preview" }) else { return }
         if #available(iOS 16.2, *) {

@@ -52,7 +52,12 @@ struct FlintGlanceWidgetView: View {
                 if let end = model.countdownEnd {
                     HStack { countdown(end); Text("·"); nextOccurrence }.font(.caption)
                 } else { nextOccurrence.font(.caption) }
-                Text("Focused today: \(model.historyValue)").font(.caption2).lineLimit(1)
+                HStack(spacing: 3) {
+                    Text("Focused today:").layoutPriority(1)
+                    Text(model.historyValue).privacySensitive()
+                }
+                .font(.caption2)
+                .lineLimit(1)
             }
         default:
             home
@@ -66,7 +71,7 @@ struct FlintGlanceWidgetView: View {
                 Spacer(minLength: 0)
                 if let end = model.plannedEnd { Text("Ends"); Text(end, style: .time) }
             }
-            .font(.caption2.weight(.semibold)).foregroundStyle(FlintBrand.ember).lineLimit(1)
+            .font(.caption2.weight(.semibold)).foregroundStyle(FlintBrand.emberText).lineLimit(1)
             if family == .systemMedium {
                 HStack(alignment: .top, spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -122,7 +127,7 @@ struct FlintGlanceWidgetView: View {
             if let checked = model.checkedAt { Text("Checked"); Text(checked, style: .time) }
             else { Text("Open Flint") }
         }
-        .font(.caption2).foregroundStyle(FlintBrand.ember).lineLimit(1)
+        .font(.caption2).foregroundStyle(FlintBrand.emberText).lineLimit(1)
     }
 
     @ViewBuilder private var nextOccurrence: some View {

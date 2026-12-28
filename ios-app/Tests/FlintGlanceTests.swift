@@ -1,5 +1,7 @@
 import XCTest
 import Combine
+import SwiftUI
+import WidgetKit
 import FlintCore
 @testable import Flint
 
@@ -340,5 +342,209 @@ final class FlintGlanceTests: XCTestCase {
         value.headline = .init(name: "Open-ended A", kind: "session", tier: "Easy", endsAt: nil)
         XCTAssertNil(FlintGlancePresentation(value, at: now).plannedEnd)
         XCTAssertNil(FlintGlancePresentation(value, at: now).countdownEnd)
+    }
+
+    func testEmergencyPassPreservesRecoveryUntilAcrossSuspendedHeadlines() {
+        let recoveryUntil = now.addingTimeInterval(3600)
+        let validUntil = now.addingTimeInterval(7200)
+        let baseHistory = FlintGlanceInput.History(availability: .value, seconds: 125, inProgress: false, readAt: now)
+
+        func passInput(headline: FlintGlanceInput.Cause?, sessionEnd: TimeInterval? = 600) -> FlintGlanceInput {
+            let session = sessionEnd.map {
+                FlintGlanceInput.Session(id: "suspended-session", cause: .manual, tier: "Hardcore",
+                                         isArmed: true, startedAt: now.addingTimeInterval(-300),
+                                         endsAt: now.addingTimeInterval($0))
+            }
+            return FlintGlanceInput(protection: .pass,
+                                    checkedAt: now.addingTimeInterval(-10),
+                                    validUntil: validUntil,
+                                    session: session,
+                                    protectionEndsAt: recoveryUntil,
+                                    next: nil,
+                                    history: baseHistory,
+                                    headline: headline)
+        }
+
+        // Earlier suspended rule end must not overwrite recoveryUntil.
+        let earlier = FlintGlancePresentation(
+            passInput(headline: .init(name: "Work Hours", kind: "recurringSchedule", tier: "Hardcore",
+                                      endsAt: now.addingTimeInterval(600))),
+            at: now)
+        XCTAssertEqual(earlier.status, .pass)
+        XCTAssertEqual(earlier.plannedEnd, recoveryUntil)
+        XCTAssertNil(earlier.countdownEnd)
+        XCTAssertNil(earlier.causeSummary)
+
+        // Already-expired suspended rule or session must not prematurely mark .pass as .stale.
+        for expiredOffset: TimeInterval in [-60, 0] {
+            let expiredHeadline = FlintGlancePresentation(
+                passInput(headline: .init(name: "Ended Rule", kind: "recurringSchedule", tier: "Hardcore",
+                                          endsAt: now.addingTimeInterval(expiredOffset)),
+                          sessionEnd: expiredOffset),
+                at: now)
+            XCTAssertEqual(expiredHeadline.status, .pass, "offset \(expiredOffset)")
+            XCTAssertEqual(expiredHeadline.plannedEnd, recoveryUntil, "offset \(expiredOffset)")
+        }
+
+        // Later suspended rule end must not extend plannedEnd beyond recoveryUntil.
+        let later = FlintGlancePresentation(
+            passInput(headline: .init(name: "Overnight", kind: "recurringSchedule", tier: "Hardcore",
+                                      endsAt: now.addingTimeInterval(7200))),
+            at: now)
+        XCTAssertEqual(later.status, .pass)
+        XCTAssertEqual(later.plannedEnd, recoveryUntil)
+
+        // Open-ended suspended headline (endsAt == nil) must not wipe out recoveryUntil.
+        let openEnded = FlintGlancePresentation(
+            passInput(headline: .init(name: "Quiet time", kind: "session", tier: "Easy", endsAt: nil)),
+            at: now)
+        XCTAssertEqual(openEnded.status, .pass)
+        XCTAssertEqual(openEnded.plannedEnd, recoveryUntil)
+
+        // Once recoveryUntil is reached, presentation transitions cleanly to .expired.
+        let finished = FlintGlancePresentation(
+            passInput(headline: .init(name: "Overnight", kind: "recurringSchedule", tier: "Hardcore",
+                                      endsAt: now.addingTimeInterval(7200))),
+            at: recoveryUntil)
+        XCTAssertEqual(finished.status, .expired)
+        XCTAssertNil(finished.plannedEnd)
+    }
+
+    func testPomodoroPlannedRestActivityPlanBoundsStaleAtAndUsesRestState() throws {
+        let restEnd = now.addingTimeInterval(300)
+        let chainEnd = now.addingTimeInterval(3600)
+        let baseHistory = FlintGlanceInput.History(availability: .value, seconds: 600, inProgress: false, readAt: now)
+
+        func pomodoroInput(protection: FlintGlanceInput.Protection = .idle,
+                           valid: TimeInterval = 600,
+                           phase: FlintGlanceInput.Session.Phase? = .rest,
+                           phaseEndsAt: Date? = restEnd) -> FlintGlanceInput {
+            let session = FlintGlanceInput.Session(
+                id: "pomo-1", cause: .pomodoro, tier: "Harder", isArmed: true,
+                startedAt: now.addingTimeInterval(-1500), endsAt: chainEnd,
+                name: "Deep study", phase: phase, round: 1, rounds: 4, phaseEndsAt: phaseEndsAt)
+            return FlintGlanceInput(protection: protection,
+                                    checkedAt: now.addingTimeInterval(-10),
+                                    validUntil: now.addingTimeInterval(valid),
+                                    session: session,
+                                    protectionEndsAt: protection == .idle ? nil : chainEnd,
+                                    next: nil,
+                                    history: baseHistory)
+        }
+
+        // Rest phase with validUntil after phaseEndsAt bounds staleAt to phaseEndsAt.
+        let restPlan = try XCTUnwrap(plan(pomodoroInput(protection: .idle, valid: 600, phase: .rest, phaseEndsAt: restEnd)))
+        XCTAssertEqual(restPlan.phase, .rest)
+        XCTAssertEqual(restPlan.phaseEndsAt, restEnd)
+        XCTAssertEqual(restPlan.endsAt, chainEnd)
+        XCTAssertEqual(restPlan.staleAt, restEnd)
+        XCTAssertLessThanOrEqual(restPlan.staleAt, restEnd)
+        XCTAssertEqual(FlintGlanceActivityPlan.countdownLabel(endsAt: restPlan.endsAt, staleAt: restPlan.staleAt,
+                                                              phase: restPlan.phase, phaseEndsAt: restPlan.phaseEndsAt),
+                       "Planned rest left")
+
+        // When validUntil expires before restEnd, staleAt stays bounded by validUntil and prompts check-in.
+        let shortValid = now.addingTimeInterval(120)
+        let shortPlan = try XCTUnwrap(plan(pomodoroInput(protection: .idle, valid: 120, phase: .rest, phaseEndsAt: restEnd)))
+        XCTAssertEqual(shortPlan.phase, .rest)
+        XCTAssertEqual(shortPlan.phaseEndsAt, restEnd)
+        XCTAssertEqual(shortPlan.staleAt, shortValid)
+        XCTAssertLessThanOrEqual(shortPlan.staleAt, restEnd)
+        XCTAssertEqual(FlintGlanceActivityPlan.countdownLabel(endsAt: shortPlan.endsAt, staleAt: shortPlan.staleAt,
+                                                              phase: shortPlan.phase, phaseEndsAt: shortPlan.phaseEndsAt),
+                       "Check in")
+
+        // Expired or missing rest boundary never produces a planned-rest activity plan.
+        XCTAssertNil(plan(pomodoroInput(protection: .idle, phase: .rest, phaseEndsAt: now)))
+        XCTAssertNil(plan(pomodoroInput(protection: .idle, phase: .rest, phaseEndsAt: now.addingTimeInterval(-1))))
+        XCTAssertNil(plan(pomodoroInput(protection: .idle, phase: .rest, phaseEndsAt: nil)))
+
+        // Rest phase cannot override pass, suspended, degraded, saved, or unavailable states.
+        for blocked in [FlintGlanceInput.Protection.pass, .suspended, .degraded, .saved, .unavailable] {
+            XCTAssertNil(plan(pomodoroInput(protection: blocked, phase: .rest, phaseEndsAt: restEnd)), "\(blocked)")
+        }
+
+        // Active Pomodoro focus keeps focus phase and standard active-focus countdown behavior.
+        let focusEnd = now.addingTimeInterval(900)
+        let focusPlan = try XCTUnwrap(plan(pomodoroInput(protection: .enforcing, valid: 3600, phase: .focus, phaseEndsAt: focusEnd)))
+        XCTAssertEqual(focusPlan.phase, .focus)
+        XCTAssertEqual(focusPlan.phaseEndsAt, focusEnd)
+        XCTAssertEqual(focusPlan.staleAt, chainEnd)
+
+        if #available(iOS 16.1, *) {
+            let restState = FlintFocusActivityAttributes.ContentState(
+                cause: restPlan.cause, tier: restPlan.tier, startedAt: restPlan.startedAt,
+                endsAt: restPlan.endsAt, staleAt: restPlan.staleAt, needsCheck: false,
+                phase: restPlan.phase, phaseEndsAt: restPlan.phaseEndsAt)
+            XCTAssertTrue(restState.isPlannedRest)
+            XCTAssertEqual(restState.symbolName, "pause.circle.fill")
+            XCTAssertEqual(restState.countdownEnd, restEnd)
+            XCTAssertEqual(restState.countdownLabel, "Planned rest left")
+            XCTAssertFalse(restState.showsCheckInIndicator)
+            XCTAssertEqual(restState.displayEndLabel, "Focus resumes")
+            XCTAssertEqual(restState.displayEndDate, restEnd)
+
+            let checkInRestState = FlintFocusActivityAttributes.ContentState(
+                cause: shortPlan.cause, tier: shortPlan.tier, startedAt: shortPlan.startedAt,
+                endsAt: shortPlan.endsAt, staleAt: shortPlan.staleAt, needsCheck: false,
+                phase: shortPlan.phase, phaseEndsAt: shortPlan.phaseEndsAt)
+            XCTAssertEqual(checkInRestState.countdownEnd, shortValid)
+            XCTAssertEqual(checkInRestState.countdownLabel, "Check in")
+            XCTAssertTrue(checkInRestState.showsCheckInIndicator)
+
+            let focusState = FlintFocusActivityAttributes.ContentState(
+                cause: focusPlan.cause, tier: focusPlan.tier, startedAt: focusPlan.startedAt,
+                endsAt: focusPlan.endsAt, staleAt: focusPlan.staleAt, needsCheck: false,
+                phase: focusPlan.phase, phaseEndsAt: focusPlan.phaseEndsAt)
+            XCTAssertFalse(focusState.isPlannedRest)
+            XCTAssertEqual(focusState.symbolName, "flame.fill")
+            XCTAssertEqual(focusState.countdownEnd, chainEnd)
+            XCTAssertEqual(focusState.countdownLabel, "Planned time left")
+            XCTAssertFalse(focusState.showsCheckInIndicator)
+            XCTAssertEqual(focusState.displayEndLabel, "Planned end")
+            XCTAssertEqual(focusState.displayEndDate, chainEnd)
+
+            // Backward-compatible Codable decode for states serialized without phase fields.
+            let encoded = try JSONEncoder().encode(restState)
+            let roundTripped = try JSONDecoder().decode(FlintFocusActivityAttributes.ContentState.self, from: encoded)
+            XCTAssertEqual(roundTripped, restState)
+
+            let legacyPayload: [String: Any] = [
+                "cause": "Deep study",
+                "tier": "Harder",
+                "startedAt": now.addingTimeInterval(-300).timeIntervalSinceReferenceDate,
+                "endsAt": chainEnd.timeIntervalSinceReferenceDate,
+                "staleAt": chainEnd.timeIntervalSinceReferenceDate,
+                "needsCheck": false,
+            ]
+            let legacyJSON = try JSONSerialization.data(withJSONObject: legacyPayload)
+            let decodedLegacy = try JSONDecoder().decode(FlintFocusActivityAttributes.ContentState.self, from: legacyJSON)
+            XCTAssertNil(decodedLegacy.phase)
+            XCTAssertNil(decodedLegacy.phaseEndsAt)
+            XCTAssertFalse(decodedLegacy.isPlannedRest)
+        }
+    }
+
+    @MainActor
+    func testGlanceViewsConstructForRestFocusStaleAndAccessoryFamilies() {
+        let restEnd = now.addingTimeInterval(300)
+        let chainEnd = now.addingTimeInterval(3600)
+        if #available(iOS 16.1, *) {
+            let restState = FlintFocusActivityAttributes.ContentState(
+                cause: "Deep study", tier: "Harder", startedAt: now.addingTimeInterval(-300),
+                endsAt: chainEnd, staleAt: restEnd, needsCheck: false,
+                phase: .rest, phaseEndsAt: restEnd)
+            let focusState = FlintFocusActivityAttributes.ContentState(
+                cause: "Deep study", tier: "Harder", startedAt: now.addingTimeInterval(-300),
+                endsAt: chainEnd, staleAt: chainEnd, needsCheck: false,
+                phase: .focus, phaseEndsAt: restEnd)
+            _ = FlintFocusActivityView(state: restState, needsCheck: false).body
+            _ = FlintFocusActivityView(state: restState, needsCheck: true).body
+            _ = FlintFocusActivityView(state: focusState, needsCheck: false).body
+        }
+        let entry = FlintGlanceEntry(date: now, input: input())
+        _ = FlintGlanceWidgetView(entry: entry, familyOverride: .accessoryRectangular)
+        _ = FlintGlanceWidgetView(entry: entry, familyOverride: .systemSmall)
+        _ = FlintGlanceWidgetView(entry: entry, familyOverride: .systemMedium)
     }
 }
