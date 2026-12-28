@@ -13,6 +13,7 @@ extension FlintProtectionStatus {
 
         public var protection: FlintProtectionStatusBuilder.Inputs
         public internal(set) var unavailableSources: [Source] = []
+        public internal(set) var ordinaryBreakEnd: Date?
         var presetSelection: FamilyActivitySelection?
         /// The active session's frozen selection, never the next session's picker selection.
         public var sessionSelection: FamilyActivitySelection?
@@ -31,6 +32,56 @@ extension FlintProtectionStatus {
             self.schedules = schedules
             self.timeLimits = timeLimits
             self.openLimits = openLimits
+        }
+
+        public enum SelectionHint: Equatable {
+            case chosen(items: Int, includesCategories: Bool)
+            case allowList(exceptions: Int)
+            case unknown
+        }
+
+        /// Counts for on-device explanations. Neither the tokens nor their stable
+        /// identifiers belong in the shared status snapshot.
+        public func selectionHint(for cause: FlintProtectionStatusSnapshot.Cause) -> SelectionHint {
+            guard let (picked, allowing) = selection(for: cause) else { return .unknown }
+            let apps = picked.applicationTokens.count
+            if allowing { return apps > 0 ? .allowList(exceptions: apps) : .unknown }
+            let count = apps + picked.webDomainTokens.count + picked.categoryTokens.count
+            return count == 0 ? .unknown : .chosen(items: count, includesCategories: !picked.categoryTokens.isEmpty)
+        }
+
+        /// Resolve by domain and identity together. An inactive legacy rule may
+        /// use the same ID in another domain. It must never replace this selection.
+        fileprivate func selection(for cause: FlintProtectionStatusSnapshot.Cause) -> (FamilyActivitySelection, Bool)? {
+            func decoded(_ data: Data?) -> (FamilyActivitySelection, Bool)? {
+                guard let data, let picked = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) else {
+                    return nil
+                }
+                return (picked, false)
+            }
+            switch cause.kind {
+            case .session, .pomodoro:
+                guard protection.activeSession?.session.id == cause.id, let sessionSelection else { return nil }
+                return (sessionSelection, sessionAllowListMode)
+            case .oneShotSchedule where cause.id == FlintDelayedBlock.commitmentID:
+                return decoded(protection.delayedBlockSelection)
+            case .oneShotSchedule, .recurringSchedule, .sleep:
+                let matches = schedules.filter { $0.id == cause.id }
+                guard matches.count == 1, let rule = matches.first else { return nil }
+                return (rule.selection, rule.allowListMode)
+            case .timeLimit:
+                if cause.id == InstagramCycle.ruleID { return presetSelection.map { ($0, false) } }
+                if FlintUsageCooldownRule.isCooldownCommitment(cause.id) {
+                    return decoded(protection.usageCooldownSelections[cause.id])
+                }
+                let matches = timeLimits.filter { $0.id == cause.id }
+                guard matches.count == 1, let rule = matches.first else { return nil }
+                return (rule.selection, false)
+            case .openLimit:
+                let matches = openLimits.filter { $0.id == cause.id }
+                guard matches.count == 1, let rule = matches.first else { return nil }
+                return (rule.selection, false)
+            }
         }
 
         /// For the in-app list only. Never export these selections in the public
@@ -74,8 +125,6 @@ extension FlintProtectionStatus {
     public static func coverageScopes(for inputs: CoverageInputs) -> [String: TargetScope] {
         let snapshot = FlintProtectionStatusBuilder.make(inputs.protection)
         guard snapshot.state != .unavailable else { return [:] }
-        let activeIDs = Set(snapshot.causes.map(\.id))
-        var result = Dictionary(uniqueKeysWithValues: activeIDs.map { ($0, TargetScope.unknown) })
         func scope(_ selection: FamilyActivitySelection, allowList: Bool = false) -> TargetScope {
             guard selection.categoryTokens.isEmpty else { return .unknown }
             let apps = Set(selection.applicationTokens.map { targetKey(for: $0) })
@@ -86,31 +135,21 @@ extension FlintProtectionStatus {
             let sites = Set(selection.webDomainTokens.map { targetKey(for: $0) })
             return .only(apps.union(sites))
         }
-        if let id = inputs.protection.activeSession?.session.id, activeIDs.contains(id),
-           let selection = inputs.sessionSelection {
-            result[id] = scope(selection, allowList: inputs.sessionAllowListMode)
-        }
-        for rule in inputs.schedules where activeIDs.contains(rule.id) {
-            result[rule.id] = scope(rule.selection, allowList: rule.allowListMode)
-        }
-        for rule in inputs.timeLimits where activeIDs.contains(rule.id) {
-            result[rule.id] = scope(rule.selection)
-        }
-        for rule in inputs.openLimits where activeIDs.contains(rule.id) {
-            result[rule.id] = scope(rule.selection)
-        }
-        if activeIDs.contains(InstagramCycle.ruleID), let target = inputs.protection.instagramTarget {
-            result[InstagramCycle.ruleID] = .only([target])
-        }
-        for (id, data) in inputs.protection.usageCooldownSelections where activeIDs.contains(id) {
-            if let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) {
-                result[id] = scope(selection)
+        var result = [String: TargetScope]()
+        for cause in snapshot.causes {
+            // The public API is keyed by ID. Concurrent causes with that ID
+            // cannot establish a target match through this map.
+            guard result[cause.id] == nil else {
+                result[cause.id] = .unknown
+                continue
             }
-        }
-        if activeIDs.contains(FlintDelayedBlock.commitmentID),
-           let data = inputs.protection.delayedBlockSelection,
-           let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) {
-            result[FlintDelayedBlock.commitmentID] = scope(selection)
+            if cause.kind == .timeLimit, cause.id == InstagramCycle.ruleID, let key = inputs.protection.instagramTarget {
+                result[cause.id] = .only([key])
+            } else if let (selection, allowing) = inputs.selection(for: cause) {
+                result[cause.id] = scope(selection, allowList: allowing)
+            } else {
+                result[cause.id] = .unknown
+            }
         }
         return result
     }

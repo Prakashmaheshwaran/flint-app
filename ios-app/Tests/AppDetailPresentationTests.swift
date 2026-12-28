@@ -92,10 +92,32 @@ final class AppDetailPresentationTests: XCTestCase {
         XCTAssertEqual(make(.degraded).headline, .uncertain)
     }
 
+    func testOriginalPresetDoesNotInheritDailyLimitResetOrCopy() throws {
+        let metering = cause("instagram:cycle", .hardcore, end: 3_600, enforcing: false, kind: .timeLimit)
+        let detail = make(.notProtected, [metering])
+        let row = try XCTUnwrap(detail.rows.first)
+        XCTAssertEqual(row.kind, "Usage cooldown")
+        XCTAssertEqual(row.tier, "Pro")
+        XCTAssertFalse(row.detail.contains("today"))
+        XCTAssertFalse(row.detail.contains("until"))
+    }
+
     func testRecoveryNeverShowsAContradictoryBlockingRow() throws {
         let p = make(.suspended, [cause("Sleep", .hardcore, end: 900)])
         XCTAssertEqual(p.headline, .paused)
         XCTAssertFalse(try XCTUnwrap(p.rows.first).detail.lowercased().contains("blocking now"))
+    }
+
+    func testDegradedActivityDoesNotPromiseAnUnlockOrShowAnActiveBreak() throws {
+        let schedule = cause("Study", .easy, end: 600)
+        var input = AppDetailPresentation.Input(state: .protected, causes: [schedule], coverageUncertain: false,
+                                                ordinaryBreakEnd: now.addingTimeInterval(30))
+        XCTAssertEqual(AppDetailPresentation(input).ordinaryBreakEnd, input.ordinaryBreakEnd)
+        input.state = .degraded
+        let detail = AppDetailPresentation(input)
+        XCTAssertNil(detail.ordinaryBreakEnd)
+        XCTAssertEqual(detail.headline, .uncertain)
+        XCTAssertFalse(try XCTUnwrap(detail.rows.first).detail.contains("until"))
     }
 
     func testDegradedAndUncertaintyNotes() {

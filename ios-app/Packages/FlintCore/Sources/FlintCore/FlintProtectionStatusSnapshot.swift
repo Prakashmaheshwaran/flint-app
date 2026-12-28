@@ -55,6 +55,12 @@ public struct FlintProtectionStatusSnapshot: Codable, Equatable, Sendable {
     }
 
     public struct Cause: Codable, Equatable, Sendable {
+        /// Both the original preset and repeating usage rules are represented as
+        /// time limits on the wire. Their metering windows are not daily budgets.
+        public var isCooldown: Bool {
+            kind == .timeLimit && (FlintUsageCooldownRule.isCooldownCommitment(id) || id == InstagramCycle.ruleID)
+        }
+
         public let id: String
         public let kind: Kind
         public let displayName: String

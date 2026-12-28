@@ -62,24 +62,13 @@ final class FlintShieldConfiguration: ShieldConfigurationDataSource {
         guard let defaults = UserDefaults.flintGroup,
               let ledger = FlintProtectionLedger.appGroup(),
               case let .success(state) = ledger.peek() else { return nil }
-        let inputs = FlintProtectionStatus.currentInputs(now: now, defaults: defaults, ledgerPass: state.pass)
-        guard let scopes = coverage(for: inputs) else { return nil }
-        return FlintProtectionStatus.contributors(for: targetKey, inputs: inputs,
-                                                  coverageByCauseID: scopes)
-    }
-
-    private func coverage(for inputs: FlintProtectionStatusBuilder.Inputs)
-        -> [String: FlintProtectionStatus.TargetScope]? {
-        guard let group = FlintGroupStore(), let rules = group.loadRules() else { return nil }
-        let selection = inputs.activeSession.flatMap { group.loadSessionSelection(sessionID: $0.session.id) }
-        // Read the session's own frozen selection and its recorded mode — never the mutable
-        // picker — so an Allow List session's kept apps never read as blocked by it.
-        return FlintProtectionStatus.coverageScopes(for: .init(
-            protection: inputs, sessionSelection: selection,
-            sessionAllowListMode: inputs.activeSession?.session.isAllowList ?? false,
-            schedules: rules, timeLimits: group.loadLimits(),
-            openLimits: FlintOpenLimitRule.loadAll()
-        ))
+        var environment = FlintProtectionStatus.ObservationEnvironment.system
+        environment.loadLedgerState = { state }
+        let coverage = FlintProtectionStatus.currentCoverage(now: now, defaults: defaults, environment: environment) {
+            FlintGroupStore()?.loadSessionSelection(sessionID: $0)
+        }
+        return FlintProtectionStatus.contributors(for: targetKey, inputs: coverage.protection,
+            coverageByCauseID: FlintProtectionStatus.coverageScopes(for: coverage))
     }
 
     /// The ember orb inside its halo, drawn once (design/ember-mist/E07-Shield.dc.html).

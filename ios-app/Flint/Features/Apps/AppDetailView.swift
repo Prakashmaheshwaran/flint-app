@@ -34,6 +34,12 @@ struct AppDetailView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 8)
                     }
+                    if let end = presentation.ordinaryBreakEnd {
+                        Text("A break is running in Flint. It may cover only some apps. The next break ends at \(AppDetailPresentation.endText(end)).")
+                            .flintSecondary(14)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 10)
+                    }
                     if !presentation.rows.isEmpty {
                         Text("Rules that apply").flintEyebrow()
                             .accessibilityAddTraits(.isHeader)
@@ -74,7 +80,7 @@ struct AppDetailView: View {
                         .flintSecondary(15)
                         .padding(.top, 8)
                     }
-                    Text("A block can continue after one rule ends if another rule still applies. Review your settings in Rules.")
+                    Text("Screen Time doesn’t confirm whether this app or site is blocked right now. Another rule may still apply when one ends.")
                         .flintSecondary()
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 28)
@@ -121,7 +127,7 @@ struct AppDetailView: View {
             case .uncertain:
                 Text("Flint can’t tell for sure which rules cover this.")
             case .notCovered:
-                Text("No rule covers this right now.")
+                Text("Flint found no matching rule right now.")
             }
         }
         .font(FlintFont.text(16, weight: .medium))
@@ -185,7 +191,7 @@ enum AppDetailLoader {
         let snapshot = FlintProtectionStatusBuilder.make(inputs)
         return FlintExpiryRefreshSchedule.nextRefreshDate(
             now: inputs.now, recoveryGate: .enforcing,
-            additionalDeadlines: [snapshot.validUntil, inputs.activeSession?.phaseEndsAt].compactMap { $0 }
+            additionalDeadlines: [snapshot.validUntil, inputs.activeSession?.phaseEndsAt, coverage.ordinaryBreakEnd].compactMap { $0 }
         )
     }
 
@@ -198,6 +204,7 @@ enum AppDetailLoader {
             coverageByCauseID: FlintProtectionStatus.coverageScopes(for: coverage))
         return AppDetailPresentation(.init(
             state: result.state, causes: result.causes, openCount: used,
-            openCap: result.openCap, coverageUncertain: result.coverageUncertain))
+            openCap: result.openCap, coverageUncertain: result.coverageUncertain,
+            ordinaryBreakEnd: coverage.ordinaryBreakEnd))
     }
 }

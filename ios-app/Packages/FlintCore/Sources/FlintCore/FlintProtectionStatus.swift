@@ -120,11 +120,11 @@ public enum FlintProtectionStatus {
                                 coverageUncertain: true)
         }
         let causes = snapshot.causes.filter { coverageByCauseID[$0.id]?.contains(targetKey) == true }
-        let coveringIDs = Set(causes.map(\.id))
+        let coveringIDs = Set(causes.filter { $0.kind == .timeLimit }.map(\.id))
         // A covering budget with unknown exhaustion may already block the target. It cannot
         // authorize an Open release/charge merely because the snapshot makes no claim.
         let unknownThreshold = inputs.rules.contains {
-            coveringIDs.contains($0.id) && $0.kind == .timeLimit && $0.thresholdReached == nil
+            $0.enabled && $0.kind == .timeLimit && coveringIDs.contains($0.id) && $0.thresholdReached == nil
         }
         // An unresolved window cannot prove whether its rule is active. Only a caller-supplied
         // definitive exclusion can rule out that rule for this target.
@@ -137,7 +137,7 @@ public enum FlintProtectionStatus {
             coverageByCauseID[$0.id] == nil || coverageByCauseID[$0.id] == .unknown
         }
         let openIDs = Set(causes.filter { $0.kind == .openLimit }.map(\.id))
-        let openRules = inputs.rules.filter { openIDs.contains($0.id) }
+        let openRules = inputs.rules.filter { $0.enabled && $0.kind == .openLimit && openIDs.contains($0.id) }
         let cap = openRules.allSatisfy { $0.opensAllowed != nil }
             ? openRules.compactMap(\.opensAllowed).min() : nil
         var count: Int?

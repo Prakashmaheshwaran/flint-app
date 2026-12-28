@@ -11,6 +11,7 @@ struct AppDetailPresentation: Equatable {
         var openCount: Int?
         var openCap: Int?
         var coverageUncertain: Bool
+        var ordinaryBreakEnd: Date?
     }
 
     struct Row: Equatable, Identifiable {
@@ -40,6 +41,7 @@ struct AppDetailPresentation: Equatable {
     let opens: OpensLine?
     let showsUncertaintyNote: Bool
     let showsDegradedNote: Bool
+    let ordinaryBreakEnd: Date?
 
     enum OpensLine: Equatable {
         case used(Int, of: Int)
@@ -55,15 +57,17 @@ struct AppDetailPresentation: Equatable {
         case .suspended:
             headline = .paused
         default:
-            if let strongest {
+            if let strongest, input.state != .degraded {
                 // "Until" is when the last known enforcing contributor ends; nil = until stopped.
                 let enforcing = causes.filter(\.enforcing)
                 let until = enforcing.contains { $0.end == nil } ? nil : enforcing.compactMap(\.end).max()
                 headline = .blocked(name: FlintDisplayText.trimmedName(strongest.displayName, fallback: "a rule"),
                                     others: enforcing.count - 1, until: until)
+            } else if input.state == .degraded {
+                headline = .uncertain
             } else if causes.contains(where: { Self.isLimit($0.kind) }) {
                 headline = .coveredByLimitUnconfirmed
-            } else if input.coverageUncertain || input.state == .degraded {
+            } else if input.coverageUncertain {
                 headline = .uncertain
             } else if !causes.isEmpty {
                 headline = .coveredNotBlocking
@@ -81,6 +85,7 @@ struct AppDetailPresentation: Equatable {
         }
         showsUncertaintyNote = input.state != .unavailable && input.coverageUncertain && !causes.isEmpty
         showsDegradedNote = input.state == .degraded
+        ordinaryBreakEnd = input.state == .protected || input.state == .notProtected ? input.ordinaryBreakEnd : nil
     }
 
     /// Strongest first: tier, then latest end (no end = ongoing, latest), then stable id.
@@ -116,7 +121,7 @@ struct AppDetailPresentation: Equatable {
 
     private static func row(_ cause: FlintProtectionStatusSnapshot.Cause, input: Input) -> Row {
         let end = cause.end.map { endText($0) }
-        let cooldown = cause.kind == .timeLimit && FlintUsageCooldownRule.isCooldownCommitment(cause.id)
+        let cooldown = cause.isCooldown
         let delayed = cause.kind == .oneShotSchedule && cause.id == FlintDelayedBlock.commitmentID
         let kind = cooldown ? String(localized: "Usage cooldown")
             : delayed ? String(localized: "Delayed block") : kindName(cause.kind)
@@ -124,9 +129,11 @@ struct AppDetailPresentation: Equatable {
         switch (cause.enforcing, end) {
         case _ where input.state == .suspended:
             detail = String(localized: "Paused by Emergency Pass")
+        case _ where input.state == .degraded:
+            detail = String(localized: "Flint can’t confirm this block right now")
         case (true, let end?): detail = String(localized: "Active in Flint until \(end)")
         case (true, nil): detail = String(localized: "Active in Flint with no set end time")
-        case (false, _) where input.state == .degraded || input.coverageUncertain:
+        case (false, _) where input.coverageUncertain:
             detail = String(localized: "Flint can’t confirm this block right now")
         case (false, _) where cooldown:
             detail = String(localized: "The cooldown starts when the usage limit is reached")

@@ -372,6 +372,9 @@ extension FlintProtectionStatus {
         if let observe = environment.observeCoverage {
             var coverage = CoverageInputs(protection: result, schedules: schedules, timeLimits: limits, openLimits: opens)
             coverage.unavailableSources = unavailable
+            if let remaining = state?.ordinaryGrants?.records.map({ $0.remaining(at: instant) }).filter({ $0 > 0 }).min() {
+                coverage.ordinaryBreakEnd = now.addingTimeInterval(remaining)
+            }
             if let preset {
                 var selection = FamilyActivitySelection()
                 selection.applicationTokens = [preset]
