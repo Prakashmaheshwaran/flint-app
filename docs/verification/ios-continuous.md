@@ -4,10 +4,13 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The run including direct value entry passed 1,742 tests. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The recovery and midnight checks at `653d16d` passed 1,850 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
+| Today and recovery | Overlapping rules, uncertain coverage, direct Emergency Pass access, larger text and suspended protection | FlintTodayBlockedStatusTests, FlintAccessibleControlTests |
+| Daily allowance | Missing or stale usage events, late callbacks, trusted midnight, uncertain clocks, legacy backups and peer limits through Emergency Pass | FlintActivityRegistrationTests, FlintRuleThresholdTests |
+| Damaged timers | Healthy sibling expiry and resume, recovery with a shifted clock, verified expiry cleanup and invalid preset retry dates | FlintDelayedBlockTests, InstagramCycleTests |
 | Cooldown integrity | Unavailable storage versus an empty list, independent timers, selection identity, lost wake-up before or after a shield change and retry at the existing deadline | FlintUsageCooldownPolicyTests |
 | Saved rules | Failure while editing, separate retry and creation paths, readable labels and room for large text | FlintRuleReviewTests, FlintUIComponentRegressionTests, FlintRuleLayoutTests |
 | Group reuse | Review before replacement, revalidation of identity and contents, unsupported selections, an intervening lock, changed destination, unreadable storage and an independent copy | FlintRuleGroupTests, FlintRuleLayoutTests |
@@ -25,6 +28,10 @@ Six delayed-block regression cases failed before their fixes. After the changes 
 2. Use synthetic data in local tests. Inspect any failed or skipped cases, runtime UI warnings and the final result of a single complete run.
 3. Review the small light and large dark component renders at normal and accessibility text sizes. Check visible labels, input sizes, contrast and what VoiceOver should read. Component renders do not establish that a live screen or a picker works.
 4. Verify that only intended source, tests and documentation are staged. Keep raw logs, screenshots, signing data and selections private. Verify the pushed branch tip.
+
+## Review still open
+
+A stale clear can race a resumed shield, and simultaneous Shortcut requests may disagree about whether a block started. Keep these cases in independent review. A passing simulated run alone cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 

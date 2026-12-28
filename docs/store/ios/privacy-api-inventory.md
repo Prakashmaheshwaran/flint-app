@@ -1,5 +1,14 @@
 # iOS privacy manifest inventory
 
+## Local protection data reviewed 28 December 2026
+
+- The shared protection ledger stores usage cooldowns and the delayed block, including local selections, monitor ownership, timing checkpoints and recovery state. The app and its extensions use the App Group to coordinate protection.
+- When the boot session identifier is unavailable, `FlintSessionTiming` reads `kern.boottime`. That value can shift with wall time. Timer recovery also considers elapsed time before treating a change as a restart.
+- `FlintUsageCooldownTrace` keeps up to 30 local entries under `flint.cooldown.trace.v2`. Each may include a timestamp, process role, event and reason codes, counts and a 32-bit meter alias salted by the process and UTC day. Aliases may collide. The trace excludes app selections, raw activity names, event names and arbitrary error text. The system log receives a fixed event code. Writing the trace removes the previous v1 key.
+- This source review covers the development branch. Signed archives, native enforcement, policy updates and account disclosures still require separate checks before distribution.
+
+## Historical manifest review
+
 Source inventory refreshed 2026-10-30 at `6f1170ba9442cfc04c766892bd8e83ae775d2616`.
 Re-audit after adding storage, networking, SDKs or
 required-reason APIs. These declarations describe Flint code; they do not certify
@@ -78,7 +87,7 @@ uncommitted display wiring, so its post-build diff hash is not an exact build
 attestation. This inspection proves binary retention, not signed-device behavior
 or App Store acceptance. Rerun the inventory against the final signed archive.
 
-Apple's current [required-reason list](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype),
+The October 2026 [required-reason list](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype),
 re-read on 2026-10-28, explicitly lists `fstat` and file-attribute APIs.
 `C617.1` permits metadata access for files inside app and App Group containers,
 which matches local bounded history reads, cleanup and quarantine ordering.
@@ -93,7 +102,7 @@ These are actual production calls and were reviewed separately from `Date` and
 timer scheduling. The anchors and boot token stay in local shared session state;
 they are not sent to a service or used to identify a person.
 
-Apple's current `NSPrivacyAccessedAPICategorySystemBootTime` list names
+The October 2026 `NSPrivacyAccessedAPICategorySystemBootTime` list names
 `ProcessInfo.systemUptime` and `mach_absolute_time()`. It does not list
 `clock_gettime_nsec_np` or `sysctlbyname`; neither appears in the other current
 required-reason categories. On that source-to-list mapping, these B2 calls do
