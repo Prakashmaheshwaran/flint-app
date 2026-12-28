@@ -273,10 +273,14 @@ extension FlintProtectionStatus {
                 let cooling = rule.isActiveCooldown(at: instant)
                 let end = rule.projectedCooldownEnd(at: instant)
                 let fallbackEnd = rule.meterWindowEnd ?? now.addingTimeInterval(FlintUsageCooldownRule.postCooldownWindowSpan)
+                let start = min(rule.anchor.wall, now)
+                let finish = end ?? fallbackEnd
+                let validWindow = finish > start && finish > now
                 rules.append(.init(id: rule.commitmentID, kind: .timeLimit, displayName: rule.name,
                     tier: .hardcore, enabled: true, armed: !rule.needsRepair && !rule.pending && !rule.wakeUnavailable,
                     observed: activities.contains(rule.meterActivity),
-                    currentWindow: .init(start: min(rule.anchor.wall, now), end: end ?? fallbackEnd),
+                    available: validWindow,
+                    currentWindow: validWindow ? .init(start: start, end: finish) : nil,
                     active: true, thresholdReached: cooling, nextBoundary: end))
             }
         }

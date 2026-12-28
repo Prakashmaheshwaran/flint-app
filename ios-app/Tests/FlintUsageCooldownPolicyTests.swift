@@ -1124,3 +1124,29 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
         XCTAssertNotNil(shields[rule.storeName])
     }
 }
+
+extension FlintUsageCooldownPolicyTests {
+    func testLegacyOSUsesFreshDatedThresholdsAndEventFreeWakesOnly() throws {
+        typealias Planner = FlintUsageCooldownRegistration
+        let selected = try selection("legacy-os")
+        let payload = try JSONEncoder().encode(selected)
+        let window = Planner.MonitorSpec.ScheduleKind.datedOneShot(
+            start: now, end: now.addingTimeInterval(3600), warningMinutes: nil)
+        let event = Planner.MonitorSpec(name: "reading", schedule: window, selectionData: payload,
+            eventMinutes: ["first": 5, "retry": 6])
+        let legacy = try XCTUnwrap(Planner.deviceActivityEvents(for: event, useLegacyInitializer: true))
+        XCTAssertEqual(legacy.count, 2)
+        XCTAssertEqual(legacy[.init("first")]?.threshold.minute, 5)
+        XCTAssertEqual(legacy[.init("retry")]?.threshold.minute, 6)
+        XCTAssertEqual(legacy[.init("first")]?.applications, selected.applicationTokens)
+        let repeating = Planner.MonitorSpec(name: "legacy", schedule: .dailyRepeating, selectionData: payload,
+            eventMinutes: ["first": 5])
+        XCTAssertNil(Planner.deviceActivityEvents(for: repeating, useLegacyInitializer: true))
+        let wake = Planner.MonitorSpec(name: "wake", schedule: .dailyRepeating)
+        XCTAssertEqual(Planner.deviceActivityEvents(for: wake, useLegacyInitializer: true)?.count, 0)
+        if #available(iOS 17.4, *) {
+            XCTAssertEqual(Planner.deviceActivityEvents(for: event)?[.init("first")]?.includesPastActivity, true)
+            XCTAssertEqual(Planner.deviceActivityEvents(for: repeating)?[.init("first")]?.includesPastActivity, false)
+        }
+    }
+}

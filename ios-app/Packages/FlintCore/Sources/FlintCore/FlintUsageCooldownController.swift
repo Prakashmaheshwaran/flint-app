@@ -266,19 +266,7 @@ struct FlintUsageEngineEnvironment {
         let center = DeviceActivityCenter()
         let name = DeviceActivityName(spec.name)
         let schedule = FlintUsageCooldownRegistration.deviceActivitySchedule(for: spec, calendar: calendar)
-        let events: [DeviceActivityEvent.Name: DeviceActivityEvent]
-        if spec.eventMinutes.isEmpty {
-            // Delayed Block and heartbeat monitors register zero DeviceActivityEvents and use
-            // only iOS 15+ DeviceActivityCenter/DeviceActivitySchedule APIs.
-            events = [:]
-        } else if #available(iOS 17.4, *) {
-            guard let built = FlintUsageCooldownRegistration.deviceActivityEvents(for: spec) else { return false }
-            events = built
-        } else {
-            // Threshold event construction (`FlintUsageCooldownRegistration.deviceActivityEvents`)
-            // currently requires iOS 17.4+ for `includesPastActivity`; defer version changes.
-            return false
-        }
+        guard let events = FlintUsageCooldownRegistration.deviceActivityEvents(for: spec) else { return false }
 
         func installedReason() -> FlintUsageCooldownTrace.Reason? {
             guard center.activities.contains(name) else { return .missingActivity }

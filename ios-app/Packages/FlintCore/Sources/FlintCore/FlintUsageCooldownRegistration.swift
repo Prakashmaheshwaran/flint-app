@@ -22,7 +22,7 @@ public enum FlintUsageCooldownRegistration {
         public let schedule: ScheduleKind
         public let ruleID: String?
         public let selectionData: Data?
-        /// Event name → threshold minutes (`includesPastActivity = false`). Empty for wake-only/heartbeat monitors.
+        /// Event name → threshold minutes. Empty for wake-only/heartbeat monitors.
         public let eventMinutes: [String: Int]
 
         public init(name: String, schedule: ScheduleKind, ruleID: String? = nil,
@@ -197,31 +197,35 @@ public enum FlintUsageCooldownRegistration {
         }
     }
 
-    @available(iOS 17.4, *)
-    static func deviceActivityEvents(for spec: MonitorSpec) -> [DeviceActivityEvent.Name: DeviceActivityEvent]? {
+    static func deviceActivityEvents(for spec: MonitorSpec, useLegacyInitializer: Bool = false) -> [DeviceActivityEvent.Name: DeviceActivityEvent]? {
         guard !spec.eventMinutes.isEmpty else { return [:] }
         guard let data = spec.selectionData,
               let selection = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data) else {
             return nil
         }
-        // Dated one-shot intervals start cleanly at the cycle start (now + 2s or cooldownEnd),
-        // so `includesPastActivity: true` avoids Apple's iOS 17.4+ `includesPastActivity: false`
-        // threshold bug (FB18061981) without ever counting pre-cycle usage.
-        let includePast: Bool
-        if case .datedOneShot = spec.schedule {
-            includePast = true
-        } else {
-            includePast = false
+        // Since iOS 17.4 we can explicitly exclude prior use from a repeating interval.
+        // Older systems can meter a fresh dated cycle, never an ambiguous all-day interval.
+        let dated: Bool
+        switch spec.schedule {
+        case let .datedOneShot(start, end, _):
+            guard start < end else { return nil }
+            dated = true
+        case .dailyRepeating: dated = false
         }
         var result: [DeviceActivityEvent.Name: DeviceActivityEvent] = [:]
         for (eventName, minutes) in spec.eventMinutes {
-            result[.init(eventName)] = DeviceActivityEvent(
-                applications: selection.applicationTokens,
-                categories: selection.categoryTokens,
-                webDomains: selection.webDomainTokens,
-                threshold: DateComponents(minute: max(1, minutes)),
-                includesPastActivity: includePast
-            )
+            guard minutes > 0 else { return nil }
+            let threshold = DateComponents(minute: minutes)
+            if #available(iOS 17.4, *), !useLegacyInitializer {
+                result[.init(eventName)] = DeviceActivityEvent(
+                    applications: selection.applicationTokens, categories: selection.categoryTokens,
+                    webDomains: selection.webDomainTokens, threshold: threshold, includesPastActivity: dated)
+            } else {
+                guard dated else { return nil }
+                result[.init(eventName)] = DeviceActivityEvent(
+                    applications: selection.applicationTokens, categories: selection.categoryTokens,
+                    webDomains: selection.webDomainTokens, threshold: threshold)
+            }
         }
         return result
     }
