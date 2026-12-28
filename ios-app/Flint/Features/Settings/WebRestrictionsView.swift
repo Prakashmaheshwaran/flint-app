@@ -3,6 +3,9 @@ import FlintCore
 
 /// Drafts changes, gates weakening across active causes, then reconciles an approved save.
 struct WebRestrictionsView: View {
+    static let safariOnlyDisclosure = "This filter applies only to Safari. Other browsers are not filtered."
+    static let safariCouplingDisclosure = "Blocking an app on iOS can also block its matching website in Safari even when no websites are listed here, and Flint can’t override Apple’s Screen Time coupling."
+
     @State private var restrictions: FlintWebRestrictions
     @State private var savedConfig: FlintWebRestrictions?
     @State private var readState = FlintWebRestrictionRead.busy
@@ -105,9 +108,16 @@ struct WebRestrictionsView: View {
             }
 
             Section {
-                Text("This filter applies only to Safari. Other browsers are not filtered.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(Self.safariOnlyDisclosure)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(Self.safariCouplingDisclosure)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
                 if let message = restrictions.validationMessage {
                     Section { Text(message).foregroundStyle(FlintBrand.emberText) }

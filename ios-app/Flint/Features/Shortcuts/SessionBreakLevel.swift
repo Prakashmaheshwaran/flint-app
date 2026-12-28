@@ -13,9 +13,9 @@ enum SessionBreakLevel: String, AppEnum {
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Strictness")
 
     static var caseDisplayRepresentations: [SessionBreakLevel: DisplayRepresentation] = [
-        .easy: "Easy — stop anytime",
-        .harder: "Harder — adds friction to stop",
-        .hardcore: "Hardcore — no early exit (free in Flint)",
+        .easy: DisplayRepresentation(title: "Easy", subtitle: "Stop anytime after confirming"),
+        .harder: DisplayRepresentation(title: "Harder", subtitle: "Adds a wait before you stop in Flint"),
+        .hardcore: DisplayRepresentation(title: "Hardcore", subtitle: "Runs until the set end, or use Emergency Pass in Flint"),
     ]
 
     init(_ level: BreakLevel) { self = SessionBreakLevel(rawValue: level.rawValue) ?? .easy }

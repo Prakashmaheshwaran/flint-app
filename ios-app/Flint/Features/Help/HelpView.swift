@@ -8,6 +8,7 @@ import FlintCore
 struct HelpView: View {
     static let initialPassStatus: HelpPassStatus = .loading
     static let appLockRecoveryCopy = "On the PIN screen, tap Emergency Pass & recovery. It shows whether a block is running and when it ends, lets you use an available Emergency Pass, and explains how to turn off Flint’s access in Settings — none of it needs your PIN."
+    static let websitesDisclosureCopy = "Website blocks use Screen Time. Coverage in browsers other than Safari depends on iOS and the browser. Blocking an app on iOS can also block its matching website in Safari even with no websites added in Web & Safari, and Flint can’t change Apple’s coupling."
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var pass = HelpView.initialPassStatus
@@ -49,7 +50,7 @@ struct HelpView: View {
                     HelpItem(title: "Timing",
                              text: "Flint applies a session’s block when it starts. iOS ends it, and starts and ends scheduled rules, even when Flint is closed. That can take a moment.")
                     HelpItem(title: "Websites",
-                             text: "Website blocks use Screen Time. Coverage in browsers other than Safari depends on iOS and the browser.")
+                             text: LocalizedStringKey(Self.websitesDisclosureCopy))
                 }
 
                 HelpSection(title: "App lock") {

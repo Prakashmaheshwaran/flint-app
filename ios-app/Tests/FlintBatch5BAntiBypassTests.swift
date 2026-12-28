@@ -202,27 +202,27 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         let appA = try h.appSelection("social")
         let appB = try h.appSelection("video")
 
-        // Verify exact copy helpers for all Luma cases (a), (b), (b-open), (b-fallback), (c)
-        // including singular/plural 1 minute vs N minutes and nil/empty runningName fallback.
+        // Verify lock-screen-safe copy helpers for all Luma cases (SHRT-U10 / SC-P1-01..05):
+        // custom runningName is never spoken aloud, always falling back to "your running session".
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .hardcoreStart, minutes: 25),
-            "Start a 25 minutes Hardcore block? You can't end it early. It ends on its own, or with your Emergency Pass in Flint."
+            "Start a 25 minutes Hardcore block? You can’t end it early. It ends on its own, or with your Emergency Pass in Flint."
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .hardcoreStart, minutes: 1),
-            "Start a 1 minute Hardcore block? You can't end it early. It ends on its own, or with your Emergency Pass in Flint."
+            "Start a 1 minute Hardcore block? You can’t end it early. It ends on its own, or with your Emergency Pass in Flint."
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .replaceRunning(runningName: "Focus"), minutes: 30),
-            "Replace your running Focus session with this 30 minutes block?"
+            "Replace your running session with this 30 minutes block?"
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .replaceRunning(runningName: "Focus"), minutes: 1),
-            "Replace your running Focus session with this 1 minute block?"
+            "Replace your running session with this 1 minute block?"
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .replaceRunning(runningName: "Focus"), minutes: 0),
-            "Replace your running Focus session with an open-ended block?"
+            "Replace your running session with an open-ended block?"
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .replaceRunning(runningName: nil), minutes: 30),
@@ -234,11 +234,11 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .hardcoreReplacing(runningName: "Focus"), minutes: 30),
-            "Replace your running Focus session with a 30 minutes Hardcore block? You can't end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
+            "Replace your running session with a 30 minutes Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
         )
         XCTAssertEqual(
             FlintShortcutsRunner.confirmationDialogText(for: .hardcoreReplacing(runningName: ""), minutes: 1),
-            "Replace your running session with a 1 minute Hardcore block? You can't end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
+            "Replace your running session with a 1 minute Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
         )
         XCTAssertEqual(FlintShortcutsRunner.durationText(minutes: 1), "1 minute")
         XCTAssertEqual(FlintShortcutsRunner.durationText(minutes: 25), "25 minutes")
@@ -247,8 +247,8 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
             "Open Flint and choose the apps or websites to block first. Shortcuts reuses your saved selection."
         )
         XCTAssertEqual(
-            FlintShortcutsError.hardcoreLocked.errorDescription,
-            "This is a Hardcore session. It can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
+            FlintShortcutsError.hardcoreLocked(until: nil).errorDescription,
+            "This is a Hardcore session and can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
         )
 
         // SC-P1-01: Idle Hardcore Shortcut (25 min) prompts once with (a) copy; declining leaves

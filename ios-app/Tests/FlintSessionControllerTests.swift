@@ -145,7 +145,7 @@ final class FlintSessionControllerTests: XCTestCase {
             initializedMarker: { nil }, setInitializedMarker: { _ in })
     }
 
-    func testRemovedActiveKeyPreservesHardcoreForOldCallbackForegroundAndStopRoutesR20PC64PC66() throws {
+    func testRemovedActiveKeyPreservesHardcoreForOldCallbackForegroundAndStopRoutesR20PC64PC66() async throws {
         let c = controller()
         let old = try start(c, minutes: 30)
         let armed = try start(c, minutes: 60, level: .hardcore)
@@ -158,8 +158,16 @@ final class FlintSessionControllerTests: XCTestCase {
         XCTAssertEqual(c.requestStop(route: .shortcutStop, confirmed: true), .unavailable)
         c.stop()
         c.finishIfExpired()
-        XCTAssertThrowsError(try FlintShortcutsRunner.stopActiveSession(controller: c)) {
-            guard case FlintShortcutsError.stateUnavailable = $0 else { return XCTFail("expected unavailable, got \($0)") }
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: c,
+                pinStorageState: { .notSet },
+                confirm: { _ in }
+            )
+            XCTFail("expected unavailable")
+        } catch FlintShortcutsError.stateUnavailable {
+        } catch {
+            XCTFail("expected unavailable, got \(error)")
         }
         FocusFilterController(controller: c, acknowledgeOff: { _ in .success(()) }).deactivate()
         XCTAssertEqual(shield.clearCount, clears)

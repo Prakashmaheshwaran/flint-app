@@ -528,7 +528,7 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         XCTAssertNil(harness.store.active, "Committed pass termination must end \(running.id) rather than idempotently succeeding")
     }
 
-    func testIntentionalZeroEasyAndOmittedRoundsPomodoroStartNormally() throws {
+    func testIntentionalZeroEasyAndOmittedRoundsPomodoroStartNormally() async throws {
         let harness = try ShortcutBoundaryHarness()
         defer { harness.tearDown() }
         let selection = try sampleSelection("focus")
@@ -544,7 +544,11 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         XCTAssertEqual(openEnded.breakLevel, .easy)
         XCTAssertEqual(harness.store.active?.id, openEnded.id)
 
-        try FlintShortcutsRunner.stopActiveSession(controller: harness.controller)
+        try await FlintShortcutsRunner.stopActiveSession(
+            controller: harness.controller,
+            pinStorageState: { .notSet },
+            confirm: { _ in }
+        )
         XCTAssertNil(harness.store.active)
 
         // Omitted rounds (nil) in StartPomodoroIntent starts a 17-minute single focus round without clamping.
@@ -619,6 +623,388 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
 
     func testStopSessionNoActiveCopyIsScopedToFocusSession() {
         XCTAssertEqual(FlintShortcutsError.noActiveSession.errorDescription, "No focus session is running right now.")
+    }
+
+    // MARK: - Shortcuts Hardening, Lock-Screen Privacy & App-to-Safari Disclosure (SHRT-U01..U12, WEB)
+
+    /// SHRT-U01: `FlintShortcuts.appShortcuts` exposes exactly 3 start shortcuts and omits
+    /// `StopSessionIntent`, while `StopSessionIntent` stays discoverable in the Shortcuts app.
+    func testAppShortcutsProviderExposesThreeStartShortcutsAndExcludesStopSHRTU01() {
+        let shortcuts = FlintShortcuts.appShortcuts
+        XCTAssertEqual(shortcuts.count, 3)
+        let descriptions = shortcuts.map { String(reflecting: $0) }
+        XCTAssertTrue(descriptions.contains { $0.contains("StartSessionIntent") })
+        XCTAssertTrue(descriptions.contains { $0.contains("StartPomodoroIntent") })
+        XCTAssertTrue(descriptions.contains { $0.contains("StartDelayedBlockIntent") })
+        XCTAssertFalse(descriptions.contains { $0.contains("StopSessionIntent") })
+        if #available(iOS 17.0, *) {
+            XCTAssertTrue(StopSessionIntent.isDiscoverable)
+        }
+    }
+
+    /// SHRT-U02: `StopSessionIntent` requires local device authentication; all three start
+    /// intents declare `.alwaysAllowed`.
+    func testIntentAuthenticationPoliciesSHRTU02() {
+        XCTAssertEqual(StopSessionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+        XCTAssertEqual(StartSessionIntent.authenticationPolicy, .alwaysAllowed)
+        XCTAssertEqual(StartPomodoroIntent.authenticationPolicy, .alwaysAllowed)
+        XCTAssertEqual(StartDelayedBlockIntent.authenticationPolicy, .alwaysAllowed)
+    }
+
+    /// SHRT-U03 & SHRT-U04: When App Lock PIN storage is `.set` or `.unavailable`, stopping via
+    /// Shortcuts fails closed before confirmation or mutation.
+    func testStopActiveSessionFailsClosedWhenAppLockPINSetOrUnavailableSHRTU03U04() async throws {
+        let harness = try ShortcutBoundaryHarness()
+        defer { harness.tearDown() }
+        let selection = try sampleSelection("pin-gated")
+        let active = try harness.controller.startBlockNow(
+            selection: selection, duration: 30 * 60, breakLevel: .easy,
+            name: "Focus", source: .manual, origin: .appUI, confirmed: true
+        )
+        let record = FlintPINRecord(
+            version: 2,
+            algorithm: .pbkdf2SHA256,
+            hash: String(repeating: "a", count: 64),
+            salt: "0123456789abcdef0123456789abcdef",
+            iterations: 100_000
+        )
+
+        // SHRT-U03: PIN set -> .appLockRequired, zero confirmation prompt, session untouched.
+        var confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .set(record) },
+                confirm: { _ in confirmCalls += 1 }
+            )
+            XCTFail("Expected .appLockRequired")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .appLockRequired)
+            XCTAssertEqual(error.errorDescription, "Flint is locked with a PIN. Open Flint to unlock and end this session.")
+        }
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertEqual(harness.store.active?.id, active.id)
+
+        // SHRT-U04: PIN storage unavailable -> .stateUnavailable, zero confirmation prompt, session untouched.
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .unavailable },
+                confirm: { _ in confirmCalls += 1 }
+            )
+            XCTFail("Expected .stateUnavailable")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .stateUnavailable)
+            XCTAssertEqual(
+                error.errorDescription,
+                "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
+            )
+        }
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertEqual(harness.store.active?.id, active.id)
+    }
+
+    /// SHRT-U05 & SHRT-U06: Active Easy session prompts with generic stop dialog; declining
+    /// leaves session active and unmutated, confirming ends it.
+    func testStopActiveSessionEasyConfirmationAcceptAndCancelSHRTU05U06() async throws {
+        enum UserCancelled: Error { case declined }
+        let harness = try ShortcutBoundaryHarness()
+        defer { harness.tearDown() }
+        let selection = try sampleSelection("easy-confirm")
+        let active = try harness.controller.startBlockNow(
+            selection: selection, duration: 30 * 60, breakLevel: .easy,
+            name: "Private Therapy", source: .manual, origin: .appUI, confirmed: true
+        )
+
+        // SHRT-U06: Declined confirmation keeps session active and unmutated.
+        var confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .notSet },
+                confirm: { _ in
+                    confirmCalls += 1
+                    throw UserCancelled.declined
+                }
+            )
+            XCTFail("Expected cancel throw")
+        } catch is UserCancelled {}
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(harness.store.active?.id, active.id)
+        XCTAssertEqual(
+            FlintShortcutsRunner.easyStopConfirmationText,
+            "End your running focus session now? Your apps will unblock unless another rule covers them."
+        )
+        XCTAssertFalse(FlintShortcutsRunner.easyStopConfirmationText.contains("Private Therapy"))
+
+        // SHRT-U05: Accepted confirmation ends session and returns .stopped.
+        confirmCalls = 0
+        let outcome = try await FlintShortcutsRunner.stopActiveSession(
+            controller: harness.controller,
+            pinStorageState: { .notSet },
+            confirm: { _ in confirmCalls += 1 }
+        )
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertEqual(outcome, .stopped)
+        XCTAssertNil(harness.store.active)
+    }
+
+    /// SHRT-U07: Idle throws `.noActiveSession` without prompting; naturally expired Easy
+    /// session finishes cleanly without prompting.
+    func testStopActiveSessionIdleAndNaturallyExpiredSkipPromptSHRTU07() async throws {
+        let harness = try ShortcutBoundaryHarness()
+        defer { harness.tearDown() }
+        let selection = try sampleSelection("idle-expired")
+
+        // Idle -> .noActiveSession, no prompt.
+        var confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .notSet },
+                confirm: { _ in confirmCalls += 1 }
+            )
+            XCTFail("Expected .noActiveSession")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .noActiveSession)
+            XCTAssertEqual(error.errorDescription, "No focus session is running right now.")
+        }
+        XCTAssertEqual(confirmCalls, 0)
+
+        // Naturally expired Easy session -> .stopped, no prompt.
+        _ = try harness.controller.startBlockNow(
+            selection: selection, duration: 5 * 60, breakLevel: .easy,
+            name: "Short", source: .manual, origin: .appUI, confirmed: true
+        )
+        harness.now.addTimeInterval(6 * 60)
+        harness.monotonic += 6 * 60
+        let outcome = try await FlintShortcutsRunner.stopActiveSession(
+            controller: harness.controller,
+            pinStorageState: { .notSet },
+            confirm: { _ in confirmCalls += 1 }
+        )
+        XCTAssertEqual(outcome, .stopped)
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertNil(harness.store.active)
+    }
+
+    /// SHRT-U08: Active Harder session starts/resumes wait (`waitRunning`), then throws
+    /// `.confirmInFlint` once ready — never completing from Shortcuts and never prompting Easy confirm.
+    func testStopActiveSessionHarderWaitAndConfirmInFlintSHRTU08() async throws {
+        let harness = try ShortcutBoundaryHarness()
+        defer { harness.tearDown() }
+        let selection = try sampleSelection("harder-stop")
+        let active = try harness.controller.startBlockNow(
+            selection: selection, duration: 30 * 60, breakLevel: .harder,
+            name: "Harder", source: .manual, origin: .appUI, confirmed: true
+        )
+
+        var confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .notSet },
+                confirm: { _ in confirmCalls += 1 }
+            )
+            XCTFail("Expected .waitRunning")
+        } catch let FlintShortcutsError.waitRunning(remaining) {
+            XCTAssertGreaterThan(remaining, 0)
+            XCTAssertEqual(
+                FlintShortcutsError.waitRunning(remaining: remaining).errorDescription,
+                "This is a Harder session, so it didn’t end yet: a 1-minute wait is running. After it, open Flint to end the session."
+            )
+        }
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertEqual(harness.store.active?.id, active.id)
+
+        // Advance past the 60s wait: Shortcuts must still require confirmation inside Flint.
+        harness.now.addTimeInterval(61)
+        harness.monotonic += 61
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .notSet },
+                confirm: { _ in confirmCalls += 1 }
+            )
+            XCTFail("Expected .confirmInFlint")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .confirmInFlint)
+            XCTAssertEqual(
+                error.errorDescription,
+                "The wait is over, but a Harder session only ends after you confirm in Flint. Open Flint to end it."
+            )
+        }
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertEqual(harness.store.active?.id, active.id)
+    }
+
+    /// SHRT-U09: Active Hardcore session refuses with formatted end time and Emergency Pass guidance.
+    func testStopActiveSessionHardcoreRefusesWithEndTimeSHRTU09() async throws {
+        let harness = try ShortcutBoundaryHarness()
+        defer { harness.tearDown() }
+        let selection = try sampleSelection("hardcore-stop")
+        let active = try harness.controller.startBlockNow(
+            selection: selection, duration: 45 * 60, breakLevel: .hardcore,
+            name: "Deep Work", source: .manual, origin: .appUI, confirmed: true
+        )
+        let expectedEnd = try XCTUnwrap(active.endsAt)
+        var confirmCalls = 0
+        do {
+            try await FlintShortcutsRunner.stopActiveSession(
+                controller: harness.controller,
+                pinStorageState: { .notSet },
+                confirm: { _ in confirmCalls += 1 }
+            )
+            XCTFail("Expected .hardcoreLocked")
+        } catch let error as FlintShortcutsError {
+            guard case let .hardcoreLocked(until) = error, let until else {
+                return XCTFail("Expected .hardcoreLocked(until:), got \(error)")
+            }
+            XCTAssertEqual(until.timeIntervalSince1970, expectedEnd.timeIntervalSince1970, accuracy: 1)
+            XCTAssertEqual(
+                error.errorDescription,
+                "This is a Hardcore session and can’t be stopped early. It ends at \(FlintShortcutsRunner.clockText(until)), or use the Emergency Pass in Flint."
+            )
+        }
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertEqual(harness.store.active?.id, active.id)
+        XCTAssertEqual(
+            FlintShortcutsError.hardcoreLocked(until: nil).errorDescription,
+            "This is a Hardcore session and can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
+        )
+    }
+
+    /// SHRT-U10: Replacement dialogs and capacity errors never speak custom running session names.
+    func testLockScreenSafeReplacementAndCapacityCopyNeverLeaksRunningNameSHRTU10() async throws {
+        let secret = "Private Therapy"
+        let dialogs = [
+            FlintShortcutsRunner.confirmationDialogText(for: .replaceRunning(runningName: secret), minutes: 30),
+            FlintShortcutsRunner.confirmationDialogText(for: .replaceRunning(runningName: secret), minutes: 0),
+            FlintShortcutsRunner.confirmationDialogText(for: .hardcoreReplacing(runningName: secret), minutes: 30),
+        ]
+        for text in dialogs {
+            XCTAssertFalse(text.contains(secret), "Must not echo custom running session name: \(text)")
+            XCTAssertTrue(text.contains("your running session"), "Expected generic phrase in: \(text)")
+        }
+
+        let until = Date(timeIntervalSince1970: 1_800_003_600)
+        do {
+            _ = try await FlintShortcutsRunner.runConfirmingIfNeeded(
+                minutes: 25,
+                confirm: { _ in XCTFail("Must not confirm on capacity error") },
+                start: { _, _ in throw FlintSessionError.capacityUnavailable(runningName: secret, until: until) }
+            )
+            XCTFail("Expected .sessionAlreadyRunning")
+        } catch let error as FlintShortcutsError {
+            XCTAssertEqual(error, .sessionAlreadyRunning(until: until))
+            let message = try XCTUnwrap(error.errorDescription)
+            XCTAssertFalse(message.contains(secret))
+            XCTAssertEqual(
+                message,
+                "A focus session is already running until \(FlintShortcutsRunner.clockText(until)). Flint runs one session at a time."
+            )
+        }
+
+        XCTAssertEqual(
+            FlintShortcutsError.sessionAlreadyRunning(until: nil).errorDescription,
+            "A focus session is already running. Flint runs one session at a time."
+        )
+    }
+
+    /// SHRT-U11: Start success dialogs say "Focus session started…" (never "Blocking for") and
+    /// `SessionBreakLevel` uses title/subtitle display representations with Emergency Pass disclosure.
+    func testStartSuccessDialogsAndSessionBreakLevelDisplaySHRTU11() {
+        let timed = StartSessionIntent.resultDialog(endsAt: Date(), minutes: 25, replaying: false)
+        XCTAssertEqual(timed, "Focus session started for 25 minutes.")
+        XCTAssertFalse(timed.contains("Blocking for"))
+
+        let openEnded = StartSessionIntent.resultDialog(endsAt: nil, minutes: 0, replaying: false)
+        XCTAssertEqual(openEnded, "Focus session started until you stop.")
+        XCTAssertFalse(openEnded.contains("Blocking"))
+
+        XCTAssertEqual(
+            StartSessionIntent.resultDialog(endsAt: Date(), minutes: 25, replaying: true),
+            "This request’s focus session is already running."
+        )
+        XCTAssertEqual(
+            StartSessionIntent.replayEndedDialog,
+            "This request’s focus session already ended. It wasn’t started again."
+        )
+
+        let pomoSingle = StartPomodoroIntent.singleRoundDialog(focusMinutes: 25, replaying: false)
+        XCTAssertEqual(pomoSingle, "Focus session started for 25 minutes.")
+        XCTAssertFalse(pomoSingle.contains("Blocking for"))
+        XCTAssertEqual(
+            StartPomodoroIntent.replayEndedDialog,
+            "This request already ended. It wasn’t started again."
+        )
+
+        let reps = SessionBreakLevel.caseDisplayRepresentations
+        XCTAssertEqual(reps[.easy]?.title.key, "Easy")
+        XCTAssertEqual(reps[.easy]?.subtitle?.key, "Stop anytime after confirming")
+        XCTAssertEqual(reps[.harder]?.title.key, "Harder")
+        XCTAssertEqual(reps[.harder]?.subtitle?.key, "Adds a wait before you stop in Flint")
+        XCTAssertEqual(reps[.hardcore]?.title.key, "Hardcore")
+        XCTAssertEqual(reps[.hardcore]?.subtitle?.key, "Runs until the set end, or use Emergency Pass in Flint")
+    }
+
+    /// SHRT-U12: Concise `invalidPomodoroPlan` (<= 40 words), `"block"` terminology in
+    /// `FlintDelayedBlockError` (no `"lock"` drift), and delayed-block parameter bounds (`0–60`, `1–720`).
+    func testInvalidPomodoroPlanAndDelayedBlockCopyAndBoundsSHRTU12() throws {
+        let pomoMsg = try XCTUnwrap(FlintShortcutsError.invalidPomodoroPlan.errorDescription)
+        XCTAssertEqual(
+            pomoMsg,
+            "That Pomodoro plan isn’t valid. Use 1–8 rounds, 5–120 focus minutes in steps of 5 for chains (1–1439 for 1 round), and 1–60 rest minutes (with both long-rest fields set or empty)."
+        )
+        let wordCount = pomoMsg.split(whereSeparator: \.isWhitespace).count
+        XCTAssertLessThanOrEqual(wordCount, 40, "Expected concise invalidPomodoroPlan <= 40 words, got \(wordCount)")
+
+        let invalidBlockMsg = try XCTUnwrap(FlintDelayedBlockError.invalidBlockMinutes(0).errorDescription)
+        XCTAssertEqual(
+            invalidBlockMsg,
+            "Choose a block duration between \(FlintDelayedBlock.minBlockMinutes) and \(FlintDelayedBlock.maxBlockMinutes) minutes."
+        )
+        XCTAssertFalse(invalidBlockMsg.contains("lock duration"))
+
+        let regFailedMsg = try XCTUnwrap(FlintDelayedBlockError.registrationFailed.errorDescription)
+        XCTAssertEqual(
+            regFailedMsg,
+            "iOS couldn’t schedule the delayed block. Try again or check Screen Time access in Flint."
+        )
+        XCTAssertFalse(regFailedMsg.contains("delayed lock"))
+
+        XCTAssertEqual(
+            StartDelayedBlockIntent.graceMinutesDescription,
+            "Minutes to wait before blocking (\(FlintDelayedBlock.minGraceMinutes)–\(FlintDelayedBlock.maxGraceMinutes)). Use 0 to block right away."
+        )
+        XCTAssertEqual(
+            StartDelayedBlockIntent.blockMinutesDescription,
+            "How long to block after the wait (\(FlintDelayedBlock.minBlockMinutes)–\(FlintDelayedBlock.maxBlockMinutes) minutes)."
+        )
+    }
+
+    /// WEB / SHRT-S01..S03: Exact plain-language Apple App-to-Safari coupling disclosure in both
+    /// `WebRestrictionsView` (empty & populated states) and `HelpView` ("Websites" section).
+    @MainActor
+    func testAppToSafariCouplingDisclosureCopyInWebRestrictionsAndHelp() {
+        XCTAssertEqual(
+            WebRestrictionsView.safariOnlyDisclosure,
+            "This filter applies only to Safari. Other browsers are not filtered."
+        )
+        XCTAssertEqual(
+            WebRestrictionsView.safariCouplingDisclosure,
+            "Blocking an app on iOS can also block its matching website in Safari even when no websites are listed here, and Flint can’t override Apple’s Screen Time coupling."
+        )
+        XCTAssertEqual(
+            HelpView.websitesDisclosureCopy,
+            "Website blocks use Screen Time. Coverage in browsers other than Safari depends on iOS and the browser. Blocking an app on iOS can also block its matching website in Safari even with no websites added in Web & Safari, and Flint can’t change Apple’s coupling."
+        )
+        // Construct both empty-list and populated-list WebRestrictionsView states + HelpView cleanly.
+        _ = WebRestrictionsView(initialRestrictions: .default)
+        _ = WebRestrictionsView(initialRestrictions: FlintWebRestrictions(
+            enabled: true, applyDuringSchedules: true, blockedDomains: ["reddit.com"]
+        ))
+        _ = HelpView()
     }
 }
 

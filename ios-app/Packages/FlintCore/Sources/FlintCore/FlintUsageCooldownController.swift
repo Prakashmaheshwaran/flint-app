@@ -180,7 +180,7 @@ public enum FlintDelayedBlockError: Error, Equatable, LocalizedError, Sendable {
         case .invalidGraceMinutes:
             return "Choose a grace window between \(FlintDelayedBlock.minGraceMinutes) and \(FlintDelayedBlock.maxGraceMinutes) minutes."
         case .invalidBlockMinutes:
-            return "Choose a lock duration between \(FlintDelayedBlock.minBlockMinutes) and \(FlintDelayedBlock.maxBlockMinutes) minutes."
+            return "Choose a block duration between \(FlintDelayedBlock.minBlockMinutes) and \(FlintDelayedBlock.maxBlockMinutes) minutes."
         case .emptySelection:
             return "Choose a saved schedule, app group, or selection with at least one app or website first."
         case let .tooManyTokens(count, cap):
@@ -192,7 +192,7 @@ public enum FlintDelayedBlockError: Error, Equatable, LocalizedError, Sendable {
         case let .capacityExceeded(used, limit):
             return "iOS monitor capacity is full (\(used)/\(limit)). Disable another monitor in Flint first."
         case .registrationFailed:
-            return "iOS couldn’t schedule the delayed lock. Try again or check Screen Time access in Flint."
+            return "iOS couldn’t schedule the delayed block. Try again or check Screen Time access in Flint."
         case .stateUnavailable:
             return "Flint couldn’t read its protection state, so nothing was changed."
         }

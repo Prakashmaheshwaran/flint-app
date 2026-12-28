@@ -8,11 +8,15 @@ struct StartDelayedBlockIntent: AppIntent {
     static var title: LocalizedStringResource = "Start Delayed Block"
     static var description = IntentDescription("Wait from the time this runs, then block a saved list. Existing restrictions stay in place.")
     static var openAppWhenRun = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
-    @Parameter(title: "Grace minutes", description: "Use 0 to block immediately.", default: 3)
+    static let graceMinutesDescription = "Minutes to wait before blocking (0–60). Use 0 to block right away."
+    static let blockMinutesDescription = "How long to block after the wait (1–720 minutes)."
+
+    @Parameter(title: "Grace minutes", description: "Minutes to wait before blocking (0–60). Use 0 to block right away.", default: 3)
     var graceMinutes: Int
 
-    @Parameter(title: "Block minutes", default: 15)
+    @Parameter(title: "Block minutes", description: "How long to block after the wait (1–720 minutes).", default: 15)
     var blockMinutes: Int
 
     @Parameter(title: "Block list", description: "Choose a schedule or app group. Leave empty to use your last selection.")

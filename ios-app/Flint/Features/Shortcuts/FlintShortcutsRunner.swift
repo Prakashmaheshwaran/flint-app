@@ -15,6 +15,24 @@ extension AppIntent {
         }
     }
 
+    /// Ask the user to confirm stopping an Easy focus session from Shortcuts. Throws if declined.
+    func confirmFlintStop(_ dialog: IntentDialog) async throws {
+        if #available(iOS 18.0, *) {
+            try await requestConfirmation(
+                actionName: .custom(
+                    acceptLabel: "End Session",
+                    acceptAlternatives: ["Stop Session", "End"],
+                    denyLabel: "Keep Blocking",
+                    denyAlternatives: ["Cancel", "Keep Running"],
+                    destructive: true
+                ),
+                dialog: dialog
+            )
+        } else {
+            try await requestConfirmation()
+        }
+    }
+
     /// Start `request`, checking replacement denial/waiting before prompting and showing one
     /// confirmation dialog when Hardcore start and/or running-session replacement needs approval.
     func startConfirmingIfNeeded(
@@ -39,7 +57,8 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
     case missingAppGroup
     case invalidDuration(breakLevel: BreakLevel)
     case noActiveSession
-    case hardcoreLocked
+    case appLockRequired
+    case hardcoreLocked(until: Date?)
     /// Harder: a wait started (or is still running) before the session can be ended.
     case waitRunning(remaining: TimeInterval)
     /// Harder: the wait has passed; the final confirmation happens in Flint (ADR-012 §2).
@@ -47,6 +66,8 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
     case stateUnavailable
     /// A Pomodoro chain or single-round input outside valid bounds.
     case invalidPomodoroPlan
+    /// Lock-screen-safe capacity refusal (never speaks custom running session names).
+    case sessionAlreadyRunning(until: Date?)
 
     var errorDescription: String? {
         switch self {
@@ -61,8 +82,13 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
             return "\(breakLevel.rawValue.capitalized) sessions require between 1 and \(FlintShortcutsRunner.maxSessionMinutes) minutes."
         case .noActiveSession:
             return "No focus session is running right now."
-        case .hardcoreLocked:
-            return "This is a Hardcore session. It can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
+        case .appLockRequired:
+            return "Flint is locked with a PIN. Open Flint to unlock and end this session."
+        case let .hardcoreLocked(until):
+            if let until {
+                return "This is a Hardcore session and can’t be stopped early. It ends at \(FlintShortcutsRunner.clockText(until)), or use the Emergency Pass in Flint."
+            }
+            return "This is a Hardcore session and can’t be stopped early. It ends on its own, or use the Emergency Pass in Flint."
         case let .waitRunning(remaining):
             let minutes = max(1, Int((remaining / 60).rounded(.up)))
             return "This is a Harder session, so it didn’t end yet: a \(minutes)-minute wait is running. After it, open Flint to end the session."
@@ -71,7 +97,12 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
         case .stateUnavailable:
             return "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
         case .invalidPomodoroPlan:
-            return "That Pomodoro can’t start: focus must be 1–\(FlintShortcutsRunner.maxSessionMinutes) minutes (5–120 minutes in steps of 5 for multi-round chains), rests 1–60 minutes, and rounds 1–8. A long rest needs both its length (5–60 minutes, at least the normal rest) and how often it comes (every 2 rounds up to one fewer than the total). Leave Rounds empty or use 1 for a single focus session."
+            return "That Pomodoro plan isn’t valid. Use 1–8 rounds, 5–120 focus minutes in steps of 5 for chains (1–1439 for 1 round), and 1–60 rest minutes (with both long-rest fields set or empty)."
+        case let .sessionAlreadyRunning(until):
+            if let until {
+                return "A focus session is already running until \(FlintShortcutsRunner.clockText(until)). Flint runs one session at a time."
+            }
+            return "A focus session is already running. Flint runs one session at a time."
         }
     }
 }
@@ -153,6 +184,12 @@ enum FlintShortcutsRunner {
             replaying: controller.acceptedStartResult(token.operationID) != nil, pomodoro: pomodoro)
     }
 
+    static let easyStopConfirmationText = "End your running focus session now? Your apps will unblock unless another rule covers them."
+
+    static func clockText(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
+    }
+
     static func durationText(minutes: Int) -> String {
         minutes == 1 ? "1 minute" : "\(minutes) minutes"
     }
@@ -161,25 +198,15 @@ enum FlintShortcutsRunner {
         let duration = durationText(minutes: minutes)
         switch reason {
         case .hardcoreStart:
-            return "Start a \(duration) Hardcore block? You can't end it early. It ends on its own, or with your Emergency Pass in Flint."
-        case let .replaceRunning(runningName):
-            let running = runningSessionPhrase(runningName)
+            return "Start a \(duration) Hardcore block? You can’t end it early. It ends on its own, or with your Emergency Pass in Flint."
+        case .replaceRunning:
             if minutes == 0 {
-                return "Replace \(running) with an open-ended block?"
+                return "Replace your running session with an open-ended block?"
             }
-            return "Replace \(running) with this \(duration) block?"
-        case let .hardcoreReplacing(runningName):
-            let running = runningSessionPhrase(runningName)
-            return "Replace \(running) with a \(duration) Hardcore block? You can't end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
+            return "Replace your running session with this \(duration) block?"
+        case .hardcoreReplacing:
+            return "Replace your running session with a \(duration) Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
         }
-    }
-
-    private static func runningSessionPhrase(_ runningName: String?) -> String {
-        guard let trimmed = runningName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return "your running session"
-        }
-        return "your running \(trimmed) session"
     }
 
     /// Evaluates replacement denial/waiting/`confirmInFlint` BEFORE prompting (SC-P1-04) and
@@ -191,19 +218,26 @@ enum FlintShortcutsRunner {
         confirm: (IntentDialog) async throws -> Void,
         start: (_ confirmed: Bool, _ replacementConfirmed: Bool) throws -> FlintActiveSession
     ) async throws -> FlintActiveSession {
-        if replaying { return try start(true, true) }
+        func mapPrivacySafe<T>(_ body: () throws -> T) throws -> T {
+            do {
+                return try body()
+            } catch let FlintSessionError.capacityUnavailable(_, until) {
+                throw FlintShortcutsError.sessionAlreadyRunning(until: until)
+            }
+        }
+        if replaying { return try mapPrivacySafe { try start(true, true) } }
         do {
-            return try start(false, false)
+            return try mapPrivacySafe { try start(false, false) }
         } catch let FlintSessionError.needsConfirmation(reason) {
             let text = confirmationDialogText(for: reason, minutes: minutes)
             try await confirm(IntentDialog("\(text)"))
             switch reason {
             case .hardcoreStart:
-                return try start(true, false)
+                return try mapPrivacySafe { try start(true, false) }
             case .replaceRunning:
-                return try start(false, true)
+                return try mapPrivacySafe { try start(false, true) }
             case .hardcoreReplacing:
-                return try start(true, true)
+                return try mapPrivacySafe { try start(true, true) }
             }
         }
     }
@@ -212,12 +246,16 @@ enum FlintShortcutsRunner {
     static func start(_ prepared: PreparedStart, confirmed: Bool = false,
                       replacementConfirmed: Bool? = nil,
                       controller: FlintSessionController = FlintSessionController()) throws -> FlintActiveSession {
-        try controller.startBlockNow(selection: prepared.selection, duration: prepared.request.duration,
-            breakLevel: prepared.request.breakLevel, name: prepared.request.name, source: prepared.source,
-            origin: .shortcut, requestID: prepared.token.operationID,
-            expectedRevision: prepared.token.expectedRevision, confirmed: confirmed,
-            replacementConfirmed: replacementConfirmed,
-            pomodoro: prepared.pomodoro)
+        do {
+            return try controller.startBlockNow(selection: prepared.selection, duration: prepared.request.duration,
+                breakLevel: prepared.request.breakLevel, name: prepared.request.name, source: prepared.source,
+                origin: .shortcut, requestID: prepared.token.operationID,
+                expectedRevision: prepared.token.expectedRevision, confirmed: confirmed,
+                replacementConfirmed: replacementConfirmed,
+                pomodoro: prepared.pomodoro)
+        } catch let FlintSessionError.capacityUnavailable(_, until) {
+            throw FlintShortcutsError.sessionAlreadyRunning(until: until)
+        }
     }
 
     @discardableResult
@@ -320,17 +358,46 @@ enum FlintShortcutsRunner {
     }
 
     /// Stop the running session through the same tier rules as the app (ADR-012 §2, PC-07):
-    /// Easy stops (running the shortcut is the explicit request); Harder starts or resumes its
-    /// persisted wait and never completes from here — the final confirmation is in Flint;
-    /// Hardcore is refused.
-    static func stopActiveSession(controller: FlintSessionController = FlintSessionController()) throws {
-        switch controller.requestStop(route: .shortcutStop, confirmed: true) {
-        case .stopped: return
-        case let .waiting(remaining): throw FlintShortcutsError.waitRunning(remaining: remaining)
-        case .readyToConfirm, .needsConfirmation: throw FlintShortcutsError.confirmInFlint
-        case .denied: throw FlintShortcutsError.hardcoreLocked
-        case .notApplicable: throw FlintShortcutsError.noActiveSession
-        case .unavailable: throw FlintShortcutsError.stateUnavailable
+    /// fails closed when App Lock PIN storage is `.unavailable` or `.set`, prompts before
+    /// stopping an active Easy session, starts/resumes a Harder wait (never completing from
+    /// Shortcuts), and refuses Hardcore with its end time and Emergency Pass guidance.
+    @discardableResult
+    static func stopActiveSession(
+        controller: FlintSessionController = FlintSessionController(),
+        pinStorageState: () -> FlintPINStorageState = { FlintGroupStore()?.pinStorageState() ?? .unavailable },
+        confirm: (IntentDialog) async throws -> Void
+    ) async throws -> FlintSessionStopOutcome {
+        switch pinStorageState() {
+        case .unavailable:
+            throw FlintShortcutsError.stateUnavailable
+        case .set:
+            throw FlintShortcutsError.appLockRequired
+        case .notSet:
+            break
+        }
+        func mapOutcome(_ outcome: FlintSessionStopOutcome) throws -> FlintSessionStopOutcome {
+            switch outcome {
+            case .stopped:
+                return .stopped
+            case let .waiting(remaining):
+                throw FlintShortcutsError.waitRunning(remaining: remaining)
+            case .readyToConfirm, .needsConfirmation:
+                throw FlintShortcutsError.confirmInFlint
+            case let .denied(_, until):
+                throw FlintShortcutsError.hardcoreLocked(until: until)
+            case .notApplicable:
+                throw FlintShortcutsError.noActiveSession
+            case .unavailable:
+                throw FlintShortcutsError.stateUnavailable
+            }
+        }
+        let initial = controller.requestStop(route: .shortcutStop, confirmed: false)
+        switch initial {
+        case .needsConfirmation:
+            try await confirm(IntentDialog("\(easyStopConfirmationText)"))
+            return try mapOutcome(controller.requestStop(route: .shortcutStop, confirmed: true))
+        default:
+            return try mapOutcome(initial)
         }
     }
 }

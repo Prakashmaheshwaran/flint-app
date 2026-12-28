@@ -36,15 +36,6 @@ struct FlintShortcuts: AppShortcutsProvider {
             shortTitle: "Start Delayed Block",
             systemImageName: "timer.circle"
         )
-        AppShortcut(
-            intent: StopSessionIntent(),
-            phrases: [
-                "Stop my \(.applicationName) session",
-                "End focus with \(.applicationName)",
-            ],
-            shortTitle: "Stop Session",
-            systemImageName: "stop.circle"
-        )
     }
 }
 #endif

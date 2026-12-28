@@ -12,8 +12,9 @@ struct StartPomodoroIntent: AppIntent {
     static var title: LocalizedStringResource = "Start Pomodoro"
     static var description = IntentDescription("Start a Pomodoro over your blocked apps. Set 2–8 rounds for a chain of focus rounds with planned rests between them, all one commitment; leave Rounds empty for a single focus round.")
     static var openAppWhenRun = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
 
-    @Parameter(title: "Focus minutes", description: "For a chain: 5–120, in steps of 5.", default: 25)
+    @Parameter(title: "Focus minutes", description: "1–1439 for a single round, or 5–120 in steps of 5 for a multi-round chain.", default: 25)
     var focusMinutes: Int
 
     @Parameter(title: "Rest minutes", description: "1–60. Leave empty for your saved cadence.")
@@ -31,7 +32,7 @@ struct StartPomodoroIntent: AppIntent {
     @Parameter(title: "App Group", description: "A saved group to block. Leave empty to reuse your last selection.")
     var appGroup: FlintAppGroupEntity?
 
-    @Parameter(title: "Retry key", description: "Reuse this value when retrying the same start. Leave empty for automatic retry handling.")
+    @Parameter(title: "Retry key", description: "Reuse this value to avoid duplicate starts when retrying. Leave empty for normal use.")
     var requestID: String?
 
     static var parameterSummary: some ParameterSummary {
@@ -148,6 +149,13 @@ struct StartPomodoroIntent: AppIntent {
         }
     }
 
+    static let replayEndedDialog = "This request already ended. It wasn’t started again."
+
+    static func singleRoundDialog(focusMinutes: Int, replaying: Bool) -> String {
+        if replaying { return "This request’s focus session is already running." }
+        return "Focus session started for \(FlintShortcutsRunner.durationText(minutes: focusMinutes))."
+    }
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let (validated, prepared) = try Self.prepareValidated(
             focusMinutes: focusMinutes,
@@ -172,11 +180,10 @@ struct StartPomodoroIntent: AppIntent {
                 _ = try await startConfirmingIfNeeded(
                     { try FlintShortcutsRunner.start(prepared, confirmed: $0, replacementConfirmed: $1) },
                     minutes: config.focusMinutes, replaying: prepared.replaying)
-                if prepared.replaying { return .result(dialog: "This request’s focus session is already running.") }
-                return .result(dialog: "Focus session started. Blocking for \(FlintShortcutsRunner.durationText(minutes: config.focusMinutes)).")
+                return .result(dialog: "\(Self.singleRoundDialog(focusMinutes: config.focusMinutes, replaying: prepared.replaying))")
             }
         } catch FlintSessionError.startAlreadyEnded(_, _) {
-            return .result(dialog: "This request already ended. It wasn't started again.")
+            return .result(dialog: "\(Self.replayEndedDialog)")
         }
     }
 
