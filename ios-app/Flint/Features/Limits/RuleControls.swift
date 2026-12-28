@@ -1,6 +1,36 @@
 import SwiftUI
 import FlintCore
 
+enum RuleResetDescription {
+    static func message(timeZoneID: String?, current: TimeZone = .current) -> String {
+        let id = timeZoneID ?? current.identifier
+        guard let zone = TimeZone(identifier: id) else { return "Check this rule’s time zone before relying on its reset." }
+        let name = (zone.identifier.split(separator: "/").last.map(String.init) ?? zone.identifier)
+            .replacingOccurrences(of: "_", with: " ")
+        return "Resets at midnight in \(name) time. Other blocks can still apply."
+    }
+}
+
+struct DailyBudgetPreview: View {
+    let minutes: Int
+    let timeZoneID: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if minutes == 0 {
+                Text("Blocked all day").flintSection()
+            } else {
+                Text("\(TodayView.duration(minutes: minutes)) a day across this list")
+                    .flintSection()
+                    .accessibilityLabel("\(minutes) \(minutes == 1 ? "minute" : "minutes") a day across this list")
+            }
+            Text(RuleResetDescription.message(timeZoneID: timeZoneID)).flintSecondary(14)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// Give the heading the full available width when its add button needs a separate row.
 struct RuleListHeader: View {
     let title: String
@@ -51,7 +81,12 @@ struct RuleCountControl: View {
     @Binding var value: Int
     let range: ClosedRange<Int>
     var unit: Unit = .minutes
+    var step = 1
     enum Unit { case minutes, opens }
+    @State private var editing: RuleNumberDraft?
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var draft: RuleNumberDraft { .init(original: value, range: range, step: step) }
 
     var display: String {
         switch unit {
@@ -81,6 +116,9 @@ struct RuleCountControl: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .sheet(item: $editing) { snapshot in
+            RuleNumberEntry(draft: snapshot, title: title, unit: unit, editable: isEnabled, value: $value)
+        }
     }
 
     private var label: some View {
@@ -92,20 +130,19 @@ struct RuleCountControl: View {
     }
 
     private var count: some View {
-        Text(display)
-            .font(FlintFont.display(18, relativeTo: .headline))
-            .foregroundStyle(FlintBrand.emberText)
-            .monospacedDigit()
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityHidden(true)
+        RuleValueButton(title: title, display: display, spoken: spoken) { editing = draft }
     }
 
-    private var stepper: some View {
-        Stepper(title, value: $value, in: range)
-            .labelsHidden()
-            .fixedSize()
-            .frame(minHeight: 44)
-            .accessibilityLabel(title)
-            .accessibilityValue(spoken)
+    @ViewBuilder private var stepper: some View {
+        // Older rules can have values outside the current editor's range. Show their
+        // exact value until the owner explicitly picks a replacement.
+        if draft.accepts(value) {
+            Stepper(title, value: $value, in: range, step: step)
+                .labelsHidden()
+                .fixedSize()
+                .frame(minHeight: 44)
+                .accessibilityLabel(title)
+                .accessibilityValue(spoken)
+        }
     }
 }

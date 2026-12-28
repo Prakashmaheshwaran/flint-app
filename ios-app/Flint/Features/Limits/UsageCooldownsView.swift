@@ -427,8 +427,7 @@ struct UsageCooldownEditor: View {
     private let onSave: (String, FamilyActivitySelection, Int, Int) -> Result<FlintUsageCooldownRule, FlintUsageCooldownError>
 
     @State private var name: String
-    @State private var usageMinutes: Int
-    @State private var cooldownMinutes: Int
+    @State private var cycle: CooldownCycle
     @State private var selection: FamilyActivitySelection
     @State private var showPicker = false
     @State private var errorMessage: String?
@@ -451,8 +450,7 @@ struct UsageCooldownEditor: View {
         self.onDelete = onDelete
         self.onSave = onSave
         _name = State(initialValue: rule?.name ?? "")
-        _usageMinutes = State(initialValue: rule?.usageMinutes ?? 10)
-        _cooldownMinutes = State(initialValue: rule?.cooldownMinutes ?? 15)
+        _cycle = State(initialValue: CooldownCycle(usage: rule?.usageMinutes ?? 10, block: rule?.cooldownMinutes ?? 15))
         let decoded = rule.flatMap { try? JSONDecoder().decode(FamilyActivitySelection.self, from: $0.selectionData) }
         _selection = State(initialValue: decoded ?? FamilyActivitySelection())
     }
@@ -468,14 +466,9 @@ struct UsageCooldownEditor: View {
         selection.applicationTokens.count + selection.categoryTokens.count + selection.webDomainTokens.count
     }
 
-    private var canSave: Bool {
-        !editsLocked
-            && selectionCount > 0
-            && FlintShieldLimits.withinCap(selection.applicationTokens.count)
-            && FlintShieldLimits.withinCap(selection.webDomainTokens.count)
-            && (FlintUsageCooldownRule.minUsageMinutes...FlintUsageCooldownRule.maxUsageMinutes).contains(usageMinutes)
-            && (FlintUsageCooldownRule.minCooldownMinutes...FlintUsageCooldownRule.maxCooldownMinutes).contains(cooldownMinutes)
-    }
+    private var selectionIssue: FlintSelectionIssue? { FlintSelectionValidation.issue(for: selection) }
+
+    private var canSave: Bool { !editsLocked && selectionIssue == nil && cycle.valid }
 
     var body: some View {
         ZStack {
@@ -536,6 +529,12 @@ struct UsageCooldownEditor: View {
 
                         if !editsLocked {
                             SavedRuleGroup(selection: $selection)
+                            if let selectionIssue, selectionCount > 0 {
+                                Text(selectionIssue.message)
+                                    .font(FlintFont.text(14))
+                                    .foregroundStyle(FlintBrand.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
@@ -550,12 +549,14 @@ struct UsageCooldownEditor: View {
                         }
                         .padding(.horizontal, 4)
 
+                        if existing == nil && !editsLocked {
+                            CooldownChoices(cycle: $cycle)
+                        }
+
                         FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
-                            RuleCountControl(title: "Use for", value: $usageMinutes,
-                                range: FlintUsageCooldownRule.minUsageMinutes...FlintUsageCooldownRule.maxUsageMinutes)
+                            RuleCountControl(title: "Use for", value: $cycle.usage, range: CooldownCycle.usageRange)
                             FlintHairline().padding(.vertical, 6)
-                            RuleCountControl(title: "Block for", value: $cooldownMinutes,
-                                range: FlintUsageCooldownRule.minCooldownMinutes...FlintUsageCooldownRule.maxCooldownMinutes)
+                            RuleCountControl(title: "Block for", value: $cycle.block, range: CooldownCycle.blockRange)
                         }
                         .disabled(editsLocked)
 
@@ -654,7 +655,8 @@ struct UsageCooldownEditor: View {
     }
 
     private func save() {
-        switch onSave(name, selection, usageMinutes, cooldownMinutes) {
+        guard canSave else { return }
+        switch onSave(name, selection, cycle.usage, cycle.block) {
         case .success: dismiss()
         case let .failure(err): errorMessage = err.localizedDescription
         }

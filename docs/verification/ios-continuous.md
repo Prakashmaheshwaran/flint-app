@@ -4,13 +4,14 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The run including saved group choices passed 1,735 tests. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The run including direct value entry passed 1,742 tests. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
 | Cooldown integrity | Unavailable storage versus an empty list, independent timers, selection identity, lost wake-up before or after a shield change and retry at the existing deadline | FlintUsageCooldownPolicyTests |
 | Saved rules | Failure while editing, separate retry and creation paths, readable labels and room for large text | FlintRuleReviewTests, FlintUIComponentRegressionTests, FlintRuleLayoutTests |
 | Group reuse | Review before replacement, revalidation of identity and contents, unsupported selections, an intervening lock, changed destination, unreadable storage and an independent copy | FlintRuleGroupTests, FlintRuleLayoutTests |
+| Rule values | Both cooldown presets, custom pairs, local decimal digits, invalid pasted text and overflow, bounds, five-minute daily increments and saved-zone guidance when traveling | FlintRuleNumberTests, FlintRuleLayoutTests |
 | Schedule timing | Saved time zones, device-local days, one-time expiry, overnight changes and independent countdowns for simultaneous rules | FlintScheduleDisplayTests, FlintScheduleWindowTests |
 | Seven-day preview | Merged and adjacent intervals, overnight carryover, unknown zones, distinct repeated hours, invalid rules and pending edits. The plan stays separate from protection status. | FlintScheduleWeekTests, FlintRuleLayoutTests |
 | Delayed block | A lost timer, failed clear, damaged durations, a newer owner, emergency recovery during a write and a retry that cannot extend the cycle | FlintDelayedBlockTests, FlintDelayedBlockShortcutTests, FlintRuleDeletionGuardTests |

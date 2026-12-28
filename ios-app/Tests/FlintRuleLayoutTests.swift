@@ -107,6 +107,31 @@ final class FlintRuleLayoutTests: XCTestCase {
         }
     }
 
+    func testQuickChoicesAndDailyAllowanceAdaptToLargeText() throws {
+        let choices = CooldownChoices(cycle: .constant(.init(usage: 5, block: 25)))
+        let preview = DailyBudgetPreview(minutes: 95, timeZoneID: "America/New_York")
+        let input = RuleValueButton(title: "Block for", display: "1440 min", spoken: "1440 minutes", action: {})
+        let levels = FlintSegmented(options: [(0, "Easy"), (1, "Harder"), (2, "Hardcore")], selection: .constant(2))
+        for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
+            let standard = try capture(choices, name: "Cycles", width: width, scheme: scheme)
+            let expanded = try capture(choices, name: "Cycles", width: width, scheme: scheme, size: .accessibility5)
+            XCTAssertGreaterThan(expanded.height, standard.height)
+        }
+        for width: CGFloat in [240, 275, 315, 335] {
+            for size: DynamicTypeSize in [.large, .xLarge, .xxxLarge, .accessibility5] {
+                let buttons = measure(choices, width: width, size: size)
+                let number = measure(input, width: width, size: size)
+                let daily = measure(preview, width: width, size: size)
+                let segments = measure(levels, width: width, size: size)
+                for frame in [buttons, number, daily, segments] {
+                    XCTAssertGreaterThanOrEqual(frame.height, 44)
+                    XCTAssertLessThanOrEqual(frame.width, width + 0.5)
+                }
+                if size >= .xxLarge { XCTAssertGreaterThanOrEqual(segments.height, 3 * 44) }
+            }
+        }
+    }
+
     func testRecoveryFitsBothPhoneWidthsAndGrowsAtLargeType() throws {
         for (width, scheme) in [(375.0, ColorScheme.light), (402.0, .dark)] {
             let content = VStack(alignment: .leading, spacing: 20) {

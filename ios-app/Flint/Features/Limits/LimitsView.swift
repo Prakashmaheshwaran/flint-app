@@ -343,42 +343,12 @@ struct LimitEditor: View {
                                 .padding(.top, 8)
                         }
 
-                        ZStack {
-                            Circle().stroke(FlintBrand.border, lineWidth: 12)
-                            Circle()
-                                .trim(from: 0, to: min(1, Double(minutes) / 120))
-                                .stroke(FlintBrand.emberText, style: StrokeStyle(lineWidth: 12, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                            VStack(spacing: 2) {
-                                Text(TodayView.duration(minutes: minutes)).flintNumber(44)
-                                Text("a day, then it rests").flintSecondary(12)
-                            }
+                        FlintCard {
+                            RuleCountControl(title: "Daily allowance", value: $minutes, range: 5...480, step: 5)
+                            FlintHairline().padding(.vertical, 8)
+                            DailyBudgetPreview(minutes: minutes, timeZoneID: original?.protection?.timeZoneID)
                         }
-                        .frame(width: 200, height: 200)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 22)
-                        .accessibilityElement(children: .combine)
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Daily allowance").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist)
-                                Text("\(minutes) min").font(FlintFont.display(24, relativeTo: .title2))
-                                    .monospacedDigit().foregroundStyle(FlintBrand.bone)
-                            }
-                            Spacer()
-                            HStack(spacing: 8) {
-                                Button { minutes = max(5, minutes - 5) } label: { Image(systemName: "minus").font(.system(size: 15, weight: .medium)) }
-                                    .buttonStyle(CircleIconButtonStyle(size: 44))
-                                    .accessibilityLabel("Five minutes less")
-                                Button { minutes = min(480, minutes + 5) } label: { Image(systemName: "plus").font(.system(size: 15, weight: .medium)) }
-                                    .buttonStyle(CircleIconButtonStyle(size: 44))
-                                    .accessibilityLabel("Five minutes more")
-                            }
-                        }
-                        .padding(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
-                        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
-                        .padding(.top, 18)
+                        .padding(.top, 16)
 
                         Text("When time runs out")
                             .font(FlintFont.text(14, weight: .semibold))
@@ -388,7 +358,6 @@ struct LimitEditor: View {
                         FlintSegmented(options: [(BreakLevel.easy, "Easy"), (.harder, "Harder"), (.hardcore, "Hardcore")],
                                        selection: $breakLevel)
                             .padding(.top, 10)
-                        Text("Rests until tomorrow (local midnight).").flintSecondary().padding(.top, 10).padding(.horizontal, 4)
 
                         if let onDelete, let existingID {
                             let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

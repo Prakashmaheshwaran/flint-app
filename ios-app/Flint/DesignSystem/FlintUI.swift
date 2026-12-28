@@ -255,7 +255,7 @@ struct CircleIconButtonStyle: ButtonStyle {
 /// Preset chip ("Reading 30m", duration choices). Selected = bone fill.
 struct ChipButtonStyle: ButtonStyle {
     var selected = false
-    var height: CGFloat = 40
+    var height: CGFloat = 44
     /// Fill the proposed width (equal-width choice rows).
     var stretch = false
     func makeBody(configuration: Configuration) -> some View {
@@ -322,14 +322,14 @@ struct EmberToggleStyle: ToggleStyle {
 struct FlintSegmented<Value: Hashable>: View {
     let options: [(value: Value, label: String)]
     @Binding var selection: Value
-    var height: CGFloat = 40
+    var height: CGFloat = 44
     var compact = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         // Full-width tracks stack their options at accessibility sizes: three labels side by
         // side ("Harder", "Hardcore", "Full Assist") broke mid-word.
-        let stacked = !compact && typeSize.isAccessibilitySize
+        let stacked = !compact && (typeSize.isAccessibilitySize || (options.count > 2 && typeSize >= .xxLarge))
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: compact ? 2 : 4))
         layout {
             ForEach(options, id: \.value) { option in

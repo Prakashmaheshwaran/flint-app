@@ -302,6 +302,10 @@ struct OpenLimitEditor: View {
 
                         FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                             RuleCountControl(title: "Opens per day", value: $opensAllowed, range: 1...20, unit: .opens)
+                            FlintHairline().padding(.vertical, 8)
+                            Text(RuleResetDescription.message(timeZoneID: original?.protection?.timeZoneID))
+                                .flintSecondary(14)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         VStack(alignment: .leading, spacing: 10) {

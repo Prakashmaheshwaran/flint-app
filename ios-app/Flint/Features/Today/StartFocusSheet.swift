@@ -293,7 +293,7 @@ struct StartFocusSheet: View {
             }
             .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
         }
-        .buttonStyle(ChipButtonStyle(selected: vm.durationMinutes == preset.minutes, height: 40))
+        .buttonStyle(ChipButtonStyle(selected: vm.durationMinutes == preset.minutes))
         .accessibilityLabel("\(preset.name), \(preset.minutes) minutes")
     }
 
