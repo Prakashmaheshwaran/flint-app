@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `3b4b1cf` passed 2,012 simulator tests with zero failures (2,013 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `067f55d` passed 2,023 simulator tests with zero failures (2,024 executed). One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks and verified all six privacy manifests.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -61,7 +61,9 @@ Five delayed-block regression tests (four new plus expanded busy-lock coverage) 
 
 Ten new/updated Focus Session and Pomodoro anti-bypass tests plus one delayed-block `observeArmed` sister-site test reproduced failures on `f539c4f` before the fixes (9/10 session/boot tests + 1/1 `observeArmed` test red; the new policy rest-window type test was verified after adding `FlintPlannedRestWindow`). After integrating `b4f2903` (Focus Session and Pomodoro anti-bypass guards), `52ec586` (delayed-block `observeArmed` unconfirmed-exit `needsRepair` latching), and `3b4b1cf` (hosted Glance layout assertions, full legacy ActivityKit decode checks, and `.timeLimit` Pro cooldown overlap shield copy), all 10 tests in `FlintSessionAntiBypassTests`, all 112 tests in `FlintDelayedBlockTests`, all 30 tests in `FlintGlanceTests`, and all 31 tests in `ShieldCopyTests` passed, and the full iOS gate passed 2,012 tests (2,013 executed) with one signed-host skip, zero failures and zero runtime UI warnings.
 
-Independent review remains open for the Focus Session and Pomodoro anti-bypass guards at `b4f2903`, the delayed-block `observeArmed` repair latching at `52ec586`, the tightened Glance/shield test coverage at `3b4b1cf`, and interrupted preset recovery. Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
+Seven additional Focus Session authority hotfix regression tests reproduced 28 assertion failures on `7cdfb7c` before the fix (covering post-reboot iOS 27 `boottime:` crash recovery, fail-closed corrupt future `saved.monotonic`, shifted `boottime:` tampered zero-remaining rejection, same-boot shifted ledger-outage recovery, interrupted Pomodoro carrier-repair `clockRearmCount` recovery, single-charge wall-ahead Pomodoro re-arm accounting, and bounded deferred reconcile). After integrating `067f55d`, all 20 tests in `FlintSessionAntiBypassTests` and all 9 tests in `FlintBootIdentityVerdictTests` passed, and the full iOS gate passed 2,023 tests (2,024 executed) with one signed-host skip, zero failures and zero runtime UI warnings.
+
+Independent review remains open for the Focus Session authority hotfix at `067f55d` and interrupted preset recovery (Scout closed `52ec586` and `3b4b1cf`). Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
 ## Device checks remain separate
 
