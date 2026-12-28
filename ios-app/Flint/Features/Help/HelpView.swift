@@ -13,6 +13,12 @@ struct HelpView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var pass = HelpView.initialPassStatus
     @State private var refreshToken = UUID()
+    @State private var showHardeningChecklist: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(initialShowHardeningChecklist: Bool = false) {
+        _showHardeningChecklist = State(initialValue: initialShowHardeningChecklist)
+    }
 
     var body: some View {
         ScrollView {
@@ -60,6 +66,49 @@ struct HelpView: View {
 
                 HelpSection(title: "Screen Time passcode") {
                     HelpParagraph("iOS has its own Screen Time passcode and Content & Privacy Restrictions in Settings → Screen Time. They’re separate from Flint: Flint can’t set, see or enforce them. Some people ask someone they trust to set the passcode.")
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            showHardeningChecklist.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(HelpHardeningChecklist.toggleTitle)
+                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .rotationEffect(.degrees(showHardeningChecklist ? 180 : 0))
+                                .accessibilityHidden(true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(showHardeningChecklist ? "Expanded" : "Collapsed")
+                    .accessibilityHint(
+                        showHardeningChecklist
+                            ? "Hides the iOS Settings checklist."
+                            : "Shows optional iOS Screen Time settings you can configure yourself."
+                    )
+                    .accessibilityIdentifier("help.hardening.toggle")
+
+                    if showHardeningChecklist {
+                        FlintHairline()
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(HelpHardeningChecklist.items) { item in
+                                HelpItem(
+                                    title: LocalizedStringKey(item.title),
+                                    text: LocalizedStringKey(item.detail)
+                                )
+                            }
+                        }
+                        .accessibilityIdentifier("help.hardening.list")
+                    }
                 }
 
                 FlintPrivacyNote(text: String(localized: "No account. No analytics. Your lists, rules and history stay on this iPhone."),
@@ -227,4 +276,38 @@ private struct HelpItem: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
+
+/// Optional, strictly factual checklist of iOS-level Screen Time settings that users can
+/// configure themselves. Never claims Flint controls, reads, or verifies iOS passcodes.
+enum HelpHardeningChecklist {
+    struct Item: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let path: String
+        let detail: String
+    }
+
+    static let toggleTitle = "Harden iOS Settings (optional)"
+
+    static let items: [Item] = [
+        Item(
+            id: "screen-time-passcode",
+            title: "Trusted Screen Time passcode",
+            path: "Settings → Screen Time → Lock Screen Time Settings",
+            detail: "In Settings → Screen Time → Lock Screen Time Settings, you can ask someone you trust to set the iOS Screen Time passcode so Screen Time access can’t be turned off casually. Flint never sets, reads, or verifies iOS Screen Time passcodes."
+        ),
+        Item(
+            id: "deleting-apps",
+            title: "Deleting Apps",
+            path: "Settings → Screen Time → Content & Privacy Restrictions → iTunes & App Store Purchases → Deleting Apps",
+            detail: "In Settings → Screen Time → Content & Privacy Restrictions → iTunes & App Store Purchases → Deleting Apps, choosing Don’t Allow restricts deleting any app on your iPhone even outside Flint’s App deletion setting. Results depend on iOS."
+        ),
+        Item(
+            id: "date-time-lock",
+            title: "Date & Time lock",
+            path: "Settings → Screen Time → Content & Privacy Restrictions → Location Services → System Services → Setting Time Zone",
+            detail: "In Settings → Screen Time → Content & Privacy Restrictions → Location Services → System Services → Setting Time Zone, choosing Don’t Allow helps prevent manual clock changes. Travel note: locking Date & Time can freeze automatic time-zone updates while traveling, so you may need to unlock it or expect schedules to stay on your previous time zone."
+        ),
+    ]
 }

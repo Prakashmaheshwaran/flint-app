@@ -585,6 +585,7 @@ struct FlintTodayCooldownCardState: Equatable {
         }
         let end = status.cooldownEnd
         let remaining = end.map { "\(FlintDisplayText.shortDuration(until: $0, from: now)) left" }
+        let spokenRemaining = end.map { "\(FlintDisplayText.spokenDuration(until: $0, from: now)) left" }
         let untilText = end.map { "Locked until \(FlintDisplayText.clockTime($0))" } ?? "Cooldown active"
         let detail = itemCount > 0
             ? "\(untilText) · \(FlintDisplayText.itemCount(itemCount))"
@@ -595,7 +596,7 @@ struct FlintTodayCooldownCardState: Equatable {
             title: title,
             subtitle: detail,
             pill: remaining,
-            spokenPill: remaining,
+            spokenPill: spokenRemaining,
             showsRestingScope: itemCount > 0
         )
     }
@@ -670,6 +671,9 @@ struct FlintDelayedBlockCardState: Equatable {
         let pill = isBlocking
             ? "\(FlintDisplayText.shortDuration(until: targetDate, from: now)) left"
             : "Starts in \(FlintDisplayText.shortDuration(until: targetDate, from: now))"
+        let spokenPill = isBlocking
+            ? "\(FlintDisplayText.spokenDuration(until: targetDate, from: now)) left"
+            : "Starts in \(FlintDisplayText.spokenDuration(until: targetDate, from: now))"
         let secondaryDetail = isBlocking
             ? "active until \(FlintDisplayText.clockTime(status.blockEnd))"
             : "starts at \(FlintDisplayText.clockTime(status.blockStart))"
@@ -679,7 +683,7 @@ struct FlintDelayedBlockCardState: Equatable {
             title: title,
             subtitle: subtitle,
             pill: pill,
-            spokenPill: pill,
+            spokenPill: spokenPill,
             secondaryIcon: isBlocking ? "lock.fill" : "clock",
             secondarySummary: "\(title) · \(secondaryDetail)"
         )

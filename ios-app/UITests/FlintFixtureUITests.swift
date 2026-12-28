@@ -487,9 +487,26 @@ final class FlintFixtureUITests: XCTestCase {
         let activeStatus = app.staticTexts["session.break.status"]
         XCTAssertTrue(activeStatus.waitForExistence(timeout: 5))
         XCTAssertEqual(activeStatus.label, "Break, 4 minutes left")
-        XCTAssertTrue(app.buttons["Resume now"].exists)
+        let resumeButton = app.buttons["session.break.resume"]
+        XCTAssertTrue(resumeButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(resumeButton.label, "Resume block now")
+        let endSessionButton = app.buttons["session.break.endSession"]
+        XCTAssertTrue(endSessionButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(endSessionButton.label, "End session")
         XCTAssertFalse(app.buttons["Take a 5-minute break"].exists)
         capture(accessibility ? "ebb-s01-active-break-ax5" : "ebb-s01-active-break-default")
+
+        if accessibility {
+            try reveal(endSessionButton)
+        }
+        try tap(endSessionButton)
+        let endAlert = app.alerts["End focus session?"]
+        XCTAssertTrue(endAlert.waitForExistence(timeout: 5))
+        let keepSessionButton = endAlert.buttons["Keep session"]
+        XCTAssertTrue(keepSessionButton.waitForExistence(timeout: 5))
+        try tap(keepSessionButton)
+        XCTAssertTrue(endAlert.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(resumeButton.exists)
 
         app.terminate()
         launch(accessibility: accessibility, extraArgs: ["-FlintUIPreviewSession", "easy", "-FlintUIPreviewEasyBreak", "cooldown"])

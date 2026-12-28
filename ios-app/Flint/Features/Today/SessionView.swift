@@ -2,6 +2,26 @@ import SwiftUI
 import UIKit
 import FlintCore
 
+enum SessionBreakActionLayout {
+    static let resumeButtonTitle = "Resume block now"
+
+    static func endButtonTitle(for level: BreakLevel) -> String? {
+        switch level {
+        case .easy: return "End session"
+        case .harder: return "End early"
+        case .hardcore: return nil
+        }
+    }
+
+    static func requiresEndConfirmationDialog(for level: BreakLevel) -> Bool {
+        level == .easy
+    }
+
+    static func breakStatusAccessibilityLabel(applicationPending: Bool, remaining: TimeInterval) -> String {
+        applicationPending ? "Applying break" : "Break, \(SessionView.spoken(remaining)) left"
+    }
+}
+
 /// A running session: remaining time, end time, single icon stack without duplicate overflow,
 /// release terms, and the exit controls permitted by the break level.
 struct SessionView: View {
@@ -38,6 +58,7 @@ struct SessionView: View {
     @State private var passRefreshID = UUID()
     @State private var lastObservedBreakID: String?
     @State private var breakHydrated = false
+    @State private var confirmingEndSessionDuringBreak = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var colorScheme
@@ -131,6 +152,12 @@ struct SessionView: View {
             Button("Cancel", role: .cancel, action: vm.cancelBreak)
             Button("Take a 5-minute break", action: vm.confirmBreak)
         } message: { Text(vm.breakPreview.message) }
+        .alert("End focus session?", isPresented: $confirmingEndSessionDuringBreak) {
+            Button("Keep session", role: .cancel) {}
+            Button("End session", role: .destructive, action: vm.stop)
+        } message: {
+            Text("Your break and focus session will end now. Blocked apps will stay accessible.")
+        }
         .sheet(isPresented: $showTightenSheet) {
             if let active = vm.active {
                 AddToSessionBlockSheet(
@@ -464,8 +491,17 @@ struct SessionView: View {
                 }
             }
 
-            breakStatusPreview(active)
-            breakRow(active)
+            if vm.resumingBreak {
+                Text("Applying protection")
+                    .flintSecondary(12)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("session.break.status")
+            } else if showsActiveBreakStatus {
+                activeBreakControls(active)
+            } else {
+                breakStatusPreview(active)
+                breakRow(active)
+            }
             if let error = vm.errorText {
                 Text(error).font(FlintFont.text(12)).foregroundStyle(FlintBrand.danger)
                     .fixedSize(horizontal: false, vertical: true)
@@ -696,36 +732,48 @@ struct SessionView: View {
         return "Break ended. Protection is back."
     }
 
-    @ViewBuilder private func breakStatusPreview(_ active: FlintActiveSession) -> some View {
-        if vm.resumingBreak {
-            Text("Applying protection").flintSecondary(12)
-                .accessibilityIdentifier("session.break.status")
-        } else if showsActiveBreakStatus {
-            let statusText = Text(vm.ordinaryBreak?.applicationPending == true ? "Applying break" : "Break · \(Self.clock(vm.breakRemaining)) left")
+    @ViewBuilder private func activeBreakControls(_ active: FlintActiveSession) -> some View {
+        let pending = vm.ordinaryBreak?.applicationPending == true
+        VStack(alignment: .leading, spacing: 12) {
+            Text(pending ? "Applying break" : "Break · \(Self.clock(vm.breakRemaining)) left")
                 .flintSecondary(12)
                 .monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("session.break.status")
                 .accessibilityLabel(
-                    vm.ordinaryBreak?.applicationPending == true
-                        ? "Applying break"
-                        : "Break, \(Self.spoken(vm.breakRemaining)) left"
+                    SessionBreakActionLayout.breakStatusAccessibilityLabel(
+                        applicationPending: pending,
+                        remaining: vm.breakRemaining
+                    )
                 )
-            let resumeButton = Button("Resume now", action: vm.resumeBreakNow)
-                .buttonStyle(GhostButtonStyle(height: 44))
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    statusText
-                    Spacer(minLength: 8)
-                    resumeButton
+
+            Button(SessionBreakActionLayout.resumeButtonTitle, action: vm.resumeBreakNow)
+                .buttonStyle(BoneButtonStyle())
+                .accessibilityIdentifier("session.break.resume")
+
+            if let endTitle = SessionBreakActionLayout.endButtonTitle(for: active.breakLevel) {
+                FlintHairline()
+                    .padding(.vertical, 2)
+
+                if SessionBreakActionLayout.requiresEndConfirmationDialog(for: active.breakLevel) {
+                    Button(endTitle) {
+                        confirmingEndSessionDuringBreak = true
+                    }
+                    .buttonStyle(QuietButtonStyle(color: FlintBrand.danger))
+                    .accessibilityIdentifier("session.break.endSession")
+                    .accessibilityHint("Asks for confirmation before ending this focus session.")
+                } else {
+                    Button(endTitle, action: vm.stop)
+                        .buttonStyle(QuietButtonStyle(color: FlintBrand.danger))
+                        .accessibilityIdentifier("session.break.endSession")
+                        .accessibilityHint(vm.stopPreview)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    statusText
-                    resumeButton
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else if vm.isInPomodoroRest {
+        }
+    }
+
+    @ViewBuilder private func breakStatusPreview(_ active: FlintActiveSession) -> some View {
+        if vm.isInPomodoroRest {
             EmptyView()
         } else if let cooldownLine = vm.breakCooldownStatusLine {
             Text(cooldownLine)

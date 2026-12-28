@@ -29,7 +29,7 @@ struct EditDelaySettingsRow: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings.editDelay.row")
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Edit Delay, \(rowValueText)")
+        .accessibilityLabel("Edit Delay, \(Self.spokenValueText(for: readState))")
         .accessibilityHint("Opens Voluntary Edit Delay settings for inactive rules.")
         .onAppear(perform: refresh)
         .onChange(of: scenePhase) { if $0 == .active { refresh() } }
@@ -55,6 +55,24 @@ struct EditDelaySettingsRow: View {
                 .foregroundStyle(readState == .unavailable ? FlintBrand.danger : FlintBrand.emberText)
                 .fixedSize(horizontal: false, vertical: true)
             FlintChevron()
+        }
+    }
+
+    static func spokenValueText(
+        for readState: FlintEditDelayReadState,
+        now: FlintLedgerInstant = FlintLedgerInstant(clock: .system)
+    ) -> String {
+        switch readState {
+        case .absent:
+            return "Off"
+        case .unavailable:
+            return "24-hour safety delay"
+        case let .loaded(config):
+            if let pending = config.pendingChange {
+                let remaining = pending.anchor.remaining(at: now)
+                return "Changing in \(FlintEditDelayFormatting.spokenRemaining(remaining))"
+            }
+            return config.duration.spokenLabel
         }
     }
 
@@ -107,6 +125,7 @@ struct EditDelaySettingsView: View {
     @State private var sampleRuleName = "Bedtime"
     @State private var sampleActiveEnd: Date?
     @State private var isPreviewMode = false
+    @State private var tickNow = Date()
     @Environment(\.scenePhase) private var scenePhase
 
     init(
@@ -213,6 +232,13 @@ struct EditDelaySettingsView: View {
                 readState = store.reconcileSetting()
             }
         }
+        .onReceive(Timer.publish(every: 15, on: .main, in: .common).autoconnect()) { tick in
+            guard let pending = readState.config?.pendingChange else { return }
+            tickNow = tick
+            if !isPreviewMode && pending.anchor.remaining(at: FlintLedgerInstant(clock: .system)) <= 0 {
+                readState = store.reconcileSetting()
+            }
+        }
     }
 
     private var unavailableCard: some View {
@@ -253,6 +279,7 @@ struct EditDelaySettingsView: View {
     }
 
     private func pendingSettingCard(_ pending: FlintEditDelayPendingSetting) -> some View {
+        let _ = tickNow
         let remaining = pending.anchor.remaining(at: FlintLedgerInstant(clock: .system))
         let displayRemaining = FlintEditDelayFormatting.displayRemaining(remaining)
         let spokenRemaining = FlintEditDelayFormatting.spokenRemaining(remaining)
@@ -299,8 +326,15 @@ struct EditDelaySettingsView: View {
         .accessibilityIdentifier("editDelay.setting.pending.card")
     }
 
+    static func durationRowAccessibilityHint(readState: FlintEditDelayReadState) -> String {
+        readState == .unavailable
+            ? "Unavailable while the 24-hour safety delay is active. Use Start 24-hour reset above."
+            : ""
+    }
+
     private var durationList: some View {
-        VStack(spacing: 0) {
+        let isUnavailable = readState == .unavailable
+        return VStack(spacing: 0) {
             ForEach(Array(FlintEditDelayDuration.allCases.enumerated()), id: \.element.id) { index, option in
                 let selected = currentDuration == option
                 Button {
@@ -309,7 +343,7 @@ struct EditDelaySettingsView: View {
                     HStack(spacing: 12) {
                         Text(option.label)
                             .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                            .foregroundStyle(FlintBrand.bone)
+                            .foregroundStyle(isUnavailable ? FlintBrand.mist : FlintBrand.bone)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         if selected {
@@ -327,12 +361,14 @@ struct EditDelaySettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(readState == .unavailable)
+                .disabled(isUnavailable)
                 .accessibilityLabel(option.spokenLabel)
+                .accessibilityHint(Self.durationRowAccessibilityHint(readState: readState))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("editDelay.option.\(option.rawValue)")
             }
         }
+        .opacity(isUnavailable ? 0.65 : 1)
         .padding(.horizontal, 16)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
@@ -418,7 +454,7 @@ struct EditDelaySettingsView: View {
             readState = .loaded(config)
             announce("Pending Edit Delay change queued.")
         case .interactiveOriginRequired, .unavailable:
-            inlineFeedback = "Couldn't update Edit Delay right now. Try again."
+            setInlineFeedback("Couldn't update Edit Delay right now. Try again.")
         }
     }
 
@@ -471,7 +507,7 @@ struct EditDelaySettingsView: View {
             NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
         case .confirmationRequired, .interactiveOriginRequired, .unavailable:
             readState = store.readState()
-            inlineFeedback = "Couldn't update Edit Delay right now. Try again."
+            setInlineFeedback("Couldn't update Edit Delay right now. Try again.")
         }
     }
 
@@ -491,8 +527,13 @@ struct EditDelaySettingsView: View {
             announce("Pending Edit Delay change cancelled.")
             NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil)
         default:
-            inlineFeedback = "Couldn't cancel the pending change right now."
+            setInlineFeedback("Couldn't cancel the pending change right now.")
         }
+    }
+
+    private func setInlineFeedback(_ message: String) {
+        inlineFeedback = message
+        UIAccessibility.post(notification: .announcement, argument: message)
     }
 
     private func announce(_ summary: String) {

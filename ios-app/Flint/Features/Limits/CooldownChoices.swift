@@ -20,6 +20,11 @@ struct CooldownCycle: Hashable {
 struct CooldownChoices: View {
     @Binding var cycle: CooldownCycle
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+
+    static func accessibilityHint(isEnabled: Bool) -> String {
+        isEnabled ? "Sets both values in this draft." : "Locked while this rule can’t be edited."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -45,28 +50,29 @@ struct CooldownChoices: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(option.usage) min use")
                         .font(FlintFont.text(16, weight: .bold, relativeTo: .headline))
-                        .foregroundStyle(FlintBrand.bone)
+                        .foregroundStyle(isEnabled ? FlintBrand.bone : FlintBrand.mist)
                     Text("\(option.block) min block")
                         .font(FlintFont.text(14, weight: .medium, relativeTo: .subheadline))
-                        .foregroundStyle(selected ? FlintBrand.emberText : FlintBrand.mist)
+                        .foregroundStyle(isEnabled ? (selected ? FlintBrand.emberText : FlintBrand.mist) : FlintBrand.stone)
                 }
                 .monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(selected ? FlintBrand.emberText : FlintBrand.mist)
+                    .foregroundStyle(isEnabled ? (selected ? FlintBrand.emberText : FlintBrand.mist) : FlintBrand.stone)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 16).fill(selected ? FlintBrand.ember.opacity(0.10) : FlintBrand.card))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(selected ? FlintBrand.emberText : FlintBrand.border))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(isEnabled && selected ? FlintBrand.emberText : FlintBrand.border))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(option.spoken)
-        .accessibilityHint("Sets both values in this draft.")
+        .accessibilityHint(Self.accessibilityHint(isEnabled: isEnabled))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

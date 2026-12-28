@@ -82,9 +82,14 @@ struct RuleCountControl: View {
     let range: ClosedRange<Int>
     var unit: Unit = .minutes
     var step = 1
+    var disabledHint: String = "Locked while this rule can’t be edited."
     enum Unit { case minutes, opens }
     @State private var editing: RuleNumberDraft?
     @Environment(\.isEnabled) private var isEnabled
+
+    static func disabledAccessibilityHint(isEnabled: Bool, disabledHint: String) -> String {
+        isEnabled ? "" : disabledHint
+    }
 
     private var draft: RuleNumberDraft { .init(original: value, range: range, step: step) }
 
@@ -145,6 +150,7 @@ struct RuleCountControl: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(title)
                 .accessibilityValue(spoken)
+                .accessibilityHint(Self.disabledAccessibilityHint(isEnabled: isEnabled, disabledHint: disabledHint))
         }
     }
 
@@ -158,6 +164,7 @@ struct RuleCountControl: View {
                 .frame(minHeight: 44)
                 .accessibilityLabel(title)
                 .accessibilityValue(spoken)
+                .accessibilityHidden(!isEnabled)
         }
     }
 }

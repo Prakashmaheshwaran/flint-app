@@ -13,9 +13,11 @@ struct PendingEditDelayCard: View {
     let onCancel: () -> Bool
 
     @State private var now = Date()
+    @State private var cancelError: String?
 
     private var remainingSeconds: TimeInterval {
-        pending.anchor.remaining(at: FlintLedgerInstant(clock: .system))
+        let _ = now
+        return pending.anchor.remaining(at: FlintLedgerInstant(clock: .system))
     }
 
     private var headlineText: String {
@@ -34,7 +36,12 @@ struct PendingEditDelayCard: View {
         }
     }
 
-    private var accessibilitySummary: String {
+    static func accessibilitySummary(
+        ruleName: String,
+        pending: FlintPendingEditDelay,
+        remainingSeconds: TimeInterval,
+        activeOccurrenceEnd: Date? = nil
+    ) -> String {
         var parts = ["Edit Delay active."]
         switch pending.status {
         case .readyForHostDelete:
@@ -48,13 +55,26 @@ struct PendingEditDelayCard: View {
                 parts.append("Waiting for active block to end.")
             }
         case .countingDown:
-            let spoken = FlintEditDelayFormatting.spokenRemaining(remainingSeconds)
-            parts.append("\(pending.actionNoun) ready in \(spoken).")
+            if pending.isCorrupt || !pending.isValid {
+                parts.append("\(pending.actionNoun) waiting for verification.")
+            } else {
+                let spoken = FlintEditDelayFormatting.spokenRemaining(remainingSeconds)
+                parts.append("\(pending.actionNoun) ready in \(spoken).")
+            }
         }
         if pending.anchor.reanchoredAfterReboot {
             parts.append("Your phone restarted, so the timer resumed from the last verified check.")
         }
         return parts.joined(separator: " ")
+    }
+
+    private var accessibilitySummary: String {
+        Self.accessibilitySummary(
+            ruleName: ruleName,
+            pending: pending,
+            remainingSeconds: remainingSeconds,
+            activeOccurrenceEnd: activeOccurrenceEnd
+        )
     }
 
     var body: some View {
@@ -102,11 +122,16 @@ struct PendingEditDelayCard: View {
             .accessibilityIdentifier("editDelay.pending.summary")
 
             let cancelButton = Button("Cancel pending change") {
+                cancelError = nil
                 if onCancel() {
                     UIAccessibility.post(
                         notification: .announcement,
                         argument: "Pending change for \(ruleName) cancelled."
                     )
+                } else {
+                    let message = "Couldn’t cancel the pending change right now. Try again."
+                    cancelError = message
+                    UIAccessibility.post(notification: .announcement, argument: message)
                 }
             }
             .buttonStyle(GhostButtonStyle(height: 44))
@@ -118,6 +143,7 @@ struct PendingEditDelayCard: View {
                 }
                 .buttonStyle(GhostButtonStyle(tint: FlintBrand.danger, height: 44))
                 .accessibilityIdentifier("editDelay.pending.deleteNow")
+                .accessibilityHint("Permanently deletes \(ruleName) now that Edit Delay has finished.")
 
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
@@ -132,6 +158,14 @@ struct PendingEditDelayCard: View {
                 }
             } else {
                 cancelButton
+            }
+
+            if let cancelError {
+                Text(cancelError)
+                    .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                    .foregroundStyle(FlintBrand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("editDelay.pending.cancelError")
             }
         }
         .padding(14)

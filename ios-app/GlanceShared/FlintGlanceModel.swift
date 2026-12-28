@@ -105,6 +105,7 @@ struct FlintGlancePresentation: Equatable {
     let nextStart: Date?
     let nextName: String?
     let historyValue: String
+    let spokenHistoryValue: String
     let historyNote: String?
     let checkedAt: Date?
 
@@ -187,19 +188,24 @@ struct FlintGlancePresentation: Equatable {
 
         let history = input.history
         if !calendar.isDate(date, inSameDayAs: history.readAt) || history.readAt > date {
-            historyValue = "Unavailable"; historyNote = "Open Flint to refresh"
+            historyValue = "Unavailable"; spokenHistoryValue = "Unavailable"; historyNote = "Open Flint to refresh"
         } else {
             switch history.availability {
             case .unavailable:
-                historyValue = "Unavailable"; historyNote = "Focus history unavailable"
+                historyValue = "Unavailable"; spokenHistoryValue = "Unavailable"; historyNote = "Focus history unavailable"
             case .empty:
-                historyValue = "No sessions yet"; historyNote = nil
+                historyValue = "No sessions yet"; spokenHistoryValue = "No sessions yet"; historyNote = nil
             case .degraded, .value:
                 let duration = history.seconds.map(Self.duration) ?? "No data"
+                let spoken = history.seconds.map(Self.spokenDuration) ?? "No data"
                 let supported = valid && !expired && !headlineExpired && !sessionExpired && !nextStarted
                 if history.inProgress {
                     historyValue = supported ? "\(duration) · in progress at update" : "\(duration) · as of update"
-                } else { historyValue = duration }
+                    spokenHistoryValue = supported ? "\(spoken), in progress at update" : "\(spoken), as of update"
+                } else {
+                    historyValue = duration
+                    spokenHistoryValue = spoken
+                }
                 if history.availability == .degraded { historyNote = "Some history couldn't be read" }
                 else if history.inProgress { historyNote = supported ? "In progress · as of update" : "Open Flint to refresh" }
                 else { historyNote = nil }
@@ -213,6 +219,20 @@ struct FlintGlancePresentation: Equatable {
         if seconds > 0 && minutes == 0 { return "<1m" }
         if minutes < 60 { return "\(minutes)m" }
         return minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes / 60)h \(minutes % 60)m"
+    }
+
+    static func spokenDuration(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "Unavailable" }
+        let minutes = Int(min(seconds / 60, Double(Int.max / 60)))
+        if seconds > 0 && minutes == 0 { return "under 1 minute" }
+        let hours = minutes / 60
+        let rest = minutes % 60
+        if hours == 0 {
+            return "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        let hourPart = "\(hours) \(hours == 1 ? "hour" : "hours")"
+        if rest == 0 { return hourPart }
+        return "\(hourPart) \(rest) \(rest == 1 ? "minute" : "minutes")"
     }
 
     static func sanitizedName(_ value: String) -> String {

@@ -17,32 +17,68 @@ struct SelectionSummaryRow: View {
     var categoryNote: LocalizedStringKey? = "A category includes every app in it."
     var maxIcons = 5
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+
+    static func accessibilityLabel(
+        emptyTitle: String,
+        verb: String,
+        counts: SelectionCounts,
+        categoryNote: String?
+    ) -> String {
+        if counts.total == 0 {
+            return "\(emptyTitle), apps, categories and sites"
+        }
+        if counts.categories > 0, let note = categoryNote, !note.isEmpty {
+            return "\(verb) \(counts.spokenSummary). \(note)"
+        }
+        return "\(verb) \(counts.spokenSummary)"
+    }
+
+    static func accessibilityHint(isEnabled: Bool) -> String {
+        isEnabled ? "Opens Apple’s picker" : ""
+    }
+
+    private var accessibilityLabelText: Text {
+        if counts.total == 0 {
+            return Text("\(Text(emptyTitle)), apps, categories and sites")
+        }
+        if counts.categories > 0, let categoryNote {
+            return Text("\(Text(verb)) \(counts.spokenSummary). \(Text(categoryNote))")
+        }
+        return Text("\(Text(verb)) \(counts.spokenSummary)")
+    }
 
     var body: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 if counts.total == 0 {
-                    Text(emptyTitle).flintRowTitle()
+                    Text(emptyTitle)
+                        .font(FlintFont.text(15, weight: .semibold))
+                        .foregroundStyle(isEnabled ? FlintBrand.bone : FlintBrand.mist)
                     Text("Apps, categories and sites").flintSecondary()
                 } else {
-                    Text("\(Text(verb)) \(counts.summary)").flintRowTitle()
+                    Text("\(Text(verb)) \(counts.summary)")
+                        .font(FlintFont.text(15, weight: .semibold))
+                        .foregroundStyle(isEnabled ? FlintBrand.bone : FlintBrand.mist)
                     if !typeSize.isAccessibilitySize { icons }
                     if counts.categories > 0, let categoryNote {
                         Text(categoryNote).flintSecondary()
                     }
-                    Text("Tap to change").flintSecondary()
+                    if isEnabled {
+                        Text("Tap to change").flintSecondary()
+                    }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            FlintChevron()
+            if isEnabled {
+                FlintChevron()
+            }
         }
         // One concise label instead of every visible line and separator.
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(counts.total == 0
-            ? Text("\(Text(emptyTitle)), apps, categories and sites")
-            : Text("\(Text(verb)) \(counts.spokenSummary)"))
-        .accessibilityHint(Text("Opens Apple’s picker"))
+        .accessibilityLabel(accessibilityLabelText)
+        .accessibilityHint(Self.accessibilityHint(isEnabled: isEnabled))
     }
 
     /// Keep one overflow count, even when only categories were selected.

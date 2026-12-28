@@ -4,6 +4,33 @@ import ManagedSettings
 import FlintCore
 import UIKit
 
+enum InstagramPresetActionHints {
+    static func chooseAppHint(permitsSetup: Bool, interactionDisabled: Bool) -> String {
+        if !permitsSetup { return "Allow Screen Time access above first." }
+        if interactionDisabled { return "Wait for the current check to finish." }
+        return ""
+    }
+
+    static func reviewAndEnableHint(
+        permitsSetup: Bool,
+        hasSelectedApp: Bool,
+        canEnable: Bool,
+        interactionDisabled: Bool
+    ) -> String {
+        if !permitsSetup { return "Allow Screen Time access above first." }
+        if !hasSelectedApp { return "Choose one app above first." }
+        if interactionDisabled { return "Wait for the current check to finish." }
+        if !canEnable { return "Review the status above before enabling." }
+        return ""
+    }
+
+    static func disableAtBoundaryHint(permitsSetup: Bool, interactionDisabled: Bool) -> String {
+        if !permitsSetup { return "Allow Screen Time access above first." }
+        if interactionDisabled { return "Wait for the current check to finish." }
+        return ""
+    }
+}
+
 @available(iOS 17.4, *)
 @MainActor
 struct InstagramPresetView: View {
@@ -66,6 +93,12 @@ struct InstagramPresetView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!status.access.permitsSetup || feedback.isInteractionDisabled)
+                    .accessibilityHint(
+                        InstagramPresetActionHints.chooseAppHint(
+                            permitsSetup: status.access.permitsSetup,
+                            interactionDisabled: feedback.isInteractionDisabled
+                        )
+                    )
                     Text("Pick exactly one app, without categories or websites. Verify the label above. Apple hides app identities from Flint, so this preset follows whichever app you choose.")
                 }
                 InstagramPresetCheckRow(feedback: feedback.checkFeedback, checkAgain: checkAgain)
@@ -124,6 +157,14 @@ struct InstagramPresetView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!canEnable || feedback.isInteractionDisabled)
+                    .accessibilityHint(
+                        InstagramPresetActionHints.reviewAndEnableHint(
+                            permitsSetup: status.access.permitsSetup,
+                            hasSelectedApp: FlintInstagram.selected(effectiveSelection) != nil,
+                            canEnable: canEnable,
+                            interactionDisabled: feedback.isInteractionDisabled
+                        )
+                    )
                 } else if let owner = status.id {
                     Button {
                         let latest = pollStatus()
@@ -148,6 +189,12 @@ struct InstagramPresetView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .disabled(!status.access.permitsSetup || feedback.isInteractionDisabled)
+                    .accessibilityHint(
+                        InstagramPresetActionHints.disableAtBoundaryHint(
+                            permitsSetup: status.access.permitsSetup,
+                            interactionDisabled: feedback.isInteractionDisabled
+                        )
+                    )
                 }
                 if let owner = status.id {
                     RuleDeletionActionRow(

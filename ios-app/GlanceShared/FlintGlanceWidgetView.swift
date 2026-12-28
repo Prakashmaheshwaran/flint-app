@@ -69,8 +69,7 @@ struct FlintGlanceWidgetView: View {
             } else {
                 parts.append("Next: open Flint to check.")
             }
-            let spokenHistory = model.historyValue.replacingOccurrences(of: " · ", with: ", ")
-            parts.append("Focused today: \(spokenHistory).")
+            parts.append("Focused today: \(model.spokenHistoryValue).")
             return parts.joined(separator: " ")
         default:
             return "Flint. \(model.title)."
