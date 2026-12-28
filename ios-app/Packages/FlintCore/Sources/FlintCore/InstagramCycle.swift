@@ -40,6 +40,10 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     // Optional for migration from the original repeating meter.
     var windows: [Window]?
     var pending: Bool?
+    /// Set once registration and shield projection have committed, while `flint.guard`
+    /// reconciliation is still pending confirmation (`3B-3`). Only this marker authorizes a
+    /// deferred removal-guard layer to clear `pending = false`.
+    var removalGuardPending: Bool?
     /// Persist exact displaced identities before native changes. A prefix is
     /// enough to route callbacks, never enough to authorize a stop.
     var displaced: Set<String>?
@@ -287,12 +291,37 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         return now.wall.addingTimeInterval(disableAt.timeIntervalSince(disableAnchor.wall) - elapsed)
     }
 
+    /// True when the active preset currently owns an armed or cooldown removal guard whose
+    /// `flint.guard` store reconciliation must succeed before `pending` may clear (`3B-3`).
+    var requiresRemovalGuard: Bool {
+        guard !installing, !retired, disabled != true else { return false }
+        return removalGuard == true
+            || allFiniteGuard != nil
+            || (cooling && (cooldownRemovalGuard == true || cooldownGuard != nil))
+    }
+
+    /// True when an active, non-cooling preset whose usage meter was previously registered no
+    /// longer observes that meter or its threshold event in OS inventory (including immediately
+    /// after post-reboot `guardAnchor` re-anchoring or a guard-retry `pending == true` state).
+    func shouldResetLostMeter(
+        authorized: Bool,
+        inventory: Set<String>,
+        hasEvent: Bool
+    ) -> Bool {
+        guard authorized, !installing, !retired, disabled != true,
+              usageRegistered, !cooling else {
+            return false
+        }
+        return !inventory.contains(meter) || !hasEvent
+    }
+
     mutating func disable() {
         disabled = true; disableAt = nil; disableAnchor = nil
         removeAt = nil; removalAnchor = nil
         allFiniteGuard = nil; cooldownGuard = nil
         removalGuard = nil; hardcoreGeneration = nil
         cooldownRemovalGuard = nil; cooldownHardcoreGeneration = nil
+        removalGuardPending = nil
         pending = true
     }
 
@@ -435,6 +464,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         }
         generation = UUID()
         usageRegistered = false
+        removalGuardPending = nil
         if windows?.isEmpty == false { windows?[0].generation = generation }
         wakeUnavailable = false
         carried = 0
@@ -447,7 +477,8 @@ struct InstagramCycle: Codable, Equatable, Sendable {
 
     mutating func commitRegistration(_ result: InstagramRegistration.Result,
                                      plan: InstagramRegistration,
-                                     observed: Set<String>) {
+                                     observed: Set<String>,
+                                     keepPendingForRemovalGuard: Bool = false) {
         var nextDisplaced = verifiedDisplaced.intersection(observed)
         let previousRetry = validRetryReceipt
         if let receipt = plan.retryReceipt,
@@ -493,10 +524,13 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         needsRepair = !result.ready
         wakeUnavailable = cooling && !result.wake
         usageRegistered = result.meter
-        pending = !Set(reservations).isDisjoint(with: observed)
+        let awaitingGuard = keepPendingForRemovalGuard && requiresRemovalGuard
+        removalGuardPending = awaitingGuard ? true : nil
+        pending = !Set(reservations).isDisjoint(with: observed) || awaitingGuard
     }
 
-    mutating func pruneAbsent(from observed: Set<String>) {
+    mutating func pruneAbsent(from observed: Set<String>,
+                              keepPendingForRemovalGuard: Bool = false) {
         if displaced != nil {
             let remaining = verifiedDisplaced.intersection(observed)
             self.displaced = remaining.isEmpty ? nil : remaining
@@ -509,7 +543,14 @@ struct InstagramCycle: Codable, Equatable, Sendable {
            !receipt.matches(owner: id, generation: generation) || !cooling || !observed.contains(receipt.name) {
             retryReceipt = nil
         }
+        let awaitingGuard = keepPendingForRemovalGuard && requiresRemovalGuard
+        if awaitingGuard {
+            removalGuardPending = true
+        } else {
+            removalGuardPending = nil
+        }
         if pending == true, !installing, !retired, disabled != true,
+           !awaitingGuard,
            Set(reservations).isDisjoint(with: observed) {
             pending = false
         }

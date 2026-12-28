@@ -395,48 +395,68 @@ struct AddToSessionBlockSheet: View {
         }
     }
 
+    struct CommitResolution: Equatable {
+        var shouldDismiss: Bool
+        var inlineError: String?
+        var announcement: String?
+    }
+
+    static func resolveCommit(
+        outcome: FlintSessionTightenOutcome,
+        activeAfterCommit: Bool
+    ) -> CommitResolution {
+        switch outcome {
+        case .applied, .appliedDeferredToFocus:
+            return .init(
+                shouldDismiss: true,
+                inlineError: nil,
+                announcement: SessionViewModel.tightenConfirmationText(for: outcome)
+            )
+        case .sessionEnded, .sessionChanged, .noActiveSession:
+            return .init(shouldDismiss: true, inlineError: nil, announcement: nil)
+        case .noNewTargets:
+            let message = "Everything you chose is already blocked in this session."
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case let .tokenCapExceeded(overflow):
+            return .init(shouldDismiss: false, inlineError: overflow.message, announcement: overflow.message)
+        case .ordinaryBreakActive:
+            let message = "Resume your session before adding more to block."
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case .notAuthorized:
+            let message = "Restore Screen Time access before adding more to block."
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case .recoverySuspended:
+            if !activeAfterCommit {
+                return .init(
+                    shouldDismiss: true,
+                    inlineError: nil,
+                    announcement: SessionViewModel.recoverySuspendedSessionEndedAnnouncement
+                )
+            }
+            let message = SessionViewModel.recoverySuspendedFallbackErrorText
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case .notAllowedForAllowList:
+            let message = "Adding more to block isn't available during an Allow List session."
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case .transitionBusy:
+            let message = "Flint is busy finishing another protection update. Try again in a moment."
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case .unavailable:
+            let message = "Couldn't update this session right now. Already blocked items stayed unchanged — try again."
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        }
+    }
+
     private func commitAdditions() {
         inlineError = nil
         let outcome = vm.tightenActiveBlockList(expectedSessionID: expectedSessionID, additions: additions)
-        switch outcome {
-        case .applied, .appliedDeferredToFocus:
-            if let message = SessionViewModel.tightenConfirmationText(for: outcome) {
-                UIAccessibility.post(notification: .announcement, argument: message)
-            }
+        let resolution = Self.resolveCommit(outcome: outcome, activeAfterCommit: vm.active != nil)
+        inlineError = resolution.inlineError
+        if let announcement = resolution.announcement {
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+        }
+        if resolution.shouldDismiss {
             onClose()
-        case .sessionEnded, .sessionChanged, .noActiveSession:
-            onClose()
-        case .noNewTargets:
-            let message = "Everything you chose is already blocked in this session."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
-        case let .tokenCapExceeded(overflow):
-            inlineError = overflow.message
-            UIAccessibility.post(notification: .announcement, argument: overflow.message)
-        case .ordinaryBreakActive:
-            let message = "Resume your session before adding more to block."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
-        case .notAuthorized:
-            let message = "Restore Screen Time access before adding more to block."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
-        case .recoverySuspended:
-            let message = "Resume protection before adding more to block."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
-        case .notAllowedForAllowList:
-            let message = "Adding more to block isn't available during an Allow List session."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
-        case .transitionBusy:
-            let message = "Flint is busy finishing another protection update. Try again in a moment."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
-        case .unavailable:
-            let message = "Couldn't update this session right now. Already blocked items stayed unchanged — try again."
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
         }
     }
 }

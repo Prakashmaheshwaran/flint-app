@@ -265,4 +265,134 @@ final class FlintSessionTighteningUITests: XCTestCase {
         XCTAssertTrue(eval.capOverflow.exceedsWebDomains)
     }
     #endif
+
+    // MARK: - 3B-4: .recoverySuspended sheet sync, updateActive(nil) hygiene, and Luma Part 1A contract
+
+    func test3B4_01_RecoverySuspendedSyncsLifecycleViewModelAndDismissesTightenSheetWithSingleAnnouncement() throws {
+        let session = activeSession(id: "tighten-recovery-1", level: .hardcore)
+        let frozen = try selection(apps: ["AppA"])
+        let added = try selection(apps: ["AppB"])
+        var storedActive: FlintActiveSession? = session
+
+        let vm = SessionViewModel(
+            initialSession: session,
+            observeLifecycle: true,
+            observeConfigurationChanges: false,
+            breakStatus: { .init() },
+            breakPreview: {
+                .init(
+                    kind: .easyCooldown(remaining: 300, remainingBreaks: 2),
+                    message: "Next break in 05:00 · 2 breaks left",
+                    statusLine: "Next break in 05:00 · 2 breaks left",
+                    remainingBreaks: 2
+                )
+            },
+            loadGroups: { [] },
+            loadActiveSelection: { id in id == session.id ? frozen : nil },
+            tightenBlockList: { _, _ in
+                // Emergency Pass reconciliation terminates the session on disk before returning .recoverySuspended.
+                storedActive = nil
+                return .recoverySuspended
+            },
+            readRemovalGuardOffPending: { _ in (false, nil) },
+            loadSleepAllowGroupID: { nil },
+            readActiveSession: { storedActive }
+        )
+        vm.refreshBreakStatus()
+        XCTAssertNotNil(vm.active)
+        XCTAssertEqual(vm.activeSelection, frozen)
+        XCTAssertTrue(vm.hasBreakCooldownAnchorForTesting)
+
+        let outcome = vm.tightenActiveBlockList(expectedSessionID: session.id, additions: added)
+        XCTAssertEqual(outcome, .recoverySuspended)
+        XCTAssertNil(vm.active, "3B4-01: lifecycle SessionViewModel must sync active to nil on .recoverySuspended")
+        XCTAssertNil(vm.activeSelection, "3B4-01: activeSelection must clear when session ends")
+        XCTAssertFalse(vm.hasBreakCooldownAnchorForTesting, "3B4-01: local break cooldown anchor must clear")
+
+        let resolution = AddToSessionBlockSheet.resolveCommit(outcome: outcome, activeAfterCommit: vm.active != nil)
+        XCTAssertTrue(resolution.shouldDismiss)
+        XCTAssertNil(resolution.inlineError)
+        XCTAssertEqual(
+            resolution.announcement,
+            "Protection is paused for Emergency Pass recovery, and this session ended."
+        )
+    }
+
+    func test3B4_03_UpdateActiveNilClearsActiveSelectionAndLocalBreakCooldownAnchor() throws {
+        let session = activeSession(id: "tighten-nil-1", level: .easy)
+        let frozen = try selection(apps: ["AppA"])
+        let vm = SessionViewModel(
+            initialSession: session,
+            observeLifecycle: false,
+            breakStatus: { .init() },
+            breakPreview: {
+                .init(
+                    kind: .easyCooldown(remaining: 420, remainingBreaks: 2),
+                    message: "Next break in 07:00 · 2 breaks left",
+                    statusLine: "Next break in 07:00 · 2 breaks left",
+                    remainingBreaks: 2
+                )
+            },
+            loadGroups: { [] },
+            loadActiveSelection: { _ in frozen }
+        )
+        vm.refreshBreakStatus()
+        XCTAssertNotNil(vm.active)
+        XCTAssertEqual(vm.activeSelection, frozen)
+        XCTAssertGreaterThan(vm.breakCooldownRemaining, 0)
+        XCTAssertTrue(vm.hasBreakCooldownAnchorForTesting)
+
+        vm.updateActive(nil)
+        XCTAssertNil(vm.active)
+        XCTAssertEqual(vm.remaining, 0)
+        XCTAssertNil(vm.activeSelection)
+        XCTAssertEqual(vm.breakCooldownRemaining, 0)
+        XCTAssertNil(vm.breakCooldownRemainingCount)
+        XCTAssertFalse(vm.hasBreakCooldownAnchorForTesting)
+    }
+
+    func test3B4_04_NonLifecycleStubKeepsTightenSheetOpenWithDangerFallbackAndZeroRawEmber() throws {
+        let session = activeSession(id: "tighten-stub-1", level: .hardcore)
+        let frozen = try selection(apps: ["AppA"])
+        let added = try selection(apps: ["AppB"])
+        let vm = SessionViewModel(
+            initialSession: session,
+            observeLifecycle: false,
+            breakStatus: { .init() },
+            breakPreview: { .unavailable },
+            loadGroups: { [] },
+            loadActiveSelection: { _ in frozen },
+            tightenBlockList: { _, _ in .recoverySuspended }
+        )
+
+        let outcome = vm.tightenActiveBlockList(expectedSessionID: session.id, additions: added)
+        XCTAssertEqual(outcome, .recoverySuspended)
+        XCTAssertEqual(vm.active?.id, session.id, "3B4-04: non-lifecycle stub must keep vm.active intact")
+
+        let resolution = AddToSessionBlockSheet.resolveCommit(outcome: outcome, activeAfterCommit: vm.active != nil)
+        XCTAssertFalse(resolution.shouldDismiss)
+        XCTAssertEqual(
+            resolution.inlineError,
+            "Protection is paused for Emergency Pass recovery. Resume protection in Flint first."
+        )
+        XCTAssertEqual(
+            resolution.announcement,
+            "Protection is paused for Emergency Pass recovery. Resume protection in Flint first."
+        )
+
+        // Static source guard: zero raw `FlintBrand.ember` foregrounds in AddToSessionBlockSheet.swift.
+        let sheetURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Flint/Features/Today/AddToSessionBlockSheet.swift")
+        let source = try String(contentsOf: sheetURL, encoding: .utf8)
+        let codeLines = source
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+        let rawEmberMatches = codeLines.components(separatedBy: "FlintBrand.ember")
+            .dropFirst()
+            .filter { !$0.hasPrefix("Text") }
+        XCTAssertTrue(rawEmberMatches.isEmpty, "AddToSessionBlockSheet must have 0 raw FlintBrand.ember foregrounds")
+    }
 }

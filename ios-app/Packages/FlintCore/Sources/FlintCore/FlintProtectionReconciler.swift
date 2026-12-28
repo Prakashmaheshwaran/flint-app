@@ -22,6 +22,64 @@ struct FlintOpenLimitProtectionLayer: FlintProtectionLayer {
     }
 }
 
+/// Pass-scoped gate capturing raw pre-observation anchor validity across every deletion-guard
+/// domain before any layer mutates or re-anchors clocks after a reboot (F5 / `3B-1`, `3B-2`).
+/// When any prior-boot or unreadable anchor is observed, matured host deletes stay deferred across
+/// the cold-launch burst (`.launch`, `.foreground`, `.configEdit`) until the post-repair dwell
+/// elapses on the same boot or an explicit `.manualRepair` runs.
+@MainActor
+final class FlintHostDeletePassGate {
+    nonisolated static let defaultPostRepairDwell: TimeInterval = 5.0
+
+    private(set) var allowed = false
+    private var repairHold: (bootID: String, monotonic: TimeInterval)?
+    private let postRepairDwell: TimeInterval
+
+    init(postRepairDwell: TimeInterval = defaultPostRepairDwell) {
+        self.postRepairDwell = postRepairDwell
+    }
+
+    func resetForPass() {
+        allowed = false
+    }
+
+    @discardableResult
+    func evaluate(
+        trigger: FlintProtectionTrigger,
+        rawAnchorsValid: Bool,
+        instant: FlintLedgerInstant
+    ) -> Bool {
+        guard let bootID = instant.bootID,
+              FlintClock.isValidBootID(bootID),
+              instant.monotonic.isFinite,
+              instant.monotonic >= 0 else {
+            allowed = false
+            return false
+        }
+        if !rawAnchorsValid {
+            repairHold = (bootID: bootID, monotonic: instant.monotonic)
+            allowed = false
+            return false
+        }
+        if let hold = repairHold {
+            guard FlintClock.isSameBootCandidate(hold.bootID, bootID),
+                  instant.monotonic >= hold.monotonic else {
+                repairHold = (bootID: bootID, monotonic: instant.monotonic)
+                allowed = false
+                return false
+            }
+            let elapsed = instant.monotonic - hold.monotonic
+            if trigger != .manualRepair && elapsed < postRepairDwell {
+                allowed = false
+                return false
+            }
+            repairHold = nil
+        }
+        allowed = true
+        return true
+    }
+}
+
 /// One lifecycle entry point for every layer. Task chaining also serializes across suspension
 /// points: a foreground request during launch waits for every launch layer to finish.
 @MainActor
@@ -30,7 +88,7 @@ public final class FlintProtectionReconciler {
     private let persist: (FlintProtectionObservation) -> Void
     private let publish: () -> Void
     private let now: () -> Date
-    private let prepare: () async -> Void
+    private let prepareTrigger: (FlintProtectionTrigger) async -> Void
     private let storageReady: () -> Bool
     private var tail: Task<FlintProtectionObservation, Never>?
 
@@ -44,7 +102,20 @@ public final class FlintProtectionReconciler {
         self.now = now
         self.persist = persist
         self.publish = publish
-        self.prepare = prepare
+        self.prepareTrigger = { _ in await prepare() }
+        self.storageReady = storageReady
+    }
+
+    init(layers: [any FlintProtectionLayer], now: @escaping () -> Date = Date.init,
+         persist: @escaping (FlintProtectionObservation) -> Void = { $0.save() },
+         storageReady: @escaping () -> Bool = { true },
+         prepareTrigger: @escaping (FlintProtectionTrigger) async -> Void,
+         publish: @escaping () -> Void = {}) {
+        self.layers = layers
+        self.now = now
+        self.persist = persist
+        self.publish = publish
+        self.prepareTrigger = prepareTrigger
         self.storageReady = storageReady
     }
 
@@ -76,7 +147,7 @@ public final class FlintProtectionReconciler {
                 return .init(observedAt: now(), trigger: trigger, domains: resultDomains)
             }
             guard storageReady() else { return await unavailable() }
-            await prepare()
+            await prepareTrigger(trigger)
             ranNonGuardLayer = true
             for layer in layers {
                 if layer.domain == "removalGuard" && ranRemovalGuard { continue }

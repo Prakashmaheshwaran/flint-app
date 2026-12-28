@@ -6448,4 +6448,71 @@ extension FlintDelayedBlockTests {
         XCTAssertTrue(finished.retiredStores.isEmpty)
         XCTAssertTrue(finished.retiredActivities.isEmpty)
     }
+
+    // MARK: - 3B-6 / 3B5-06: Expiry-boundary TOCTOU bounded single reconcile() retry
+
+    func test3B6_TriggerRetriesReconcileOnceWhenPriorBlockExpiresBetweenPreCheckAndTransaction() throws {
+        // 1. Start a 3m grace + 15m lock (1080s total) delayed block and advance to T+1079.8s.
+        let initialSelection = try nineAppsSelection()
+        let first = try controller().trigger(scopeName: "Social", selection: initialSelection, graceMinutes: 3, blockMinutes: 15).get()
+        guard case let .started(firstStatus) = first else {
+            return XCTFail("Expected initial delayed block to start")
+        }
+        advance(seconds: 1_079.8)
+
+        // 2. Advance the clock by +0.5s (across blockEnd at 1080s) right after pre-check's
+        //    `ledger.read()` observes `isActive == true`, inside `registeredActivities()` before `ledger.transaction`.
+        var env = makeEnv()
+        let baseRegistered = env.registeredActivities
+        var crossedBoundary = false
+        env.registeredActivities = {
+            if !crossedBoundary {
+                crossedBoundary = true
+                self.advance(seconds: 0.5)
+            }
+            return baseRegistered()
+        }
+
+        let second = try FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "Social", selection: initialSelection, graceMinutes: 3, blockMinutes: 15)
+            .get()
+        XCTAssertTrue(crossedBoundary)
+        guard case let .started(secondStatus) = second else {
+            return XCTFail("3B-6: boundary-crossing trigger must reconcile once and start cleanly, got \(second)")
+        }
+        XCTAssertNotEqual(secondStatus.id, firstStatus.id)
+        if case .grace = secondStatus.phase {} else {
+            XCTFail("Expected fresh delayed block to start in .grace phase, got \(secondStatus.phase)")
+        }
+
+        // 3. Corrupt delayedBlock structure must NEVER retry and must fail closed with .stateUnavailable
+        //    (and generic Open Flint recovery guidance).
+        try ledger().transaction { state in
+            state.delayedBlock?.graceSeconds = -60
+        }.get()
+        let corruptResult = controller().trigger(scopeName: "Social", selection: initialSelection, graceMinutes: 3, blockMinutes: 15)
+        XCTAssertEqual(corruptResult, .failure(.stateUnavailable))
+        XCTAssertEqual(
+            FlintDelayedBlockError.stateUnavailable.errorDescription,
+            "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
+        )
+
+        // 4. Emergency Pass recovery suspended must NEVER retry and must fail closed with .recoverySuspended.
+        try ledger().transaction { state in
+            state.delayedBlock = nil
+            let scope = FlintPassScope(revision: "rev-db", sessions: [], rules: [], stores: [])
+            let recovery = FlintPassRecovery(
+                operationID: "op-db-pass",
+                at: instant(),
+                scope: scope,
+                carrierName: FlintEmergencyPassController.carrierPrefix + "db"
+            )
+            _ = try state.consumePass(operationID: recovery.operationID, hasActiveCommitment: true, at: instant()).get()
+            state.emergencyRecovery = recovery
+            state.passLimitThresholds = [:]
+            state.passSuppressedFocusOwners = []
+        }.get()
+        let suspendedResult = controller().trigger(scopeName: "Social", selection: initialSelection, graceMinutes: 3, blockMinutes: 15)
+        XCTAssertEqual(suspendedResult, .failure(.recoverySuspended))
+    }
 }

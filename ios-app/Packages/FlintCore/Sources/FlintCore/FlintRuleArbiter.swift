@@ -633,10 +633,113 @@ final class FlintRuleArbiter {
         }
     }
 
+    static func ledgerDomainsRawAnchorsValidOnCurrentBoot(environment env: FlintRuleReloadEnvironment) -> Bool {
+        let instant = FlintLedgerInstant(clock: env.clock)
+        guard let boot = instant.bootID,
+              FlintClock.isValidBootID(boot),
+              instant.monotonic.isFinite, instant.monotonic >= 0,
+              instant.wall.timeIntervalSince1970.isFinite else {
+            return false
+        }
+        guard let defaults = env.defaults, defaults.ruleReadReady,
+              let ledger = env.ledger(),
+              case let .success(state) = ledger.peek() else {
+            return false
+        }
+        func rawInstantValid(_ anchor: FlintLedgerInstant) -> Bool {
+            guard anchor.wall.timeIntervalSince1970.isFinite,
+                  anchor.monotonic.isFinite, anchor.monotonic >= 0,
+                  anchor.monotonic <= instant.monotonic else {
+                return false
+            }
+            return FlintClock.isSameBootCandidate(anchor.bootID, boot)
+        }
+        var clock = instant.clock
+        clock.calendar = env.clock.calendar
+        let store = FlintGroupStore(projectionDefaults: defaults)
+        let session = store.loadActiveSession()
+        let recordPresent = store.hasActiveSessionRecord()
+        guard !(state.version >= 3 && state.sessionAuthority == nil),
+              !FlintSessionAuthority.recordIsUnavailable(
+                  session,
+                  recordPresent: recordPresent,
+                  authority: state.sessionAuthority,
+                  authorityVersion: state.sessionAuthorityVersion,
+                  clock: clock
+              ),
+              state.sessionAuthority.map({ !$0.provesIdle && $0.latest?.phase == .installing }) != true else {
+            return false
+        }
+        if let active = FlintSessionAuthority.observedProjection(session, authority: state.sessionAuthority, clock: clock) {
+            guard !active.id.isEmpty,
+                  active.remainingCheckpoint?.isValid != false,
+                  active.remainingCheckpoint?.timeUncertain != true,
+                  active.contractVersion == nil || active.contractVersion == FlintActiveSession.currentContractVersion,
+                  active.endsAt.map({ $0 > active.startedAt }) ?? (active.plannedDuration == nil) else {
+                return false
+            }
+            if active.endsAt != nil {
+                let anchorBoot = active.remainingCheckpoint?.bootID ?? active.bootSessionID
+                let anchorWall = active.remainingCheckpoint?.wall ?? active.startedAt
+                guard anchorWall.timeIntervalSince1970.isFinite,
+                      FlintClock.isSameBootCandidate(anchorBoot, boot),
+                      let start = active.remainingCheckpoint?.monotonic ?? active.monotonicStart,
+                      start.isFinite, start >= 0, start <= instant.monotonic else {
+                    return false
+                }
+            }
+        }
+        if let cooldowns = state.usageCooldowns {
+            guard cooldowns.hasValidStructure, cooldowns.retiredStores.isEmpty else { return false }
+            for rule in cooldowns.rules {
+                guard FlintUsageCooldownRule.isValidID(rule.id) else { return false }
+                if rule.enabled && !rule.retired && rule.cooling {
+                    guard rawInstantValid(rule.anchor), rule.carried.isFinite, rule.carried >= 0 else {
+                        return false
+                    }
+                } else if rule.cooling || rule.needsRepair || rule.pending || rule.wakeUnavailable {
+                    return false
+                }
+            }
+        }
+        if let block = state.delayedBlock {
+            guard block.hasValidStructure else { return false }
+            if !block.finished {
+                guard rawInstantValid(block.anchor) else { return false }
+            } else if block.needsRepair {
+                return false
+            }
+        }
+        if let cycle = state.instagram {
+            if cycle.installing || cycle.retired { return false }
+            if cycle.disabled == true {
+                guard cycle.pending == false, !cycle.needsRepair else { return false }
+            } else {
+                if let guardAnchor = cycle.guardAnchor {
+                    guard rawInstantValid(guardAnchor) else { return false }
+                } else {
+                    guard rawInstantValid(cycle.anchor) else { return false }
+                }
+                if cycle.cooling {
+                    guard rawInstantValid(cycle.anchor), cycle.carried.isFinite, cycle.carried >= 0 else {
+                        return false
+                    }
+                }
+                if cycle.disableAt != nil {
+                    guard let disableAnchor = cycle.disableAnchor, rawInstantValid(disableAnchor) else {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     static func allRuleDomainsRawAnchorsValidOnCurrentBoot(environment env: FlintRuleReloadEnvironment) -> Bool {
         domainRawAnchorsValidOnCurrentBoot(FlintScheduleRule.self, environment: env)
             && domainRawAnchorsValidOnCurrentBoot(FlintLimitRule.self, environment: env)
             && domainRawAnchorsValidOnCurrentBoot(FlintOpenLimitRule.self, environment: env)
+            && ledgerDomainsRawAnchorsValidOnCurrentBoot(environment: env)
     }
 
     private func rawAnchorsValidOnCurrentBoot<Rule: FlintGatedRule>(_ type: Rule.Type) -> Bool {

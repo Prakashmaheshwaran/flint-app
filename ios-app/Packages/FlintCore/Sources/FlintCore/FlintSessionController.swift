@@ -1002,7 +1002,18 @@ public final class FlintSessionController {
             throw FlintSessionError.startAlreadyEnded(sessionID: accepted.sessionID, outcome: accepted.outcome)
         }
         guard let beforeAuthority = persistence.authority(in: store) else { throw FlintSessionError.protectionStateUnavailable }
-        if let expectedRevision, beforeAuthority.revision != expectedRevision { throw FlintSessionError.staleStartRevision }
+        let effectiveExpectedRevision: UInt64?
+        if let expectedRevision {
+            if beforeAuthority.revision == expectedRevision {
+                effectiveExpectedRevision = expectedRevision
+            } else if beforeAuthority.allowsNaturalCompletionHandoff(fromPreparedRevision: expectedRevision) {
+                effectiveExpectedRevision = beforeAuthority.revision
+            } else {
+                throw FlintSessionError.staleStartRevision
+            }
+        } else {
+            effectiveExpectedRevision = nil
+        }
         let needsHardcoreConfirmation: Bool
         if case .allow(confirm: true) = FlintProtectionPolicy.decideStart(
             kind: kind, newTier: breakLevel, duration: committedDuration > 0 ? committedDuration : nil, capacityAvailable: true),
@@ -1203,7 +1214,7 @@ public final class FlintSessionController {
                 guard var authority = state.sessionAuthority else { throw FlintSessionAuthorityError.generationMismatch }
                 do {
                     try authority.install(session, selection: JSONEncoder().encode(sessionTargets), source: source,
-                        operationID: operationID, fingerprint: fingerprint, expectedRevision: expectedRevision,
+                        operationID: operationID, fingerprint: fingerprint, expectedRevision: effectiveExpectedRevision,
                         at: FlintLedgerInstant(clock: env.clock),
                         previousSelection: try previousSelection.map { try JSONEncoder().encode($0) })
                 } catch let error as FlintSessionAuthorityError {

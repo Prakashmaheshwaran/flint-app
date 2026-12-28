@@ -411,6 +411,52 @@ struct ExtendSessionSheet: View {
         }
     }
 
+    struct CommitResolution: Equatable {
+        var shouldDismiss: Bool
+        var inlineError: String?
+        var announcement: String?
+    }
+
+    static func resolveCommit(
+        outcome: FlintSessionExtendOutcome,
+        activeAfterCommit: Bool,
+        clock: FlintClock
+    ) -> CommitResolution {
+        switch outcome {
+        case let .extended(extended, _, addedMinutes):
+            let calendar = clock.calendar()
+            let now = clock.now()
+            let end = extended.stableLogicalEnd(clock: clock) ?? extended.endsAt ?? now
+            let timeText = Self.formattedTime(end, calendar: calendar)
+            let spokenEnd = calendar.isDate(end, inSameDayAs: now) ? timeText : "tomorrow, \(timeText)"
+            let unit = addedMinutes == 1 ? "minute" : "minutes"
+            return .init(
+                shouldDismiss: true,
+                inlineError: nil,
+                announcement: "Session extended by \(addedMinutes) \(unit). New end time \(spokenEnd)."
+            )
+        case .sessionEnded, .noActiveSession:
+            return .init(shouldDismiss: true, inlineError: nil, announcement: "This session ended.")
+        case .sessionChanged:
+            return .init(shouldDismiss: true, inlineError: nil, announcement: "Session updated.")
+        case .recoverySuspended:
+            if !activeAfterCommit {
+                return .init(
+                    shouldDismiss: true,
+                    inlineError: nil,
+                    announcement: SessionViewModel.recoverySuspendedSessionEndedAnnouncement
+                )
+            }
+            let message = SessionViewModel.recoverySuspendedFallbackErrorText
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        case .nonPositiveDuration, .durationCapExceeded, .openEndedSession, .notAllowedForPomodoro,
+             .ordinaryBreakActive, .removalGuardOffPending, .notAuthorized,
+             .transitionBusy, .armingFailed, .unavailable:
+            let message = SessionViewModel.extendErrorText(for: outcome)
+            return .init(shouldDismiss: false, inlineError: message, announcement: message)
+        }
+    }
+
     private func commitExtension() {
         guard let minutes = effectiveSelectedMinutes else {
             let message = SessionViewModel.extendErrorText(for: .nonPositiveDuration)
@@ -420,31 +466,17 @@ struct ExtendSessionSheet: View {
         }
         inlineError = nil
         let outcome = vm.extendActiveSession(expectedSessionID: expectedSessionID, additionalMinutes: minutes)
-        switch outcome {
-        case let .extended(extended, _, addedMinutes):
-            let calendar = vm.sessionClock.calendar()
-            let now = vm.sessionClock.now()
-            let end = extended.stableLogicalEnd(clock: vm.sessionClock) ?? extended.endsAt ?? now
-            let timeText = Self.formattedTime(end, calendar: calendar)
-            let spokenEnd = calendar.isDate(end, inSameDayAs: now) ? timeText : "tomorrow, \(timeText)"
-            let unit = addedMinutes == 1 ? "minute" : "minutes"
-            UIAccessibility.post(
-                notification: .announcement,
-                argument: "Session extended by \(addedMinutes) \(unit). New end time \(spokenEnd)."
-            )
+        let resolution = Self.resolveCommit(
+            outcome: outcome,
+            activeAfterCommit: vm.active != nil,
+            clock: vm.sessionClock
+        )
+        inlineError = resolution.inlineError
+        if let announcement = resolution.announcement {
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+        }
+        if resolution.shouldDismiss {
             onClose()
-        case .sessionEnded, .noActiveSession:
-            UIAccessibility.post(notification: .announcement, argument: "This session ended.")
-            onClose()
-        case .sessionChanged:
-            UIAccessibility.post(notification: .announcement, argument: "Session updated.")
-            onClose()
-        case .nonPositiveDuration, .durationCapExceeded, .openEndedSession, .notAllowedForPomodoro,
-             .ordinaryBreakActive, .removalGuardOffPending, .notAuthorized, .recoverySuspended,
-             .transitionBusy, .armingFailed, .unavailable:
-            let message = SessionViewModel.extendErrorText(for: outcome)
-            inlineError = message
-            UIAccessibility.post(notification: .announcement, argument: message)
         }
     }
 

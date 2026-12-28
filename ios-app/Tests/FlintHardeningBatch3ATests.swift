@@ -37,6 +37,9 @@ final class FlintHardeningBatch3ATests: XCTestCase {
         _ = h.install(sched)
         XCTAssertTrue(FlintDesiredRules.save([FlintLimitRule](), key: .limits, to: h.defaults))
         XCTAssertTrue(FlintDesiredRules.save([FlintOpenLimitRule](), key: .openLimits, to: h.defaults))
+        // Uninitialized/unreadable ledger must fail closed (`3B-1`).
+        XCTAssertFalse(FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment))
+        _ = try h.ledger.read().get()
 
         // ±1s NTP drift on iOS 27 boottime: fallback with non-decreasing monotonic must pass.
         h.boot = "boottime:1700000001"

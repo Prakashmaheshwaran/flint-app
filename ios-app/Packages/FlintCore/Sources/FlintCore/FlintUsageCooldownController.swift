@@ -194,7 +194,7 @@ public enum FlintDelayedBlockError: Error, Equatable, LocalizedError, Sendable {
         case .registrationFailed:
             return "iOS couldn’t schedule the delayed block. Try again or check Screen Time access in Flint."
         case .stateUnavailable:
-            return "Flint couldn’t read its protection state, so nothing was changed."
+            return "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
         }
     }
 }
@@ -1731,7 +1731,6 @@ public final class FlintDelayedBlockController {
         }
 
         let calendar = env.clock.calendar()
-        let inventory = env.registeredActivities()
 
         struct PassOperationIdentity: Equatable {
             let lastOperationID: String?
@@ -1746,59 +1745,73 @@ public final class FlintDelayedBlockController {
         enum TxOutcome {
             case created(FlintDelayedBlock, PassOperationIdentity)
             case alreadyActive(FlintDelayedBlock, FlintDelayedBlock.Phase)
+            case needsReconcile
             case failed(FlintDelayedBlockError)
         }
 
-        let txResult = FlintRemovalGuardSettings.withConsent(defaults: env.rulesEnvironment?.defaults) { consent in
-            return ledger.transaction { state -> TxOutcome in
-                let now = FlintLedgerInstant(clock: env.clock)
-                guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication,
-                      state.emergencyRecovery?.needsApplication(isRecovering: false) != true else {
-                    return .failed(.recoverySuspended)
-                }
-                guard state.delayedBlock?.hasValidStructure != false,
-                      state.usageCooldowns?.hasValidStructure != false else { return .failed(.stateUnavailable) }
-                if let existing = state.delayedBlock {
-                    guard !existing.finished || !existing.needsRepair else { return .failed(.stateUnavailable) }
-                    let phase = existing.phase(at: now)
-                    if phase.isActive {
-                        return .alreadyActive(existing, phase)
+        func attemptCreateTransaction() -> Result<TxOutcome, FlintLedgerError> {
+            let inventory = env.registeredActivities()
+            return FlintRemovalGuardSettings.withConsent(defaults: env.rulesEnvironment?.defaults) { consent in
+                ledger.transaction { state -> TxOutcome in
+                    let now = FlintLedgerInstant(clock: env.clock)
+                    guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication,
+                          state.emergencyRecovery?.needsApplication(isRecovering: false) != true else {
+                        return .failed(.recoverySuspended)
                     }
-                    guard existing.finished else { return .failed(.stateUnavailable) }
+                    guard state.delayedBlock?.hasValidStructure != false,
+                          state.usageCooldowns?.hasValidStructure != false else { return .failed(.stateUnavailable) }
+                    if let existing = state.delayedBlock {
+                        guard !existing.finished || !existing.needsRepair else { return .failed(.stateUnavailable) }
+                        let phase = existing.phase(at: now)
+                        if phase.isActive {
+                            return .alreadyActive(existing, phase)
+                        }
+                        if !existing.finished {
+                            return .needsReconcile
+                        }
+                    }
+                    var candidate = FlintDelayedBlock(
+                        scopeName: scopeName,
+                        selectionData: encoded,
+                        graceMinutes: graceMinutes,
+                        blockMinutes: blockMinutes,
+                        now: now,
+                        calendar: calendar
+                    )
+                    if let prior = state.delayedBlock {
+                        candidate.displaced.formUnion(prior.ownedNames)
+                    }
+                    // A second caller must not mistake the proposed record for proof of a shield.
+                    candidate.needsRepair = true
+                    let cap = FlintUsageCooldownRegistration.capacity(
+                        cooldowns: state.usageCooldowns ?? FlintUsageCooldownState(),
+                        delayedBlock: candidate,
+                        at: now,
+                        inventory: inventory
+                    )
+                    guard cap.fitsCurrentUnion else {
+                        return .failed(.capacityExceeded(used: cap.currentUnionCount, limit: cap.limit))
+                    }
+                    let originalPass = PassOperationIdentity(state)
+                    candidate.allFiniteGuard = consent.finite
+                    candidate.removalGuard = consent.hardcore
+                    candidate.hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
+                    state.delayedBlock = candidate
+                    return .created(candidate, originalPass)
                 }
-                var candidate = FlintDelayedBlock(
-                    scopeName: scopeName,
-                    selectionData: encoded,
-                    graceMinutes: graceMinutes,
-                    blockMinutes: blockMinutes,
-                    now: now,
-                    calendar: calendar
-                )
-                if let prior = state.delayedBlock {
-                    candidate.displaced.formUnion(prior.ownedNames)
-                }
-                // A second caller must not mistake the proposed record for proof of a shield.
-                candidate.needsRepair = true
-                let cap = FlintUsageCooldownRegistration.capacity(
-                    cooldowns: state.usageCooldowns ?? FlintUsageCooldownState(),
-                    delayedBlock: candidate,
-                    at: now,
-                    inventory: inventory
-                )
-                guard cap.fitsCurrentUnion else {
-                    return .failed(.capacityExceeded(used: cap.currentUnionCount, limit: cap.limit))
-                }
-                let originalPass = PassOperationIdentity(state)
-                candidate.allFiniteGuard = consent.finite
-                candidate.removalGuard = consent.hardcore
-                candidate.hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
-                state.delayedBlock = candidate
-                return .created(candidate, originalPass)
             }
         }
 
+        var txResult = attemptCreateTransaction()
+        if case .success(.needsReconcile) = txResult {
+            // Bounded single retry when a healthy prior block crosses `blockEnd` between the
+            // pre-check and `ledger.transaction` (`3B-6`). Corrupt/suspended state never retries.
+            guard reconcile().failures.isEmpty else { return .failure(.stateUnavailable) }
+            txResult = attemptCreateTransaction()
+        }
+
         switch txResult {
-        case .failure:
+        case .failure, .success(.needsReconcile):
             return .failure(.stateUnavailable)
         case let .success(.failed(err)):
             return .failure(err)

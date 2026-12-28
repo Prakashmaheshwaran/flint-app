@@ -86,6 +86,24 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
             && tombstone.generationRevision == latest.revision
     }
 
+    /// Permits a start prepared against running generation `preparedRevision` to hand off cleanly
+    /// when that exact generation genuinely completed naturally (`route == "completed"`) between
+    /// `prepareStartToken` and `startBlockNow`, while failing closed (`false`) on competing starts,
+    /// re-arms/extensions, or early/pass stops (`3B-5`, `SC-P1-05`).
+    public func allowsNaturalCompletionHandoff(fromPreparedRevision preparedRevision: UInt64) -> Bool {
+        guard provesIdle,
+              let latest,
+              let tombstone,
+              tombstone.route == FlintSessionEndRoute.completed.rawValue,
+              tombstone.generationRevision == preparedRevision,
+              latest.revision == preparedRevision,
+              preparedRevision < UInt64.max,
+              revision == preparedRevision + 1 else {
+            return false
+        }
+        return true
+    }
+
     public var isValid: Bool {
         guard revision < UInt64.max,
               acceptedStarts.count <= Self.startMemory, routeRequests.count <= Self.startMemory,

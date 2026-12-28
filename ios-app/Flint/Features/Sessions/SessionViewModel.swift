@@ -145,6 +145,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private let controller = FlintSessionController()
+    private let readActiveSession: () -> FlintActiveSession?
     private let notificationCenter: NotificationCenter
     private var timer: Timer?
     /// The saved group last applied, so a start from an unchanged preset is reported as one.
@@ -172,7 +173,8 @@ final class SessionViewModel: ObservableObject {
          tightenBlockList: ((String, FamilyActivitySelection) -> FlintSessionTightenOutcome)? = nil,
          extendSession: ((String, Int) -> FlintSessionExtendOutcome)? = nil,
          readRemovalGuardOffPending: ((FlintActiveSession) -> (pending: Bool, until: Date?))? = nil,
-         loadSleepAllowGroupID: (() -> String?)? = nil) {
+         loadSleepAllowGroupID: (() -> String?)? = nil,
+         readActiveSession: (() -> FlintActiveSession?)? = nil) {
         self.notificationCenter = notificationCenter
         readBreakStatus = breakStatus; readBreakPreview = breakPreview; observesLifecycle = observeLifecycle
         self.readNoticeAcknowledgement = readNoticeAcknowledgement; self.saveNoticeAcknowledgement = saveNoticeAcknowledgement
@@ -186,6 +188,7 @@ final class SessionViewModel: ObservableObject {
         let selectionLoader = loadActiveSelection ?? { FlintGroupStore()?.loadSessionSelection(sessionID: $0) }
         self.loadActiveSelection = selectionLoader
         let sessionController = self.controller
+        self.readActiveSession = readActiveSession ?? { sessionController.activeSession }
         self.tightenBlockListAction = tightenBlockList ?? { expectedSessionID, additions in
             sessionController.tightenBlockList(expectedSessionID: expectedSessionID, additions: additions)
         }
@@ -231,7 +234,7 @@ final class SessionViewModel: ObservableObject {
         pomodoroRounds = savedPomodoro.rounds
         pomodoroLongRestMinutes = savedPomodoro.longRestMinutes
         pomodoroLongRestEvery = savedPomodoro.longRestEvery
-        active = controller.activeSession
+        active = initialSession ?? self.readActiveSession()
         activeSelection = active.flatMap { selectionLoader($0.id) }
         #if DEBUG
         // `-FlintUIPreviewSession <easy|harder|hardcore>` shows a running session in the Simulator,
@@ -290,7 +293,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func syncActive() {
-        updateActive(controller.activeSession)
+        updateActive(readActiveSession())
     }
 
     /// Foreground/notification refresh must observe grant and selection changes even for the same session.
@@ -308,6 +311,8 @@ final class SessionViewModel: ObservableObject {
             pomodoroPhase = nil
             phaseRemaining = 0
             harderStop = nil
+            activeSelection = nil
+            clearLocalBreakCooldown()
             timer?.invalidate()
             if observesLifecycle { refreshCompletion() }
         } else {
@@ -624,7 +629,7 @@ final class SessionViewModel: ObservableObject {
             } else {
                 refreshActiveSelection()
             }
-        case .sessionChanged, .noActiveSession:
+        case .sessionChanged, .noActiveSession, .recoverySuspended:
             if observesLifecycle {
                 syncActive()
             } else {
@@ -632,7 +637,7 @@ final class SessionViewModel: ObservableObject {
             }
         case .ordinaryBreakActive:
             refreshBreakStatus()
-        case .noNewTargets, .notAllowedForAllowList, .notAuthorized, .recoverySuspended,
+        case .noNewTargets, .notAllowedForAllowList, .notAuthorized,
              .tokenCapExceeded, .transitionBusy, .unavailable:
             break
         }
@@ -774,7 +779,7 @@ final class SessionViewModel: ObservableObject {
                 syncActive()
                 refreshCompletion()
             }
-        case .sessionChanged, .noActiveSession:
+        case .sessionChanged, .noActiveSession, .recoverySuspended:
             if observesLifecycle {
                 syncActive()
             }
@@ -783,7 +788,7 @@ final class SessionViewModel: ObservableObject {
         case .removalGuardOffPending:
             refreshRemovalGuardOffPending()
         case .nonPositiveDuration, .durationCapExceeded, .openEndedSession, .notAllowedForPomodoro,
-             .notAuthorized, .recoverySuspended, .transitionBusy,
+             .notAuthorized, .transitionBusy,
              .armingFailed, .unavailable:
             break
         }
@@ -817,6 +822,11 @@ final class SessionViewModel: ObservableObject {
         return "Extended by \(addedMinutes) min · ends tomorrow, \(time)"
     }
 
+    static let recoverySuspendedSessionEndedAnnouncement =
+        "Protection is paused for Emergency Pass recovery, and this session ended."
+    static let recoverySuspendedFallbackErrorText =
+        "Protection is paused for Emergency Pass recovery. Resume protection in Flint first."
+
     static func extendErrorText(for outcome: FlintSessionExtendOutcome) -> String {
         switch outcome {
         case .extended:
@@ -835,7 +845,7 @@ final class SessionViewModel: ObservableObject {
         case .ordinaryBreakActive:
             return "Resume your session before extending it."
         case .recoverySuspended:
-            return "Resume protection before extending this session."
+            return Self.recoverySuspendedFallbackErrorText
         case .notAuthorized:
             return "Restore Screen Time access before extending this session."
         case .unavailable:
@@ -1052,6 +1062,7 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var breakCooldownRemaining: TimeInterval = 0
     @Published private(set) var breakCooldownRemainingCount: Int?
     private var breakCooldownAnchor: (monotonic: TimeInterval, remaining: TimeInterval)?
+    var hasBreakCooldownAnchorForTesting: Bool { breakCooldownAnchor != nil }
     var monotonicNow: () -> TimeInterval = { FlintClock.system.monotonic() }
     var sessionClock: FlintClock = .system
 

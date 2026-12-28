@@ -407,48 +407,153 @@ public enum FlintInstagram {
         if state.instagram != prior { state.instagram?.pending = true }
     }
 
+    /// Finalizes `pending` after an external removal-guard reconciliation pass (such as
+    /// `FlintProtectionReconciler`'s deferred Layer 8 after `prepare()` ran with
+    /// `reconcileRemovalGuard: false`). Clears `pending = false` only when `guardApplied == true`,
+    /// `removalGuardPending == true` (proving registration and shields already settled), and no
+    /// reservation slots remain in `observed`. If `guardApplied == false` and the active cycle
+    /// requires a removal guard, ensures `pending = true` so guard failures are never masked (`3B-3`).
+    @discardableResult
+    static func completeDeferredRemovalGuard(
+        guardApplied: Bool,
+        ledger: FlintProtectionLedger? = FlintProtectionLedger.appGroup(),
+        observedActivities: () -> Set<String> = { Set(DeviceActivityCenter().activities.map(\.rawValue)) }
+    ) -> Bool {
+        guard let ledger, case let .success(peeked) = ledger.peek(),
+              let cycle = peeked.instagram,
+              !cycle.installing, !cycle.retired, cycle.disabled != true else {
+            return true
+        }
+        guard cycle.requiresRemovalGuard else {
+            guard cycle.removalGuardPending == true else { return true }
+            let observed = observedActivities()
+            return (try? ledger.transaction { state -> Bool in
+                guard state.instagram == cycle else { return false }
+                state.instagram?.pruneAbsent(from: observed, keepPendingForRemovalGuard: false)
+                return state.instagram?.pending != true
+            }.get()) ?? false
+        }
+        if guardApplied {
+            guard cycle.removalGuardPending == true else { return cycle.pending != true }
+            let observed = observedActivities()
+            guard Set(cycle.reservations).isDisjoint(with: observed) else { return false }
+            return (try? ledger.transaction { state -> Bool in
+                guard state.instagram == cycle else { return false }
+                state.instagram?.pruneAbsent(from: observed, keepPendingForRemovalGuard: false)
+                return state.instagram?.pending != true
+            }.get()) ?? false
+        } else {
+            guard cycle.pending != true || cycle.removalGuardPending != true else { return false }
+            _ = ledger.transaction { state in
+                guard state.instagram == cycle else { return }
+                state.instagram?.pending = true
+                state.instagram?.removalGuardPending = true
+            }
+            return false
+        }
+    }
+
     static func reconcileAndVerify(activity: String? = nil, event: String? = nil,
                                    reconcileRemovalGuard: Bool = true) -> Bool {
+        let center = DeviceActivityCenter()
+        return reconcileAndVerify(
+            activity: activity,
+            event: event,
+            reconcileRemovalGuard: reconcileRemovalGuard,
+            ledger: FlintProtectionLedger.appGroup(),
+            now: { FlintLedgerInstant(clock: .system) },
+            currentCalendar: { .current },
+            withConsent: { body in
+                FlintRemovalGuardSettings.withConsent(defaults: .flintGroup) { consent in
+                    body(consent)
+                }
+            },
+            isAuthorized: { authorized },
+            isAllowed: { AuthorizationCenter.shared.authorizationStatus != .denied },
+            inventory: { Set(center.activities.map(\.rawValue)) },
+            hasMeterEvent: { meter, eventName in
+                center.events(for: .init(meter))[.init(eventName)] != nil
+            },
+            decodeToken: { data in
+                try? JSONDecoder().decode(ApplicationToken.self, from: data)
+            },
+            ensure: { monitor, token in
+                ensure(monitor, token: token, center: center)
+            },
+            applyShields: { plan, token in
+                apply(plan, token: token)
+            },
+            stop: { names in
+                FlintScheduling.stopMonitoring(Array(names))
+            },
+            reconcileGuard: {
+                FlintRemovalGuardReconciler.reconcile()
+            },
+            publish: {
+                FlintProtectionStatus.publishAfterCommit()
+            }
+        )
+    }
+
+    static func reconcileAndVerify<Token>(
+        activity: String? = nil,
+        event: String? = nil,
+        reconcileRemovalGuard: Bool = true,
+        ledger: FlintProtectionLedger?,
+        now: @escaping () -> FlintLedgerInstant,
+        currentCalendar: @escaping () -> Calendar,
+        withConsent: ((FlintRemovalGuardSettings.CaptureConsent) -> Result<FlintLedgerState, FlintLedgerError>) -> Result<FlintLedgerState, FlintLedgerError>,
+        isAuthorized: () -> Bool,
+        isAllowed: () -> Bool,
+        inventory: () -> Set<String>,
+        hasMeterEvent: (_ meter: String, _ event: String) -> Bool,
+        decodeToken: (Data) -> Token?,
+        ensure: (InstagramRegistration.Monitor, Token) -> Bool,
+        applyShields: (InstagramCycle.Shields, Token?) -> Bool,
+        stop: (Set<String>) -> Void,
+        reconcileGuard: () -> FlintRemovalGuardReconciler.Report,
+        publish: () -> Void
+    ) -> Bool {
         var removalGuardReconciled = false
-        defer { if reconcileRemovalGuard && !removalGuardReconciled { FlintRemovalGuardReconciler.reconcile() } }
-        guard let ledger = FlintProtectionLedger.appGroup(),
+        defer { if reconcileRemovalGuard && !removalGuardReconciled { _ = reconcileGuard() } }
+        guard let ledger,
               let first = try? ledger.peek().get() else { return false }
         guard let initial = first.instagram else { return true }
         if let activity, !admitsCallback(activity, for: initial) { return false }
-        let center = DeviceActivityCenter()
         for attempt in 0..<4 {
-            let advanced = FlintRemovalGuardSettings.withConsent(defaults: .flintGroup) { consent in
-                let now = FlintLedgerInstant(clock: .system)
-                let calendar = Calendar.current
+            let advanced = withConsent { consent in
+                let instant = now()
+                let calendar = currentCalendar()
                 return ledger.transaction { state -> FlintLedgerState in
-                    advanceState(&state, now: now, calendar: calendar, consent: consent,
+                    advanceState(&state, now: instant, calendar: calendar, consent: consent,
                                  activity: activity, threshold: attempt == 0 ? event : nil)
                     return state
                 }
             }
             guard let snapshot = try? advanced.get() else { return false }
             guard let cycle = snapshot.instagram, !cycle.installing else {
-                clearIfUnowned(ledger)
+                clearIfUnowned(ledger, applyShields: applyShields)
                 return snapshot.instagram == nil
             }
-            let gate = FlintPassRecoveryGate.evaluate(snapshot, at: .init(clock: .system))
+            let gate = FlintPassRecoveryGate.evaluate(snapshot, at: now())
             guard gate != .unavailable else { return false }
-            let token = try? JSONDecoder().decode(ApplicationToken.self, from: cycle.token)
+            let token = decodeToken(cycle.token)
             // Extensions can see .notDetermined before the authorization cache
             // hydrates. Never interpret that as a revocation of existing intent.
-            let allowed = AuthorizationCenter.shared.authorizationStatus != .denied
-            let inventory = Set(center.activities.map(\.rawValue))
+            let allowed = isAllowed()
+            let currentInventory = inventory()
             guard let latest = try? ledger.peek().get(), latest.instagram == cycle else { continue }
             if cycle.retired || cycle.disabled == true || !allowed {
-                guard apply(.clear, token: nil) else { continue }
+                guard applyShields(.clear, nil) else { continue }
                 if cycle.retired || cycle.disabled == true {
-                    FlintScheduling.stopMonitoring(Array(inventory.intersection(cycle.owned)))
-                    guard cycle.owned.isDisjoint(with: center.activities.map(\.rawValue)) else { continue }
+                    stop(currentInventory.intersection(cycle.owned))
+                    guard cycle.owned.isDisjoint(with: inventory()) else { continue }
                     guard case .success(true) = ledger.transaction({ state -> Bool in
                         guard state.instagram == cycle else { return false }
                         if cycle.retired { state.instagram = nil }
                         else {
                             state.instagram?.pending = false
+                            state.instagram?.removalGuardPending = nil
                             state.instagram?.retryReceipt = nil
                             state.instagram?.displaced = nil
                             state.instagram?.cleanup = nil
@@ -456,44 +561,55 @@ public enum FlintInstagram {
                         return true
                     }) else { continue }
                 }
-                FlintProtectionStatus.publishAfterCommit()
+                publish()
                 return cycle.retired || cycle.disabled == true
             }
             guard let token else { return false }
-            if authorized, cycle.usageRegistered, !cycle.cooling, cycle.pending != true,
-               !inventory.contains(cycle.meter) || center.events(for: .init(cycle.meter))[.init(cycle.event)] == nil {
+            if cycle.shouldResetLostMeter(
+                authorized: isAuthorized(),
+                inventory: currentInventory,
+                hasEvent: hasMeterEvent(cycle.meter, cycle.event)
+            ) {
                 // A lost OS counter cannot be restored. Retire its callback identity
-                // before starting a replacement, including after a reboot.
+                // before starting a replacement, including after a reboot (`3B-3`).
                 _ = ledger.transaction { state in
                     guard state.instagram == cycle else { return }
-                    state.instagram?.resetMeter(.init(clock: .system))
+                    state.instagram?.resetMeter(now())
                     state.instagram?.pending = true
+                    state.instagram?.removalGuardPending = nil
                 }
                 continue
             }
-            let registration = InstagramRegistration(cycle, calendar: .current, now: Date())
+            let registration = InstagramRegistration(cycle, calendar: currentCalendar(), now: now().wall)
             var expected = cycle
-            let settled = registration.replace(inventory: inventory, ensure: {
-                ensure($0, token: token, center: center)
+            let settled = registration.replace(inventory: currentInventory, ensure: {
+                ensure($0, token)
             }, project: { result in
                 guard let current = try? ledger.peek().get(), current.instagram == expected else { return false }
-                let now = FlintLedgerInstant(clock: .system)
-                let currentGate = FlintPassRecoveryGate.evaluate(current, at: now)
+                let instant = now()
+                let currentGate = FlintPassRecoveryGate.evaluate(current, at: instant)
                 guard currentGate != .unavailable, currentGate.permitsApplication == gate.permitsApplication,
-                      AuthorizationCenter.shared.authorizationStatus != .denied else { return false }
+                      isAllowed() else { return false }
                 let plan = InstagramCycle.shields(owner: cycle, enforcing: currentGate.permitsApplication,
-                    at: now, calendar: .current, nightReady: result.night,
+                    at: instant, calendar: currentCalendar(), nightReady: result.night,
                     meterReady: cycle.cooling ? result.wake : result.meter)
-                return apply(plan, token: token)
+                return applyShields(plan, token)
             }, commit: { result in
-                let observed = Set(center.activities.map(\.rawValue))
+                let observed = inventory()
                 guard result.keep.isSubset(of: observed) else { return false }
                 let saved = try? ledger.transaction { state -> InstagramCycle? in
-                    let now = FlintLedgerInstant(clock: .system)
+                    let instant = now()
                     guard state.instagram == expected,
-                          FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication == gate.permitsApplication,
-                          !cycle.cooling || cycle.elapsed(at: now) < InstagramCycle.cooldown else { return nil }
-                    state.instagram?.commitRegistration(result, plan: registration, observed: observed)
+                          FlintPassRecoveryGate.evaluate(state, at: instant).permitsApplication == gate.permitsApplication,
+                          !cycle.cooling || cycle.elapsed(at: instant) < InstagramCycle.cooldown else { return nil }
+                    // Keep `pending = true` (`removalGuardPending = true`) until `flint.guard`
+                    // reconciliation confirms `guardReport.applied == true` (`3B-3`).
+                    state.instagram?.commitRegistration(
+                        result,
+                        plan: registration,
+                        observed: observed,
+                        keepPendingForRemovalGuard: true
+                    )
                     return state.instagram
                 }.get()
                 guard let saved else { return false }
@@ -501,14 +617,14 @@ public enum FlintInstagram {
                 return true
             }, stop: { names in
                 guard let latest = try? ledger.peek().get(), latest.instagram == expected else { return }
-                FlintScheduling.stopMonitoring(Array(names))
+                stop(names)
             })
             if settled {
                 if expected.hasPendingCleanup || expected.pending == true {
-                    let observed = Set(center.activities.map(\.rawValue))
+                    let observed = inventory()
                     if let pruned = try? ledger.transaction({ state -> InstagramCycle? in
                         guard state.instagram == expected else { return nil }
-                        state.instagram?.pruneAbsent(from: observed)
+                        state.instagram?.pruneAbsent(from: observed, keepPendingForRemovalGuard: true)
                         return state.instagram
                     }).get() {
                         expected = pruned
@@ -517,38 +633,68 @@ public enum FlintInstagram {
                 var removalGuardOK = true
                 if reconcileRemovalGuard {
                     removalGuardReconciled = true
-                    let guardReport = FlintRemovalGuardReconciler.reconcile()
-                    if (expected.removalGuard == true || expected.allFiniteGuard != nil) && !guardReport.applied {
-                        removalGuardOK = false
-                        if let marked = try? ledger.transaction({ state -> InstagramCycle? in
+                    let guardReport = reconcileGuard()
+                    if expected.requiresRemovalGuard {
+                        if guardReport.applied {
+                            let observed = inventory()
+                            if let cleared = try? ledger.transaction({ state -> InstagramCycle? in
+                                guard state.instagram == expected else { return nil }
+                                state.instagram?.pruneAbsent(from: observed, keepPendingForRemovalGuard: false)
+                                return state.instagram
+                            }).get() {
+                                expected = cleared
+                            } else {
+                                removalGuardOK = false
+                            }
+                        } else {
+                            removalGuardOK = false
+                            if expected.pending != true || expected.removalGuardPending != true {
+                                if let marked = try? ledger.transaction({ state -> InstagramCycle? in
+                                    guard state.instagram == expected else { return nil }
+                                    state.instagram?.pending = true
+                                    state.instagram?.removalGuardPending = true
+                                    return state.instagram
+                                }).get() {
+                                    expected = marked
+                                }
+                            }
+                        }
+                    } else if expected.removalGuardPending == true {
+                        let observed = inventory()
+                        if let cleared = try? ledger.transaction({ state -> InstagramCycle? in
                             guard state.instagram == expected else { return nil }
-                            state.instagram?.pending = true
+                            state.instagram?.pruneAbsent(from: observed, keepPendingForRemovalGuard: false)
                             return state.instagram
                         }).get() {
-                            expected = marked
+                            expected = cleared
                         }
                     }
                 }
-                FlintProtectionStatus.publishAfterCommit()
+                publish()
                 guard removalGuardOK,
                       let final = try? ledger.peek().get(), final.instagram == expected,
-                      FlintPassRecoveryGate.evaluate(final, at: .init(clock: .system)) == .enforcing else { return false }
-                return !expected.needsRepair && !expected.wakeUnavailable && expected.pending != true
+                      FlintPassRecoveryGate.evaluate(final, at: now()) == .enforcing else { return false }
+                let pendingOK = reconcileRemovalGuard
+                    ? expected.pending != true
+                    : (expected.pending != true || (expected.requiresRemovalGuard && expected.removalGuardPending == true))
+                return !expected.needsRepair && !expected.wakeUnavailable && pendingOK
             }
             if let latest = try? ledger.peek().get(), latest.instagram?.id != cycle.id {
-                let stale = cycle.orphaned(in: Set(center.activities.map(\.rawValue)), current: latest.instagram)
-                FlintScheduling.stopMonitoring(Array(stale))
+                let stale = cycle.orphaned(in: inventory(), current: latest.instagram)
+                stop(stale)
             }
-            clearIfUnowned(ledger)
+            clearIfUnowned(ledger, applyShields: applyShields)
         }
         return false
     }
 
-    private static func clearIfUnowned(_ ledger: FlintProtectionLedger) {
+    private static func clearIfUnowned<Token>(
+        _ ledger: FlintProtectionLedger,
+        applyShields: (InstagramCycle.Shields, Token?) -> Bool
+    ) {
         guard let latest = try? ledger.peek().get(),
               latest.instagram == nil || latest.instagram?.installing == true else { return }
-        shield(InstagramCycle.nightStore, nil)
-        shield(InstagramCycle.cycleStore, nil)
+        _ = applyShields(.clear, nil)
     }
 
     private static func shield(_ name: String, _ token: ApplicationToken?) {

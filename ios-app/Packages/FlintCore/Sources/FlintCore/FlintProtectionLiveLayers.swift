@@ -50,15 +50,7 @@ extension FlintProtectionReconciler {
         return env
     }
 
-    /// Pass-scoped gate capturing raw pre-observation anchor validity across all three rule
-    /// domains (`.schedules`, `.limits`, `.openLimits`) before Layer 2 (`schedules`) can
-    /// re-anchor any domain after a reboot (F5 cross-domain protection).
-    @MainActor
-    private final class HostDeletePassGate {
-        var allowed = false
-    }
-
-    private static let hostDeletePassGate = HostDeletePassGate()
+    private static let hostDeletePassGate = FlintHostDeletePassGate()
 
     /// Shared across scenes as well as tabs. No view model owns protection startup.
     public static let shared = FlintProtectionReconciler(layers: [
@@ -115,10 +107,14 @@ extension FlintProtectionReconciler {
             FlintDelayedBlockController(environment: liveUsageDeferringGuard).reconcile(reconcileRemovalGuard: false)
         },
         FlintLiveProtectionLayer(domain: "removalGuard") { _ in
-            removalGuardReport(FlintRemovalGuardReconciler.reconcile())
+            let report = FlintRemovalGuardReconciler.reconcile()
+            if #available(iOS 17.4, *) {
+                _ = FlintInstagram.completeDeferredRemovalGuard(guardApplied: report.applied)
+            }
+            return removalGuardReport(report)
         }
-    ], storageReady: { FlintSleepPair.readyForReconciler(.flintGroup) }, prepare: {
-        hostDeletePassGate.allowed = false
+    ], storageReady: { FlintSleepPair.readyForReconciler(.flintGroup) }, prepareTrigger: { trigger in
+        hostDeletePassGate.resetForPass()
         // Establish positive rule initialization before session/pass startup creates its own
         // protection evidence. Existing installations and unavailable domains are untouched.
         if !FlintRuleStoreLock.prepareInitialization(environment: .live, timeout: 0) {
@@ -128,11 +124,16 @@ extension FlintProtectionReconciler {
                 _ = FlintRuleStoreLock.prepareInitialization(environment: .live)
             }.value
         }
-        // Snapshot pre-observation raw anchors across .schedules, .limits, and .openLimits
-        // BEFORE any layer can re-anchor a domain on this boot (F5).
-        hostDeletePassGate.allowed = await Task.detached(priority: .userInitiated) {
-            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: .live)
+        // Snapshot pre-observation raw anchors across ALL deletion-guard domains under
+        // `FlintRuleStoreLock` BEFORE `FlintInstagram.reconcile` or any layer can re-anchor
+        // or retire a domain after reboot (`3B-1`, `3B-2`). Fail closed on lock timeout.
+        let (rawAnchorsValid, instant) = await Task.detached(priority: .userInitiated) {
+            let valid = FlintRuleStoreLock.withLock(environment: .live) {
+                FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: .live)
+            } ?? false
+            return (valid, FlintLedgerInstant(clock: .system))
         }.value
+        hostDeletePassGate.evaluate(trigger: trigger, rawAnchorsValid: rawAnchorsValid, instant: instant)
         if #available(iOS 17.4, *) {
             await Task.detached(priority: .utility) {
                 FlintInstagram.reconcile(reconcileRemovalGuard: false)

@@ -174,6 +174,24 @@ struct FocusFilterController {
                 typingChallenge: request.breakLevel == .harder && FlintTypingChallengePreference.isEnabled
             )
             return true
+        } catch let FlintSessionError.capacityUnavailable(_, until) {
+            let reason: String
+            #if canImport(AppIntents)
+            reason = FlintShortcutsError.sessionAlreadyRunning(until: until).errorDescription
+                ?? "A focus session is already running. Flint runs one session at a time."
+            #else
+            if let until {
+                reason = "A focus session is already running until \(until.formatted(date: .omitted, time: .shortened)). Flint runs one session at a time."
+            } else {
+                reason = "A focus session is already running. Flint runs one session at a time."
+            }
+            #endif
+            FlintSessionHealth.recordRefusal(
+                action: .start,
+                name: Self.sessionName,
+                reason: reason
+            )
+            return false
         } catch {
             FlintSessionHealth.recordRefusal(
                 action: .start,

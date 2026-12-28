@@ -430,4 +430,96 @@ final class FlintSessionExtensionUITests: XCTestCase {
         }
         #endif
     }
+
+    // MARK: - 3B-4: ExtendSessionSheet .recoverySuspended lifecycle sync & stub fallback
+
+    func test3B4_02_RecoverySuspendedSyncsLifecycleViewModelAndDismissesExtendSheetWithSingleAnnouncement() throws {
+        let now = Date(timeIntervalSince1970: 1_793_206_800)
+        let clock = makeClock(now: now)
+        let session = makeSession(id: "ext-recovery-1", now: now, remainingMinutes: 30, level: .hardcore)
+        let frozen = try selection(apps: ["AppA"])
+        var storedActive: FlintActiveSession? = session
+
+        let vm = SessionViewModel(
+            initialSession: session,
+            observeLifecycle: true,
+            observeConfigurationChanges: false,
+            breakStatus: { .init() },
+            breakPreview: {
+                .init(
+                    kind: .easyCooldown(remaining: 240, remainingBreaks: 1),
+                    message: "Next break in 04:00 · 1 break left",
+                    statusLine: "Next break in 04:00 · 1 break left",
+                    remainingBreaks: 1
+                )
+            },
+            loadGroups: { [] },
+            loadActiveSelection: { id in id == session.id ? frozen : nil },
+            extendSession: { _, _ in
+                storedActive = nil
+                return .recoverySuspended
+            },
+            readRemovalGuardOffPending: { _ in (false, nil) },
+            loadSleepAllowGroupID: { nil },
+            readActiveSession: { storedActive }
+        )
+        vm.sessionClock = clock
+        vm.refreshBreakStatus()
+        XCTAssertNotNil(vm.active)
+        XCTAssertEqual(vm.activeSelection, frozen)
+        XCTAssertTrue(vm.hasBreakCooldownAnchorForTesting)
+
+        let outcome = vm.extendActiveSession(expectedSessionID: session.id, additionalMinutes: 15)
+        XCTAssertEqual(outcome, .recoverySuspended)
+        XCTAssertNil(vm.active, "3B4-02: lifecycle SessionViewModel must clear vm.active on .recoverySuspended")
+        XCTAssertNil(vm.activeSelection)
+        XCTAssertFalse(vm.hasBreakCooldownAnchorForTesting)
+
+        let resolution = ExtendSessionSheet.resolveCommit(
+            outcome: outcome,
+            activeAfterCommit: vm.active != nil,
+            clock: clock
+        )
+        XCTAssertTrue(resolution.shouldDismiss)
+        XCTAssertNil(resolution.inlineError)
+        XCTAssertEqual(
+            resolution.announcement,
+            "Protection is paused for Emergency Pass recovery, and this session ended."
+        )
+    }
+
+    func test3B4_04_NonLifecycleStubKeepsExtendSheetOpenWithDangerFallback() throws {
+        let now = Date(timeIntervalSince1970: 1_793_206_800)
+        let clock = makeClock(now: now)
+        let session = makeSession(id: "ext-stub-1", now: now, remainingMinutes: 30, level: .hardcore)
+        let vm = SessionViewModel(
+            initialSession: session,
+            observeLifecycle: false,
+            breakStatus: { .init() },
+            breakPreview: { .unavailable },
+            loadGroups: { [] },
+            loadActiveSelection: { _ in nil },
+            extendSession: { _, _ in .recoverySuspended }
+        )
+        vm.sessionClock = clock
+
+        let outcome = vm.extendActiveSession(expectedSessionID: session.id, additionalMinutes: 15)
+        XCTAssertEqual(outcome, .recoverySuspended)
+        XCTAssertEqual(vm.active?.id, session.id, "3B4-04: non-lifecycle stub must keep vm.active intact")
+
+        let resolution = ExtendSessionSheet.resolveCommit(
+            outcome: outcome,
+            activeAfterCommit: vm.active != nil,
+            clock: clock
+        )
+        XCTAssertFalse(resolution.shouldDismiss)
+        XCTAssertEqual(
+            resolution.inlineError,
+            "Protection is paused for Emergency Pass recovery. Resume protection in Flint first."
+        )
+        XCTAssertEqual(
+            resolution.announcement,
+            "Protection is paused for Emergency Pass recovery. Resume protection in Flint first."
+        )
+    }
 }

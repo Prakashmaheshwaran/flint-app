@@ -1107,6 +1107,271 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         ))
         _ = HelpView()
     }
+
+    // MARK: - AUTO-01 / 3B-5: Unattended Shortcut Chain Expiry-Boundary Hardening (foqos#645)
+
+    /// 3B5-01: When a timed session S1 genuinely expires between `prepareStartToken` (rev R) and
+    /// `startBlockNow` (rev R+1, tombstone route == "completed", generationRevision == R),
+    /// unattended Shortcuts (Easy, Harder, Hardcore), Pomodoro (1-round & multi-round), and
+    /// FocusFilterController hand off cleanly with strictly generic Lock Screen speech and
+    /// sibling ledger domains (Usage Cooldowns, Delayed Block) untouched.
+    func testAUTO01_3B5_01_ExpiryBoundaryHandoffSucceedsAcrossSessionPomodoroAndFocusFilter() throws {
+        // (a) StartSessionIntent path across Easy, Harder (preserving Wave 4 #4 typingChallenge), Hardcore.
+        for level in [BreakLevel.easy, .harder, .hardcore] {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-\(level.rawValue)")
+
+            // Seed sibling Usage Cooldown & Delayed Block to verify they stay completely untouched.
+            let siblingInstant = FlintLedgerInstant(clock: h.flintClock)
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(secondsFromGMT: 0)!
+            var siblingCooldown = FlintUsageCooldownRule(
+                name: "Sibling Cooldown",
+                selectionData: try JSONEncoder().encode(sel),
+                usageMinutes: 5, cooldownMinutes: 25, now: siblingInstant
+            )
+            siblingCooldown.cooling = true
+            let siblingDelayed = FlintDelayedBlock(
+                scopeName: "Sibling Delayed",
+                selectionData: try JSONEncoder().encode(sel),
+                graceMinutes: 3, blockMinutes: 15, now: siblingInstant, calendar: cal
+            )
+            _ = try h.ledger().read().get()
+            try h.ledger().transaction { state in
+                state.usageCooldowns = FlintUsageCooldownState(rules: [siblingCooldown])
+                state.delayedBlock = siblingDelayed
+            }.get()
+
+            // Start S1 (25m) with a private custom name.
+            let s1 = try h.controller.startBlockNow(
+                selection: sel, duration: 25 * 60, breakLevel: .hardcore, name: "Private Therapy",
+                source: .shortcut, origin: .shortcut, confirmed: true
+            )
+            // Advance to T+24m59s (1 second left -> still running when prepared).
+            h.now = h.now.addingTimeInterval(24 * 60 + 59)
+            h.monotonic += 24 * 60 + 59
+
+            let nextReq = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: level, name: "Focus")
+            let prepared = try FlintShortcutsRunner.prepare(
+                nextReq, source: .shortcut, controller: h.controller, selectionResolver: { _ in sel }
+            )
+            // Advance 2s across expiry boundary BEFORE startBlockNow executes.
+            h.now = h.now.addingTimeInterval(2)
+            h.monotonic += 2
+
+            let s2 = try FlintShortcutsRunner.start(
+                prepared, confirmed: level == .hardcore, controller: h.controller
+            )
+            XCTAssertNotEqual(s2.id, s1.id, "3B5-01: successor \(level.rawValue) session must start cleanly across expiry boundary")
+            XCTAssertEqual(s2.breakLevel, level)
+            XCTAssertEqual(h.store.active?.id, s2.id)
+
+            // Generic dialog never leaks prior custom name "Private Therapy" or counts.
+            let dialog = StartSessionIntent.resultDialog(endsAt: s2.endsAt, minutes: 30, replaying: false)
+            XCTAssertEqual(dialog, "Focus session started for 30 minutes.")
+            XCTAssertFalse(dialog.contains("Private Therapy"))
+
+            // Sibling ledger domains must remain completely untouched.
+            let finalState = try h.ledger().peek().get()
+            XCTAssertEqual(finalState.usageCooldowns?.rules, [siblingCooldown])
+            XCTAssertEqual(finalState.delayedBlock, siblingDelayed)
+        }
+
+        // (b) Monitor/reconcile completing S1 mid-handoff BEFORE startBlockNow runs + Pomodoro chain.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-pomo")
+            let s1 = try h.controller.startBlockNow(
+                selection: sel, duration: 20 * 60, breakLevel: .easy, name: "Old Session",
+                source: .shortcut, origin: .shortcut, confirmed: true
+            )
+            h.now = h.now.addingTimeInterval(19 * 60 + 59)
+            h.monotonic += 19 * 60 + 59
+
+            let plan = try XCTUnwrap(FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 2))
+            let req = FlintShortcutsRunner.pomodoroRequest(plan, appGroupID: nil, breakLevel: .harder)
+            let prepared = try FlintShortcutsRunner.prepare(
+                req, source: .pomodoro, pomodoro: plan, controller: h.controller, selectionResolver: { _ in sel }
+            )
+            // Advance past S1 expiry and simulate FlintMonitor completing S1 before startBlockNow.
+            h.now = h.now.addingTimeInterval(5)
+            h.monotonic += 5
+            _ = h.controller.reconcile()
+            XCTAssertNil(h.store.active)
+
+            let s2 = try FlintShortcutsRunner.start(prepared, confirmed: false, controller: h.controller)
+            XCTAssertNotEqual(s2.id, s1.id)
+            XCTAssertEqual(s2.pomodoro, plan)
+            XCTAssertEqual(h.store.active?.id, s2.id)
+        }
+
+        // (c) FocusFilterController (`replacing: false`) handoff when S1 crosses expiry between prepare and start.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-focus")
+            let s1 = try h.controller.startBlockNow(
+                selection: sel, duration: 15 * 60, breakLevel: .hardcore, name: "Deep Work",
+                source: .manual, origin: .appUI, confirmed: true
+            )
+            h.now = h.now.addingTimeInterval(14 * 60 + 59)
+            h.monotonic += 14 * 60 + 59
+
+            let token = try h.controller.prepareStartToken(
+                selection: sel, duration: 30 * 60, breakLevel: .harder,
+                name: FocusFilterController.sessionName, source: .focusFilter,
+                origin: .focusFilter, ownerID: FocusFilterController.ownerID,
+                replacing: false, route: FocusFilterController.startRoute, untilDeactivation: true
+            )
+            h.now = h.now.addingTimeInterval(3)
+            h.monotonic += 3
+            let s2 = try h.controller.startBlockNow(
+                selection: sel, duration: 30 * 60, breakLevel: .harder,
+                name: FocusFilterController.sessionName, source: .focusFilter,
+                origin: .focusFilter, ownerID: FocusFilterController.ownerID,
+                requestID: token.operationID, expectedRevision: token.expectedRevision,
+                replacing: false, confirmed: true
+            )
+            XCTAssertNotEqual(s2.id, s1.id)
+            XCTAssertEqual(s2.origin, FlintSessionOrigin.focusFilter.rawValue)
+        }
+    }
+
+    /// 3B5-02 (SC-P1-05): Competing start or non-completion stop (manualStop / emergency_pass) between
+    /// prepare and start MUST still fail closed with `.staleStartRevision` and strictly generic copy.
+    func testAUTO01_3B5_02_CompetingStartOrEarlyStopBetweenPrepareAndStartStillRejectsStaleRevision() throws {
+        // (a) Manual stop of Easy S1 between prepare and start -> .staleStartRevision.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-manual")
+            _ = try h.controller.startBlockNow(
+                selection: sel, duration: 25 * 60, breakLevel: .easy, name: "Private Name",
+                source: .manual, origin: .appUI, confirmed: true
+            )
+            let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: .easy, name: "Focus")
+            let prepared = try FlintShortcutsRunner.prepare(
+                req, controller: h.controller, selectionResolver: { _ in sel }
+            )
+            XCTAssertEqual(h.controller.requestStop(route: .manualStop, confirmed: true), .stopped)
+            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller)) { error in
+                XCTAssertEqual(error as? FlintSessionError, .staleStartRevision)
+                XCTAssertEqual(
+                    (error as? LocalizedError)?.errorDescription,
+                    "Protection changed while you were confirming. Review it and try again."
+                )
+                XCTAssertFalse(((error as? LocalizedError)?.errorDescription ?? "").contains("Private Name"))
+            }
+        }
+
+        // (b) Competing session replaces S1 (and even completes later) -> .staleStartRevision.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-compete")
+            _ = try h.controller.startBlockNow(
+                selection: sel, duration: 25 * 60, breakLevel: .easy, name: "S1",
+                source: .manual, origin: .appUI, confirmed: true
+            )
+            let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: .easy, name: "Focus")
+            let prepared = try FlintShortcutsRunner.prepare(
+                req, controller: h.controller, selectionResolver: { _ in sel }
+            )
+            // Competing session replaces S1 and later finishes naturally (different generationRevision!).
+            _ = try h.controller.startBlockNow(
+                selection: sel, duration: 10 * 60, breakLevel: .easy, name: "Competing",
+                source: .manual, origin: .appUI, replacing: true, confirmed: true, replacementConfirmed: true
+            )
+            h.now = h.now.addingTimeInterval(11 * 60)
+            h.monotonic += 11 * 60
+            _ = h.controller.reconcile()
+
+            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller)) { error in
+                XCTAssertEqual(error as? FlintSessionError, .staleStartRevision)
+            }
+        }
+    }
+
+    /// 3B5-03 & 3B5-04: Corrupt/unreadable storage, same-boot forward wall jump (remaining > 0),
+    /// and active/unapplied Emergency Pass recovery fail closed with generic recovery speech.
+    func testAUTO01_3B5_03_04_ClockJumpCorruptStorageAndEmergencyPassFailClosed() throws {
+        // (a) Same-boot forward wall jump past endsAt with monotonic remaining > 0 NEVER auto-ends S1.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-walljump")
+            let s1 = try h.controller.startBlockNow(
+                selection: sel, duration: 30 * 60, breakLevel: .hardcore, name: "Deep Work",
+                source: .manual, origin: .appUI, confirmed: true
+            )
+            // Jump wall clock +2h while monotonic only moves +10s (same boot).
+            h.now = h.now.addingTimeInterval(7_200)
+            h.monotonic += 10
+            let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 15, breakLevel: .easy, name: "Focus")
+            let prepared = try FlintShortcutsRunner.prepare(
+                req, controller: h.controller, selectionResolver: { _ in sel }
+            )
+            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller)) { error in
+                guard case .replacementDenied = error as? FlintSessionError else {
+                    return XCTFail("Same-boot wall jump must not auto-complete active Hardcore session, got \(error)")
+                }
+            }
+            XCTAssertEqual(h.store.active?.id, s1.id)
+        }
+
+        // (b) Active Emergency Pass (.suspended) fails closed BEFORE ending even an expired session.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-pass")
+            h.recoveryGateOverride = .suspended(until: h.now.addingTimeInterval(3_600))
+            let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 25, breakLevel: .easy, name: "Focus")
+            XCTAssertThrowsError(
+                try FlintShortcutsRunner.prepare(req, controller: h.controller, selectionResolver: { _ in sel })
+            ) { error in
+                XCTAssertEqual(error as? FlintSessionError, .resumeProtectionFirst)
+                let msg = (error as? LocalizedError)?.errorDescription ?? ""
+                XCTAssertTrue(msg.contains("open Flint"), "Expected generic Open Flint guidance, got: \(msg)")
+            }
+        }
+
+        // (c) Unavailable storage/recovery gate fails closed with generic Open Flint guidance.
+        do {
+            let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+            let sel = try sampleSelection("auto01-unavail")
+            h.recoveryGateOverride = .unavailable
+            let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 25, breakLevel: .easy, name: "Focus")
+            XCTAssertThrowsError(
+                try FlintShortcutsRunner.prepare(req, controller: h.controller, selectionResolver: { _ in sel })
+            ) { error in
+                XCTAssertEqual(error as? FlintSessionError, .protectionStateUnavailable)
+                let msg = (error as? LocalizedError)?.errorDescription ?? ""
+                XCTAssertTrue(msg.contains("Open Flint to check"), "Expected generic Open Flint guidance, got: \(msg)")
+            }
+        }
+    }
+
+    /// 3B5-05: Active session with remaining > 0 and custom name "Deep Work" under `replacing: false`
+    /// fails closed in both Shortcut and FocusFilterController with zero custom session name or counts.
+    func testAUTO01_3B5_05_ActiveSessionCapacityRefusalIsStrictlyGenericInShortcutsAndFocusFilter() throws {
+        let h = try ShortcutBoundaryHarness(); defer { h.tearDown() }
+        let sel = try sampleSelection("auto01-privacy")
+        let running = try h.controller.startBlockNow(
+            selection: sel, duration: 45 * 60, breakLevel: .hardcore, name: "Deep Work",
+            source: .manual, origin: .appUI, confirmed: true
+        )
+        let focus = FocusFilterController(
+            controller: h.controller,
+            selectionResolver: { _ in sel },
+            selectionCount: { _ in 1 },
+            prepareRecovery: { _ in .success(()) },
+            acknowledgeOff: { _ in .success(()) }
+        )
+        let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: .harder, name: "Focus")
+        XCTAssertFalse(focus.activate(req))
+        XCTAssertEqual(h.store.active?.id, running.id)
+
+        // Verify FocusFilterController maps capacityUnavailable to FlintShortcutsError.sessionAlreadyRunning
+        // so Lock Screen / Siri speech never speaks "Deep Work".
+        let mapped = FlintShortcutsError.sessionAlreadyRunning(until: running.endsAt).errorDescription ?? ""
+        XCTAssertFalse(mapped.contains("Deep Work"))
+        XCTAssertTrue(mapped.hasPrefix("A focus session is already running"))
+    }
 }
 
 // MARK: - Isolated Shortcut Boundary Harness
@@ -1127,6 +1392,7 @@ private final class ShortcutBoundaryHarness {
     var passReleaseCalls = 0
     var passResumeCalls = 0
     var failPassAfterCommit = false
+    var recoveryGateOverride: FlintPassRecoveryGate = .enforcing
 
     init() throws {
         suiteName = "flint.tests.shortcutBoundary.\(UUID().uuidString)"
@@ -1217,7 +1483,7 @@ private final class ShortcutBoundaryHarness {
             wait: { _ in },
             reconcileEmergencyPass: { true },
             prepareNewSession: { _ in .success(()) },
-            recoveryGate: { .enforcing },
+            recoveryGate: { [unowned self] in self.recoveryGateOverride },
             captureRemovalGuard: { false },
             reconcileRemovalGuard: {}
         ))
