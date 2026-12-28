@@ -24,7 +24,11 @@ struct TodayView: View {
     @State private var scheduleReadFailed = false
     @State private var showScheduleDetails = false
     @State private var showEmergencyPass = false
+    @State private var showBlockedStatus = false
     @State private var showUsageCooldowns = false
+    @State private var blockedPresentation = BlockedStatusPresentation.from(coverage: nil)
+    @State private var coverageRefreshAt: Date?
+    @State private var hasLoadedCoverage = false
     @State private var retry = RetryFeedback()
     @ObservedObject private var history = FocusHistoryModel.shared
     @State private var lastHistoryRefresh = Date.distantPast
@@ -65,8 +69,8 @@ struct TodayView: View {
                         if delayedReadFailed && liveGate.isEnforcing {
                             RuleReadFailureCard(list: .delayedBlock, retry: retryDelayedBlock)
                         }
-
                         nowSection
+                        whyBlockedRow
                         retry.label
 
                         if auth.isApproved {
@@ -101,6 +105,15 @@ struct TodayView: View {
                     }
                 )
             }
+            .sheet(isPresented: $showBlockedStatus) {
+                BlockedStatusSheet(
+                    onOpenRules: {
+                        showBlockedStatus = false
+                        onOpenRules()
+                    },
+                    onChanged: { reloadAll() }
+                )
+            }
             .task { reloadAll() }
             .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in
                 let sample = Date()
@@ -118,13 +131,17 @@ struct TodayView: View {
                 reloadAll()
             }
             .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { date in
-                if timeline.needsRefresh(at: date) {
+                if timeline.needsRefresh(at: date) || coverageRefreshAt.map({ date >= $0 }) == true {
+                    readLiveProtection(at: date)
+                    refreshHealth(Self.loadEvidence(), at: date)
+                    return
+                }
+                guard recoveryGate == readRecoveryGate() else {
                     readLiveProtection(at: date)
                     refreshHealth(Self.loadEvidence(), at: date)
                     return
                 }
                 now = date
-                recoveryGate = readRecoveryGate()
                 delayedBlock = readDelayedBlock(at: date)
                 let controller = FlintUsageCooldownController()
                 let saved = controller.rulesIfAvailable()
@@ -157,7 +174,8 @@ struct TodayView: View {
             health: health,
             observation: observation,
             at: now,
-            readFailed: scheduleReadFailed || cooldownReadFailed || delayedReadFailed,
+            readFailed: scheduleReadFailed || cooldownReadFailed || delayedReadFailed
+                || (hasLoadedCoverage && blockedPresentation.state == .unavailable),
             recoveryGate: recoveryGate
         )
         return ViewThatFits(in: .horizontal) {
@@ -254,12 +272,29 @@ struct TodayView: View {
         )
     }
 
+    static func allowsQuietNowCard(
+        authorized: Bool,
+        liveGate: FlintLiveProtectionGate,
+        scheduleReadFailed: Bool,
+        cooldownReadFailed: Bool,
+        delayedReadFailed: Bool,
+        blockedStatus: BlockedStatusPresentation?
+    ) -> Bool {
+        guard authorized, liveGate.isEnforcing,
+              !scheduleReadFailed, !cooldownReadFailed, !delayedReadFailed else {
+            return false
+        }
+        guard let blockedStatus else { return false }
+        return blockedStatus.allowsQuietIdle
+    }
+
     private var expiryRefreshDate: Date? {
         var extra = timeline.deadlines
         if let end = vm.active?.endsAt { extra.append(end) }
         if let delayed = delayedBlock, delayed.phase.isActive {
             extra.append(delayed.phase.isBlocking ? delayed.blockEnd : delayed.blockStart)
         }
+        if let coverageRefreshAt { extra.append(coverageRefreshAt) }
         return FlintExpiryRefreshSchedule.nextRefreshDate(
             now: now,
             recoveryGate: recoveryGate,
@@ -269,7 +304,9 @@ struct TodayView: View {
     }
 
     @ViewBuilder private var nowSection: some View {
-        if case let .suspendedRecovery(until) = liveGate {
+        if hasLoadedCoverage && blockedPresentation.isApplyingRecovery {
+            coverageNowCard(blockedPresentation)
+        } else if case let .suspendedRecovery(until) = liveGate {
             recoveryNowCard(until: until)
         } else if case .unavailable = liveGate {
             unavailableNowCard
@@ -285,7 +322,20 @@ struct TodayView: View {
             activeCooldownCard(repairCooling)
         } else if let delayed = delayedBlock, delayed.phase.isActive {
             activeDelayedBlockCard(delayed)
-        } else if !scheduleReadFailed && !cooldownReadFailed && !delayedReadFailed {
+        } else if hasLoadedCoverage && blockedPresentation.state == .unavailable {
+            unavailableNowCard
+        } else if hasLoadedCoverage, case let .recovery(until) = blockedPresentation.state, let until {
+            recoveryNowCard(until: until)
+        } else if hasLoadedCoverage && !blockedPresentation.allowsQuietIdle && blockedPresentation.state != .unauthorized {
+            coverageNowCard(blockedPresentation)
+        } else if Self.allowsQuietNowCard(
+            authorized: auth.isApproved,
+            liveGate: liveGate,
+            scheduleReadFailed: scheduleReadFailed,
+            cooldownReadFailed: cooldownReadFailed,
+            delayedReadFailed: delayedReadFailed,
+            blockedStatus: hasLoadedCoverage ? blockedPresentation : nil
+        ) {
             emptyNowCard
         }
     }
@@ -358,6 +408,9 @@ struct TodayView: View {
                         refreshHealth(Self.loadEvidence(), at: sample)
                     }
                     .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                    Button("Emergency Pass") { showEmergencyPass = true }
+                        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                        .accessibilityIdentifier("today.unavailable.emergencyPass")
                     Button("Manage in Rules", action: onOpenRules)
                         .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
                     Spacer(minLength: 0)
@@ -369,6 +422,9 @@ struct TodayView: View {
                         refreshHealth(Self.loadEvidence(), at: sample)
                     }
                     .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                    Button("Emergency Pass") { showEmergencyPass = true }
+                        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                        .accessibilityIdentifier("today.unavailable.emergencyPass")
                     Button("Manage in Rules", action: onOpenRules)
                         .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
                 }
@@ -377,6 +433,69 @@ struct TodayView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("today.unavailable.card")
+    }
+
+    private func coverageNowCard(_ status: BlockedStatusPresentation) -> some View {
+        let isIssue = status.state == .degraded || status.state == .unavailable
+        let visibleRows = Array(status.rows.prefix(3))
+        let overflowCount = max(0, status.rows.count - visibleRows.count)
+        return FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
+            liveCardHeader(
+                symbol: isIssue ? "exclamationmark.triangle" : "hourglass",
+                title: status.headline,
+                subtitle: status.bodyCopy,
+                pill: isIssue ? "Check" : (status.rows.allSatisfy(\.enforcing) ? "Active" : "Review"),
+                spokenPill: status.headline,
+                pillStyle: .quiet,
+                iconActive: !isIssue
+            )
+            if !visibleRows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    FlintHairline()
+                        .padding(.vertical, 2)
+                    ForEach(visibleRows) { row in
+                        secondarySourceRow(
+                            icon: row.isCooldown ? "timer" : "hourglass",
+                            text: "\(row.name) · \(row.timingDetail)",
+                            isIssue: isIssue
+                        )
+                    }
+                    if overflowCount > 0 {
+                        Text("+\(overflowCount) more in details")
+                            .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))
+                            .foregroundStyle(FlintBrand.stone)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if status.showsEmergencyPass {
+                guardedReleaseRow(manageTitle: "See details", manageAction: { showBlockedStatus = true })
+            } else {
+                Button("See details") { showBlockedStatus = true }
+                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
+                    .padding(.top, 2)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("today.coverage.card")
+    }
+
+    private var whyBlockedRow: some View {
+        Button { showBlockedStatus = true } label: {
+            FlintRow(
+                title: "Why is an app blocked?",
+                subtitle: hasLoadedCoverage ? blockedPresentation.entrySubtitle : "Check active rules, limits and overlaps",
+                chevron: true,
+                minHeight: 54,
+                showsDivider: false
+            )
+            .padding(.horizontal, 16)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("today.whyBlocked.button")
     }
 
     private func activeSessionCard(_ active: FlintActiveSession) -> some View {
@@ -609,8 +728,9 @@ struct TodayView: View {
         let extraEnforcingCooldowns = enforcingCoolingStatuses.filter { $0.id != excludingCooldownID }
         let extraRepairCooldowns = repairCoolingStatuses.filter { $0.id != excludingCooldownID }
         let showDelayed = includeDelayed && delayedBlock?.phase.isActive == true
+        let extraLimitsAndPreset = hasLoadedCoverage ? blockedPresentation.secondaryLimitAndPresetRows : []
 
-        if !extraSchedules.isEmpty || !extraEnforcingCooldowns.isEmpty || !extraRepairCooldowns.isEmpty || showDelayed {
+        if !extraSchedules.isEmpty || !extraEnforcingCooldowns.isEmpty || !extraRepairCooldowns.isEmpty || showDelayed || !extraLimitsAndPreset.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 FlintHairline()
                     .padding(.vertical, 2)
@@ -640,6 +760,12 @@ struct TodayView: View {
                         icon: delayedState.secondaryIcon,
                         text: delayedState.secondarySummary,
                         isIssue: delayedState.tone != .active
+                    )
+                }
+                ForEach(extraLimitsAndPreset) { row in
+                    secondarySourceRow(
+                        icon: row.isCooldown ? "timer" : "hourglass",
+                        text: "\(row.name) · \(row.timingDetail)"
                     )
                 }
             }
@@ -727,20 +853,42 @@ struct TodayView: View {
                 #endif
             }
             .tint(FlintBrand.emberText)
-            Button("Try again") {
-                #if DEBUG
-                let details = FlintStorageDiagnostics.capture { retryScheduleRead() }
-                if health.scheduleListFailure(readFailed: scheduleReadFailed) != nil {
-                    retry.storageDetails = details
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    scheduleRetryButton
+                    if auth.isApproved {
+                        Button("Emergency Pass") { showEmergencyPass = true }
+                            .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                            .accessibilityIdentifier("today.scheduleFailure.emergencyPass")
+                    }
+                    Spacer(minLength: 0)
                 }
-                #else
-                retryScheduleRead()
-                #endif
-                showScheduleDetails = true
-                retry.report(Self.retryOutcome(readFailed: scheduleReadFailed, health: health))
+                VStack(alignment: .leading, spacing: 8) {
+                    scheduleRetryButton
+                    if auth.isApproved {
+                        Button("Emergency Pass") { showEmergencyPass = true }
+                            .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                            .accessibilityIdentifier("today.scheduleFailure.emergencyPass")
+                    }
+                }
             }
-            .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
         }
+    }
+
+    private var scheduleRetryButton: some View {
+        Button("Try again") {
+            #if DEBUG
+            let details = FlintStorageDiagnostics.capture { retryScheduleRead() }
+            if health.scheduleListFailure(readFailed: scheduleReadFailed) != nil {
+                retry.storageDetails = details
+            }
+            #else
+            retryScheduleRead()
+            #endif
+            showScheduleDetails = true
+            retry.report(Self.retryOutcome(readFailed: scheduleReadFailed, health: health))
+        }
+        .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
     }
 
     private var emptyNowCard: some View {
@@ -1259,6 +1407,10 @@ struct TodayView: View {
         cooldownRules = snapshot.cooldownRules ?? []
         cooldownStatuses = snapshot.cooldownStatuses
         delayedBlock = snapshot.delayedBlock
+        let loadedCoverage = AppDetailLoader.coverage(now: snapshot.sampledAt)
+        blockedPresentation = BlockedStatusPresentation.from(coverage: loadedCoverage, now: snapshot.sampledAt)
+        coverageRefreshAt = loadedCoverage.flatMap(AppDetailLoader.refreshDate)
+        hasLoadedCoverage = true
     }
 
     private func readDelayedBlock(at date: Date) -> FlintDelayedBlockStatus? {
