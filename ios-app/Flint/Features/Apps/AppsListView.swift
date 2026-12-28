@@ -29,9 +29,9 @@ enum PickedTarget: Hashable, Identifiable {
 /// "Apps and sites": everything picked in a saved rule, limit or Open Limit, each linking to what
 /// covers it today. Categories are listed by their rules, not here — their members are opaque.
 struct AppsListView: View {
-    @State private var targets: [PickedTarget] = []
-    @State private var readable = true
-    @State private var categoriesPicked = false
+    @State private var inventory: AppTargetInventory?
+    @State private var hasLoaded = false
+    @State private var refreshAt: Date?
 
     var body: some View {
         ScrollView {
@@ -39,23 +39,25 @@ struct AppsListView: View {
                 Text("Apps and sites").flintTitle(28)
                     .accessibilityAddTraits(.isHeader)
                     .padding(.top, 8)
-                Text("Everything you’ve picked in a rule, limit or running session. Open one to see what covers it now.")
+                Text("Choose an app or site to see which rules apply and when each block ends.")
                     .flintSecondary(15)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
 
-                if !readable {
-                    Text("Flint can’t read its saved rules right now.")
-                        .flintSecondary(15)
+                if !hasLoaded {
+                    ProgressView().accessibilityLabel("Loading").padding(.top, 24)
+                } else if inventory == nil {
+                    RuleReadFailureCard(list: .appsAndSites, retry: load)
                         .padding(.top, 24)
-                } else if targets.isEmpty {
-                    Text("Apps and sites you add to schedules and limits appear here.")
+                } else if let inventory, inventory.targets.isEmpty {
+                    Text(inventory.categoriesPicked ? "Only categories are selected."
+                         : "Apps and sites from schedules, limits, cooldowns and running timers appear here.")
                         .flintSecondary(15)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 24)
-                } else {
+                } else if let inventory {
                     VStack(spacing: 0) {
-                        ForEach(targets) { target in
+                        ForEach(inventory.targets) { target in
                             NavigationLink { AppDetailView(target: target) } label: {
                                 HStack(spacing: 14) {
                                     FlintAppTile(target: target, size: 40)
@@ -76,8 +78,8 @@ struct AppsListView: View {
                     .overlay(alignment: .top) { FlintHairline() }
                     .padding(.top, 20)
                 }
-                if categoriesPicked {
-                    Text("Categories you picked aren’t listed: iOS doesn’t tell Flint which apps they contain.")
+                if inventory?.categoriesPicked == true {
+                    Text("iOS keeps the apps inside a category private. Flint can only list apps and sites you picked individually.")
                         .flintSecondary()
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 14)
@@ -89,43 +91,28 @@ struct AppsListView: View {
         .background(FlintGroundBackground())
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear(perform: load)
+        .modifier(AppProtectionRefresh(deadline: refreshAt, reload: load))
     }
 
     private func load() {
-        guard let store = FlintGroupStore() else {
-            readable = false
-            return
-        }
-        // Strict reads: a stored but undecodable list is "can't read", never an empty list.
-        guard let rules = store.loadRules(),
-              let limits = store.limitsIfAvailable(),
-              let opens = store.openLimitsIfAvailable() else {
-            readable = false
-            return
-        }
-        // The running session's frozen selection, so apps it blocks appear too. An Allow List
-        // session names the apps it keeps *available*, so its selection is not a blocked target
-        // set and must not be listed as one.
-        let active = store.loadActiveSession()
-        let session = active?.isAllowList == true
-            ? nil : active.flatMap { store.loadSessionSelection(sessionID: $0.id) }
-        let selections = rules.map(\.selection) + limits.map(\.selection) + opens.map(\.selection)
-            + (session.map { [$0] } ?? [])
-        var seen = Set<String>()
-        var result: [PickedTarget] = []
-        for selection in selections {
-            for token in selection.applicationTokens {
-                let target = PickedTarget.app(token)
-                if seen.insert(target.key).inserted { result.append(target) }
-            }
-            for token in selection.webDomainTokens {
-                let target = PickedTarget.site(token)
-                if seen.insert(target.key).inserted { result.append(target) }
-            }
-        }
+        let coverage = AppDetailLoader.coverage()
+        inventory = coverage.flatMap(AppTargetInventory.init)
+        refreshAt = coverage.flatMap(AppDetailLoader.refreshDate)
+        hasLoaded = true
+    }
+}
+
+/// Sorted only in memory to keep VoiceOver and navigation stable across refreshes.
+struct AppTargetInventory {
+    let targets: [PickedTarget]
+    let categoriesPicked: Bool
+
+    init?(_ coverage: FlintProtectionStatus.CoverageInputs) {
+        guard let selections = coverage.pickedSelectionsIfAvailable() else { return nil }
+        let picked = FlintSelectionUnion.uniqueSummary(from: selections)
+        let indexed = picked.targets.map { (key: $0.key, target: $0) }
+        guard Set(indexed.map(\.key)).count == indexed.count else { return nil }
+        targets = indexed.sorted { $0.key < $1.key }.map(\.target)
         categoriesPicked = selections.contains { !$0.categoryTokens.isEmpty }
-        targets = result
-        readable = true
     }
 }

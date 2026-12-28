@@ -27,6 +27,37 @@ final class FlintOpenCreditMigrationTests: XCTestCase {
                        "a wall date alone must not reset the imported period")
     }
 
+    func testObservedUsageFollowsCommittedCountNotLegacyZeroAndNeverRefillsOnAChangedDate() throws {
+        var state = imported(.value(try legacy(["app": 0])))
+        state.openCredits.counters["app"]?.used = 4
+        let original = state.openCredits
+        let usage = try XCTUnwrap(state.openCredits.observedUsage(for: "app", at: instant))
+        XCTAssertEqual(usage.used, 4)
+        XCTAssertEqual(usage.reset, now.addingTimeInterval(original.resetRemaining))
+        var later = instant
+        later.monotonic += 1
+        later.wall = now.addingTimeInterval(86_400)
+        XCTAssertEqual(state.openCredits.observedUsage(for: "app", at: later)?.used, 4)
+        XCTAssertNil(state.openCredits.observedUsage(for: "unknown", at: later))
+        later.monotonic = instant.monotonic + original.resetRemaining
+        XCTAssertNil(state.openCredits.observedUsage(for: "app", at: later))
+        XCTAssertEqual(state.openCredits, original)
+    }
+
+    func testUntrustedOrMissingCreditsNeverDisplayAZero() throws {
+        var state = imported(.value(try legacy(["app": 0])))
+        XCTAssertEqual(state.openCredits.observedUsage(for: "app", at: instant)?.used, 0)
+        var rebooted = instant
+        rebooted.bootID = "next-boot"
+        XCTAssertNil(state.openCredits.observedUsage(for: "app", at: rebooted))
+        state.openCredits.pendingTargets = ["app"]
+        XCTAssertNil(state.openCredits.observedUsage(for: "app", at: instant))
+        state.openCredits.pendingTargets = []
+        state.openCredits.counters["app"]?.used = -1
+        XCTAssertNil(state.openCredits.observedUsage(for: "app", at: instant))
+        XCTAssertNil(imported(.unreadable).openCredits.observedUsage(for: "app", at: instant))
+    }
+
     func testLegacyImportIdempotenceDoesNotReplaceConsumption() throws {
         var state = imported(.value(try legacy(["app": 2])))
         state.openCredits.counters["app"]?.used = 3

@@ -49,6 +49,39 @@ final class FlintProtectionStatusCurrentStateTests: XCTestCase {
         return value
     }
 
+    func testCoverageUsesOneObservationAndNeverReadsAPickerWithoutAnActiveSession() throws {
+        let (defaults, _) = try fixture()
+        var env = environment()
+        let fetch = env.loadLedgerState
+        var reads = 0
+        env.loadLedgerState = {
+            reads += 1
+            return fetch()
+        }
+        let observed = FlintProtectionStatus.currentCoverage(now: now, defaults: defaults, environment: env) { _ in
+            XCTFail("No session selection is needed")
+            return nil
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(observed.schedules.map(\.id), ["schedule"])
+        XCTAssertEqual(observed.protection.rules.map(\.id), ["schedule"])
+        XCTAssertTrue(observed.unavailableSources.isEmpty)
+        XCTAssertNotNil(observed.pickedSelectionsIfAvailable())
+    }
+
+    func testCoverageReportsEachMissingDomainWithoutReturningAnEmptyInventory() throws {
+        let (defaults, _) = try fixture()
+        defaults.set(Data([1, 2]), forKey: "flint.limits")
+        defaults.set(Data([1, 2]), forKey: "flint.openLimit.rules")
+        let missing = FlintProtectionStatus.currentCoverage(now: now, defaults: defaults, environment: environment()) { _ in nil }
+        XCTAssertTrue(missing.protection.recordUnreadable)
+        XCTAssertEqual(missing.unavailableSources, [.timeLimits, .openLimits])
+        XCTAssertNil(missing.pickedSelectionsIfAvailable())
+        let lost = FlintProtectionStatus.currentCoverage(now: now, defaults: nil, environment: environment()) { _ in nil }
+        XCTAssertEqual(lost.unavailableSources, [.protection])
+        XCTAssertNil(lost.pickedSelectionsIfAvailable())
+    }
+
     func testScheduleWithoutManualSessionHasNoApplicableDurationAnchorAndPublishesProtected() throws {
         let (defaults, _) = try fixture()
         let inputs = FlintProtectionStatus.currentInputs(now: now, defaults: defaults,

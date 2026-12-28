@@ -57,6 +57,7 @@ extension FlintProtectionStatus {
         public var hasActiveSessionRecord: () -> Bool
         public var loadArmingHealth: () -> FlintArmingHealth
         public var loadLedgerState: () -> FlintLedgerState?
+        fileprivate var observeCoverage: ((CoverageInputs) -> Void)?
 
         public init(authorized: @escaping () -> Bool?, registeredActivities: @escaping () -> Set<String>,
                     clock: FlintClock,
@@ -144,6 +145,29 @@ extension FlintProtectionStatus {
         return snapshot
     }
 
+    /// Keep the app list and rule status on the same read. Re-reading desired rules
+    /// after a concurrent edit could otherwise pair a timer with a different target.
+    public static func currentCoverage(
+        now: Date = Date(), defaults: UserDefaults? = .flintGroup,
+        environment: ObservationEnvironment = .system,
+        loadSelection: (String) -> FamilyActivitySelection?
+    ) -> CoverageInputs {
+        var observed: CoverageInputs?
+        var source = environment
+        source.observeCoverage = { observed = $0 }
+        let inputs = currentInputs(now: now, defaults: defaults, environment: source)
+        guard var result = observed else {
+            var missing = CoverageInputs(protection: inputs)
+            missing.unavailableSources = [.protection]
+            return missing
+        }
+        if let session = inputs.activeSession?.session {
+            result.sessionAllowListMode = session.isAllowList
+            result.sessionSelection = loadSelection(session.id)
+        }
+        return result
+    }
+
     /// Uses the shared typed rule loaders and public session decode/presence APIs rather than
     /// duplicating their storage keys. No controller, registration or shield is mutated.
     /// Observations/thresholds can be supplied by the committing adapter without depending on
@@ -184,11 +208,16 @@ extension FlintProtectionStatus {
         let installing = state?.sessionAuthority.map { !$0.provesIdle && $0.latest?.phase == .installing } ?? false
         let cooldownsValid = state?.usageCooldowns?.hasValidStructure != false
         let delayedValid = state?.delayedBlock.map { $0.hasValidStructure && !($0.finished && $0.needsRepair) } ?? true
-        let unreadable = authorityUnavailable || installing || !cooldownsValid || !delayedValid
-            || FlintSessionAuthority.recordIsUnavailable(rawSession,
-                recordPresent: environment.hasActiveSessionRecord(), authority: state?.sessionAuthority,
-                authorityVersion: state?.sessionAuthorityVersion, clock: clock)
-            || loadedSchedules == nil || loadedLimits == nil || loadedOpens == nil
+        var unavailable: [CoverageInputs.Source] = []
+        if authorityUnavailable { unavailable.append(.protection) }
+        if installing || FlintSessionAuthority.recordIsUnavailable(rawSession,
+            recordPresent: environment.hasActiveSessionRecord(), authority: state?.sessionAuthority,
+            authorityVersion: state?.sessionAuthorityVersion, clock: clock) { unavailable.append(.session) }
+        if !cooldownsValid { unavailable.append(.cooldowns) }
+        if !delayedValid { unavailable.append(.delayedBlock) }
+        if loadedSchedules == nil { unavailable.append(.schedules) }
+        if loadedLimits == nil { unavailable.append(.timeLimits) }
+        if loadedOpens == nil { unavailable.append(.openLimits) }
         let schedules = loadedSchedules ?? []
         let limits = loadedLimits ?? []
         let opens = loadedOpens ?? []
@@ -324,11 +353,12 @@ extension FlintProtectionStatus {
                 at: instant, hasActiveCommitment: hasActiveCommitment)
         } ?? pass
         var result = FlintProtectionStatusBuilder.Inputs(now: now, quotaCalendar: quotaCalendar, activeSession: session,
-            recordUnreadable: unreadable, rules: rules,
+            recordUnreadable: !unavailable.isEmpty, rules: rules,
             authorized: environment.authorized(),
             pass: projectedPass, timeIntegrity: verdict, available: defaults != nil,
             timeIntegrityApplies: timeIntegrityApplies, recoveryApplying: applying)
-        if let data = state?.instagram?.token, let token = try? JSONDecoder().decode(ApplicationToken.self, from: data) {
+        let preset = (state?.instagram?.token).flatMap { try? JSONDecoder().decode(ApplicationToken.self, from: $0) }
+        if let token = preset {
             result.instagramTarget = targetKey(for: token)
         }
         if cooldownsValid, let cooldowns = state?.usageCooldowns {
@@ -338,6 +368,16 @@ extension FlintProtectionStatus {
         }
         if delayedValid, let block = state?.delayedBlock, !block.finished {
             result.delayedBlockSelection = block.selectionData
+        }
+        if let observe = environment.observeCoverage {
+            var coverage = CoverageInputs(protection: result, schedules: schedules, timeLimits: limits, openLimits: opens)
+            coverage.unavailableSources = unavailable
+            if let preset {
+                var selection = FamilyActivitySelection()
+                selection.applicationTokens = [preset]
+                coverage.presetSelection = selection
+            }
+            observe(coverage)
         }
         return result
     }

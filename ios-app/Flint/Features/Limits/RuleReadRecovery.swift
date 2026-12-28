@@ -13,6 +13,7 @@ enum SavedRuleList: String, CaseIterable {
     case timeLimits = "Time limits"
     case openLimits = "Open limits"
     case groups = "Groups"
+    case appsAndSites = "Apps and sites"
 
     var failureTitle: String { "\(rawValue) unavailable" }
     var retryLabel: String {

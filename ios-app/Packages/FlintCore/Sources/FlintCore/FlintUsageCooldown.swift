@@ -193,7 +193,12 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
     public var usageDuration: TimeInterval { TimeInterval(usageMinutes) * 60 }
     public var cooldownDuration: TimeInterval { TimeInterval(cooldownMinutes) * 60 }
     public var storeName: String { Self.storePrefix + id }
-    public var commitmentID: String { "usageCooldown:\(id)" }
+    private static let commitmentPrefix = "usageCooldown:"
+    public var commitmentID: String { Self.commitmentPrefix + id }
+
+    public static func isCooldownCommitment(_ key: String) -> Bool {
+        key.hasPrefix(commitmentPrefix) && isValidID(String(key.dropFirst(commitmentPrefix.count)))
+    }
     public var meterActivity: String { Self.activityPrefix + "m." + id + "." + generation.uuidString }
     public var thresholdEvent: String { Self.activityPrefix + "e." + id + "." + generation.uuidString }
     public var repairEvent: String { thresholdEvent + ".repair" }

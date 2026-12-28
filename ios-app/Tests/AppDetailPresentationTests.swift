@@ -71,6 +71,33 @@ final class AppDetailPresentationTests: XCTestCase {
         XCTAssertEqual(make(.protected, count: nil, cap: 3).opens, .unavailable(cap: 3))
     }
 
+    func testTimerSourcesAreNotDailyAllowancesOrOneTimeSchedules() throws {
+        let cooldown = cause("usageCooldown:reading", .hardcore, end: 1_500, kind: .timeLimit)
+        let waiting = cause("usageCooldown:news", .hardcore, end: 86_000, enforcing: false, kind: .timeLimit)
+        let delayed = cause(FlintDelayedBlock.commitmentID, .hardcore, end: 900, kind: .oneShotSchedule)
+        let p = make(.protected, [cooldown, waiting, delayed])
+        XCTAssertEqual(p.rows.map(\.kind), ["Usage cooldown", "Delayed block", "Usage cooldown"])
+        XCTAssertEqual(p.rows.first?.tier, "Pro")
+        XCTAssertFalse(try XCTUnwrap(p.rows.last).detail.contains("today"))
+        XCTAssertEqual(p.headline, .blocked(name: cooldown.displayName, others: 1, until: cooldown.end))
+        XCTAssertEqual(make(.protected, [cause("other", .easy, end: 42, kind: .timeLimit)]).rows.first?.kind, "Time limit")
+    }
+
+    func testUncertainEvidenceCannotSayTheTargetIsClearOrPromiseAnUnlock() throws {
+        let weak = cause("Reading", .easy, end: 120, enforcing: false)
+        for p in [make(.degraded, [weak]), make(.protected, [weak], uncertain: true)] {
+            XCTAssertEqual(p.headline, .uncertain)
+            XCTAssertFalse(try XCTUnwrap(p.rows.first).detail.lowercased().contains("not blocking"))
+        }
+        XCTAssertEqual(make(.degraded).headline, .uncertain)
+    }
+
+    func testRecoveryNeverShowsAContradictoryBlockingRow() throws {
+        let p = make(.suspended, [cause("Sleep", .hardcore, end: 900)])
+        XCTAssertEqual(p.headline, .paused)
+        XCTAssertFalse(try XCTUnwrap(p.rows.first).detail.lowercased().contains("blocking now"))
+    }
+
     func testDegradedAndUncertaintyNotes() {
         XCTAssertTrue(make(.degraded).showsDegradedNote)
         XCTAssertTrue(make(.protected, [cause("a", .easy, end: 60)], uncertain: true).showsUncertaintyNote)

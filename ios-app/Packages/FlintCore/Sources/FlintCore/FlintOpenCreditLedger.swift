@@ -73,6 +73,16 @@ public struct FlintOpenCreditState: Codable, Equatable, Sendable {
         }
     }
 
+    /// Read-only display of one enrolled target in the committed quota period.
+    /// A date change cannot mint a reset, and a missing identity is never a zero.
+    public func observedUsage(for target: String, at now: FlintLedgerInstant) -> (used: Int, reset: Date)? {
+        guard availability == .ready, isValid,
+              !pendingTargets.contains(target), let counter = counters[target],
+              let elapsed = checkpoint?.elapsed(until: now),
+              elapsed >= 0, elapsed < resetRemaining, now.wall.timeIntervalSince1970.isFinite else { return nil }
+        return (counter.used, now.wall.addingTimeInterval(resetRemaining - elapsed))
+    }
+
     var isValid: Bool {
         guard availability != .pendingImport, let quotaZone, TimeZone(identifier: quotaZone) != nil,
               let periodStart, let checkpoint, let trustedWall,

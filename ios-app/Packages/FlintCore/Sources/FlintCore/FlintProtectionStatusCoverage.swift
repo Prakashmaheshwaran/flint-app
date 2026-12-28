@@ -7,7 +7,13 @@ extension FlintProtectionStatus {
     /// Caller-owned model/selection snapshots used only in-process. No Codable conformance,
     /// storage, token derivation or mutable picker lookup crosses the shared DTO boundary.
     public struct CoverageInputs {
+        public enum Source: Equatable, Sendable {
+            case session, schedules, timeLimits, openLimits, cooldowns, delayedBlock, protection
+        }
+
         public var protection: FlintProtectionStatusBuilder.Inputs
+        public internal(set) var unavailableSources: [Source] = []
+        var presetSelection: FamilyActivitySelection?
         /// The active session's frozen selection, never the next session's picker selection.
         public var sessionSelection: FamilyActivitySelection?
         public var sessionAllowListMode: Bool
@@ -25,6 +31,36 @@ extension FlintProtectionStatus {
             self.schedules = schedules
             self.timeLimits = timeLimits
             self.openLimits = openLimits
+        }
+
+        /// For the in-app list only. Never export these selections in the public
+        /// status snapshot or substitute the session picker's next draft.
+        public func pickedSelectionsIfAvailable() -> [FamilyActivitySelection]? {
+            guard protection.available, !protection.recordUnreadable else { return nil }
+            var selections = schedules.map(\.selection) + timeLimits.map(\.selection) + openLimits.map(\.selection)
+            if protection.rules.contains(where: { $0.enabled && $0.id == InstagramCycle.ruleID }) {
+                guard let presetSelection else { return nil }
+                selections.append(presetSelection)
+            }
+            if let active = protection.activeSession,
+               active.session.startedAt <= protection.now,
+               active.logicalEnd.map({ $0 > protection.now }) ?? true,
+               !active.session.isAllowList && !sessionAllowListMode {
+                guard let sessionSelection else { return nil }
+                selections.append(sessionSelection)
+            }
+            var timers = Array(protection.usageCooldownSelections.values)
+            if let delayed = protection.delayedBlockSelection,
+               protection.rules.contains(where: { $0.id == FlintDelayedBlock.commitmentID && $0.enabled }) {
+                timers.append(delayed)
+            }
+            for data in timers {
+                guard let picked = try? JSONDecoder().decode(FamilyActivitySelection.self, from: data),
+                      !picked.applicationTokens.isEmpty || !picked.categoryTokens.isEmpty || !picked.webDomainTokens.isEmpty
+                else { return nil }
+                selections.append(picked)
+            }
+            return selections
         }
     }
 

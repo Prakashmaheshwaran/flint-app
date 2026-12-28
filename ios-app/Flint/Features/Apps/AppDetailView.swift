@@ -2,11 +2,11 @@ import SwiftUI
 import FamilyControls
 import FlintCore
 
-/// Opal-style detail for one app or site: what covers it today, whether it is blocked now, and
-/// today's Open Limit use. Read-only; everything comes from `FlintProtectionStatus.contributors`.
+/// A read-only explanation of the rules covering one picked target and its committed credits.
 struct AppDetailView: View {
     let target: PickedTarget
     @State private var presentation: AppDetailPresentation?
+    @State private var refreshAt: Date?
 
     var body: some View {
         ScrollView {
@@ -23,14 +23,19 @@ struct AppDetailView: View {
                 if let presentation {
                     headline(presentation.headline)
                         .padding(.top, 14)
+                    if presentation.headline == .unavailable || presentation.showsDegradedNote {
+                        Button("Check again", action: load)
+                            .buttonStyle(GhostButtonStyle(height: 44))
+                            .padding(.top, 12)
+                    }
                     if presentation.showsDegradedNote {
-                        Text("Some protection needs attention. See You for details.")
+                        Text("Some rules need a check. Open You to review them.")
                             .flintSecondary()
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 8)
                     }
                     if !presentation.rows.isEmpty {
-                        Text("Covering it now").flintEyebrow()
+                        Text("Rules that apply").flintEyebrow()
                             .accessibilityAddTraits(.isHeader)
                             .padding(.top, 28)
                         FlintCard {
@@ -61,15 +66,15 @@ struct AppDetailView: View {
                         Group {
                             switch opens {
                             case .used(let count, let cap):
-                                Text("Opens used today: \(count) of \(cap)")
+                                Text("Used \(count) of \(cap) opens this period")
                             case .unavailable(let cap):
-                                Text("Today’s count isn’t available. Daily limit: \(cap) opens.")
+                                Text("The count is unavailable. The daily limit is \(cap) opens.")
                             }
                         }
                         .flintSecondary(15)
                         .padding(.top, 8)
                     }
-                    Text("To change what covers it, edit the rule in Rules.")
+                    Text("A block can continue after one rule ends if another rule still applies. Review your settings in Rules.")
                         .flintSecondary()
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 28)
@@ -85,7 +90,13 @@ struct AppDetailView: View {
         .background(FlintGroundBackground())
         .flintTabBarInset()
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { presentation = AppDetailLoader.presentation(for: target.key) }
+        .modifier(AppProtectionRefresh(deadline: refreshAt, reload: load))
+    }
+
+    private func load() {
+        let reading = AppDetailLoader.read(target.key)
+        presentation = reading.presentation
+        refreshAt = reading.refreshAt
     }
 
     @ViewBuilder private func headline(_ headline: AppDetailPresentation.Headline) -> some View {
@@ -96,17 +107,17 @@ struct AppDetailView: View {
             case .paused:
                 Text("Protection is paused for Emergency Pass recovery.")
             case .blocked(let name, 0, let until?):
-                Text("Blocked now by \(name), until \(AppDetailPresentation.endText(until)).")
+                Text("\(name) applies until \(AppDetailPresentation.endText(until)).")
             case .blocked(let name, 0, nil):
-                Text("Blocked now by \(name), until it’s stopped.")
+                Text("\(name) is active in Flint with no set end time.")
             case .blocked(let name, let others, let until?):
-                Text("Blocked now by \(name) and \(others) more, until \(AppDetailPresentation.endText(until)).")
+                Text("\(name) and \(others) more apply. The last known block ends \(AppDetailPresentation.endText(until)).")
             case .blocked(let name, let others, nil):
-                Text("Blocked now by \(name) and \(others) more, until the last one is stopped.")
+                Text("\(name) and \(others) more apply. At least one has no set end time.")
             case .coveredNotBlocking:
-                Text("Covered now, but not blocked right now.")
+                Text("A rule covers this app or site. Flint has no confirmed block right now.")
             case .coveredByLimitUnconfirmed:
-                Text("A limit covers this. Flint can’t confirm right now whether it’s blocking.")
+                Text("A limit applies. Flint has no confirmed block right now.")
             case .uncertain:
                 Text("Flint can’t tell for sure which rules cover this.")
             case .notCovered:
@@ -119,38 +130,74 @@ struct AppDetailView: View {
     }
 }
 
-/// The one call into lane B's read-only status API (ADR-012 §8: no lock, write or migration).
+/// Refresh at known rule boundaries and while returning from changes in Settings.
+/// A foreground screen never needs to poll the ledger for a ticking countdown.
+struct AppProtectionRefresh: ViewModifier {
+    let deadline: Date?
+    let reload: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: reload)
+            .onChange(of: scenePhase) { if $0 == .active { reload() } }
+            .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)
+                .receive(on: RunLoop.main)) { _ in
+                if scenePhase == .active { reload() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                if scenePhase == .active { reload() }
+            }
+            .task(id: scenePhase == .active ? deadline : nil) {
+                guard scenePhase == .active, let deadline else { return }
+                let seconds = max(0.1, min(86_400, deadline.timeIntervalSinceNow))
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if !Task.isCancelled { reload() }
+            }
+    }
+}
+
+/// Shared read-only coverage for both the picker and a specific app or site.
 enum AppDetailLoader {
-    static func presentation(for targetKey: String, now: Date = Date()) -> AppDetailPresentation {
-        // Committed pass via the non-mutating peek; a missing/corrupt ledger stays unavailable.
-        let ledgerPass = FlintProtectionLedger.appGroup().flatMap { try? $0.peek().get() }?.pass
-        let inputs = FlintProtectionStatus.currentInputs(now: now, ledgerPass: ledgerPass)
-        let store = FlintGroupStore()
-        guard let rules = store?.loadRules() else {
-            return AppDetailPresentation(.init(state: .unavailable, causes: [], coverageUncertain: true))
-        }
-        // The running session's frozen selection and its recorded mode, never the picker's next
-        // selection: an Allow List session's kept apps are not blocked by it.
-        let sessionSelection = inputs.activeSession.flatMap {
-            store?.loadSessionSelection(sessionID: $0.session.id)
-        }
-        let coverage = FlintProtectionStatus.coverageScopes(for: .init(
-            protection: inputs, sessionSelection: sessionSelection,
-            sessionAllowListMode: inputs.activeSession?.session.isAllowList ?? false,
-            schedules: rules, timeLimits: store?.loadLimits() ?? [],
-            openLimits: FlintOpenLimitRule.loadAll()))
-        let result = FlintProtectionStatus.contributors(
-            for: targetKey, inputs: inputs, coverageByCauseID: coverage,
-            counterState: strictOpenCounter())
-        return AppDetailPresentation(.init(
-            state: result.state, causes: result.causes, openCount: result.openCount,
-            openCap: result.openCap, coverageUncertain: result.coverageUncertain))
+    typealias Coverage = FlintProtectionStatus.CoverageInputs
+
+    static func read(_ key: String) -> (presentation: AppDetailPresentation, refreshAt: Date?) {
+        var environment = FlintProtectionStatus.ObservationEnvironment.system
+        let state = environment.loadLedgerState()
+        let instant = FlintLedgerInstant(clock: environment.clock)
+        environment.loadLedgerState = { state }
+        let source = coverage(now: instant.wall, environment: environment)
+        let usage = state?.openCredits.observedUsage(for: key, at: instant)
+        let detail = presentation(for: key, coverage: source, used: usage?.used)
+        let reset = detail.opens == nil ? nil : usage?.reset.addingTimeInterval(FlintExpiryRefreshSchedule.expiryLeeway)
+        return (detail, [source.flatMap(refreshDate), reset].compactMap { $0 }.min())
     }
 
-    /// Only a stored, decodable counter counts; a missing or malformed one is "unavailable",
-    /// never a fresh zero (ADR-012 §5, §8).
-    private static func strictOpenCounter(defaults: UserDefaults? = .flintGroup) -> FlintOpenLimitState? {
-        guard let data = defaults?.data(forKey: "flint.openLimit.state") else { return nil }
-        return try? JSONDecoder().decode(FlintOpenLimitState.self, from: data)
+    static func coverage(now: Date = Date(),
+                         environment: FlintProtectionStatus.ObservationEnvironment = .system) -> Coverage? {
+        FlintProtectionStatus.currentCoverage(now: now, environment: environment) {
+            FlintGroupStore()?.loadSessionSelection(sessionID: $0)
+        }
+    }
+
+    static func refreshDate(_ coverage: Coverage) -> Date? {
+        let inputs = coverage.protection
+        let snapshot = FlintProtectionStatusBuilder.make(inputs)
+        return FlintExpiryRefreshSchedule.nextRefreshDate(
+            now: inputs.now, recoveryGate: .enforcing,
+            additionalDeadlines: [snapshot.validUntil, inputs.activeSession?.phaseEndsAt].compactMap { $0 }
+        )
+    }
+
+    static func presentation(for targetKey: String, coverage: Coverage?, used: Int? = nil) -> AppDetailPresentation {
+        guard let coverage else {
+            return AppDetailPresentation(.init(state: .unavailable, causes: [], coverageUncertain: true))
+        }
+        let result = FlintProtectionStatus.contributors(
+            for: targetKey, inputs: coverage.protection,
+            coverageByCauseID: FlintProtectionStatus.coverageScopes(for: coverage))
+        return AppDetailPresentation(.init(
+            state: result.state, causes: result.causes, openCount: used,
+            openCap: result.openCap, coverageUncertain: result.coverageUncertain))
     }
 }
