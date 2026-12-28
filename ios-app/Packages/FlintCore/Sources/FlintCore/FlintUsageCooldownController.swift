@@ -1571,11 +1571,19 @@ public final class FlintDelayedBlockController {
                                 return .alreadySettled(suspended: suspendedNow)
                             }
                             if gate == .unavailable {
+                                if (shieldUnverified || taintedHealthyCreated) && !pending.needsRepair {
+                                    pending.needsRepair = true
+                                    state.delayedBlock = pending
+                                }
                                 return .unavailable
                             }
                             let pendingRecoveryApp = needsRecoveryApplication(in: state)
                             if !suspendedNow, (!pending.needsRepair || taintedHealthyCreated), pending.phase(at: now).isActive {
                                 if pendingRecoveryApp {
+                                    if (shieldUnverified || taintedHealthyCreated) && !pending.needsRepair {
+                                        pending.needsRepair = true
+                                        state.delayedBlock = pending
+                                    }
                                     return .unavailable
                                 }
                                 if shieldUnverified || taintedHealthyCreated {
@@ -1686,13 +1694,31 @@ public final class FlintDelayedBlockController {
                 return .unconfirmed
             }
 
+            func latchNeedsRepairIfUnverified() {
+                guard shieldUnverified else { return }
+                for _ in 0..<3 {
+                    let tx = ledger.transaction { state in
+                        guard var current = state.delayedBlock,
+                              current.hasValidStructure,
+                              !current.needsRepair else { return }
+                        current.needsRepair = true
+                        state.delayedBlock = current
+                    }
+                    if case .success = tx { break }
+                }
+            }
+
             func runRetirementCleanup(_ observedSuspension: inout Bool) -> RetireResult {
                 if let peekedState = try? ledger.peek().get() {
                     if latchInterveningPass(in: peekedState, at: FlintLedgerInstant(clock: env.clock)) {
                         observedSuspension = true
                     }
                     if let peeked = peekedState.delayedBlock, peeked.id != created.id {
-                        return shieldUnverified ? .unconfirmed : .retired(suspended: observedSuspension)
+                        if shieldUnverified {
+                            latchNeedsRepairIfUnverified()
+                            return .unconfirmed
+                        }
+                        return .retired(suspended: observedSuspension)
                     }
                 }
                 let cleanup = reconcileInternal()
@@ -1713,6 +1739,7 @@ public final class FlintDelayedBlockController {
                         }
                     }
                 }
+                latchNeedsRepairIfUnverified()
                 return .unconfirmed
             }
 
@@ -1730,6 +1757,13 @@ public final class FlintDelayedBlockController {
                 let peeked = peekedState?.delayedBlock
                 let replacedOrDamaged = peeked.map { $0.id != created.id || !$0.hasValidStructure } ?? false
                 if !isSuspended && !replacedOrDamaged {
+                    if outcome.exitNonApplyFailure, !taintedHealthyCreated {
+                        if peekedState == nil
+                            || (peeked?.id == created.id && peeked?.hasValidStructure == true
+                                && peeked?.finished == false && peeked?.needsRepair == false) {
+                            taintedHealthyCreated = true
+                        }
+                    }
                     outcome = reconcileInternal()
                     applyOutcome(outcome)
                     if let status = verifiedAcceptedStatus(using: outcome) {
@@ -1759,6 +1793,7 @@ public final class FlintDelayedBlockController {
         let committedBlockID: UUID?
         let confirmedNonViable: Bool
         let taintedHealthyBlockID: UUID?
+        let exitNonApplyFailure: Bool
     }
 
     private static func canRetireExpiredDamaged(_ block: FlintDelayedBlock, at now: FlintLedgerInstant) -> Bool {
@@ -1788,7 +1823,8 @@ public final class FlintDelayedBlockController {
                 gateUnavailable: false,
                 committedBlockID: nil,
                 confirmedNonViable: false,
-                taintedHealthyBlockID: nil
+                taintedHealthyBlockID: nil,
+                exitNonApplyFailure: false
             )
         }
         guard let peekedBlock = initial.delayedBlock else {
@@ -1803,7 +1839,8 @@ public final class FlintDelayedBlockController {
                 gateUnavailable: false,
                 committedBlockID: nil,
                 confirmedNonViable: false,
-                taintedHealthyBlockID: nil
+                taintedHealthyBlockID: nil,
+                exitNonApplyFailure: false
             )
         }
 
@@ -1866,18 +1903,19 @@ public final class FlintDelayedBlockController {
         struct ExitShieldOutcome {
             let result: ExitShieldResult
             let taintedHealthyBlockID: UUID?
+            let exitNonApplyFailure: Bool
         }
         @discardableResult
         func reconcileTouchedShieldOnExit() -> ExitShieldOutcome {
             guard touchedShield else {
-                return ExitShieldOutcome(result: .untouched, taintedHealthyBlockID: nil)
+                return ExitShieldOutcome(result: .untouched, taintedHealthyBlockID: nil, exitNonApplyFailure: false)
             }
             var settled = false
             var confirmedUnhealthyClear = false
             var unhealthyBlockID: UUID?
             var taintedHealthyBlockID: UUID?
             var sawApplyFailure = false
-            var sawPreserveOrUnhealthyClear = false
+            var sawNonApplyFailure = false
             exitLoop: for _ in 0..<3 {
                 confirmedUnhealthyClear = false
                 unhealthyBlockID = nil
@@ -1885,17 +1923,20 @@ public final class FlintDelayedBlockController {
                 case .preserve:
                     // Unreadable ledger, unavailable pass gate, or damaged block:
                     // never overwrite the shield, and never count preservation as verification.
-                    sawPreserveOrUnhealthyClear = true
+                    sawNonApplyFailure = true
                     continue exitLoop
                 case .clear:
                     // Never rely on an earlier attempt's cached write across intervening clears.
-                    guard env.applyShield(FlintDelayedBlock.storeName, nil) else { continue exitLoop }
+                    guard env.applyShield(FlintDelayedBlock.storeName, nil) else {
+                        sawNonApplyFailure = true
+                        continue exitLoop
+                    }
                     switch desiredDelayedShield() {
                     case .clear:
                         settled = true
                         break exitLoop
                     case let .unhealthyClear(latestID, latestHealthy):
-                        sawPreserveOrUnhealthyClear = true
+                        sawNonApplyFailure = true
                         confirmedUnhealthyClear = true
                         unhealthyBlockID = latestID
                         if latestHealthy, let latestID {
@@ -1903,7 +1944,7 @@ public final class FlintDelayedBlockController {
                         }
                         continue exitLoop
                     case .preserve:
-                        sawPreserveOrUnhealthyClear = true
+                        sawNonApplyFailure = true
                         continue exitLoop
                     case .apply:
                         continue exitLoop
@@ -1911,11 +1952,11 @@ public final class FlintDelayedBlockController {
                 case let .unhealthyClear(blockID, wasHealthy):
                     // Clear an unverified or unauthorized shield safely, but never count
                     // clearing an active enforcing blocking rule as verified.
-                    sawPreserveOrUnhealthyClear = true
-                    guard env.applyShield(FlintDelayedBlock.storeName, nil) else { continue exitLoop }
+                    sawNonApplyFailure = true
                     if wasHealthy, let blockID {
                         taintedHealthyBlockID = blockID
                     }
+                    guard env.applyShield(FlintDelayedBlock.storeName, nil) else { continue exitLoop }
                     switch desiredDelayedShield() {
                     case .clear:
                         settled = true
@@ -1941,14 +1982,21 @@ public final class FlintDelayedBlockController {
                     case let .apply(latestData) where latestData == data:
                         settled = true
                         break exitLoop
-                    case .preserve, .unhealthyClear:
-                        sawPreserveOrUnhealthyClear = true
+                    case .preserve, .clear:
+                        sawNonApplyFailure = true
                         continue exitLoop
-                    case .clear, .apply:
+                    case let .unhealthyClear(latestID, latestHealthy):
+                        sawNonApplyFailure = true
+                        if latestHealthy, let latestID {
+                            taintedHealthyBlockID = latestID
+                        }
+                        continue exitLoop
+                    case .apply:
                         continue exitLoop
                     }
                 }
             }
+            let exitNonApplyFailure = !settled && (sawNonApplyFailure || !sawApplyFailure)
             if !settled {
                 _ = ledger.transaction { state in
                     guard var current = state.delayedBlock, current.hasValidStructure else { return }
@@ -1959,7 +2007,7 @@ public final class FlintDelayedBlockController {
                             guard !current.finished else { return }
                         }
                     }
-                    if (confirmedUnhealthyClear || (sawPreserveOrUnhealthyClear && !sawApplyFailure))
+                    if (confirmedUnhealthyClear || exitNonApplyFailure)
                         && !current.finished && !current.needsRepair {
                         taintedHealthyBlockID = current.id
                     }
@@ -1969,7 +2017,8 @@ public final class FlintDelayedBlockController {
             }
             return ExitShieldOutcome(
                 result: settled ? .verified : .unverified,
-                taintedHealthyBlockID: settled ? nil : taintedHealthyBlockID
+                taintedHealthyBlockID: settled ? nil : taintedHealthyBlockID,
+                exitNonApplyFailure: exitNonApplyFailure
             )
         }
         for _ in 0..<3 {
@@ -2008,7 +2057,8 @@ public final class FlintDelayedBlockController {
                     gateUnavailable: false,
                     committedBlockID: nil,
                     confirmedNonViable: false,
-                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
+                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID,
+                    exitNonApplyFailure: exitOutcome.exitNonApplyFailure
                 )
             }
 
@@ -2031,7 +2081,8 @@ public final class FlintDelayedBlockController {
                     gateUnavailable: false,
                     committedBlockID: nil,
                     confirmedNonViable: false,
-                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
+                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID,
+                    exitNonApplyFailure: exitOutcome.exitNonApplyFailure
                 )
             }
 
@@ -2059,7 +2110,8 @@ public final class FlintDelayedBlockController {
                     gateUnavailable: true,
                     committedBlockID: nil,
                     confirmedNonViable: false,
-                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
+                    taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID,
+                    exitNonApplyFailure: exitOutcome.exitNonApplyFailure
                 )
             }
 
@@ -2170,7 +2222,8 @@ public final class FlintDelayedBlockController {
                 gateUnavailable: false,
                 committedBlockID: block.id,
                 confirmedNonViable: block.finished || !authorized || (active && !monitorOK),
-                taintedHealthyBlockID: nil
+                taintedHealthyBlockID: nil,
+                exitNonApplyFailure: false
             )
         }
 
@@ -2196,7 +2249,8 @@ public final class FlintDelayedBlockController {
             gateUnavailable: false,
             committedBlockID: nil,
             confirmedNonViable: false,
-            taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID
+            taintedHealthyBlockID: exitOutcome.taintedHealthyBlockID,
+            exitNonApplyFailure: exitOutcome.exitNonApplyFailure
         )
     }
 
