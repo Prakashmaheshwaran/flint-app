@@ -1,5 +1,6 @@
 import Foundation
 import FamilyControls
+import FlintCore
 
 /// Only states the host can establish. Report loading, failure and usage stay inside Apple's
 /// report service; an empty host frame is not evidence of zero usage or a failed report.
@@ -19,19 +20,11 @@ enum InsightsAvailability: Equatable {
     }
 
     static func resolve(_ status: AuthorizationStatus, isSimulator: Bool) -> Self {
+        if status.flintAllowsScreenTime { return isSimulator ? .simulator : .report }
         switch status {
         case .notDetermined: return .needsAuthorization
         case .denied: return .needsSettings
-        case .approved: return isSimulator ? .simulator : .report
-        default:
-            // `approvedWithDataAccess` (iOS 26.4+) also means access was granted, so it must
-            // show the report rather than the unavailable state. Only genuinely unknown
-            // statuses are unavailable. A plain `default` (not `@unknown default`) is needed
-            // because an early return does not make the switch exhaustive to the compiler.
-            if #available(iOS 26.4, *), status == .approvedWithDataAccess {
-                return isSimulator ? .simulator : .report
-            }
-            return .unavailable
+        default: return .unavailable
         }
     }
 }

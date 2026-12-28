@@ -34,7 +34,7 @@ struct TodayView: View {
     private var compact: Bool { typeSize.isAccessibilitySize }
 
     private var liveGate: FlintLiveProtectionGate {
-        FlintLiveProtectionGate.evaluate(authorized: auth.status == .approved, recoveryGate: recoveryGate)
+        FlintLiveProtectionGate.evaluate(authorized: auth.isApproved, recoveryGate: recoveryGate)
     }
 
     var body: some View {
@@ -45,7 +45,7 @@ struct TodayView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         header
 
-                        if auth.status != .approved {
+                        if !auth.isApproved {
                             grantCard
                         }
 
@@ -60,7 +60,7 @@ struct TodayView: View {
                         nowSection
                         retry.label
 
-                        if auth.status == .approved {
+                        if auth.isApproved {
                             primaryAction
                         }
 
@@ -135,7 +135,7 @@ struct TodayView: View {
 
     private var header: some View {
         let protectionPill = Self.protectionPill(
-            authorized: auth.status == .approved,
+            authorized: auth.isApproved,
             enabledNames: rules.filter(\.enabled).map(\.monitorName),
             health: health,
             observation: observation,

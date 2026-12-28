@@ -28,7 +28,7 @@ struct SessionView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var liveGate: FlintLiveProtectionGate {
-        FlintLiveProtectionGate.evaluate(authorized: auth.status == .approved, recoveryGate: recoveryGate)
+        FlintLiveProtectionGate.evaluate(authorized: auth.isApproved, recoveryGate: recoveryGate)
     }
 
     var body: some View {

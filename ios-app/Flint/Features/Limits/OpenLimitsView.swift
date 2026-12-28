@@ -140,7 +140,7 @@ struct OpenLimitsView: View {
                         domain: "openLimits",
                         health: vm.health,
                         observation: vm.observation,
-                        authorized: AuthorizationCenter.shared.authorizationStatus == .approved
+                        authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
                     ).label)
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.stone)

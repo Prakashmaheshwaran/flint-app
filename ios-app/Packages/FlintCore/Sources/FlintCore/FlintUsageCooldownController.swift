@@ -221,15 +221,12 @@ struct FlintUsageEngineEnvironment {
             clock: .system,
             rulesEnvironment: .live,
             isAuthorizedForSetup: {
-                let status = AuthorizationCenter.shared.authorizationStatus
-                if #available(iOS 26.4, *), status == .approvedWithDataAccess { return true }
-                return status == .approved
+                AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
             },
             isAuthorizedForEnforcement: {
                 let status = AuthorizationCenter.shared.authorizationStatus
                 if isExtension { return status != .denied }
-                if #available(iOS 26.4, *), status == .approvedWithDataAccess { return true }
-                return status == .approved
+                return status.flintAllowsScreenTime
             },
             registeredActivities: {
                 Set(DeviceActivityCenter().activities.map(\.rawValue))

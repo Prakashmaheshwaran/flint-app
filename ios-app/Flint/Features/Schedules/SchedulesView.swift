@@ -111,7 +111,7 @@ struct RulesView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var liveGate: FlintLiveProtectionGate {
-        FlintLiveProtectionGate.evaluate(authorized: auth.status == .approved, recoveryGate: recoveryGate)
+        FlintLiveProtectionGate.evaluate(authorized: auth.isApproved, recoveryGate: recoveryGate)
     }
 
     var body: some View {
@@ -491,7 +491,7 @@ struct RulesView: View {
             domain: "schedules",
             health: vm.health,
             observation: vm.observation,
-            authorized: auth.status == .approved
+            authorized: auth.isApproved
         )
         let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
         let cadence = scheduleSubtitle(rule, phase: phase)

@@ -391,7 +391,7 @@ public struct FlintSessionEnvironment {
                 recoveryGate: { FlintPassRecoveryGate.read() }, clock: .system
             ),
             registrar: LiveSessionRegistrar(),
-            isAuthorized: { AuthorizationCenter.shared.authorizationStatus == .approved },
+            isAuthorized: { AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime },
             clock: .system,
             healthDefaults: { .flintGroup },
             ledger: { FlintProtectionLedger.appGroup() },

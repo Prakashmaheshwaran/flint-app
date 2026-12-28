@@ -83,15 +83,13 @@ extension FlintProtectionStatus {
         /// can read `.notDetermined` before XPC hydration even while protection is approved and
         /// actively enforcing; return `nil` there while keeping `.denied` as `false` (`not_authorized`).
         static func resolveAuthorization(_ status: AuthorizationStatus, isExtension: Bool) -> Bool? {
-            if #available(iOS 26.4, *), status == .approvedWithDataAccess { return true }
+            if status.flintAllowsScreenTime { return true }
             switch status {
-            case .approved:
-                return true
             case .denied:
                 return false
             case .notDetermined:
                 return isExtension ? nil : false
-            @unknown default:
+            default:
                 return nil
             }
         }

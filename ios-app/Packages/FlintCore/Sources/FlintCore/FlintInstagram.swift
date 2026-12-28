@@ -59,9 +59,7 @@ public enum FlintInstagram {
     }
 
     private static var authorized: Bool {
-        let status = AuthorizationCenter.shared.authorizationStatus
-        if #available(iOS 26.4, *), status == .approvedWithDataAccess { return true }
-        return status == .approved
+        AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
     }
 
     /// Reserve the single slot before registering. No native API runs inside a transaction.

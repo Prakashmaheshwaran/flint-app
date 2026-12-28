@@ -222,9 +222,7 @@ extension FlintRemovalGuardReconciler.Environment {
             }, inventory: { clock in
                 FlintRemovalGuardInventory.load(environment: rules, store: FlintGroupStore(), clock: clock)
             }, isAuthorized: {
-                let status = AuthorizationCenter.shared.authorizationStatus
-                if #available(iOS 26.4, *), status == .approvedWithDataAccess { return true }
-                return status == .approved
+                AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime
             },
             write: { name, value in
                 let store = ManagedSettingsStore(named: .init(name))

@@ -26,7 +26,7 @@ struct AuthorizationControls: View {
                 .accessibilityIdentifier("\(identifierPrefix).action")
                 Button {
                     auth.refresh()
-                    if auth.status == .approved { onApproved() }
+                    if auth.isApproved { onApproved() }
                 } label: { secondaryLabel("Check access again") }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("\(identifierPrefix).check")
@@ -38,7 +38,7 @@ struct AuthorizationControls: View {
                 Button {
                     Task {
                         await auth.requestAuthorization()
-                        if auth.status == .approved { onApproved() }
+                        if auth.isApproved { onApproved() }
                     }
                 } label: {
                     actionLabel(auth.isRequesting ? "Requesting access…" : auth.lastError == nil ? "Allow Screen Time" : "Retry Screen Time")

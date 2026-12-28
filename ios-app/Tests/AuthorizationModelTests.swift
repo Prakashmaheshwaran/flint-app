@@ -43,6 +43,44 @@ final class AuthorizationModelTests: XCTestCase {
         XCTAssertFalse(model.isRequesting)
     }
 
+    @available(iOS 26.4, *)
+    func testDataAccessApprovalClearsStaleFailureAndDoesNotReprompt() async {
+        var status = AuthorizationStatus.notDetermined
+        var attempts = 0
+        let model = AuthorizationModel(readStatus: { status }, request: {
+            attempts += 1
+            throw Failure()
+        })
+        await model.requestAuthorization()
+        XCTAssertNotNil(model.lastError)
+        status = .approvedWithDataAccess
+        model.refresh()
+        XCTAssertTrue(model.isApproved)
+        XCTAssertNil(model.lastError)
+        await model.requestAuthorization()
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(model.status, .approvedWithDataAccess)
+        status = .denied
+        model.refresh()
+        XCTAssertFalse(model.isApproved)
+    }
+
+    @available(iOS 26.4, *)
+    func testDataAccessApprovalReleasesPendingRequestWhenTheAppReturns() async {
+        var status: AuthorizationStatus = .notDetermined
+        let provider = SuspendedCall()
+        let model = AuthorizationModel(readStatus: { status }, request: { try await provider.run() })
+        let task = Task { await model.requestAuthorization() }
+        await fulfillment(of: [provider.started], timeout: 2)
+        status = .approvedWithDataAccess
+        model.refresh()
+        XCTAssertFalse(model.isRequesting)
+        XCTAssertTrue(model.isApproved)
+        provider.complete(.failure(Failure()))
+        await task.value
+        XCTAssertNil(model.lastError)
+    }
+
     func testExistingApprovalDoesNotRequestAgain() async {
         var calls = 0
         let model = AuthorizationModel(readStatus: { .approved }, request: { calls += 1 })

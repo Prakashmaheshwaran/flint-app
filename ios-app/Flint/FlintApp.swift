@@ -46,7 +46,7 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if !onboarded && auth.status != .approved {
+            if !onboarded && !auth.isApproved {
                 OnboardingView(auth: auth) { onboarded = true }
             } else {
                 tabs

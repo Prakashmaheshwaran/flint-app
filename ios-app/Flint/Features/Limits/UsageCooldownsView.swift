@@ -197,7 +197,7 @@ struct UsageCooldownsView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var liveGate: FlintLiveProtectionGate {
-        FlintLiveProtectionGate.evaluate(authorized: auth.status == .approved, recoveryGate: recoveryGate)
+        FlintLiveProtectionGate.evaluate(authorized: auth.isApproved, recoveryGate: recoveryGate)
     }
 
     var body: some View {

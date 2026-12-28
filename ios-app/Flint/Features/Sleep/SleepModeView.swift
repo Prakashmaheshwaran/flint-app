@@ -573,7 +573,7 @@ final class SleepModeViewModel: ObservableObject {
             }
         }
         return FlintSleepProtectionStatus.issue(activityNames: names, report: armingReport,
-            authorized: AuthorizationCenter.shared.authorizationStatus == .approved)
+            authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime)
     }
 
     func refreshHealth() {

@@ -373,14 +373,14 @@ struct SettingsView: View {
                     || (activeSession != nil && $0.activityName != "session.lastAttempt")
             }
         }
-        return authStatus == .approved && currentFailures.isEmpty && !stale
+        return authStatus.flintAllowsScreenTime && currentFailures.isEmpty && !stale
             && !FlintSessionHealthPresentation.hasCurrentIssue(health: sessionHealth, active: activeSession,
                                                                report: health.domains["session"])
     }
 
     private var authorizationCopy: String {
+        if authStatus.flintAllowsScreenTime { return "Screen Time access allowed" }
         switch authStatus {
-        case .approved: return "Screen Time access allowed"
         case .denied: return "Screen Time access denied or revoked"
         case .notDetermined: return "Screen Time access not requested"
         default: return "Screen Time access state unknown"
@@ -415,7 +415,7 @@ struct SettingsView: View {
             }
             FlintHairline()
             VStack(alignment: .leading, spacing: 8) {
-                check(authStatus == .approved, authorizationCopy)
+                check(authStatus.flintAllowsScreenTime, authorizationCopy)
                 if stale {
                     check(false, observation == nil ? "Protection has never been checked by Flint."
                         : "The last protection check is stale. Reopen Flint to check again.")
@@ -495,7 +495,7 @@ struct SettingsView: View {
         .buttonStyle(GhostButtonStyle(tint: FlintBrand.bone, height: 44))
         .disabled(checkingHealth)
 
-        if authStatus != .approved {
+        if !authStatus.flintAllowsScreenTime {
             Link("Open Settings", destination: URL(string: UIApplication.openSettingsURLString)!)
                 .font(FlintFont.text(13, weight: .semibold))
                 .foregroundStyle(FlintBrand.emberText)
@@ -570,8 +570,8 @@ struct SettingsView: View {
     }
 
     private var authorizationShort: String {
-        switch authStatus {
-        case .approved: "Allowed"
+        if authStatus.flintAllowsScreenTime { return "Allowed" }
+        return switch authStatus {
         case .denied: "Off"
         case .notDetermined: "Not asked"
         default: "Unknown"

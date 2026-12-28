@@ -217,9 +217,7 @@ extension FlintOpenLimitRule: FlintGatedRule {
 enum FlintRuleShield {
     static func verified(_ rule: FlintScheduleRule, active: Bool) -> Bool {
         let status = AuthorizationCenter.shared.authorizationStatus
-        if status != .approved {
-            guard #available(iOS 26.4, *), status == .approvedWithDataAccess else { return false }
-        }
+        guard status.flintAllowsScreenTime else { return false }
         let store = FlintManagedRuleShieldWriter(store: ManagedSettingsStore(named: .init(rule.storeName)))
         if !active { return matches(rule, selection: nil, store: store) }
         guard FlintSelectionValidation.armIssue(for: rule.selection, context: rule.allowList ? .allowList : .blockList) == nil,

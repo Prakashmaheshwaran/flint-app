@@ -1,5 +1,6 @@
 import Foundation
 import FamilyControls
+import FlintCore
 
 /// Wraps AuthorizationCenter for the individual (adult self-blocker) flow.
 /// Re-check on foreground entry to pick up changes made in Settings. Becoming active alone
@@ -9,6 +10,7 @@ final class AuthorizationModel: ObservableObject {
     @Published private(set) var status: AuthorizationStatus = .notDetermined
     @Published private(set) var lastError: String?
     @Published private(set) var isRequesting = false
+    var isApproved: Bool { status.flintAllowsScreenTime }
 
     private let readStatus: () -> AuthorizationStatus
     private let request: () async throws -> Void
@@ -54,7 +56,7 @@ final class AuthorizationModel: ObservableObject {
 
     func refresh() {
         status = readStatus()
-        if status == .approved || status == .denied {
+        if isApproved || status == .denied {
             lastError = nil
             if let pending { finish(pending.id, with: .completed) }
         }

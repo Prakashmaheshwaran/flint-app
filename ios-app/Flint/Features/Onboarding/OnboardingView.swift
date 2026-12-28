@@ -166,7 +166,7 @@ private struct PermissionsView: View {
                                 symbol: "lock",
                                 title: "Block apps and sites",
                                 detail: "Uses Screen Time to rest the apps you choose.",
-                                badge: auth.status == .approved ? "Allowed" : "Required",
+                                badge: auth.isApproved ? "Allowed" : "Required",
                                 highlighted: true)
                             permissionCard(
                                 symbol: "bell",
@@ -223,7 +223,7 @@ private struct PermissionsView: View {
             if phase == .active {
                 auth.refresh()
                 notifications.refresh()
-                if auth.status == .approved { onFinish() }
+                if auth.isApproved { onFinish() }
             }
         }
     }
