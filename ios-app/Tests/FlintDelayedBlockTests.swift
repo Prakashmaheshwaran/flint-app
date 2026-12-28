@@ -126,6 +126,202 @@ final class FlintDelayedBlockTests: XCTestCase {
         monotonic += seconds
     }
 
+    func testLostRegistrationBeforeShieldWriteNeverClaimsAnActiveLockOrExtendsIt() throws {
+        let normal = controller()
+        _ = try normal.trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        let before = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        let unrelated = Data([0x11])
+        shields["separate"] = unrelated
+        var env = makeEnv()
+        let ensure = env.ensureMonitor
+        env.ensureMonitor = { spec, calendar in
+            let ok = ensure(spec, calendar)
+            self.registered[spec.name] = nil
+            return ok
+        }
+        let lost = FlintDelayedBlockController(environment: env)
+        for elapsed in [0.0, 180.0] {
+            advance(seconds: elapsed)
+            let report = lost.reconcile()
+            XCTAssertEqual(report.armed, 0)
+            XCTAssertFalse(report.failures.isEmpty)
+            XCTAssertFalse((report.observedActivities ?? []).contains(before.activityName))
+            XCTAssertNil(shields[FlintDelayedBlock.storeName])
+            XCTAssertEqual(shields["separate"], unrelated)
+            XCTAssertEqual(lost.status()?.needsRepair, true)
+        }
+        let writes = shieldWriteCount
+        let retry = try lost.trigger(scopeName: "Retry", selection: nineAppsSelection()).get()
+        guard case .alreadyActive(let status) = retry else { return XCTFail("Must not restart the countdown") }
+        XCTAssertTrue(status.needsRepair)
+        XCTAssertEqual(shieldWriteCount, writes)
+        XCTAssertEqual(normal.reconcile().armed, 1)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(normal.status()?.needsRepair, false)
+        XCTAssertEqual(normal.status()?.blockEnd, before.blockEnd)
+    }
+
+    func testMonitorLostDuringWriteRemovesOnlyTheUnbackedDelayedShield() throws {
+        let normal = controller()
+        _ = try normal.trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        let before = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        shields["separate"] = Data([0x77])
+        var env = makeEnv()
+        let apply = env.applyShield
+        env.applyShield = { name, data in
+            let ok = apply(name, data)
+            if data != nil { self.registered[before.activityName] = nil }
+            return ok
+        }
+        advance(seconds: 180)
+        let report = FlintDelayedBlockController(environment: env).reconcile(activity: before.activityName, edge: .start)
+        XCTAssertEqual(report.armed, 0)
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertFalse((report.observedActivities ?? []).contains(before.activityName))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(shields["separate"], Data([0x77]))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, true)
+        advance(seconds: 60)
+        XCTAssertEqual(normal.reconcile().armed, 1)
+        XCTAssertEqual(normal.status()?.blockEnd, before.blockEnd)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+    }
+
+    func testMissingTimerAtInitialRegistrationRollsBackAndLetsANewTriggerSucceed() throws {
+        var env = makeEnv()
+        env.ensureMonitor = { _, _ in true }
+        let lost = FlintDelayedBlockController(environment: env)
+        let result = lost.trigger(scopeName: "Reading", selection: try nineAppsSelection(), graceMinutes: 0)
+        XCTAssertEqual(result, .failure(.registrationFailed))
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertNil(lost.status())
+        let retry = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        guard case .started = retry else { return XCTFail("A failed start cannot consume the next attempt") }
+    }
+
+    func testFailedExpiryRemainsRepairableUntilReleaseIsConfirmed() throws {
+        let normal = controller()
+        _ = try normal.trigger(scopeName: "Reading", selection: nineAppsSelection(), graceMinutes: 0).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        var env = makeEnv()
+        env.applyShield = { _, _ in false }
+        advance(seconds: 900)
+        let report = FlintDelayedBlockController(environment: env).reconcile(activity: original.activityName, edge: .end)
+        XCTAssertFalse(report.failures.isEmpty)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, true)
+        XCTAssertEqual(normal.statusResult(), .failure(.stateUnavailable))
+        XCTAssertTrue(allInventory().contains(original.activityName))
+        let blockedRetry = FlintDelayedBlockController(environment: env)
+            .trigger(scopeName: "Retry", selection: try nineAppsSelection())
+        XCTAssertEqual(blockedRetry, .failure(.stateUnavailable))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.id, original.id)
+        XCTAssertTrue(normal.reconcile().failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertFalse(allInventory().contains(original.activityName))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.needsRepair, false)
+    }
+
+    func testFailedStartCannotRollBackANewerOwnersShield() throws {
+        let selection = try nineAppsSelection()
+        let newer = FlintDelayedBlock(scopeName: "Newer", selectionData: try JSONEncoder().encode(selection),
+                                      graceMinutes: 0, blockMinutes: 10, now: instant(), calendar: calendar)
+        var env = makeEnv()
+        let ensure = env.ensureMonitor
+        env.ensureMonitor = { spec, calendar in
+            guard spec.name != newer.activityName else { return ensure(spec, calendar) }
+            _ = self.ledger().transaction { $0.delayedBlock = newer }
+            self.shields[FlintDelayedBlock.storeName] = newer.selectionData
+            return false
+        }
+        let result = FlintDelayedBlockController(environment: env).trigger(scopeName: "First", selection: selection)
+        XCTAssertEqual(result, .failure(.registrationFailed))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.id, newer.id)
+        XCTAssertEqual(shields[FlintDelayedBlock.storeName], newer.selectionData)
+        XCTAssertTrue(allInventory().contains(newer.activityName))
+    }
+
+    func testInvalidSavedDurationsDoNotCrashTodayOverwriteRecordsOrDisableRecovery() throws {
+        let timer = controller()
+        let selection = try nineAppsSelection()
+        _ = try timer.trigger(scopeName: "Reading", selection: selection, graceMinutes: 0).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        let writes = shieldWriteCount
+        for property in [\FlintDelayedBlock.graceSeconds, \FlintDelayedBlock.blockSeconds] {
+            for invalid in [1e21, 1.5, -60, 86400] {
+                var damaged = original
+                damaged[keyPath: property] = invalid
+                try ledger().transaction { $0.delayedBlock = damaged }.get()
+                let saved = try XCTUnwrap(ledger().peek().get().delayedBlock)
+                XCTAssertFalse(saved.hasValidStructure)
+                if invalid == 1e21 {
+                    XCTAssertEqual(property == \FlintDelayedBlock.graceSeconds ? saved.graceMinutes : saved.blockMinutes, 0)
+                }
+                XCTAssertEqual(timer.statusResult(), .failure(.stateUnavailable))
+                XCTAssertEqual(timer.reconcile().recordUnreadable, true)
+                XCTAssertEqual(timer.trigger(scopeName: "Replace", selection: selection), .failure(.stateUnavailable))
+                XCTAssertEqual(try ledger().peek().get().delayedBlock, saved)
+                XCTAssertEqual(shieldWriteCount, writes)
+                XCTAssertEqual(cooldownController().rulesIfAvailable()?.count, 0)
+                XCTAssertTrue(try emergencyPass().currentScope().get().stores.contains(FlintDelayedBlock.storeName))
+            }
+        }
+        let pass = emergencyPass()
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "pass-damaged").get()
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        let current = try pass.currentScope().get()
+        _ = try pass.disableCommitments(previewRevision: current.revision, ruleIDs: [FlintDelayedBlock.commitmentID]).get()
+        XCTAssertTrue(timer.reconcile().failures.isEmpty)
+        XCTAssertNil(try timer.statusResult().get())
+        XCTAssertFalse(allInventory().contains(original.activityName))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.blockSeconds, 86400)
+    }
+
+    func testEmergencyPassBetweenLastCheckAndShieldWriteWinsWithoutRemovingAnUnrelatedShield() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        advance(seconds: 180)
+        let pass = emergencyPass()
+        var env = makeEnv()
+        let apply = env.applyShield
+        var raced = false
+        shields["other"] = Data([0x33])
+        env.applyShield = { name, data in
+            if !raced, data != nil {
+                raced = true
+                do {
+                    let preview = try pass.preview().get()
+                    _ = try pass.use(previewRevision: preview.revision, operationID: "pass-race").get()
+                } catch { XCTFail("Pass should be available at the transition: \(error)") }
+            }
+            return apply(name, data)
+        }
+        let report = FlintDelayedBlockController(environment: env).reconcile(activity: original.activityName, edge: .start)
+        XCTAssertTrue(raced)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(shields["other"], Data([0x33]))
+        XCTAssertTrue(FlintPassRecoveryGate.evaluate(try ledger().peek().get(), at: instant()).isRecovering)
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.blockEnd, original.blockEnd)
+    }
+
+    func testLostMonitorDetectedByReadOnlyStatusAndRetryDuringGrace() throws {
+        let timer = controller()
+        _ = try timer.trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        let original = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        let writes = shieldWriteCount
+        registered.removeValue(forKey: original.activityName)
+        XCTAssertEqual(timer.status()?.needsRepair, true)
+        let retry = try timer.trigger(scopeName: "Retry", selection: nineAppsSelection()).get()
+        guard case let .alreadyActive(status) = retry else { return XCTFail("Existing timer must be kept") }
+        XCTAssertTrue(status.needsRepair)
+        XCTAssertEqual(original, try ledger().peek().get().delayedBlock)
+        XCTAssertEqual(shieldWriteCount, writes)
+        XCTAssertEqual(timer.reconcile().armed, 1)
+        XCTAssertEqual(timer.status()?.needsRepair, false)
+    }
+
     // MARK: - 1. 3m Wall-Clock Grace -> 15m Lock, Single OS Slot, Never Unlocks Existing Restrictions
 
     func testThreeMinuteGraceThenFifteenMinuteLockUsesOneSlotAndNeverUnlocksExisting() throws {
@@ -348,6 +544,23 @@ final class FlintDelayedBlockTests: XCTestCase {
         if case .started = retried {} else { XCTFail("Expected .started after rollback") }
     }
 
+    private func emergencyPass() -> FlintEmergencyPassController {
+        FlintEmergencyPassController(environment: .init(
+            ledger: { self.ledger() },
+            clock: clock,
+            scope: { s, at in
+                try FlintEmergencyPassScope.load(state: s, at: at, defaults: self.defaults,
+                                                 calendar: self.calendar, hasThresholdShield: { _ in false })
+            },
+            registerCarrier: { _, _, _ in },
+            terminate: { _, _ in },
+            release: { sc in for store in sc.stores { self.shields.removeValue(forKey: store) } },
+            resume: { _, _ in },
+            disable: { _ in },
+            emit: { _ in }
+        ))
+    }
+
     func testEmergencyPassScopeCoversActiveDelayedBlockAndDisablesCleanly() throws {
         let dbCtrl = controller()
         _ = try dbCtrl.trigger(scopeName: "Quiet hours ", selection: try nineAppsSelection(), graceMinutes: 3, blockMinutes: 15).get()
@@ -365,20 +578,7 @@ final class FlintDelayedBlockTests: XCTestCase {
         XCTAssertEqual(commitment.tier, .hardcore)
         XCTAssertTrue(commitment.wasEnforcing)
 
-        let passController = FlintEmergencyPassController(environment: .init(
-            ledger: { self.ledger() },
-            clock: clock,
-            scope: { s, at in
-                try FlintEmergencyPassScope.load(state: s, at: at, defaults: self.defaults,
-                                                 calendar: self.calendar, hasThresholdShield: { _ in false })
-            },
-            registerCarrier: { _, _, _ in },
-            terminate: { _, _ in },
-            release: { sc in for store in sc.stores { self.shields.removeValue(forKey: store) } },
-            resume: { _, _ in },
-            disable: { _ in },
-            emit: { _ in }
-        ))
+        let passController = emergencyPass()
         let preview = try passController.preview().get()
         // Simulate independent wall/monotonic sampling jitter (+5.001s wall vs +5.000s uptime)
         // between preview() and use() -> revision stays identical, zero .stalePreview.

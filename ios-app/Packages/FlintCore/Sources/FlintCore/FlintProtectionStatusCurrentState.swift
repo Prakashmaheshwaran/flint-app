@@ -183,7 +183,8 @@ extension FlintProtectionStatus {
         // reachable while a retained predecessor blocks the installation, §7).
         let installing = state?.sessionAuthority.map { !$0.provesIdle && $0.latest?.phase == .installing } ?? false
         let cooldownsValid = state?.usageCooldowns?.hasValidStructure != false
-        let unreadable = authorityUnavailable || installing || !cooldownsValid
+        let delayedValid = state?.delayedBlock.map { $0.hasValidStructure && !($0.finished && $0.needsRepair) } ?? true
+        let unreadable = authorityUnavailable || installing || !cooldownsValid || !delayedValid
             || FlintSessionAuthority.recordIsUnavailable(rawSession,
                 recordPresent: environment.hasActiveSessionRecord(), authority: state?.sessionAuthority,
                 authorityVersion: state?.sessionAuthorityVersion, clock: clock)
@@ -250,7 +251,7 @@ extension FlintProtectionStatus {
                     active: true, thresholdReached: cooling, nextBoundary: end))
             }
         }
-        if let block = state?.delayedBlock, !block.finished {
+        if delayedValid, let block = state?.delayedBlock, !block.finished {
             let phase = block.phase(at: instant)
             switch phase {
             case let .grace(until, blockEnd):
@@ -260,11 +261,12 @@ extension FlintProtectionStatus {
                     currentWindow: nil, nextWindow: .init(start: until, end: blockEnd),
                     enforcing: false, nextBoundary: until))
             case let .blocking(until):
+                let confirmed = block.enteredBlocking && !block.needsRepair && activities.contains(block.activityName)
                 rules.append(.init(id: FlintDelayedBlock.commitmentID, kind: .oneShotSchedule, displayName: block.scopeName,
-                    tier: .hardcore, enabled: true, armed: !block.needsRepair,
+                    tier: .hardcore, enabled: true, armed: confirmed,
                     observed: activities.contains(block.activityName),
                     currentWindow: .init(start: min(block.blockStart, now), end: max(until, now.addingTimeInterval(1))),
-                    nextWindow: nil, enforcing: true, nextBoundary: until))
+                    nextWindow: nil, enforcing: confirmed, nextBoundary: until))
             case .finished:
                 break
             }
@@ -334,7 +336,7 @@ extension FlintProtectionStatus {
                 result.usageCooldownSelections[rule.commitmentID] = rule.selectionData
             }
         }
-        if let block = state?.delayedBlock, !block.finished {
+        if delayedValid, let block = state?.delayedBlock, !block.finished {
             result.delayedBlockSelection = block.selectionData
         }
         return result

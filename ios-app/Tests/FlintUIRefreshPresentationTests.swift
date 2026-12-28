@@ -692,7 +692,7 @@ final class FlintUIRefreshPresentationTests: XCTestCase {
             phase: .blocking(until: end),
             graceMinutes: 3, blockMinutes: 15,
             blockStart: now.addingTimeInterval(-60), blockEnd: end,
-            needsRepair: false
+            needsRepair: false, enteredBlocking: true
         )
         let healthyCard = FlintDelayedBlockCardState.resolve(status: healthyBlocking, at: now, liveGate: .enforcing)
         XCTAssertEqual(healthyCard.tone, .active)

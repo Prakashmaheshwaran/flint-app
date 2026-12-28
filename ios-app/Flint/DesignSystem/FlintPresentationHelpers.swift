@@ -571,6 +571,18 @@ struct FlintDelayedBlockCardState: Equatable {
             )
         }
         let isBlocking = status.phase.isBlocking
+        if isBlocking && !status.blockingConfirmed {
+            return .init(
+                tone: .issue,
+                symbol: "clock",
+                title: title,
+                subtitle: "Grace has ended. Flint is waiting for iOS to confirm blocking.",
+                pill: "Checking",
+                spokenPill: "Blocking unconfirmed",
+                secondaryIcon: "clock",
+                secondarySummary: "\(title) · waiting for confirmation"
+            )
+        }
         let targetDate = isBlocking ? status.blockEnd : status.blockStart
         let subtitle = isBlocking
             ? "Until \(FlintDisplayText.clockTime(status.blockEnd)) · \(status.blockMinutes)m block"

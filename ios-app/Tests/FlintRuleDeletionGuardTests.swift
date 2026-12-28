@@ -48,6 +48,19 @@ final class FlintRuleDeletionGuardTests: XCTestCase {
         XCTAssertEqual(h.load(FlintScheduleRule.self).map(\.id), [old.id])
     }
 
+    func testAnUnconfirmedDelayedReleaseCannotAuthorizeDeletion() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        var state = try h.ledger.read().get()
+        var block = FlintDelayedBlock(scopeName: "Reading", selectionData: Data(), graceMinutes: 0,
+                                      blockMinutes: 5, now: .init(clock: h.clock), calendar: h.clock.calendar())
+        h.advance(301)
+        block.advance(at: .init(clock: h.clock), calendar: h.clock.calendar())
+        state.delayedBlock = block
+        XCTAssertTrue(Snapshot().project(state, at: .init(clock: h.clock), calendar: h.clock.calendar()).isUnavailable)
+        state.delayedBlock?.needsRepair = false
+        XCTAssertTrue(Snapshot().project(state, at: .init(clock: h.clock), calendar: h.clock.calendar()).isAllowed)
+    }
+
     func testEasyIndefiniteAndPlannedRestAreCommitments() throws {
         let h = try RuleHarness(); defer { h.clean() }
         let state = try h.ledger.read().get()

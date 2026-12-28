@@ -149,8 +149,19 @@ enum FlintEmergencyPassScope {
             knownStores += cooldowns.retiredStores
         }
         if let block = state.delayedBlock, !block.finished {
-            let phase = block.phase(at: now)
-            if phase.isActive {
+            if !block.hasValidStructure {
+                // A corrupt duration must not take away Emergency Pass. Scope only the
+                // known timer, using its saved dates, never its untrusted elapsed time.
+                let span = block.blockEnd.timeIntervalSince(block.blockStart)
+                guard (Date.distantPast...Date.distantFuture).contains(block.blockStart),
+                      (Date.distantPast...Date.distantFuture).contains(block.blockEnd),
+                      span > 0, span <= 26 * 3600 else { throw FlintEmergencyPassError.scopeUnavailable }
+                commitments.append(.init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
+                    naturalStart: block.blockStart, naturalEnd: block.blockEnd, storeName: FlintDelayedBlock.storeName,
+                    activityName: block.activityName, wasEnforcing: block.enteredBlocking || now.wall >= block.blockStart,
+                    tier: .hardcore))
+                knownStores.append(FlintDelayedBlock.storeName)
+            } else if case let phase = block.phase(at: now), phase.isActive {
                 let persistedEnd = block.blockEnd
                 let totalSpan = max(1, block.totalSeconds)
                 let rawStart = min(block.anchor.wall, persistedEnd.addingTimeInterval(-totalSpan))
@@ -192,8 +203,9 @@ enum FlintEmergencyPassScope {
                 parts.append("cd:\(rule.id):\(rule.generation):\(rule.cooling):\(rule.usageMinutes):\(rule.cooldownMinutes)")
             }
         }
-        if let block = state.delayedBlock, !block.finished, block.phase(at: now).isActive {
+        if let block = state.delayedBlock, !block.finished, !block.hasValidStructure || block.phase(at: now).isActive {
             parts.append("db:\(block.id):\(block.generation):\(block.blockStart.timeIntervalSince1970):\(block.blockEnd.timeIntervalSince1970)")
+            if !block.hasValidStructure { parts.append("db-invalid:\(block.graceSeconds):\(block.blockSeconds)") }
         }
         for key in FlintRuleStoreKey.allCases.map(\.rawValue) + ["flint.activeSession", "flint.activeSession.selection", "flint.selection",
             "flint.sleepConfig", "flint.focusFilterConfig", "flint.pomodoroConfig", "flint.webRestrictions", FlintRetainedProtection.key] {

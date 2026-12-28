@@ -66,7 +66,7 @@ enum FlintDelayedBlockRunner {
             case let .grace(start, end):
                 return "Blocking starts at \(clock(start)) and ends at \(clock(end))."
             case let .blocking(end):
-                let confirmed = blockingConfirmed ?? (status.enteredBlocking || status.graceMinutes == 0)
+                let confirmed = blockingConfirmed ?? status.blockingConfirmed
                 if !confirmed {
                     if let end {
                         return "Grace has ended. Blocking is awaiting confirmation until \(clock(end))."
@@ -80,6 +80,10 @@ enum FlintDelayedBlockRunner {
             }
         case .alreadyActive(let status):
             let phase = effectivePhase(for: status, at: replyNow)
+            if case .finished = phase { return "This block has ended." }
+            if status.needsRepair {
+                return "Blocking is unconfirmed. The timer wasn’t extended. Open Flint to check protection."
+            }
             let message: String
             switch phase {
             case .finished:
@@ -89,7 +93,7 @@ enum FlintDelayedBlockRunner {
             case let .blocking(end):
                 // When grace elapsed before DeviceActivityMonitorExtension confirmed shield
                 // application, never mislead the user into thinking the shield is confirmed active.
-                let confirmed = blockingConfirmed ?? (status.enteredBlocking || status.graceMinutes == 0)
+                let confirmed = blockingConfirmed ?? status.blockingConfirmed
                 if !confirmed {
                     message = "Grace has ended and blocking is awaiting confirmation. The timer wasn’t extended."
                 } else if let end {
@@ -98,7 +102,7 @@ enum FlintDelayedBlockRunner {
                     message = "Blocking is active. No grace was added. The end time is unchanged."
                 }
             }
-            return status.needsRepair ? message + " Open Flint to check protection." : message
+            return message
         }
     }
 

@@ -9,14 +9,20 @@ protocol RuleReadSource: ObservableObject {
 enum SavedRuleList: String, CaseIterable {
     case schedules = "Schedules"
     case cooldowns = "Cooldowns"
+    case delayedBlock = "Delayed block"
     case timeLimits = "Time limits"
     case openLimits = "Open limits"
     case groups = "Groups"
 
     var failureTitle: String { "\(rawValue) unavailable" }
-    var retryLabel: String { "Reload saved \(rawValue.lowercased())" }
+    var retryLabel: String {
+        self == .delayedBlock ? "Check delayed block again" : "Reload saved \(rawValue.lowercased())"
+    }
     var explanation: String {
-        "Flint can’t read your saved \(rawValue.lowercased()). Blocks may still be active."
+        if self == .delayedBlock {
+            return "Flint couldn’t confirm the timer or its release. The block may still be active."
+        }
+        return "Flint can’t read your saved \(rawValue.lowercased()). Blocks may still be active."
     }
 }
 

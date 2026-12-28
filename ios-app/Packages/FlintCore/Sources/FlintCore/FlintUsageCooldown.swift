@@ -568,8 +568,8 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         let trimmed = scopeName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.scopeName = trimmed.isEmpty ? "Selected apps" : String(trimmed.prefix(80))
         self.selectionData = selectionData
-        self.graceSeconds = TimeInterval(graceMinutes * 60)
-        self.blockSeconds = TimeInterval(blockMinutes * 60)
+        self.graceSeconds = TimeInterval(graceMinutes) * 60
+        self.blockSeconds = TimeInterval(blockMinutes) * 60
         self.anchor = now
         self.carried = 0
         self.blockStart = now.wall.addingTimeInterval(self.graceSeconds)
@@ -583,9 +583,31 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
     }
 
     public var totalSeconds: TimeInterval { graceSeconds + blockSeconds }
-    public var graceMinutes: Int { Int((graceSeconds / 60).rounded()) }
-    public var blockMinutes: Int { Int((blockSeconds / 60).rounded()) }
+    public var graceMinutes: Int { Int(exactly: graceSeconds / 60) ?? 0 }
+    public var blockMinutes: Int { Int(exactly: blockSeconds / 60) ?? 0 }
     public var activityName: String { Self.activityPrefix + generation.uuidString }
+
+    /// Reject bad timer fields at this domain's boundary, not while decoding the whole ledger.
+    /// Other restrictions and Emergency Pass still need their original records.
+    public var hasValidStructure: Bool {
+        func owns(_ name: String) -> Bool {
+            name.hasPrefix(Self.activityPrefix)
+                && UUID(uuidString: String(name.dropFirst(Self.activityPrefix.count))) != nil
+        }
+        guard displaced.allSatisfy(owns), cleanup.allSatisfy(owns) else { return false }
+        // A timer deliberately ended through Emergency Pass needs only its exact ownership
+        // for cleanup. Never calculate a duration from a retired record.
+        if finished { return true }
+        guard let grace = Int(exactly: graceSeconds / 60),
+              let duration = Int(exactly: blockSeconds / 60),
+              (Self.minGraceMinutes...Self.maxGraceMinutes).contains(grace),
+              (Self.minBlockMinutes...Self.maxBlockMinutes).contains(duration),
+              carried.isFinite, (0...totalSeconds).contains(carried),
+              anchor.monotonic.isFinite, anchor.monotonic >= 0,
+              [anchor.wall, blockStart, blockEnd].allSatisfy({ (Date.distantPast...Date.distantFuture).contains($0) }),
+              blockEnd > blockStart else { return false }
+        return true
+    }
 
     public var activeNames: Set<String> { finished ? [] : [activityName] }
     public var ownedNames: Set<String> {
@@ -593,7 +615,9 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
     }
 
     public static func canStart(existing: FlintDelayedBlock?, at now: FlintLedgerInstant) -> Bool {
-        guard let existing, !existing.finished else { return true }
+        guard let existing else { return true }
+        guard existing.hasValidStructure else { return false }
+        if existing.finished { return !existing.needsRepair }
         return existing.phase(at: now) == .finished
     }
 
@@ -644,10 +668,12 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         let measured = effectiveElapsed(at: now)
         if measured.elapsed >= totalSeconds {
             finished = true
+            needsRepair = true // A clock boundary is not a successful shield clear.
             return true
         }
         if !enteredBlocking && measured.elapsed >= graceSeconds {
             enteredBlocking = true
+            needsRepair = true // Clear only after both the shield and the end monitor are verified.
             // Checkpoint lock entry so a subsequent reboot with lower uptime detects the reboot
             // accurately and never regresses back into grace.
             anchor = now
@@ -664,6 +690,7 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         let endMoved = abs(blockEnd.timeIntervalSince(expectedEnd)) > 1
         if utcOffsetAtEnd != zone || startMoved || endMoved {
             generation = UUID()
+            needsRepair = true
             blockStart = expectedStart
             blockEnd = expectedEnd
             utcOffsetAtEnd = zone
@@ -675,5 +702,6 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         guard !finished else { return }
         displaced.insert(activityName)
         finished = true
+        needsRepair = true
     }
 }

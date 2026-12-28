@@ -338,8 +338,8 @@ enum FlintRemovalGuardInventory {
             }
         }
         if let block = state.delayedBlock, !block.finished, block.allFiniteGuard != nil {
+            guard block.hasValidStructure else { return nil }
             let remaining = block.totalSeconds - block.effectiveElapsed(at: now).elapsed
-            guard (0...3600).contains(block.graceSeconds), (60...43200).contains(block.blockSeconds) else { return nil }
             let valid = !block.needsRepair && abs(block.blockEnd.timeIntervalSince(now.wall) - remaining) <= 1
                 && FlintUsageCooldownRegistration.delayedBlockSpec(for: block, at: now).map(matches) == true
             append(FlintDelayedBlock.commitmentID, capture: block.allFiniteGuard, anchor: block.anchor,

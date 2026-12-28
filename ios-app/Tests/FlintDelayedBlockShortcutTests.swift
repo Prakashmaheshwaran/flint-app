@@ -173,6 +173,20 @@ final class FlintDelayedBlockShortcutTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testTodayAndShortcutDoNotClaimBlockingBeforeConfirmationOrDuringRepair() {
+        let now = Date(timeIntervalSince1970: 1_800_000_002)
+        for repairing in [false, true] {
+            let unconfirmed = status(grace: 3, blocking: true, repair: repairing, enteredBlocking: repairing)
+            let dialog = FlintDelayedBlockRunner.dialog(.alreadyActive(unconfirmed), at: now)
+            let card = FlintDelayedBlockCardState.resolve(status: unconfirmed, at: now, liveGate: .enforcing)
+            XCTAssertFalse(dialog.contains("Blocking is active"))
+            XCTAssertTrue(dialog.contains(repairing ? "Open Flint" : "awaiting confirmation"))
+            XCTAssertFalse(card.secondarySummary.contains("active until"))
+            XCTAssertNotEqual(card.symbol, "lock.fill")
+            XCTAssertFalse(card.subtitle.hasPrefix("Until "))
+        }
+    }
+
     func testDelayedBlockControllerRejectsExtremeIntMinMaxInputsWithoutMutatingActiveBlock() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("flint-delayed-boundary-\(UUID().uuidString)", isDirectory: true)

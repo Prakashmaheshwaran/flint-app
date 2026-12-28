@@ -123,9 +123,9 @@ public enum FlintRuleDeletionGuard {
                     blockers.append(.init(id: rule.commitmentID, name: rule.name, phase: "Cooldown", endsAt: end))
                 }
             }
+            if let block = state.delayedBlock, block.finished && block.needsRepair { return .unavailable }
             if let block = state.delayedBlock, !block.finished {
-                guard usageTimeKnown(block.anchor), block.carried >= 0, (0...3600).contains(block.graceSeconds),
-                      (60...43200).contains(block.blockSeconds) else { return .unavailable }
+                guard block.hasValidStructure, usageTimeKnown(block.anchor) else { return .unavailable }
                 let phase = block.phase(at: now)
                 if phase.isActive {
                     blockers.append(.init(id: FlintDelayedBlock.commitmentID, name: block.scopeName,

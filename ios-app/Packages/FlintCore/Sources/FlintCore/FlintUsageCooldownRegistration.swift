@@ -88,7 +88,7 @@ public enum FlintUsageCooldownRegistration {
     /// so the registered `DeviceActivitySchedule` stays invariant across `intervalDidStart` and
     /// foreground reconciles (preventing re-registration churn or shifting `paddedEnd`).
     public static func delayedBlockSpec(for block: FlintDelayedBlock?, at now: FlintLedgerInstant) -> MonitorSpec? {
-        guard let block, !block.finished else { return nil }
+        guard let block, block.hasValidStructure, !block.finished else { return nil }
         guard block.phase(at: now).isActive else { return nil }
         let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: block.blockStart)
         let span = block.blockEnd.timeIntervalSince(block.blockStart)
@@ -165,7 +165,7 @@ public enum FlintUsageCooldownRegistration {
         observed: Set<String>,
         at now: FlintLedgerInstant
     ) -> Set<String> {
-        guard let block else { return [] }
+        guard let block, block.hasValidStructure else { return [] }
         let desired = delayedBlockSpec(for: block, at: now).map { Set([$0.name]) } ?? []
         let candidates = observed.intersection(block.ownedNames).subtracting(desired)
         if block.finished || desired.isEmpty {

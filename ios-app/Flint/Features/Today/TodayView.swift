@@ -19,6 +19,7 @@ struct TodayView: View {
     @State private var cooldownRules: [FlintUsageCooldownRule] = []
     @State private var cooldownStatuses: [FlintUsageCooldownRuleStatus] = []
     @State private var delayedBlock: FlintDelayedBlockStatus?
+    @State private var delayedReadFailed = false
     @State private var recoveryGate: FlintPassRecoveryGate = .enforcing
     @State private var scheduleReadFailed = false
     @State private var showScheduleDetails = false
@@ -60,6 +61,9 @@ struct TodayView: View {
 
                         if cooldownReadFailed {
                             RuleReadFailureCard(list: .cooldowns) { readLiveProtection() }
+                        }
+                        if delayedReadFailed && liveGate.isEnforcing {
+                            RuleReadFailureCard(list: .delayedBlock, retry: retryDelayedBlock)
                         }
 
                         nowSection
@@ -121,7 +125,7 @@ struct TodayView: View {
                 }
                 now = date
                 recoveryGate = readRecoveryGate()
-                delayedBlock = FlintDelayedBlockController().status(at: date)
+                delayedBlock = readDelayedBlock(at: date)
                 let controller = FlintUsageCooldownController()
                 let saved = controller.rulesIfAvailable()
                 cooldownReadFailed = saved == nil
@@ -153,7 +157,7 @@ struct TodayView: View {
             health: health,
             observation: observation,
             at: now,
-            readFailed: scheduleReadFailed || cooldownReadFailed,
+            readFailed: scheduleReadFailed || cooldownReadFailed || delayedReadFailed,
             recoveryGate: recoveryGate
         )
         return ViewThatFits(in: .horizontal) {
@@ -281,7 +285,7 @@ struct TodayView: View {
             activeCooldownCard(repairCooling)
         } else if let delayed = delayedBlock, delayed.phase.isActive {
             activeDelayedBlockCard(delayed)
-        } else if !scheduleReadFailed && !cooldownReadFailed {
+        } else if !scheduleReadFailed && !cooldownReadFailed && !delayedReadFailed {
             emptyNowCard
         }
     }
@@ -532,7 +536,7 @@ struct TodayView: View {
                         iconActive: false
                     )
                     if card.tone == .issue {
-                        guardedReleaseRow(manageTitle: "Manage in Rules", manageAction: onOpenRules)
+                        guardedReleaseRow(manageTitle: "Check timer", manageAction: retryDelayedBlock)
                     }
                 }
                 .accessibilityElement(children: .contain)
@@ -1243,7 +1247,7 @@ struct TodayView: View {
             readSchedules: { FlintSchedulesController().rulesIfAvailable() },
             readCooldownRules: { cooldownController.rulesIfAvailable() },
             readCooldownStatuses: { cooldownController.statuses(for: $0, at: $1) },
-            readDelayedBlock: { FlintDelayedBlockController().status(at: $0) }
+            readDelayedBlock: readDelayedBlock(at:)
         )
         now = snapshot.sampledAt
         retry.clear()
@@ -1255,6 +1259,22 @@ struct TodayView: View {
         cooldownRules = snapshot.cooldownRules ?? []
         cooldownStatuses = snapshot.cooldownStatuses
         delayedBlock = snapshot.delayedBlock
+    }
+
+    private func readDelayedBlock(at date: Date) -> FlintDelayedBlockStatus? {
+        switch FlintDelayedBlockController().statusResult(at: date) {
+        case .success(let status):
+            delayedReadFailed = false
+            return status
+        case .failure:
+            delayedReadFailed = true
+            return nil
+        }
+    }
+
+    private func retryDelayedBlock() {
+        _ = FlintDelayedBlockController().reconcile()
+        reloadAll()
     }
 
     private func refreshHistory(at date: Date = Date()) {
