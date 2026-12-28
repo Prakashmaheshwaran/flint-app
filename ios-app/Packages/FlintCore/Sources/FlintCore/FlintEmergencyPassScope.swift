@@ -129,9 +129,21 @@ enum FlintEmergencyPassScope {
             knownStores += [InstagramCycle.nightStore, InstagramCycle.cycleStore]
         }
         if let cooldowns = state.usageCooldowns {
-            for rule in cooldowns.rules where rule.enabled && !rule.retired {
+            guard cooldowns.ownsRetainedResources else { throw FlintEmergencyPassError.scopeUnavailable }
+            // An interrupted disable may leave a shield behind. Cleanup is part of global
+            // release, but cannot by itself make a pass spendable.
+            for rule in cooldowns.rules {
                 knownStores.append(rule.storeName)
-                if rule.isActiveCooldown(at: now) {
+                guard rule.enabled && !rule.retired && rule.cooling else { continue }
+                if !rule.hasValidTiming {
+                    guard let fallback = rule.recoveryWindow(at: now) else { throw FlintEmergencyPassError.scopeUnavailable }
+                    guard fallback.remaining > 0 else { continue }
+                    let wall = boundedTrustedWall(start: rule.anchor.wall, end: fallback.end, remaining: fallback.remaining)
+                    commitments.append(.init(id: rule.commitmentID, name: rule.name, kind: .usageCooldown,
+                        naturalStart: rule.anchor.wall, naturalEnd: fallback.end, storeName: rule.storeName,
+                        activityName: rule.meterActivity, wasEnforcing: true, tier: .hardcore,
+                        trustedRuleTime: .init(wall: wall, monotonic: now.monotonic, bootID: now.bootID)))
+                } else if rule.isActiveCooldown(at: now) {
                     // Use persisted boundaries so independent wall/monotonic sampling jitter between
                     // `preview()` and `use()` never changes the commitment revision digest.
                     let persistedEnd = rule.cooldownEnd ?? rule.anchor.wall.addingTimeInterval(rule.cooldownDuration)
@@ -152,10 +164,10 @@ enum FlintEmergencyPassScope {
             knownStores += cooldowns.retiredStores
         }
         let delayed = try state.delayedBlock.flatMap { try delayedCommitment($0, at: now) }
-        if let delayed {
-            commitments.append(delayed)
-            knownStores.append(delayed.storeName)
-        }
+        if let delayed { commitments.append(delayed) }
+        // Shield readback can race a final write. A validated, owned store remains
+        // in the cleanup inventory even after its commitment has expired.
+        if state.delayedBlock != nil { knownStores.append(FlintDelayedBlock.storeName) }
         commitments.sort { $0.id < $1.id }
         // A crash after retiring a template can leave a positively identified last-good store.
         // Its retained receipt remains part of the global release scope; unknown receipts close
@@ -175,13 +187,14 @@ enum FlintEmergencyPassScope {
         let stores = Array(Set(knownStores)).sorted()
         // Checkpoints re-encode opaque Sets. Canonicalize known Set fields and exclude only
         // explicit pure bookkeeping; all other saved fields remain policy by default.
-        var parts: [String] = []
+        var parts = stores.map { "store:" + $0 }
         if let cycle = state.instagram, !cycle.retired, !cycle.installing, cycle.disabled != true {
             parts.append("\(cycle.night):\(cycle.generation):\(cycle.disableAt?.timeIntervalSince1970 ?? 0)")
         }
         if let cooldowns = state.usageCooldowns {
             for rule in cooldowns.rules where rule.enabled && !rule.retired {
                 parts.append("cd:\(rule.id):\(rule.generation):\(rule.cooling):\(rule.usageMinutes):\(rule.cooldownMinutes)")
+                if !rule.hasValidTiming { parts.append("cd-invalid:\(rule.carried):\(rule.anchor.monotonic)") }
             }
         }
         if let block = state.delayedBlock, delayed != nil {
@@ -256,18 +269,17 @@ enum FlintEmergencyPassScope {
         guard !block.finished else { return nil }
         guard block.hasBoundedSavedWindow else { throw FlintEmergencyPassError.scopeUnavailable }
         if !block.hasValidStructure {
-            // Keep recovery available inside a known, owned window even when a duration
-            // is corrupt. Do not let the dormant or expired record veto another rule.
-            let grace = block.blockStart.timeIntervalSince(block.anchor.wall)
-            let maxGrace = TimeInterval(FlintDelayedBlock.maxGraceMinutes) * 60
-            let anchored = (Date.distantPast...Date.distantFuture).contains(block.anchor.wall)
-                && (0...maxGrace).contains(grace)
-            let start = anchored ? block.anchor.wall : block.blockStart
-            guard start <= now.wall, now.wall < block.blockEnd else { return nil }
+            guard let window = block.recoveryWindow(at: now) else { throw FlintEmergencyPassError.scopeUnavailable }
+            guard window.position < block.blockEnd else { return nil }
+            let enforcing = block.enteredBlocking || window.position >= block.blockStart
+            // A same-boot wall edit cannot cancel grace. A reboot before the saved
+            // start, without a live lock checkpoint, does not establish a commitment.
+            guard enforcing || now.wall >= window.start
+                || block.anchor.elapsed(until: now) != nil else { return nil }
             return .init(id: FlintDelayedBlock.commitmentID, name: block.scopeName, kind: .delayedBlock,
-                naturalStart: start, naturalEnd: block.blockEnd, storeName: FlintDelayedBlock.storeName,
-                activityName: block.activityName, wasEnforcing: block.enteredBlocking || now.wall >= block.blockStart,
-                tier: .hardcore)
+                naturalStart: window.start, naturalEnd: block.blockEnd, storeName: FlintDelayedBlock.storeName,
+                activityName: block.activityName, wasEnforcing: enforcing, tier: .hardcore,
+                trustedRuleTime: .init(wall: window.position, monotonic: now.monotonic, bootID: now.bootID))
         }
         let phase = block.phase(at: now)
         guard phase.isActive else { return nil }

@@ -534,6 +534,7 @@ public final class FlintUsageCooldownController {
             }
             rule.advance(at: now, calendar: env.clock.calendar())
             if enabled && !rule.enabled {
+                guard rule.hasValidDurations else { return .failure(.stateUnavailable) }
                 rule.enabled = true
                 rule.removeAfterCooldown = false
                 rule.resetMeter(at: now)
@@ -648,11 +649,28 @@ public final class FlintUsageCooldownController {
     /// Reconcile all recurring cumulative-use cooldown rules: advance state, verify/heal lost OS
     /// monitors, register replacements before retiring old ones, project per-rule shields with
     /// readback, and stop exact displaced registrations only after commit.
+    /// No pass spend, ledger rewrite, or guessed replacement duration. A failed clear
+    /// stays visible and the next read retries it against the same bounded owner.
+    private func clearExpiredDamagedCooldowns(_ saved: FlintUsageCooldownState, ledger: FlintProtectionLedger) {
+        guard saved.ownsRetainedResources else { return }
+        for rule in saved.rules where !rule.hasValidTiming {
+            func stillExpired() -> Bool {
+                let now = FlintLedgerInstant(clock: env.clock)
+                guard let state = try? ledger.peek().get(), state.usageCooldowns == saved,
+                      FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication,
+                      let window = rule.recoveryWindow(at: now), window.remaining <= 0 else { return false }
+                return true
+            }
+            guard stillExpired(), env.applyShield(rule.storeName, nil), stillExpired() else { continue }
+            let stop = env.registeredActivities().intersection(rule.ownedNames)
+            if !stop.isEmpty, stillExpired() { env.stopMonitors(stop) }
+        }
+    }
+
     @discardableResult
     public func reconcile(activity: String? = nil, event: String? = nil) -> FlintArmingHealth.DomainReport {
         defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
-        guard let ledger = env.ledger(), case .success(let initial) = ledger.peek(),
-              initial.usageCooldowns?.hasValidStructure != false else {
+        guard let ledger = env.ledger(), case .success(let initial) = ledger.peek() else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                 .init(activityName: "usageCooldowns", reason: "Protection ledger is unavailable.")
             ], recordUnreadable: true)
@@ -661,6 +679,16 @@ public final class FlintUsageCooldownController {
         }
         guard let peekedCooldowns = initial.usageCooldowns else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [])
+            env.recordHealth("usageCooldowns", report)
+            return report
+        }
+
+        guard peekedCooldowns.hasValidStructure else {
+            clearExpiredDamagedCooldowns(peekedCooldowns, ledger: ledger)
+            let report = FlintArmingHealth.DomainReport(enabled: peekedCooldowns.enabledRules.count,
+                attempted: 0, armed: 0, failures: [
+                    .init(activityName: "usageCooldowns", reason: "Saved cooldowns need attention.")
+                ], recordUnreadable: true)
             env.recordHealth("usageCooldowns", report)
             return report
         }
@@ -879,7 +907,7 @@ public final class FlintUsageCooldownController {
                     let isObserved = afterInventory.contains(rule.meterActivity) && observedBySpec.contains(rule.meterActivity)
                     current.rules[idx].usageRegistered = rule.enabled && !rule.retired && isObserved
                     current.rules[idx].wakeUnavailable = ruleWakeUnavailable[rule.id] == true
-                    current.rules[idx].needsRepair = rule.enabled && !rule.retired && (ruleReady[rule.id] != true || !isObserved)
+                    current.rules[idx].needsRepair = ruleReady[rule.id] != true || (rule.enabled && !rule.retired && !isObserved)
                     if isObserved || !rule.enabled || rule.retired {
                         current.rules[idx].pending = false
                     }
@@ -1180,8 +1208,12 @@ public final class FlintDelayedBlockController {
     @discardableResult
     public func reconcile(activity: String? = nil, edge: CallbackEdge? = nil) -> FlintArmingHealth.DomainReport {
         defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
+        func canRetire(_ block: FlintDelayedBlock, at now: FlintLedgerInstant) -> Bool {
+            guard let window = block.recoveryWindow(at: now) else { return false }
+            return window.position >= block.blockEnd
+        }
         guard let ledger = env.ledger(), case .success(let initial) = ledger.peek(),
-              initial.delayedBlock?.hasValidStructure != false else {
+              initial.delayedBlock.map({ $0.hasValidStructure || canRetire($0, at: .init(clock: env.clock)) }) != false else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                 .init(activityName: "delayedBlock", reason: "Protection ledger is unavailable.")
             ], recordUnreadable: true)
@@ -1197,7 +1229,7 @@ public final class FlintDelayedBlockController {
         // If a one-shot grace→block (`start`) or block→finished (`end`/`warning`) boundary arrives
         // up to `endSlack` early, wait out the brief remainder before locking so we neither drop
         // the one-shot transition nor release before the logical deadline.
-        if !peekedBlock.finished, let activity, activity == peekedBlock.activityName, let edge {
+        if peekedBlock.hasValidStructure, !peekedBlock.finished, let activity, activity == peekedBlock.activityName, let edge {
             let advisoryNow = FlintLedgerInstant(clock: env.clock)
             let measured = peekedBlock.effectiveElapsed(at: advisoryNow)
             switch edge {
@@ -1217,9 +1249,16 @@ public final class FlintDelayedBlockController {
         let calendar = env.clock.calendar()
         for _ in 0..<3 {
             guard let snapshot = try? ledger.transaction({ state -> FlintLedgerState in
-                guard var block = state.delayedBlock, block.hasValidStructure else { return state }
+                guard var block = state.delayedBlock else { return state }
                 let now = FlintLedgerInstant(clock: env.clock)
-                block.advance(at: now, calendar: calendar)
+                if block.hasValidStructure {
+                    block.advance(at: now, calendar: calendar)
+                } else if canRetire(block, at: now) {
+                    // Retain the damaged fields and durable cleanup intent until verified.
+                    block.retireForCleanup()
+                } else {
+                    return state
+                }
                 state.delayedBlock = block
                 return state
             }).get(), snapshot.delayedBlock?.hasValidStructure != false else {

@@ -207,7 +207,8 @@ extension FlintProtectionStatus {
         // reachable while a retained predecessor blocks the installation, §7).
         let installing = state?.sessionAuthority.map { !$0.provesIdle && $0.latest?.phase == .installing } ?? false
         let cooldownsValid = state?.usageCooldowns?.hasValidStructure != false
-        let delayedValid = state?.delayedBlock.map { $0.hasValidStructure && !($0.finished && $0.needsRepair) } ?? true
+        let instant = FlintLedgerInstant(wall: now, monotonic: clock.monotonic(), bootID: clock.bootSessionID())
+        let delayedValid = state?.delayedBlock?.hasKnownReleaseState(at: instant) != false
         var unavailable: [CoverageInputs.Source] = []
         if authorityUnavailable { unavailable.append(.protection) }
         if installing || FlintSessionAuthority.recordIsUnavailable(rawSession,
@@ -258,7 +259,6 @@ extension FlintProtectionStatus {
                 active: current != nil, enforcing: openEnforcing[rule.id] == true,
                 opensAllowed: rule.opensAllowed)
         }
-        let instant = FlintLedgerInstant(wall: now, monotonic: clock.monotonic(), bootID: clock.bootSessionID())
         if let cycle = state?.instagram, !cycle.installing, !cycle.retired, cycle.disabled != true,
            let window = InstagramCycle.occurrence(now, calendar: clock.calendar()) {
             let end = cycle.shieldEnd(instant, calendar: clock.calendar())

@@ -911,3 +911,25 @@ final class FlintEmergencyPassControllerTests: XCTestCase {
         XCTAssertTrue(try ledger().peek().get().emergencyRecovery?.resumePending == true)
     }
 }
+
+extension FlintEmergencyPassControllerTests {
+    func testBootlessRetryOnlyAcceptsAnInstallingGenerationWithPositiveIdleProof() throws {
+        let session = try XCTUnwrap(sessions.first)
+        _ = try use()
+        let instant = FlintLedgerInstant(clock: clock)
+        var authority = FlintSessionAuthority(initializedAt: now)
+        try authority.install(session, selection: Data(), source: .manual, operationID: "interrupted",
+                              fingerprint: "start", expectedRevision: nil, at: instant)
+        try ledger().transaction { $0.sessionAuthority = authority }.get()
+        boot = nil
+        XCTAssertEqual(controller().reconcile(), .failure(.unavailable))
+        XCTAssertTrue(try authority.terminate(session, outcome: .stopped, route: "pass", at: now))
+        XCTAssertEqual(authority.latest?.phase, .installing)
+        XCTAssertTrue(authority.provesIdle)
+        try ledger().transaction { $0.sessionAuthority = authority }.get()
+        let saved = try ledger().peek().get()
+        XCTAssertNoThrow(try controller().reconcile().get())
+        XCTAssertEqual(effects.filter { $0 == "resume" }.count, 1)
+        XCTAssertEqual(try ledger().peek().get(), saved)
+    }
+}

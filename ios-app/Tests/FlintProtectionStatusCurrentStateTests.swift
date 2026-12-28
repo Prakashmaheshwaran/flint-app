@@ -224,3 +224,27 @@ final class FlintProtectionStatusCurrentStateTests: XCTestCase {
         }
     }
 }
+
+extension FlintProtectionStatusCurrentStateTests {
+    func testElapsedDelayedBlockNeedsConfirmedClearBeforePublishingHealthyCoverage() throws {
+        let (defaults, _) = try fixture()
+        var env = environment()
+        var state = try XCTUnwrap(env.loadLedgerState())
+        var block = FlintDelayedBlock(scopeName: "Reading", selectionData: Data(),
+            graceMinutes: 0, blockMinutes: 1,
+            now: .init(wall: now.addingTimeInterval(-60), monotonic: 40, bootID: "fixture-boot"),
+            calendar: calendar)
+        env.loadLedgerState = { state }
+        func read() -> FlintProtectionStatus.CoverageInputs {
+            FlintProtectionStatus.currentCoverage(now: now, defaults: defaults, environment: env) { _ in nil }
+        }
+        state.delayedBlock = block
+        XCTAssertEqual(read().unavailableSources, [.delayedBlock])
+        XCTAssertTrue(read().protection.recordUnreadable)
+        block.advance(at: .init(clock: env.clock), calendar: calendar)
+        state.delayedBlock = block
+        XCTAssertEqual(read().unavailableSources, [.delayedBlock])
+        state.delayedBlock?.needsRepair = false
+        XCTAssertTrue(read().unavailableSources.isEmpty)
+    }
+}

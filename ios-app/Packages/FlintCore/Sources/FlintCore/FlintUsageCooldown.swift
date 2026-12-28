@@ -190,6 +190,36 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
             && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0)) }
     }
 
+    var hasValidDurations: Bool {
+        (Self.minUsageMinutes...Self.maxUsageMinutes).contains(usageMinutes)
+            && (Self.minCooldownMinutes...Self.maxCooldownMinutes).contains(cooldownMinutes)
+    }
+
+    private var hasValidCheckpoint: Bool {
+        anchor.monotonic.isFinite && anchor.monotonic >= 0 && anchor.bootID?.isEmpty != true
+            && (Date.distantPast...Date.distantFuture).contains(anchor.wall)
+    }
+
+    var hasValidTiming: Bool {
+        hasValidCheckpoint && carried.isFinite && carried >= 0
+            && (!enabled || retired || hasValidDurations)
+            && [cooldownEnd, meterWindowStart, meterWindowEnd].compactMap { $0 }
+                .allSatisfy { (Date.distantPast...Date.distantFuture).contains($0) }
+    }
+
+    /// A saved end and checkpoint can independently bound recovery when a duration or
+    /// the carried count is damaged. Never use this path to schedule a new cooldown.
+    func recoveryWindow(at now: FlintLedgerInstant) -> (end: Date, remaining: TimeInterval)? {
+        guard enabled, !retired, cooling, hasValidCheckpoint,
+              let end = cooldownEnd, (Date.distantPast...Date.distantFuture).contains(end),
+              now.monotonic.isFinite, now.monotonic >= 0 else { return nil }
+        let span = end.timeIntervalSince(anchor.wall)
+        guard span > 0, span <= TimeInterval(Self.maxCooldownMinutes) * 60 + 0.001 else { return nil }
+        let elapsed = FlintUsageClockMath.elapsed(from: anchor, carried: 0, to: now).elapsed
+        guard elapsed.isFinite, elapsed >= 0 else { return nil }
+        return (end, span - elapsed)
+    }
+
     public var usageDuration: TimeInterval { TimeInterval(usageMinutes) * 60 }
     public var cooldownDuration: TimeInterval { TimeInterval(cooldownMinutes) * 60 }
     public var storeName: String { Self.storePrefix + id }
@@ -266,6 +296,8 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
                 let zone = calendar.timeZone.secondsFromGMT(for: end)
                 if cooldownOffset != zone || abs((cooldownEnd?.timeIntervalSince(end)) ?? .infinity) > 1 {
                     generation = UUID()
+                    anchor = now
+                    carried = measured.elapsed
                     cooldownEnd = end
                     cooldownOffset = zone
                     let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
@@ -447,7 +479,9 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
 
     /// Decoding alone cannot establish unique identity or ownership of a store to be cleared.
     /// Validate this domain separately so unrelated protections and recovery remain readable.
-    var hasValidStructure: Bool {
+    var hasValidStructure: Bool { ownsRetainedResources && rules.allSatisfy(\.hasValidTiming) }
+
+    var ownsRetainedResources: Bool {
         typealias Rule = FlintUsageCooldownRule
         func meterOwner(_ name: String) -> String? {
             let prefix = Rule.activityPrefix + "m."
@@ -460,9 +494,6 @@ public struct FlintUsageCooldownState: Codable, Equatable, Sendable {
         var ids = Set<String>()
         for rule in rules {
             guard Rule.isValidID(rule.id), ids.insert(rule.id).inserted,
-                  (Rule.minUsageMinutes...Rule.maxUsageMinutes).contains(rule.usageMinutes),
-                  (Rule.minCooldownMinutes...Rule.maxCooldownMinutes).contains(rule.cooldownMinutes),
-                  rule.carried.isFinite, rule.carried >= 0,
                   rule.displaced.allSatisfy({ meterOwner($0) == rule.id }),
                   rule.cleanup.allSatisfy({ meterOwner($0) == rule.id }) else { return false }
         }
@@ -627,7 +658,7 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
               (Self.minGraceMinutes...Self.maxGraceMinutes).contains(grace),
               (Self.minBlockMinutes...Self.maxBlockMinutes).contains(duration),
               carried.isFinite, (0...totalSeconds).contains(carried),
-              anchor.monotonic.isFinite, anchor.monotonic >= 0,
+              anchor.monotonic.isFinite, anchor.monotonic >= 0, anchor.bootID?.isEmpty != true,
               (Date.distantPast...Date.distantFuture).contains(anchor.wall),
               hasBoundedSavedWindow else { return false }
         return true
@@ -636,6 +667,29 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
     public var activeNames: Set<String> { finished ? [] : [activityName] }
     public var ownedNames: Set<String> {
         activeNames.union(displaced).union(cleanup).filter { $0.hasPrefix(Self.activityPrefix) }
+    }
+
+    /// A passed deadline without a verified clear cannot authorize a deletion or a healthy status.
+    func hasKnownReleaseState(at now: FlintLedgerInstant) -> Bool {
+        guard hasValidStructure else { return false }
+        return finished ? !needsRepair : phase(at: now).isActive
+    }
+
+    /// Read the independently saved monitor window when the duration fields cannot be used.
+    /// Never create a new timer, infer an owner, or use an unbounded elapsed value for release.
+    func recoveryWindow(at now: FlintLedgerInstant) -> (start: Date, position: Date)? {
+        guard !finished, ownsRetainedActivities, hasBoundedSavedWindow,
+              (Date.distantPast...Date.distantFuture).contains(anchor.wall),
+              anchor.monotonic.isFinite, anchor.monotonic >= 0, anchor.bootID?.isEmpty != true,
+              now.monotonic.isFinite, now.monotonic >= 0,
+              carried.isFinite, (0...TimeInterval(Self.maxGraceMinutes + Self.maxBlockMinutes) * 60).contains(carried)
+        else { return nil }
+        let grace = blockStart.timeIntervalSince(anchor.wall)
+        guard grace <= TimeInterval(Self.maxGraceMinutes) * 60 + 0.001,
+              enteredBlocking || grace >= -0.001, anchor.wall < blockEnd else { return nil }
+        let elapsed = FlintUsageClockMath.elapsed(from: anchor, carried: 0, to: now).elapsed
+        guard elapsed.isFinite, elapsed >= 0 else { return nil }
+        return (min(blockStart, anchor.wall), anchor.wall.addingTimeInterval(elapsed))
     }
 
     public static func canStart(existing: FlintDelayedBlock?, at now: FlintLedgerInstant) -> Bool {
@@ -715,6 +769,10 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         if utcOffsetAtEnd != zone || startMoved || endMoved {
             generation = UUID()
             needsRepair = true
+            // The saved window and its elapsed checkpoint must move together. A later
+            // recovery read cannot safely combine pre-shift and post-shift coordinates.
+            anchor = now
+            carried = measured.elapsed
             blockStart = expectedStart
             blockEnd = expectedEnd
             utcOffsetAtEnd = zone
@@ -722,7 +780,9 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         return self != before
     }
 
-    public mutating func finishByEmergencyPass() {
+    public mutating func finishByEmergencyPass() { retireForCleanup() }
+
+    mutating func retireForCleanup() {
         guard !finished else { return }
         displaced.insert(activityName)
         finished = true

@@ -94,7 +94,7 @@ extension FlintEmergencyPassEnvironment {
                 }
                 if case let .suspended(until) = FlintPassRecoveryGate.read(), let group = FlintGroupStore() {
                     var health = group.loadArmingHealth()
-                    for domain in ["session", "schedules", "limits", "openLimits", "webRestrictions"] {
+                    for domain in ["session", "schedules", "limits", "openLimits", "webRestrictions", "usageCooldowns", "delayedBlock"] {
                         var report = health.domains[domain] ?? .init(enabled: 0, attempted: 0, armed: 0, failures: [])
                         report.armed = 0; report.suspendedUntil = until; report.updatedAt = Date()
                         health.domains[domain] = report
@@ -102,9 +102,18 @@ extension FlintEmergencyPassEnvironment {
                     group.saveArmingHealth(health)
                 }
             }, resume: { state, now in
-                try FlintEmergencyPassRuleEffects.resume(state: state, at: now)
-                let guardReport = FlintRemovalGuardReconciler.reconcile()
-                guard guardReport.offFinalized else { throw FlintEmergencyPassError.applying }
+                try FlintEmergencyPassRuleEffects.resumeProtection(
+                    state: state,
+                    current: { try? FlintProtectionLedger.appGroup()?.peek().get() },
+                    rules: { try FlintEmergencyPassRuleEffects.resume(state: state, at: now) },
+                    cooldowns: { FlintUsageCooldownController().reconcile() },
+                    delayedBlock: { FlintDelayedBlockController().reconcile() },
+                    preset: {
+                        if #available(iOS 17.4, *) { return FlintInstagram.reconcileAndVerify() }
+                        return false
+                    },
+                    finalize: { FlintRemovalGuardReconciler.reconcile().offFinalized }
+                )
             }, disable: { try FlintEmergencyPassRuleEffects.disable($0) },
             emit: { recovery in
                 FlintSessionLifecycle.didUsePass(operationID: recovery.operationID,
@@ -123,6 +132,9 @@ extension FlintEmergencyPassEnvironment {
                 // including a replay after the recovery carrier fired with Flint closed.
                 if let after = try? FlintProtectionLedger.appGroup()?.peek().get() {
                     defer { if before?.emergencyRecovery != after.emergencyRecovery { FlintRemovalGuardReconciler.reconcile() } }
+                    // Resuming timers is part of the acknowledged work above. Only suspension
+                    // and disable transitions need this follow-up outside the locks.
+                    guard FlintPassRecoveryGate.evaluate(after, at: .init(clock: .system)).isRecovering else { return result }
                     if #available(iOS 17.4, *), before?.instagram != nil,
                        before?.emergencyRecovery != after.emergencyRecovery || before?.instagram != after.instagram {
                         FlintInstagram.reconcile()
@@ -154,6 +166,45 @@ extension FlintEmergencyPassEnvironment {
 }
 
 extension FlintEmergencyPassRuleEffects {
+    /// Run independent repairs even when a sibling fails. The caller keeps resumePending
+    /// and the recovery carrier until all owned timers have been verified. This also runs
+    /// on explicit bootless retry, which intentionally leaves the durable outbox unchanged.
+    static func resumeProtection(
+        state: FlintLedgerState,
+        current: (() -> FlintLedgerState?)? = nil,
+        rules: () throws -> Void,
+        cooldowns: () -> FlintArmingHealth.DomainReport,
+        delayedBlock: () -> FlintArmingHealth.DomainReport,
+        preset: () -> Bool = { false },
+        finalize: () -> Bool
+    ) throws {
+        func verified(_ report: FlintArmingHealth.DomainReport) -> Bool {
+            report.failures.isEmpty && report.recordUnreadable != true
+                && report.notAuthorized != true && report.rearmFailed != true
+                && report.suspendedUntil == nil && report.armed == report.enabled
+                && report.enabled >= 0 && (report.observed ?? 0) >= report.enabled
+        }
+        let rulesResult = Result { try rules() }
+        guard let fresh = current.map({ $0() }) ?? state,
+              fresh.emergencyRecovery?.operationID == state.emergencyRecovery?.operationID else {
+            throw FlintEmergencyPassError.applying
+        }
+        // Keep diagnostics for pre-existing structural damage, without blocking every
+        // healthy rule forever. Busy storage in a well-formed domain always needs retry.
+        let cooldownsReady = fresh.usageCooldowns.map { saved in
+            let report = cooldowns()
+            return verified(report) || (!saved.hasValidStructure && saved.ownsRetainedResources && report.recordUnreadable == true)
+        } ?? true
+        let blockReady = fresh.delayedBlock.map { saved in
+            let report = delayedBlock()
+            return verified(report) || (!saved.hasValidStructure && saved.ownsRetainedActivities && report.recordUnreadable == true)
+        } ?? true
+        let presetReady = fresh.instagram == nil || preset()
+        let guardReady = finalize()
+        try rulesResult.get()
+        guard cooldownsReady, blockReady, presetReady, guardReady else { throw FlintEmergencyPassError.applying }
+    }
+
     static func disable(_ authorization: FlintPassDisableAuthorization, defaults: UserDefaults? = .flintGroup) throws {
         try applyCommittedDisable(authorization, ledger: FlintProtectionLedger.appGroup(), defaults: defaults)
         for rule in authorization.rules where rule.kind != .instagram {

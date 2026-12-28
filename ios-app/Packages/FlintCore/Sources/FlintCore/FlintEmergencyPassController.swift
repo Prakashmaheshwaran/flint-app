@@ -711,7 +711,8 @@ public final class FlintEmergencyPassController {
                   let recovery = state.emergencyRecovery, recovery.resumePending,
                   !recovery.needsApplication(isRecovering: true),
                   let boot = recovery.acceptedAt.bootID, !boot.isEmpty, state.pass.checkpoint?.bootID == boot,
-                  state.pass.recoveryRemaining > 0, state.sessionAuthority?.latest?.phase != .installing,
+                  state.pass.recoveryRemaining > 0,
+                  state.sessionAuthority.map({ $0.provesIdle || $0.latest?.phase != .installing }) != false,
                   (try? env.readScope(state, now)) != nil else {
                 return .failure(.unavailable)
             }

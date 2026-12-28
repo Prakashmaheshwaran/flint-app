@@ -53,7 +53,10 @@ final class FlintRuleDeletionGuardTests: XCTestCase {
         var state = try h.ledger.read().get()
         var block = FlintDelayedBlock(scopeName: "Reading", selectionData: Data(), graceMinutes: 0,
                                       blockMinutes: 5, now: .init(clock: h.clock), calendar: h.clock.calendar())
-        h.advance(301)
+        h.advance(300)
+        state.delayedBlock = block
+        XCTAssertTrue(Snapshot().project(state, at: .init(clock: h.clock), calendar: h.clock.calendar()).isUnavailable)
+        h.advance(1)
         block.advance(at: .init(clock: h.clock), calendar: h.clock.calendar())
         state.delayedBlock = block
         XCTAssertTrue(Snapshot().project(state, at: .init(clock: h.clock), calendar: h.clock.calendar()).isUnavailable)

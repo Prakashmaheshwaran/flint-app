@@ -168,11 +168,16 @@ public enum FlintInstagram {
     /// Persist positive threshold evidence first. Re-read after effects so a racing
     /// pass, expiry or replacement always gets the last projection.
     public static func reconcile(activity: String? = nil, event: String? = nil) {
+        _ = reconcileAndVerify(activity: activity, event: event)
+    }
+
+    static func reconcileAndVerify(activity: String? = nil, event: String? = nil) -> Bool {
         defer { FlintRemovalGuardReconciler.reconcile() }
         guard let ledger = FlintProtectionLedger.appGroup(),
-              let initial = try? ledger.peek().get().instagram else { return }
+              let first = try? ledger.peek().get() else { return false }
+        guard let initial = first.instagram else { return true }
         if let activity, !initial.names.contains(activity), initial.pending != true,
-           !initial.needsRepair, !initial.retired { return }
+           !initial.needsRepair, !initial.retired { return false }
         let center = DeviceActivityCenter()
         for attempt in 0..<4 {
             let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, disclosed in
@@ -201,13 +206,13 @@ public enum FlintInstagram {
                     return state
                 }
             }
-            guard let snapshot = try? advanced.get() else { return }
+            guard let snapshot = try? advanced.get() else { return false }
             guard let cycle = snapshot.instagram, !cycle.installing else {
                 clearIfUnowned(ledger)
-                return
+                return snapshot.instagram == nil
             }
             let gate = FlintPassRecoveryGate.evaluate(snapshot, at: .init(clock: .system))
-            guard gate != .unavailable else { return }
+            guard gate != .unavailable else { return false }
             let token = try? JSONDecoder().decode(ApplicationToken.self, from: cycle.token)
             // Extensions can see .notDetermined before the authorization cache
             // hydrates. Never interpret that as a revocation of existing intent.
@@ -219,16 +224,17 @@ public enum FlintInstagram {
                 if cycle.retired || cycle.disabled == true {
                     FlintScheduling.stopMonitoring(Array(inventory.intersection(cycle.owned)))
                     guard cycle.owned.isDisjoint(with: center.activities.map(\.rawValue)) else { continue }
-                    _ = ledger.transaction { state in
-                        guard state.instagram == cycle else { return }
+                    guard case .success(true) = ledger.transaction({ state -> Bool in
+                        guard state.instagram == cycle else { return false }
                         if cycle.retired { state.instagram = nil }
                         else { state.instagram?.pending = false }
-                    }
+                        return true
+                    }) else { continue }
                 }
                 FlintProtectionStatus.publishAfterCommit()
-                return
+                return cycle.retired || cycle.disabled == true
             }
-            guard let token else { return }
+            guard let token else { return false }
             if authorized, cycle.usageRegistered, !cycle.cooling, cycle.pending != true,
                !inventory.contains(cycle.meter) || center.events(for: .init(cycle.meter))[.init(cycle.event)] == nil {
                 // A lost OS counter cannot be restored. Retire its callback identity
@@ -280,7 +286,9 @@ public enum FlintInstagram {
             })
             if settled {
                 FlintProtectionStatus.publishAfterCommit()
-                return
+                guard let final = try? ledger.peek().get(), final.instagram == expected,
+                      FlintPassRecoveryGate.evaluate(final, at: .init(clock: .system)) == .enforcing else { return false }
+                return !expected.needsRepair && !expected.wakeUnavailable && expected.pending != true
             }
             if let latest = try? ledger.peek().get(), latest.instagram?.id != cycle.id {
                 let stale = cycle.orphaned(in: Set(center.activities.map(\.rawValue)), current: latest.instagram)
@@ -288,6 +296,7 @@ public enum FlintInstagram {
             }
             clearIfUnowned(ledger)
         }
+        return false
     }
 
     private static func clearIfUnowned(_ ledger: FlintProtectionLedger) {

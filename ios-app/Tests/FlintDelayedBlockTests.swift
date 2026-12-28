@@ -700,18 +700,20 @@ final class FlintDelayedBlockTests: XCTestCase {
         if case .started = retried {} else { XCTFail("Expected .started after rollback") }
     }
 
-    private func emergencyPass() -> FlintEmergencyPassController {
+    private func emergencyPass(
+        resume: @escaping (FlintLedgerState, FlintLedgerInstant) throws -> Void = { _, _ in }
+    ) -> FlintEmergencyPassController {
         FlintEmergencyPassController(environment: .init(
             ledger: { self.ledger() },
             clock: clock,
             scope: { s, at in
                 try FlintEmergencyPassScope.load(state: s, at: at, defaults: self.defaults,
-                                                 calendar: self.calendar, hasThresholdShield: { _ in false })
+                                                 calendar: self.calendar, hasThresholdShield: { self.shields[$0] != nil })
             },
             registerCarrier: { _, _, _ in },
             terminate: { _, _ in },
             release: { sc in for store in sc.stores { self.shields.removeValue(forKey: store) } },
-            resume: { _, _ in },
+            resume: resume,
             disable: { _ in },
             emit: { _ in }
         ))
@@ -1044,11 +1046,16 @@ final class FlintDelayedBlockTests: XCTestCase {
             XCTAssertEqual(damagedCommitment.naturalEnd, original.blockEnd)
             XCTAssertFalse(damagedCommitment.wasEnforcing)
 
-            // Strictly before anchor.wall: damaged timer is excluded, healthy preview still succeeds.
+            // A same-boot clock change cannot erase the saved grace commitment.
             now = start.addingTimeInterval(-60)
+            XCTAssertEqual(Set(try pass.preview().get().scope.rules.map(\.id)),
+                           [FlintDelayedBlock.commitmentID, "schedule:\(healthy.id)"])
+            // A reboot before the saved start gives no corresponding monotonic proof.
+            bootID = "boot-B"
             let beforeStartPreview = try pass.preview().get()
             XCTAssertEqual(beforeStartPreview.scope.rules.map(\.id), ["schedule:\(healthy.id)"])
-            XCTAssertFalse(beforeStartPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+            XCTAssertTrue(beforeStartPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+            bootID = "boot-A"
         }
 
         let damaged = try XCTUnwrap(ledger().peek().get().delayedBlock)
@@ -1071,7 +1078,7 @@ final class FlintDelayedBlockTests: XCTestCase {
         XCTAssertEqual(try pass.status().get().pass.eligibility, .available)
         let expiryPreview = try pass.preview().get()
         XCTAssertEqual(expiryPreview.scope.rules.map(\.id), ["schedule:\(healthy.id)"])
-        XCTAssertFalse(expiryPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+        XCTAssertTrue(expiryPreview.scope.stores.contains(FlintDelayedBlock.storeName))
 
         // Expired damaged record alone must never grant a pass or release other protection.
         XCTAssertTrue(FlintDesiredRules.save([FlintScheduleRule](), key: .schedules, to: defaults))
@@ -1093,7 +1100,7 @@ final class FlintDelayedBlockTests: XCTestCase {
         XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
         let nextDayPreview = try pass.preview().get()
         XCTAssertEqual(nextDayPreview.scope.rules.map(\.id), ["schedule:\(healthy.id)"])
-        XCTAssertFalse(nextDayPreview.scope.stores.contains(FlintDelayedBlock.storeName))
+        XCTAssertTrue(nextDayPreview.scope.stores.contains(FlintDelayedBlock.storeName))
         _ = try pass.use(previewRevision: nextDayPreview.revision, operationID: "healthy-next-day").get()
         XCTAssertNil(shields[healthy.storeName])
         XCTAssertEqual(shields["unrelated"], Data([0x55]))
@@ -1271,5 +1278,313 @@ final class FlintDelayedBlockTests: XCTestCase {
             let saved = try ledger().peek().get()
             XCTAssertEqual(saved.operations.filter { $0.kind == "pass" }.count, 1)
         }
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testPassRejectsForeignAndAmbiguousCooldownOwnersBeforeAnyRelease() throws {
+        let active = try XCTUnwrap(startCooldowns().first)
+        let pass = emergencyPass()
+        let original = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        let preview = try pass.preview().get()
+        shields["flint.unrelated"] = Data([7])
+        let changes: [(inout FlintUsageCooldownState) -> Void] = [
+            { $0.retiredStores.insert("flint.unrelated") },
+            { $0.retiredActivities.insert("flint.rule.unrelated") },
+            { $0.rules[0].displaced.insert("flint.rule.unrelated") },
+            { $0.rules[0].cleanup.insert("flint.session.old") },
+            { $0.rules.append(active) },
+            { $0.rules[0].carried = -3600; $0.rules[0].cooldownEnd = nil },
+            { $0.rules[0].cooldownMinutes = 1600; $0.rules[0].cooldownEnd = self.now.addingTimeInterval(90_000) },
+            { $0.rules[0].anchor = .init(wall: self.now, monotonic: -1, bootID: self.bootID) },
+            { $0.rules[0].cooldownEnd = Date(timeIntervalSince1970: 1e21) }
+        ]
+        for (index, change) in changes.enumerated() {
+            var bad = original
+            change(&bad)
+            try ledger().transaction { $0.usageCooldowns = bad }.get()
+            XCTAssertEqual(pass.currentScope(), .failure(.scopeUnavailable), "mutation \(index)")
+            XCTAssertEqual(pass.preview(), .failure(.scopeUnavailable), "mutation \(index)")
+        }
+        try ledger().transaction { $0.usageCooldowns = original; $0.usageCooldowns?.retiredStores.insert("flint.unrelated") }.get()
+        guard case .failure = pass.use(previewRevision: preview.revision, operationID: "bad-owner") else {
+            return XCTFail("A changed cleanup list must not release a foreign shield")
+        }
+        XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+        XCTAssertNotNil(shields[active.storeName])
+        XCTAssertEqual(shields["flint.unrelated"], Data([7]))
+    }
+
+    func testFailedCleanupJoinsGlobalReleaseButCannotGrantAPassByItself() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection(), graceMinutes: 0).get()
+        var faulty = makeEnv()
+        faulty.applyShield = { _, _ in false }
+        advance(seconds: 900)
+        XCTAssertFalse(FlintDelayedBlockController(environment: faulty).reconcile().failures.isEmpty)
+        var disabled = FlintUsageCooldownRule(name: "Study", selectionData: Data(), usageMinutes: 5,
+                                             cooldownMinutes: 25, enabled: false, now: instant())
+        disabled.needsRepair = true
+        try ledger().transaction { $0.usageCooldowns = .init(rules: [disabled]) }.get()
+        shields[disabled.storeName] = Data([5])
+        shields["unrelated"] = Data([6])
+        let pass = emergencyPass()
+        let scope = try pass.currentScope().get()
+        XCTAssertTrue(scope.stores.contains(FlintDelayedBlock.storeName))
+        XCTAssertTrue(scope.stores.contains(disabled.storeName))
+        XCTAssertFalse(scope.hasActiveCommitment)
+        XCTAssertEqual(pass.preview(), .failure(.nothingToRecover))
+        let healthy = FlintScheduleRule(id: "reading-day", name: "Reading",
+            schedule: .init(daysOfWeek: Set(1...7), startHour: 8, endHour: 18), protection: .init(timeZoneID: "UTC"))
+        XCTAssertTrue(FlintDesiredRules.save([healthy], key: .schedules, to: defaults))
+        let preview = try pass.preview().get()
+        XCTAssertEqual(preview.scope.rules.map(\.id), ["schedule:reading-day"])
+        _ = try pass.use(previewRevision: preview.revision, operationID: "recover-with-cleanup").get()
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertNil(shields[disabled.storeName])
+        XCTAssertEqual(shields["unrelated"], Data([6]))
+    }
+
+    func testDamagedDelayedBlockCannotDisappearDuringClockShiftOrReopenAfterExpiry() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection(), graceMinutes: 3).get()
+        advance(seconds: 180)
+        XCTAssertTrue(controller().reconcile(edge: .start).failures.isEmpty)
+        try ledger().transaction { $0.delayedBlock?.blockSeconds = 86_400 }.get()
+        let saved = try XCTUnwrap(ledger().peek().get().delayedBlock)
+        XCTAssertFalse(saved.hasValidStructure)
+        let pass = emergencyPass()
+        advance(seconds: 60)
+        let actual = now
+        for jump: TimeInterval in [-600, 3600] {
+            now = actual.addingTimeInterval(jump)
+            guard case .success(let preview) = pass.preview() else {
+                XCTFail("Lost an active, shielded block after a clock shift")
+                continue
+            }
+            let scope = preview.scope
+            let block = try XCTUnwrap(scope.rules.first)
+            XCTAssertTrue(block.wasEnforcing)
+            XCTAssertEqual(block.id, FlintDelayedBlock.commitmentID)
+            XCTAssertTrue(scope.stores.contains(FlintDelayedBlock.storeName))
+        }
+        monotonic += 86_400
+        now = actual
+        XCTAssertEqual(pass.preview(), .failure(.nothingToRecover))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock, saved, "Scope reads must preserve the damaged timer")
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        shields["unrelated"] = Data([9])
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(shields["unrelated"], Data([9]))
+        XCTAssertEqual(try ledger().peek().get().delayedBlock?.blockSeconds, 86_400)
+        XCTAssertFalse(allInventory().contains(saved.activityName))
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testGraceClockRepairStillAllowsEmergencyRecoveryIfDurationLaterBreaks() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
+        advance(seconds: 60)
+        now = now.addingTimeInterval(7200)
+        XCTAssertTrue(controller().reconcile().failures.isEmpty)
+        try ledger().transaction { $0.delayedBlock?.graceSeconds = -60 }.get()
+        let preview = try emergencyPass().preview().get()
+        let commitment = try XCTUnwrap(preview.scope.rules.first)
+        XCTAssertFalse(commitment.wasEnforcing)
+        XCTAssertEqual(commitment.naturalEnd, now.addingTimeInterval(1020))
+        XCTAssertEqual(commitment.trustedRuleTime?.wall, now)
+    }
+
+    func testDamagedTimerWithForeignActivityCannotClearAStoreAtExpiry() throws {
+        _ = try controller().trigger(scopeName: "Reading", selection: nineAppsSelection(), graceMinutes: 0).get()
+        _ = try ledger().transaction { $0.delayedBlock?.cleanup.insert("flint.rule.test") }.get()
+        advance(seconds: 901)
+        XCTAssertEqual(controller().reconcile().recordUnreadable, true)
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(emergencyPass().currentScope(), .failure(.scopeUnavailable))
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testTimerResumeFailsDurablyAndIndependentlyUntilBothTimersAreObserved() throws {
+        _ = try startCooldowns()
+        _ = try controller().trigger(scopeName: "Study", selection: nineAppsSelection(),
+                                     graceMinutes: 0, blockMinutes: 120).get()
+        var repairs: [String] = []
+        var refuseTimer = true
+        var refuseMeter = false
+        let pass = emergencyPass { state, _ in
+            try FlintEmergencyPassRuleEffects.resumeProtection(
+                state: state, rules: { repairs.append("rules") },
+                cooldowns: {
+                    repairs.append("meter")
+                    var report = self.cooldownController().reconcile()
+                    if refuseMeter { report.observedActivities = [] }
+                    return report
+                },
+                delayedBlock: {
+                    repairs.append("timer")
+                    var env = self.makeEnv()
+                    let apply = env.applyShield
+                    env.applyShield = { name, data in !refuseTimer && apply(name, data) }
+                    return FlintDelayedBlockController(environment: env).reconcile()
+                },
+                finalize: { repairs.append("guard"); return true }
+            )
+        }
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "resume-timers").get()
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        advance(seconds: 3601)
+        XCTAssertEqual(pass.reconcile(), .failure(.applying))
+        XCTAssertEqual(repairs, ["rules", "meter", "timer", "guard"])
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, true)
+        refuseTimer = false
+        refuseMeter = true
+        XCTAssertEqual(pass.reconcile(), .failure(.applying))
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, true)
+        refuseMeter = false
+        XCTAssertFalse(try pass.reconcile().get().needsApplication)
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, false)
+        XCTAssertEqual(try ledger().peek().get().operations.filter { $0.kind == "pass" }.count, 1)
+        XCTAssertEqual(repairs.count, 12)
+    }
+
+    func testExplicitBootlessRetryRestoresTimersWithoutClearingResumePending() throws {
+        let active = try XCTUnwrap(startCooldowns().first)
+        _ = try controller().trigger(scopeName: "Study", selection: nineAppsSelection(), graceMinutes: 0).get()
+        let pass = emergencyPass { state, _ in
+            try FlintEmergencyPassRuleEffects.resumeProtection(
+                state: state, rules: {}, cooldowns: { self.cooldownController().reconcile() },
+                delayedBlock: { self.controller().reconcile() }, finalize: { true })
+        }
+        _ = try pass.use(previewRevision: pass.preview().get().revision, operationID: "bootless-timers").get()
+        let prior = try ledger().peek().get()
+        XCTAssertNil(shields[active.storeName])
+        XCTAssertNil(shields[FlintDelayedBlock.storeName])
+        bootID = nil
+        _ = try pass.reconcile().get()
+        let after = try ledger().peek().get()
+        XCTAssertNotNil(shields[active.storeName])
+        XCTAssertNotNil(shields[FlintDelayedBlock.storeName])
+        XCTAssertEqual(after.emergencyRecovery, prior.emergencyRecovery)
+        XCTAssertEqual(after.pass, prior.pass)
+    }
+}
+
+extension FlintDelayedBlockTests {
+    func testOwnedDamagedCooldownUsesBoundedTimestampAndCleansOnlyAfterExpiry() throws {
+        let active = try XCTUnwrap(startCooldowns().first)
+        let original = try XCTUnwrap(ledger().peek().get().usageCooldowns)
+        let pass = emergencyPass()
+        let changes: [(inout FlintUsageCooldownRule) -> Void] = [
+            { $0.carried = -3600 }, { $0.cooldownMinutes = 1600 }, { $0.usageMinutes = 0 }
+        ]
+        for change in changes {
+            var damaged = original
+            change(&damaged.rules[0])
+            try ledger().transaction { $0.usageCooldowns = damaged }.get()
+            let preview = try pass.preview().get()
+            XCTAssertEqual(preview.scope.rules.first?.id, active.commitmentID)
+            XCTAssertEqual(preview.scope.rules.first?.naturalEnd, active.cooldownEnd)
+            XCTAssertEqual(cooldownController().reconcile().recordUnreadable, true)
+            XCTAssertNotNil(shields[active.storeName])
+        }
+        let damaged = try ledger().peek().get().usageCooldowns
+        shields["unrelated"] = Data([9])
+        advance(seconds: 1500)
+        now = now.addingTimeInterval(-1200)
+        XCTAssertEqual(pass.preview(), .failure(.nothingToRecover))
+        XCTAssertEqual(cooldownController().reconcile().recordUnreadable, true)
+        XCTAssertNil(shields[active.storeName])
+        XCTAssertEqual(shields["unrelated"], Data([9]))
+        XCTAssertFalse(allInventory().contains(active.meterActivity))
+        XCTAssertEqual(try ledger().peek().get().usageCooldowns, damaged)
+        XCTAssertEqual(try ledger().peek().get().pass.usage, .neverUsed)
+    }
+
+    func testDamagedCooldownCanBeDisabledByPassButNeedsCorrectionBeforeReenable() throws {
+        let active = try XCTUnwrap(startCooldowns(2).first)
+        try ledger().transaction { $0.usageCooldowns?.rules[0].cooldownMinutes = 1600 }.get()
+        let pass = emergencyPass()
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "damaged-sibling").get()
+        let scope = try pass.currentScope().get()
+        _ = try pass.disableCommitments(previewRevision: scope.revision, ruleIDs: [active.commitmentID]).get()
+        _ = try pass.resumeNow().get()
+        let ctrl = cooldownController()
+        let saved = try XCTUnwrap(ctrl.rulesIfAvailable())
+        XCTAssertFalse(saved[0].enabled)
+        XCTAssertTrue(saved[1].enabled)
+        XCTAssertThrowsError(try ctrl.setEnabled(id: active.id, enabled: true).get())
+        XCTAssertTrue(ctrl.reconcile().failures.isEmpty)
+        XCTAssertNotNil(shields[saved[1].storeName])
+        XCTAssertNil(shields[active.storeName])
+    }
+
+    func testPreexistingDamagedTimersDoNotPermanentlyBlockHealthyPoliciesAfterPass() throws {
+        _ = try startCooldowns()
+        _ = try controller().trigger(scopeName: "Study", selection: nineAppsSelection(), graceMinutes: 0, blockMinutes: 120).get()
+        try ledger().transaction {
+            $0.delayedBlock?.blockSeconds = 86400
+            $0.usageCooldowns?.rules[0].cooldownMinutes = 1600
+        }.get()
+        var steps: [String] = []
+        let pass = emergencyPass { state, _ in
+            try FlintEmergencyPassRuleEffects.resumeProtection(state: state,
+                current: { try? self.ledger().peek().get() },
+                rules: { steps.append("rules") },
+                cooldowns: { steps.append("meter"); return self.cooldownController().reconcile() },
+                delayedBlock: { steps.append("block"); return self.controller().reconcile() },
+                finalize: { steps.append("guard"); return true })
+        }
+        _ = try pass.use(previewRevision: pass.preview().get().revision, operationID: "damaged-domain").get()
+        advance(seconds: 3601)
+        XCTAssertFalse(try pass.reconcile().get().needsApplication)
+        XCTAssertEqual(steps, ["rules", "meter", "block", "guard"])
+        XCTAssertEqual(try ledger().peek().get().emergencyRecovery?.resumePending, false)
+        XCTAssertEqual(controller().statusResult(), .failure(.stateUnavailable))
+    }
+
+    func testValidTimersRequireRetryForTransientReadErrorsAndPresetFailureBeforeGuard() throws {
+        _ = try startCooldowns()
+        var state = try ledger().peek().get()
+        state.instagram = InstagramCycle(token: Data([1]), now: instant(), calendar: calendar)
+        var presetReady = false
+        var transient = true
+        var order: [String] = []
+        func run() throws {
+            try FlintEmergencyPassRuleEffects.resumeProtection(state: state,
+                rules: { order.append("rules") },
+                cooldowns: {
+                    order.append("cooldown")
+                    return transient ? .init(enabled: 0, attempted: 0, armed: 0, failures: [], recordUnreadable: true)
+                        : self.cooldownController().reconcile()
+                }, delayedBlock: { XCTFail("No delayed block"); return self.controller().reconcile() },
+                preset: { order.append("preset"); return presetReady },
+                finalize: { order.append("guard"); return true })
+        }
+        XCTAssertThrowsError(try run())
+        XCTAssertEqual(order, ["rules", "cooldown", "preset", "guard"])
+        presetReady = true
+        XCTAssertThrowsError(try run())
+        transient = false
+        presetReady = false
+        XCTAssertThrowsError(try run())
+        presetReady = true
+        XCTAssertNoThrow(try run())
+    }
+
+    func testDisabledCooldownFailedClearStaysVisibleUntilRetried() throws {
+        let active = try XCTUnwrap(startCooldowns().first)
+        try ledger().transaction { $0.usageCooldowns?.rules[0].disableByEmergencyPass(at: instant()) }.get()
+        var faulty = makeEnv()
+        faulty.applyShield = { _, _ in false }
+        XCTAssertFalse(FlintUsageCooldownController(environment: faulty).reconcile().failures.isEmpty)
+        XCTAssertEqual(try ledger().peek().get().usageCooldowns?.rules.first?.needsRepair, true)
+        XCTAssertNotNil(shields[active.storeName])
+        XCTAssertTrue(cooldownController().reconcile().failures.isEmpty)
+        XCTAssertEqual(try ledger().peek().get().usageCooldowns?.rules.first?.needsRepair, false)
+        XCTAssertNil(shields[active.storeName])
     }
 }
