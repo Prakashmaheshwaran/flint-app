@@ -28,15 +28,19 @@ struct FlintRemovalGuardSetting: View {
 
                 FlintHairline()
 
-                // 1. Existing Hardcore-only preference (preserved intact).
+                // 1. Hardcore & strict rules preference.
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle(isOn: Binding(get: { dual.hardcore.enabled }, set: { enabled in
                         if enabled { pendingDisclosure = .hardcoreOnly } else { change(scope: .hardcoreOnly, enabled: false) }
                     })) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Restrict app deletion during Hardcore").flintRowTitle()
-                            Text(preferenceCaption(for: dual.hardcore, scopeLabel: "future Hardcore blocks"))
+                            Text("Restrict app deletion during Hardcore & strict rules").flintRowTitle()
+                            Text(preferenceCaption(for: dual.hardcore, scopeLabel: "future Hardcore & strict rules"))
                                 .flintSecondary(13)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Covers Hardcore blocks plus Instagram Preset, Delayed Blocks, and Usage Cooldowns.")
+                                .font(FlintFont.text(12, relativeTo: .footnote))
+                                .foregroundStyle(FlintBrand.mist)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -45,10 +49,10 @@ struct FlintRemovalGuardSetting: View {
                     .accessibilityIdentifier("settings.removalGuard.toggle")
 
                     if dual.hardcore.pendingOff {
-                        Text(pendingOffCopy(until: dual.hardcore.pendingOffUntil, commitmentLabel: "current Hardcore commitments"))
+                        Text(pendingOffCopy(until: dual.hardcore.pendingOffUntil, commitmentLabel: "current Hardcore & strict rules"))
                             .flintSecondary(13)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Keep Hardcore restriction on") { pendingDisclosure = .hardcoreOnly }
+                        Button("Keep Hardcore & strict rules on") { pendingDisclosure = .hardcoreOnly }
                             .font(FlintFont.text(15, weight: .medium))
                             .foregroundStyle(FlintBrand.emberText)
                             .frame(minHeight: 44)
@@ -68,6 +72,10 @@ struct FlintRemovalGuardSetting: View {
                             Text("Restrict app deletion during any timed block").flintRowTitle()
                             Text(preferenceCaption(for: dual.allFinite, scopeLabel: "future timed blocks"))
                                 .flintSecondary(13)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Also covers timed Easy and Harder sessions, schedules, Sleep, and limits. Excludes open-ended Easy focus.")
+                                .font(FlintFont.text(12, relativeTo: .footnote))
+                                .foregroundStyle(FlintBrand.mist)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -94,9 +102,9 @@ struct FlintRemovalGuardSetting: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Text("Applies to app deletion across this device. Open-ended Easy focus sessions without a set end time are excluded. Results vary by iOS version. Recovery remains in You → Emergency Pass and iOS Settings → Screen Time.")
-                    .font(FlintFont.text(12))
-                    .foregroundStyle(FlintBrand.stone)
+                Text("Blocks deleting any app on this iPhone while a covered block is active. Open-ended Easy focus without a set end time is excluded. Results vary by iOS version. Recovery remains in You → Emergency Pass (when available) and iOS Settings → Screen Time.")
+                    .font(FlintFont.text(12, relativeTo: .footnote))
+                    .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -114,7 +122,7 @@ struct FlintRemovalGuardSetting: View {
                     change(scope: .allFiniteActiveBlocks, enabled: true)
                 }
             } else {
-                Button("Enable for future Hardcore blocks") {
+                Button("Enable for future Hardcore & strict rules") {
                     pendingDisclosure = nil
                     change(scope: .hardcoreOnly, enabled: true)
                 }
@@ -186,7 +194,7 @@ struct FlintRemovalGuardSetting: View {
             case .saved:
                 feedback = nil
             case let .deferred(until):
-                let label = scope == .allFiniteActiveBlocks ? "Current timed blocks" : "Current Hardcore commitments"
+                let label = scope == .allFiniteActiveBlocks ? "Current timed blocks" : "Current Hardcore & strict rules"
                 feedback = "Off requested. \(label) keep their accepted guard until \(until.formatted(date: .abbreviated, time: .shortened))."
             case .unavailable:
                 feedback = "Protection state is unavailable. Your saved preference was retained. Try again after recovery."

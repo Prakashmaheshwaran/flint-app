@@ -1,11 +1,80 @@
 import Foundation
 #if canImport(FamilyControls) && canImport(ManagedSettings) && canImport(DeviceActivity)
 
+/// Lightweight cross-process lock dedicated solely to removal-guard preference consent reads
+/// and writes. Keeping this separate from `FlintSessionTransitionLock` prevents session
+/// transition contention from silently dropping `removalGuard` / `allFiniteGuard` captures on
+/// independent strict-rule starts (Usage Cooldowns, Delayed Blocks, Instagram Preset).
+///
+/// Lock order is strictly acyclic: session -> rule -> consent -> ledger.
+final class FlintRemovalGuardConsentLock {
+    private static let processLock = NSRecursiveLock()
+    private static var depth = 0
+    static let defaultTimeout: TimeInterval = 6
+
+    private let url: URL?
+    private let timeout: TimeInterval
+
+    init(directory: URL?, timeout: TimeInterval = FlintRemovalGuardConsentLock.defaultTimeout) {
+        self.url = directory?.appendingPathComponent("removal-guard-consent.lock")
+        self.timeout = timeout
+    }
+
+    static func appGroup(timeout: TimeInterval = defaultTimeout) -> FlintRemovalGuardConsentLock {
+        let dir = FlintGroupStore.container?.appendingPathComponent("FlintLedger", isDirectory: true)
+        return FlintRemovalGuardConsentLock(directory: dir, timeout: timeout)
+    }
+
+    func withLock<T>(_ body: () -> T) -> T? {
+        Self.processLock.lock(); defer { Self.processLock.unlock() }
+        if Self.depth > 0 {
+            Self.depth += 1; defer { Self.depth -= 1 }
+            return body()
+        }
+        var fd: Int32 = -1
+        if let url {
+            do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) }
+            catch { FlintStorageDiagnostics.note("Consent lock directory", error: error); return nil }
+            fd = FlintStorageLock.openFile(url, stage: "Consent lock open")
+            guard fd >= 0 else { return nil }
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                let code = errno
+                guard code == EWOULDBLOCK || code == EINTR,
+                      ProcessInfo.processInfo.systemUptime < deadline else {
+                    FlintStorageDiagnostics.note("Consent lock acquire", code)
+                    close(fd)
+                    return nil
+                }
+                usleep(10_000)
+            }
+        }
+        defer {
+            if fd >= 0 {
+                flock(fd, LOCK_UN)
+                close(fd)
+            }
+        }
+        Self.depth += 1; defer { Self.depth -= 1 }
+        return body()
+    }
+}
+
 /// Preference decisions share the exact authority and inventory used by enforcement.
 public struct FlintRemovalGuardSettings {
-    public static let disclosure = "This asks Screen Time to restrict app deletion device-wide, including apps other than Flint. Screen Time permission can still be revoked in iOS Settings. The guard ends when the finite Hardcore block ends, and the Emergency Pass releases it. Recovery is in Flint → You → Emergency Pass, or iOS Settings → Screen Time. Availability and behavior vary by iOS version; Flint cannot promise that every version honors the restriction."
+    public static let disclosure = "Flint will ask Screen Time to block deleting any app on this iPhone, including Flint, while a strict block is active. This covers Hardcore focus sessions, schedules, Sleep, and limits, plus Instagram Preset, Delayed Blocks, and Usage Cooldowns. Turning this off waits until active strict blocks end. Using an available Emergency Pass releases it, and you can revoke Flint’s access in iOS Settings → Screen Time at any time. Results vary by iOS version."
 
-    public static let allFiniteDisclosure = "Flint will ask Screen Time to prevent deleting any app on this iPhone, including Flint. This applies to new timed focus sessions, active schedules and Sleep, cooldowns, delayed blocks from the start of grace, and active daily limits. Turning this off won’t release existing restrictions until those blocks end. Using an available Emergency Pass releases the restriction. You can revoke Flint’s access in iOS Settings → Screen Time at any time. Results vary by iOS version."
+    public static let allFiniteDisclosure = "Flint will ask Screen Time to block deleting any app on this iPhone, including Flint, during any timed block—including Easy, Harder, and Hardcore focus sessions, schedules, Sleep, limits, Instagram Preset, Delayed Blocks (from the start of grace), and Usage Cooldowns. Open-ended Easy focus without an end time is excluded. Turning this off waits until active blocks end. Using an available Emergency Pass releases it, and you can revoke Flint’s access in iOS Settings → Screen Time at any time. Results vary by iOS version."
+
+    struct CaptureConsent: Equatable, Sendable {
+        var hardcore: Bool = false
+        var hardcoreGeneration: UUID? = nil
+        var hardcoreDisclosedAt: Date? = nil
+        var finite: UUID? = nil
+        var finiteDisclosedAt: Date? = nil
+
+        static let none = CaptureConsent()
+    }
 
     public struct DualStatus: Equatable, Sendable {
         public var hardcore: Status = .init()
@@ -51,19 +120,51 @@ public struct FlintRemovalGuardSettings {
         return value.consentID
     }
 
-    // Serialize independent starts with the preference writer, without invoking
-    // pass preparation from monitor callbacks. Contention must not lose a threshold
-    // or infer consent: commit the underlying event without a new guard capture.
-    static func withFiniteConsent<T>(defaults: UserDefaults?, _ commit: (UUID?, Date?) -> T) -> T {
-        guard let defaults else { return commit(nil, nil) }
+    // Serialize independent strict-rule starts with the preference writer via the dedicated
+    // consent lock (never contending on `FlintSessionTransitionLock`), without invoking pass
+    // preparation from monitor callbacks. Contention on the consent lock itself must still
+    // commit the underlying event without inferring consent.
+    static func withConsent<T>(
+        defaults: UserDefaults?,
+        lockDirectory: URL? = nil,
+        timeout: TimeInterval = FlintRemovalGuardConsentLock.defaultTimeout,
+        _ commit: (CaptureConsent) -> T
+    ) -> T {
+        guard let defaults else { return commit(.none) }
         func readAndCommit() -> T {
-            let read = FlintRemovalGuardPreference.Store(defaults: defaults,
-                key: FlintRemovalGuardPreference.allActiveBlocksKey).load()
-            guard read.captureForNewCommitment, case let .value(value, _) = read else { return commit(nil, nil) }
-            return commit(value.consentID, value.disclosedAt)
+            var consent = CaptureConsent()
+            let hardcoreRead = FlintRemovalGuardPreference.Store(
+                defaults: defaults, key: FlintRemovalGuardPreference.key
+            ).load()
+            if hardcoreRead.captureForNewCommitment, case let .value(value, _) = hardcoreRead {
+                consent.hardcore = true
+                consent.hardcoreGeneration = value.consentID
+                consent.hardcoreDisclosedAt = value.disclosedAt
+            }
+            let finiteRead = FlintRemovalGuardPreference.Store(
+                defaults: defaults, key: FlintRemovalGuardPreference.allActiveBlocksKey
+            ).load()
+            if finiteRead.captureForNewCommitment, case let .value(value, _) = finiteRead {
+                consent.finite = value.consentID
+                consent.finiteDisclosedAt = value.disclosedAt
+            }
+            return commit(consent)
         }
-        if defaults !== UserDefaults.flintGroup { return readAndCommit() }
-        return FlintSessionController().withTransition(readAndCommit) ?? commit(nil, nil)
+        let lock: FlintRemovalGuardConsentLock
+        if let lockDirectory {
+            lock = FlintRemovalGuardConsentLock(directory: lockDirectory, timeout: timeout)
+        } else if defaults === UserDefaults.flintGroup {
+            lock = FlintRemovalGuardConsentLock.appGroup(timeout: timeout)
+        } else {
+            lock = FlintRemovalGuardConsentLock(directory: nil, timeout: timeout)
+        }
+        return lock.withLock(readAndCommit) ?? commit(.none)
+    }
+
+    static func withFiniteConsent<T>(defaults: UserDefaults?, _ commit: (UUID?, Date?) -> T) -> T {
+        withConsent(defaults: defaults) { consent in
+            commit(consent.finite, consent.finiteDisclosedAt)
+        }
     }
 
     public func status() -> Status { dualStatus().hardcore }
@@ -116,36 +217,38 @@ public struct FlintRemovalGuardSettings {
         if enabled && !disclosureAccepted { return .disclosureRequired }
         var result: Change = .unavailable
         _ = environment.withAuthority {
-            guard let store = (scope == .hardcoreOnly ? environment.preference : environment.allFinitePreference) else { return }
-            let old: FlintRemovalGuardPreference
-            switch store.load() {
-            case .absent: old = .init()
-            case let .value(value, _): old = value
-            case .unavailable: return
+            _ = environment.withConsentLock {
+                guard let store = (scope == .hardcoreOnly ? environment.preference : environment.allFinitePreference) else { return }
+                let old: FlintRemovalGuardPreference
+                switch store.load() {
+                case .absent: old = .init()
+                case let .value(value, _): old = value
+                case .unavailable: return
+                }
+                if old.deferredOffUntil != nil, environment.pendingPassRelease() != false { return }
+                let clock = FlintLedgerInstant(clock: environment.clock).clock
+                let decision = FlintRemovalGuard.decidePreferenceChange(to: enabled,
+                    owners: environment.currentOwners(clock), clock: clock, scope: scope)
+                let next: FlintRemovalGuardPreference
+                switch decision {
+                case .allow:
+                    let continuing = old.enabled && old.disclosureVersion == FlintRemovalGuardPreference.currentDisclosureVersion
+                    next = enabled ? .init(enabled: true, disclosedAt: continuing ? old.disclosedAt : clock.now(),
+                        disclosureVersion: FlintRemovalGuardPreference.currentDisclosureVersion,
+                        consentID: scope == .allFiniteActiveBlocks ? ((continuing ? old.consentID : nil) ?? UUID()) : old.consentID)
+                        : .init(enabled: false, disclosedAt: old.disclosedAt, disclosureVersion: old.disclosureVersion,
+                                consentID: scope == .hardcoreOnly ? UUID() : nil)
+                    result = .saved
+                case let .deferUntil(end):
+                    // Consent must already exist before a captured guard can defer off.
+                    guard old.enabled, old.disclosedAt != nil else { return }
+                    next = .init(enabled: true, disclosedAt: old.disclosedAt,
+                        disclosureVersion: old.disclosureVersion, deferredOffUntil: end, consentID: old.consentID)
+                    result = .deferred(until: end)
+                default: return
+                }
+                do { try store.save(next) } catch { result = .unavailable }
             }
-            if old.deferredOffUntil != nil, environment.pendingPassRelease() != false { return }
-            let clock = FlintLedgerInstant(clock: environment.clock).clock
-            let decision = FlintRemovalGuard.decidePreferenceChange(to: enabled,
-                owners: environment.currentOwners(clock), clock: clock, scope: scope)
-            let next: FlintRemovalGuardPreference
-            switch decision {
-            case .allow:
-                let continuing = old.enabled && old.disclosureVersion == FlintRemovalGuardPreference.currentDisclosureVersion
-                next = enabled ? .init(enabled: true, disclosedAt: continuing ? old.disclosedAt : clock.now(),
-                    disclosureVersion: FlintRemovalGuardPreference.currentDisclosureVersion,
-                    consentID: scope == .allFiniteActiveBlocks ? ((continuing ? old.consentID : nil) ?? UUID()) : old.consentID)
-                    : .init(enabled: false, disclosedAt: old.disclosedAt, disclosureVersion: old.disclosureVersion,
-                            consentID: scope == .hardcoreOnly ? UUID() : nil)
-                result = .saved
-            case let .deferUntil(end):
-                // Consent must already exist before a captured guard can defer off.
-                guard old.enabled, old.disclosedAt != nil else { return }
-                next = .init(enabled: true, disclosedAt: old.disclosedAt,
-                    disclosureVersion: old.disclosureVersion, deferredOffUntil: end, consentID: old.consentID)
-                result = .deferred(until: end)
-            default: return
-            }
-            do { try store.save(next) } catch { result = .unavailable }
         }
         if result != .unavailable { _ = FlintRemovalGuardReconciler(environment: environment).reconcile() }
         return result

@@ -155,7 +155,7 @@ final class FlintMonitor: DeviceActivityMonitor {
 
     private func routeInstagram(_ activity: DeviceActivityName, event: DeviceActivityEvent.Name? = nil) -> Bool {
         guard #available(iOS 17.4, *), FlintInstagram.handles(activity.rawValue) else { return false }
-        FlintInstagram.reconcile(activity: activity.rawValue, event: event?.rawValue)
+        FlintInstagram.reconcile(activity: activity.rawValue, event: event?.rawValue, reconcileRemovalGuard: false)
         return true
     }
 
@@ -166,13 +166,13 @@ final class FlintMonitor: DeviceActivityMonitor {
     ) -> Bool {
         guard FlintUsageCooldownController.handles(activity.rawValue) else { return false }
         FlintUsageCooldownTrace.callback(callback, activity: activity.rawValue, event: event?.rawValue)
-        FlintUsageCooldownController().reconcile(activity: activity.rawValue, event: event?.rawValue)
+        FlintUsageCooldownController().reconcile(activity: activity.rawValue, event: event?.rawValue, reconcileRemovalGuard: false)
         return true
     }
 
     private func routeDelayedBlock(_ activity: DeviceActivityName, edge: FlintDelayedBlockController.CallbackEdge) -> Bool {
         guard FlintDelayedBlockController.handles(activity.rawValue) else { return false }
-        FlintDelayedBlockController().reconcile(activity: activity.rawValue, edge: edge)
+        FlintDelayedBlockController().reconcile(activity: activity.rawValue, edge: edge, reconcileRemovalGuard: false)
         return true
     }
 

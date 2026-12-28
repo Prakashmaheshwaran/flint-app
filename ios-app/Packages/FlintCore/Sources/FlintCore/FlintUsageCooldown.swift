@@ -34,6 +34,40 @@ public enum FlintUsageClockMath {
         return .init(elapsed: carried + max(0, now.monotonic - anchor.monotonic), confirmedReboot: false)
     }
 
+    private static func parseFallbackBootSeconds(_ bootID: String) -> Int64? {
+        guard bootID.hasPrefix(FlintClock.fallbackIDPrefix) else { return nil }
+        let raw = String(bootID.dropFirst(FlintClock.fallbackIDPrefix.count))
+        guard let sec = Int64(raw), sec > 0, String(sec) == raw else { return nil }
+        return sec
+    }
+
+    /// True when `anchor` and `now` both use a canonical positive iOS 27 `boottime:<tv_sec>`
+    /// fallback with differing `tv_sec` values within 2 seconds, finite non-negative monotonic
+    /// uptime did not decrease, and wall-vs-monotonic skew stays within 1 second (normal sub-1s
+    /// NTP step crossing a whole-second boundary, not a reboot or manual clock jump).
+    public static func isSameBootFallbackWithinNTPJitter(
+        anchor: FlintLedgerInstant,
+        now: FlintLedgerInstant
+    ) -> Bool {
+        guard let oldBoot = anchor.bootID, let newBoot = now.bootID,
+              oldBoot != newBoot,
+              let oldSec = parseFallbackBootSeconds(oldBoot),
+              let newSec = parseFallbackBootSeconds(newBoot),
+              anchor.monotonic.isFinite, anchor.monotonic >= 0,
+              now.monotonic.isFinite, now.monotonic >= 0,
+              now.monotonic >= anchor.monotonic else {
+            return false
+        }
+        let secDiff: UInt64 = newSec >= oldSec
+            ? UInt64(bitPattern: newSec &- oldSec)
+            : UInt64(bitPattern: oldSec &- newSec)
+        guard secDiff <= 2 else { return false }
+        let monoDelta = now.monotonic - anchor.monotonic
+        let wallDelta = now.wall.timeIntervalSince(anchor.wall)
+        guard monoDelta.isFinite, wallDelta.isFinite else { return false }
+        return abs(wallDelta - monoDelta) <= 1
+    }
+
     /// Grace-phase elapsed time: behaves conservatively like a release interval so neither
     /// a confirmed reboot nor an ambiguous boot change (iOS 27 `boottime:` shift or missing
     /// boot identity) can extend a finite grace window, while capping any ambiguous wall-clock
@@ -120,6 +154,8 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
     public var anchor: FlintLedgerInstant
     public var carried: TimeInterval
     public var allFiniteGuard: UUID?
+    public var removalGuard: Bool?
+    public var hardcoreGeneration: UUID?
     public var cooling: Bool
     public var cooldownEnd: Date?
     public var cooldownOffset: Int?
@@ -288,7 +324,8 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         if cooling {
             let remaining = cooldownDuration - measured.elapsed
             if remaining > 0 {
-                if measured.confirmedReboot {
+                if measured.confirmedReboot
+                    || FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: anchor, now: now) {
                     anchor = now
                     carried = measured.elapsed
                 }
@@ -310,6 +347,8 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
 
             // Cooldown naturally elapsed.
             allFiniteGuard = nil
+            removalGuard = nil
+            hardcoreGeneration = nil
             cooling = false
             cooldownEnd = nil
             cooldownOffset = nil
@@ -452,6 +491,9 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         if enabled && !retired { displaced.insert(meterActivity) }
         enabled = false
         cooling = false
+        allFiniteGuard = nil
+        removalGuard = nil
+        hardcoreGeneration = nil
         cooldownEnd = nil
         cooldownOffset = nil
         meterWindowStart = nil
@@ -618,6 +660,8 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
     public var blockEnd: Date
     public var utcOffsetAtEnd: Int
     public var allFiniteGuard: UUID?
+    public var removalGuard: Bool?
+    public var hardcoreGeneration: UUID?
     /// Persisted one-way ratchet once the lock phase starts so a post-reboot `boottime:` shift
     /// can never regress an active lock back into `.grace` and clear the shield.
     public var enteredBlocking: Bool
@@ -629,7 +673,7 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, generation, scopeName, selectionData, graceSeconds, blockSeconds
         case anchor, carried, blockStart, blockEnd, utcOffsetAtEnd
-        case allFiniteGuard, enteredBlocking, finished, needsRepair, displaced, cleanup
+        case allFiniteGuard, removalGuard, hardcoreGeneration, enteredBlocking, finished, needsRepair, displaced, cleanup
     }
 
     public init(from decoder: Decoder) throws {
@@ -646,6 +690,8 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
         blockEnd = try c.decode(Date.self, forKey: .blockEnd)
         utcOffsetAtEnd = try c.decode(Int.self, forKey: .utcOffsetAtEnd)
         allFiniteGuard = try c.decodeIfPresent(UUID.self, forKey: .allFiniteGuard)
+        removalGuard = try c.decodeIfPresent(Bool.self, forKey: .removalGuard)
+        hardcoreGeneration = try c.decodeIfPresent(UUID.self, forKey: .hardcoreGeneration)
         enteredBlocking = try c.decodeIfPresent(Bool.self, forKey: .enteredBlocking) ?? (graceSeconds <= 0)
         finished = try c.decode(Bool.self, forKey: .finished)
         needsRepair = try c.decode(Bool.self, forKey: .needsRepair)
@@ -811,7 +857,8 @@ public struct FlintDelayedBlock: Codable, Equatable, Sendable {
             // accurately and never regresses back into grace.
             anchor = now
             carried = measured.elapsed
-        } else if measured.confirmedReboot {
+        } else if measured.confirmedReboot
+            || FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: anchor, now: now) {
             anchor = now
             carried = measured.elapsed
         }

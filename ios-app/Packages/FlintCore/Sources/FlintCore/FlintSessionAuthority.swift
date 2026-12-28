@@ -409,6 +409,42 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
         self.latest?.session = session
     }
 
+    /// Record a crash-recovered monitor registration on a still-installing generation (`lastRearmAt`,
+    /// auto-clear zone/offset/warning metadata) without altering any commitment field.
+    public mutating func recordInstallingMonitor(_ session: FlintActiveSession) throws {
+        guard let latest, latest.phase == .installing, latest.matches(session), !provesIdle else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        let baseline = FlintActiveSession(
+            id: latest.session.id, name: latest.session.name, startedAt: latest.session.startedAt,
+            endsAt: latest.session.endsAt, breakLevel: latest.session.breakLevel,
+            monitorName: latest.session.monitorName, monotonicStart: latest.session.monotonicStart,
+            bootSessionID: latest.session.bootSessionID,
+            autoClearTimeZoneID: session.autoClearTimeZoneID,
+            autoClearUTCOffset: session.autoClearUTCOffset,
+            usesEndWarning: session.usesEndWarning,
+            rearmCount: session.rearmCount,
+            lastRearmAt: session.lastRearmAt,
+            contractVersion: latest.session.contractVersion,
+            origin: latest.session.origin, ownerID: latest.session.ownerID,
+            plannedDuration: session.plannedDuration,
+            startRequestID: latest.session.startRequestID,
+            clockRearmCount: latest.session.clockRearmCount,
+            remainingCheckpoint: latest.session.remainingCheckpoint,
+            naturalEndObservedAt: latest.session.naturalEndObservedAt,
+            removalGuard: latest.session.removalGuard,
+            allFiniteGuard: latest.session.allFiniteGuard,
+            hardcoreGeneration: latest.session.hardcoreGeneration,
+            pomodoro: latest.session.pomodoro,
+            pomodoroObservedPhase: latest.session.pomodoroObservedPhase,
+            allowListMode: latest.session.allowListMode
+        )
+        guard Self.sameCommitment(baseline, session) else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        self.latest?.session = session
+    }
+
     public mutating func rearm(_ session: FlintActiveSession, selection: Data? = nil) throws {
         guard latest?.session.id == session.id, !provesIdle else { throw FlintSessionAuthorityError.generationMismatch }
         let oldSession = latest?.session

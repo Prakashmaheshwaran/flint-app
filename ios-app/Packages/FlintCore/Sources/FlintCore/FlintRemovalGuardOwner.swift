@@ -8,6 +8,9 @@ public struct FlintRemovalGuardOwner: Equatable, Sendable {
     public enum Registration: Equatable, Sendable {
         /// The exact occurrence/revision's required registration was observed.
         case observed
+        /// The owner's activity is still present in inventory and only awaits wall/timezone
+        /// wake alignment by its owning layer. Never release an active guard on this state.
+        case pendingRepair
         /// A readable inventory proves registration absent or failed.
         case notObserved
         /// Inventory could not be read. Never infer absence from an error.
@@ -16,7 +19,7 @@ public struct FlintRemovalGuardOwner: Equatable, Sendable {
 
     /// nil means unreadable/unknown owner state, not an absent commitment.
     public let cause: FlintCauseState?
-    public let registration: Registration
+    public internal(set) var registration: Registration
     /// Frozen opt-in at acceptance. nil is a valid legacy/migrated absence, equivalent
     /// to false; adapters must not substitute the current preference for this field.
     public internal(set) var removalGuard: Bool?

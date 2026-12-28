@@ -23,6 +23,9 @@ public struct FlintRemovalGuardReconciler {
     struct Environment {
         var clock: FlintClock
         var withAuthority: (() -> Void) -> Bool
+        var withConsentLock: (() -> Void) -> Bool = { body in
+            FlintRemovalGuardConsentLock(directory: nil).withLock(body) != nil
+        }
         var recoveryGate: (FlintClock) -> FlintPassRecoveryGate
         var pendingPassRelease: () -> Bool? = { false }
         var storageReady: () -> Bool = { true }
@@ -76,6 +79,7 @@ public struct FlintRemovalGuardReconciler {
         let env = environment
         guard env.storageReady() else { return report }
         _ = env.withAuthority {
+            guard env.withConsentLock({
             // Freeze time and the matching calendar together for registration comparisons.
             var clock = FlintLedgerInstant(clock: env.clock).clock
             let calendar = env.clock.calendar()
@@ -176,6 +180,7 @@ public struct FlintRemovalGuardReconciler {
             } catch { /* Retry the exact derived-write → old-clear → marker order next time. */ }
             guard report.applied else { return }
             report.offFinalized = verifyBothScopes(owners: owners)
+            }) else { return }
         }
         return report
     }
@@ -214,6 +219,8 @@ extension FlintRemovalGuardReconciler.Environment {
         return .init(clock: .system,
             withAuthority: { work in
                 FlintRuleStoreLock.withLock(environment: rules) { work(); return true } ?? false
+            }, withConsentLock: { work in
+                FlintRemovalGuardConsentLock.appGroup().withLock(work) != nil
             }, recoveryGate: { clock in
                 .read(at: .init(clock: clock))
             }, pendingPassRelease: {
@@ -261,19 +268,35 @@ enum FlintRemovalGuardInventory {
                 inventory[name.rawValue] = schedule
             }
             var failedWakes = Set<String>()
+            var pendingRepair = Set<String>()
             func verify<R: FlintGatedRule>(_ rules: [R]) {
                 for rule in rules where rule.protection?.allFiniteGuard != nil {
                     let expected = rule.registration(clock: clock)
                     let id = R.domain.rawValue + ":" + rule.id
                     guard let actual = inventory[rule.activityName] else { failedWakes.insert(id); continue }
                     let events = center.events(for: .init(rule.activityName))
-                    guard actual.intervalStart == expected.schedule.intervalStart,
-                          actual.intervalEnd == expected.schedule.intervalEnd,
-                          actual.warningTime == expected.schedule.warningTime,
-                          FlintActivityDefinition(schedule: actual, events: events) == expected.definition else {
-                        failedWakes.insert(id); continue
+                    let pastActivityOK: Bool
+                    if #available(iOS 17.4, *) {
+                        pastActivityOK = !events.contains(where: { !$0.value.includesPastActivity })
+                    } else {
+                        pastActivityOK = true
                     }
-                    if #available(iOS 17.4, *), events.contains(where: { !$0.value.includesPastActivity }) {
+                    if FlintActivityDefinition.schedulesMatch(actual, expected.schedule),
+                       FlintActivityDefinition(schedule: actual, events: events) == expected.definition,
+                       pastActivityOK {
+                        continue
+                    }
+                    // If the rule's activity and threshold events are still intact and only
+                    // wall/timezone wake alignment shifted pending owner-layer repair, keep
+                    // any active guard instead of releasing it prematurely (P0-5).
+                    let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: clock)
+                    let wallShifted = abs(clock.now().timeIntervalSince(timeline)) > FlintTimeIntegrity.discontinuityThreshold
+                    let zoneShifted = rule.protection?.timeAnchor.map {
+                        $0.deviceZoneID != clock.calendar().timeZone.identifier
+                    } == true
+                    if pastActivityOK, expected.definition.matchesLiveEvents(events), (wallShifted || zoneShifted) {
+                        pendingRepair.insert(id)
+                    } else {
                         failedWakes.insert(id)
                     }
                 }
@@ -281,7 +304,11 @@ enum FlintRemovalGuardInventory {
             verify(input.schedules); verify(input.limits); verify(input.opens)
             if let session, session.allFiniteGuard != nil,
                !validSessionWake(session, schedule: inventory[session.monitorName], clock: clock) {
-                failedWakes.insert(session.id)
+                if inventory[session.monitorName] != nil, sessionNeedsWallOrZoneRepair(session, clock: clock) {
+                    pendingRepair.insert(session.id)
+                } else {
+                    failedWakes.insert(session.id)
+                }
             }
             // No native queries, store readers, or recursive ledger work in the transaction.
             guard let state = try? ledger.transaction({ $0 }).get(), state == before,
@@ -289,12 +316,30 @@ enum FlintRemovalGuardInventory {
                     schedules: input.schedules, limits: input.limits, openLimits: input.opens,
                     activities: Set(inventory.keys), clock: clock),
                   let independent = independentOwners(state, schedules: inventory, clock: clock) else { return nil }
-            for i in owners.indices where failedWakes.contains(owners[i].cause?.causeID ?? "") {
-                owners[i].finiteWakeVerified = false
+            for i in owners.indices {
+                let id = owners[i].cause?.causeID ?? ""
+                if pendingRepair.contains(id) {
+                    owners[i].registration = .pendingRepair
+                } else if failedWakes.contains(id) {
+                    owners[i].finiteWakeVerified = false
+                }
             }
             owners += independent
             return owners
         } ?? nil
+    }
+
+    private static func sessionNeedsWallOrZoneRepair(_ session: FlintActiveSession, clock: FlintClock) -> Bool {
+        if !FlintSessionAutoClearPlan.isCurrent(for: session, in: clock.calendar()) { return true }
+        switch FlintTimeIntegrity.verdict(for: session, clock: clock) {
+        case .wallAhead, .wallBehind: return true
+        case .consistent, .unverifiable: break
+        }
+        if let wallEnd = session.endsAt, let logicalEnd = session.stableLogicalEnd(clock: clock),
+           abs(wallEnd.timeIntervalSince(logicalEnd)) > FlintTimeIntegrity.discontinuityThreshold {
+            return true
+        }
+        return false
     }
 
     private static func validSessionWake(_ session: FlintActiveSession, schedule: DeviceActivitySchedule?, clock: FlintClock) -> Bool {
@@ -303,8 +348,9 @@ enum FlintRemovalGuardInventory {
         let start = session.lastRearmAt.map { FlintSessionAutoClearPlan.wholeSecond(atOrAfter: $0) } ?? session.startedAt
         guard start < end else { return false }
         let plan = FlintSessionAutoClearPlan.make(start: start, end: end, calendar: clock.calendar())
-        return schedule.intervalStart == plan.intervalStart && schedule.intervalEnd == plan.intervalEnd
-            && schedule.warningTime == plan.warningTime && session.usesEndWarning == plan.usesEndWarning
+        let expected = DeviceActivitySchedule(intervalStart: plan.intervalStart, intervalEnd: plan.intervalEnd,
+                                              repeats: false, warningTime: plan.warningTime)
+        return FlintActivityDefinition.schedulesMatch(schedule, expected) && session.usesEndWarning == plan.usesEndWarning
     }
 
     enum InstagramTokenRead: Equatable {
@@ -343,70 +389,166 @@ enum FlintRemovalGuardInventory {
         let gate = FlintPassRecoveryGate.evaluate(state, at: now)
         guard gate != .unavailable else { return nil }
         var owners: [FlintRemovalGuardOwner] = []
-        func append(_ id: String, capture: UUID?, anchor: FlintLedgerInstant, remaining: TimeInterval, observed: Bool) {
-            guard let capture else { return }
-            let known = anchor.bootID != nil && anchor.bootID == now.bootID && anchor.elapsed(until: now) != nil
+        func sameBootElapsed(from anchor: FlintLedgerInstant) -> TimeInterval? {
+            if let elapsed = anchor.elapsed(until: now),
+               let anchorBoot = anchor.bootID, !anchorBoot.isEmpty, anchorBoot == now.bootID {
+                return elapsed
+            }
+            if FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: anchor, now: now) {
+                return now.monotonic - anchor.monotonic
+            }
+            return nil
+        }
+        func append(
+            _ id: String,
+            allFiniteGuard: UUID?,
+            removalGuard: Bool?,
+            hardcoreGeneration: UUID?,
+            anchor: FlintLedgerInstant,
+            remaining: TimeInterval,
+            registration: FlintRemovalGuardOwner.Registration
+        ) {
+            guard removalGuard == true || allFiniteGuard != nil else { return }
+            let known = sameBootElapsed(from: anchor) != nil
             guard !known || remaining > 0 else { return }
             let end = deadline(max(0, remaining), clock: clock)
-            owners.append(.init(cause: .init(causeID: id, occurrenceID: id, kind: .timeLimit,
-                tier: .easy, isActive: true, end: end.wall), registration: observed ? .observed : .notObserved,
-                removalGuard: nil, logicalEnd: end, timeKnown: known, passRecovered: gate.isRecovering, allFiniteGuard: capture))
+            owners.append(.init(
+                cause: .init(causeID: id, occurrenceID: id, kind: .timeLimit,
+                             tier: .hardcore, isActive: true, end: end.wall),
+                registration: registration,
+                removalGuard: removalGuard,
+                logicalEnd: end,
+                timeKnown: known,
+                passRecovered: gate.isRecovering,
+                allFiniteGuard: allFiniteGuard,
+                hardcoreGeneration: hardcoreGeneration
+            ))
         }
         func matches(_ spec: FlintUsageCooldownRegistration.MonitorSpec) -> Bool {
             guard let actual = schedules[spec.name], !actual.repeats else { return false }
             let expected = FlintUsageCooldownRegistration.deviceActivitySchedule(for: spec, calendar: calendar)
-            return actual.intervalStart == expected.intervalStart && actual.intervalEnd == expected.intervalEnd
-                && actual.warningTime == expected.warningTime && !expected.repeats
+            return !expected.repeats && FlintActivityDefinition.schedulesMatch(actual, expected)
         }
         if let cooldowns = state.usageCooldowns {
             guard cooldowns.hasValidStructure else { return nil }
             let specs = FlintUsageCooldownRegistration.cooldownSpecs(for: cooldowns)
-            for rule in cooldowns.enabledRules where rule.cooling && rule.allFiniteGuard != nil {
+            for rule in cooldowns.enabledRules where rule.cooling && (rule.allFiniteGuard != nil || rule.removalGuard == true) {
                 let seconds = rule.remainingCooldown(at: now)
                 let end = now.wall.addingTimeInterval(seconds)
-                let valid = rule.meterWindowStart.map { abs($0.timeIntervalSince(end)) <= 1 } == true
-                    && !rule.wakeUnavailable && rule.usageRegistered && !rule.pending
-                    && specs.first(where: { $0.name == rule.meterActivity }).map(matches) == true
-                append(rule.commitmentID, capture: rule.allFiniteGuard, anchor: rule.anchor, remaining: seconds, observed: valid)
+                let roundedEnd = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
+                let wallAligned = rule.meterWindowStart.map { abs($0.timeIntervalSince(roundedEnd)) <= 1 } == true
+                    && (rule.cooldownEnd.map { abs($0.timeIntervalSince(end)) <= 1 } ?? true)
+                let zoneAligned = rule.cooldownOffset.map { $0 == calendar.timeZone.secondsFromGMT(for: end) } ?? true
+                let exactSchedule = specs.first(where: { $0.name == rule.meterActivity }).map(matches) == true
+                let registration: FlintRemovalGuardOwner.Registration
+                if wallAligned && zoneAligned && !rule.wakeUnavailable && rule.usageRegistered && !rule.pending && exactSchedule {
+                    registration = .observed
+                } else if schedules[rule.meterActivity] != nil, !rule.wakeUnavailable, rule.usageRegistered,
+                          (!wallAligned || !zoneAligned || rule.needsRepair || rule.pending) {
+                    registration = .pendingRepair
+                } else {
+                    registration = .notObserved
+                }
+                append(rule.commitmentID, allFiniteGuard: rule.allFiniteGuard,
+                       removalGuard: rule.removalGuard, hardcoreGeneration: rule.hardcoreGeneration,
+                       anchor: rule.anchor, remaining: seconds, registration: registration)
             }
         }
-        if let block = state.delayedBlock, !block.finished, block.allFiniteGuard != nil {
+        if let block = state.delayedBlock, !block.finished,
+           (block.allFiniteGuard != nil || block.removalGuard == true) {
             guard block.hasValidStructure else { return nil }
             let remaining = block.totalSeconds - block.effectiveElapsed(at: now).elapsed
-            let valid = !block.needsRepair && abs(block.blockEnd.timeIntervalSince(now.wall) - remaining) <= 1
-                && FlintUsageCooldownRegistration.delayedBlockSpec(for: block, at: now).map(matches) == true
-            append(FlintDelayedBlock.commitmentID, capture: block.allFiniteGuard, anchor: block.anchor,
-                   remaining: remaining, observed: valid)
+            let wallAligned = abs(block.blockEnd.timeIntervalSince(now.wall) - remaining) <= 1
+            let zoneAligned = block.utcOffsetAtEnd == calendar.timeZone.secondsFromGMT(for: block.blockEnd)
+            let exactSchedule = FlintUsageCooldownRegistration.delayedBlockSpec(for: block, at: now).map(matches) == true
+            let registration: FlintRemovalGuardOwner.Registration
+            if !block.needsRepair && wallAligned && zoneAligned && exactSchedule {
+                registration = .observed
+            } else if schedules[block.activityName] != nil,
+                      (block.needsRepair || !wallAligned || !zoneAligned) {
+                registration = .pendingRepair
+            } else {
+                registration = .notObserved
+            }
+            append(FlintDelayedBlock.commitmentID, allFiniteGuard: block.allFiniteGuard,
+                   removalGuard: block.removalGuard, hardcoreGeneration: block.hardcoreGeneration,
+                   anchor: block.anchor, remaining: remaining, registration: registration)
         }
         if let cycle = state.instagram, !cycle.installing, !cycle.retired, cycle.disabled != true {
-            let needsNight = cycle.guardWindow != nil && cycle.guardAnchor != nil && cycle.allFiniteGuard != nil
-            let needsCooldown = cycle.cooling && cycle.cooldownGuard != nil
+            let needsNight = cycle.guardWindow != nil && cycle.guardAnchor != nil
+                && (cycle.allFiniteGuard != nil || cycle.removalGuard == true)
+            let needsCooldown = cycle.cooling
+                && (cycle.cooldownGuard != nil || cycle.cooldownRemovalGuard == true)
             if needsNight || needsCooldown {
                 let tokenRead = validateInstagramToken(cycle.token, decode: decodeInstagramToken)
                 guard tokenRead != .unavailable else { return nil }
                 let tokenValid = tokenRead == .valid
-                if let window = cycle.guardWindow, let anchor = cycle.guardAnchor, cycle.allFiniteGuard != nil {
-                    let seconds = window.end.timeIntervalSince(anchor.wall) - (anchor.elapsed(until: now) ?? 0)
-                    let night = schedules[cycle.night]
-                    let valid = tokenValid && night?.repeats == true
-                        && night?.intervalStart == DateComponents(hour: 22, minute: 30)
-                        && night?.intervalEnd == DateComponents(hour: 11, minute: 0) && night?.warningTime == nil
-                        && InstagramCycle.occurrence(now.wall, calendar: calendar) == window
+                if let window = cycle.guardWindow, let anchor = cycle.guardAnchor,
+                   (cycle.allFiniteGuard != nil || cycle.removalGuard == true) {
+                    let seconds = window.end.timeIntervalSince(anchor.wall) - (sameBootElapsed(from: anchor) ?? 0)
+                    let expectedNight = DeviceActivitySchedule(
+                        intervalStart: DateComponents(hour: 22, minute: 30),
+                        intervalEnd: DateComponents(hour: 11, minute: 0),
+                        repeats: true
+                    )
+                    let nightScheduleMatches = schedules[cycle.night].map {
+                        FlintActivityDefinition.schedulesMatch($0, expectedNight)
+                    } == true
+                    let windowAligned = InstagramCycle.occurrence(now.wall, calendar: calendar) == window
                         && abs(window.end.timeIntervalSince(now.wall) - seconds) <= 1
-                    append(cycle.night, capture: cycle.allFiniteGuard, anchor: anchor, remaining: seconds, observed: valid)
-                }
-                if cycle.cooling, cycle.cooldownGuard != nil {
-                    let seconds = InstagramCycle.cooldown - cycle.elapsed(at: now)
-                    let registration = InstagramRegistration(cycle, calendar: calendar)
-                    let wakes = [registration.backup, registration.successorWakes ? registration.meters.first : nil]
-                    let valid = tokenValid && !cycle.wakeUnavailable && wakes.compactMap { $0 }.contains { monitor in
-                        guard let actual = schedules[monitor.name], !actual.repeats, actual.warningTime == nil,
-                              let interval = monitor.interval, abs(interval.start.timeIntervalSince(now.wall) - seconds) <= 1 else { return false }
-                        let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-                        return actual.intervalStart == calendar.dateComponents(fields, from: interval.start)
-                            && actual.intervalEnd == calendar.dateComponents(fields, from: interval.end)
+                    let registration: FlintRemovalGuardOwner.Registration
+                    if tokenValid && nightScheduleMatches && windowAligned {
+                        registration = .observed
+                    } else if tokenValid && nightScheduleMatches && !windowAligned {
+                        registration = .pendingRepair
+                    } else {
+                        registration = .notObserved
                     }
-                    append(cycle.backup, capture: cycle.cooldownGuard, anchor: cycle.anchor, remaining: seconds, observed: valid)
+                    append(cycle.night, allFiniteGuard: cycle.allFiniteGuard,
+                           removalGuard: cycle.removalGuard, hardcoreGeneration: cycle.hardcoreGeneration,
+                           anchor: anchor, remaining: seconds, registration: registration)
+                }
+                if cycle.cooling, (cycle.cooldownGuard != nil || cycle.cooldownRemovalGuard == true) {
+                    let seconds = InstagramCycle.cooldown - cycle.elapsed(at: now)
+                    let expectedEnd = now.wall.addingTimeInterval(seconds)
+                    let roundedExpectedEnd = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: expectedEnd)
+                    let registrationPlan = InstagramRegistration(cycle, calendar: calendar)
+                    let wakes = [registrationPlan.backup, registrationPlan.successorWakes ? registrationPlan.meters.first : nil].compactMap { $0 }
+                    let wakeAligned = cycle.wake.map { abs($0.timeIntervalSince(expectedEnd)) <= 1 } ?? true
+                    let exactWake = tokenValid && !cycle.wakeUnavailable && wakeAligned && wakes.contains { monitor in
+                        guard let actual = schedules[monitor.name], !actual.repeats, actual.warningTime == nil,
+                              let interval = monitor.interval,
+                              abs(interval.start.timeIntervalSince(roundedExpectedEnd)) <= 1 else { return false }
+                        let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+                        let expected = DeviceActivitySchedule(
+                            intervalStart: calendar.dateComponents(fields, from: interval.start),
+                            intervalEnd: calendar.dateComponents(fields, from: interval.end),
+                            repeats: false
+                        )
+                        return FlintActivityDefinition.schedulesMatch(actual, expected)
+                    }
+                    let hasPresentWake = wakes.contains { schedules[$0.name] != nil }
+                        || (cycle.pending == true && cycle.verifiedDisplaced.contains { name in
+                            (name.hasPrefix(InstagramCycle.prefix + "wake.")
+                                || name.hasPrefix(InstagramCycle.prefix + "usage."))
+                                && schedules[name].map { !$0.repeats } == true
+                        })
+                    let wakeShifted = cycle.needsRepair
+                        || cycle.pending == true
+                        || !wakeAligned
+                        || wakes.contains { $0.interval.map { abs($0.start.timeIntervalSince(roundedExpectedEnd)) > 1 } == true }
+                        || cycle.offset.map { $0 != calendar.timeZone.secondsFromGMT(for: expectedEnd) } == true
+                    let registration: FlintRemovalGuardOwner.Registration
+                    if exactWake {
+                        registration = .observed
+                    } else if tokenValid && !cycle.wakeUnavailable && hasPresentWake && wakeShifted {
+                        registration = .pendingRepair
+                    } else {
+                        registration = .notObserved
+                    }
+                    append(cycle.backup, allFiniteGuard: cycle.cooldownGuard,
+                           removalGuard: cycle.cooldownRemovalGuard, hardcoreGeneration: cycle.cooldownHardcoreGeneration,
+                           anchor: cycle.anchor, remaining: seconds, registration: registration)
                 }
             }
         }

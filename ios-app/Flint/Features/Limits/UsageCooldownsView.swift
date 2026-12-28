@@ -229,6 +229,10 @@ struct UsageCooldownsView: View {
                     Text("A cooldown ends automatically. You can’t pause or end it early. Other blocks keep their own end times.")
                         .flintSecondary(14)
                         .fixedSize(horizontal: false, vertical: true)
+                    Text("If you turned on App deletion protection (Hardcore & strict rules or any timed block), it also applies while a cooldown is locked.")
+                        .flintSecondary(14)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 6)
                     if !vm.readFailed {
                         RuleEmergencyAccess(refresh: refreshState).padding(.top, 8)
                         Button(vm.busy ? "Checking…" : "Check again") { vm.checkAgain() }

@@ -90,8 +90,8 @@ public enum FlintInstagram {
             transaction: { body in ledger.transaction(body) },
             inventory: { Set(center.activities.map(\.rawValue)) },
             ensure: { ensure($0, token: token, center: center) },
-            withFiniteConsent: { body in
-                FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, _ in
+            withConsent: { body in
+                FlintRemovalGuardSettings.withConsent(defaults: .flintGroup) { consent in
                     body(consent)
                 }
             },
@@ -135,6 +135,36 @@ public enum FlintInstagram {
         stop: (Set<String>) -> Void,
         reconcile: () -> Void
     ) -> Bool {
+        enable(
+            encodedToken: encoded, confirmedEnd: confirmedEnd, expected: expected,
+            currentCalendar: currentCalendar, now: now, authorized: authorized,
+            peek: peek, transaction: transaction, inventory: inventory, ensure: ensure,
+            withConsent: { body in
+                withoutActuallyEscaping(body) { escapingBody in
+                    withFiniteConsent { finite in
+                        escapingBody(.init(finite: finite))
+                    }
+                }
+            },
+            stop: stop, reconcile: reconcile
+        )
+    }
+
+    static func enable(
+        encodedToken encoded: Data,
+        confirmedEnd: Date,
+        expected: FlintInstagramEnableExpectation,
+        currentCalendar: @escaping () -> Calendar,
+        now: @escaping () -> FlintLedgerInstant,
+        authorized: () -> Bool,
+        peek: () -> Result<FlintLedgerState, FlintLedgerError>,
+        transaction: @escaping ((inout FlintLedgerState) -> Bool) -> Result<Bool, FlintLedgerError>,
+        inventory: () -> Set<String>,
+        ensure: (InstagramRegistration.Monitor) -> Bool,
+        withConsent: ((FlintRemovalGuardSettings.CaptureConsent) -> Bool) -> Bool,
+        stop: (Set<String>) -> Void,
+        reconcile: () -> Void
+    ) -> Bool {
         guard authorized() else { return false }
         guard case let .success(peeked) = peek() else { return false }
         let previous = peeked.instagram
@@ -164,7 +194,7 @@ public enum FlintInstagram {
             guard authorized(), case let .success(current) = peek() else { return false }
             return current.instagram == candidate
         }, finish: { ready in
-            withFiniteConsent { consent in
+            withConsent { consent in
                 guard case .success(true) = transaction({ state in
                     let instant = now()
                     guard state.instagram == candidate else { return false }
@@ -174,7 +204,9 @@ public enum FlintInstagram {
                     if accept {
                         state.instagram?.installing = false
                         state.instagram?.restoringDisabledPreset = nil
-                        state.instagram?.allFiniteGuard = consent
+                        state.instagram?.allFiniteGuard = consent.finite
+                        state.instagram?.removalGuard = consent.hardcore
+                        state.instagram?.hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
                         state.instagram?.usageRegistered = true
                     } else if previous?.disabled == true {
                         state.instagram = previous
@@ -247,45 +279,105 @@ public enum FlintInstagram {
 
     /// Persist positive threshold evidence first. Re-read after effects so a racing
     /// pass, expiry or replacement always gets the last projection.
-    public static func reconcile(activity: String? = nil, event: String? = nil) {
-        _ = reconcileAndVerify(activity: activity, event: event)
+    public static func reconcile(activity: String? = nil, event: String? = nil,
+                                 reconcileRemovalGuard: Bool = true) {
+        _ = reconcileAndVerify(activity: activity, event: event, reconcileRemovalGuard: reconcileRemovalGuard)
     }
 
     static func admitsCallback(_ activity: String, for cycle: InstagramCycle) -> Bool {
         cycle.admitsCallback(activity)
     }
 
-    static func reconcileAndVerify(activity: String? = nil, event: String? = nil) -> Bool {
-        defer { FlintRemovalGuardReconciler.reconcile() }
+    static func advanceState(
+        _ state: inout FlintLedgerState,
+        now: FlintLedgerInstant,
+        calendar: Calendar,
+        consent: FlintRemovalGuardSettings.CaptureConsent,
+        activity: String? = nil,
+        threshold: String? = nil
+    ) {
+        let window = InstagramCycle.occurrence(now.wall, calendar: calendar)
+        let finiteRollover = window.flatMap { period in
+            consent.finiteDisclosedAt.map { $0 <= period.start } == true ? consent.finite : nil
+        }
+        let hardcoreRollover = window.map { period in
+            consent.hardcore && consent.hardcoreDisclosedAt.map { $0 <= period.start } == true
+        } ?? false
+        if let cycle = state.instagram, cycle.installing, cycle.elapsed(at: now) >= 120 {
+            if cycle.restoringDisabledPreset == true { state.instagram?.disable() }
+            else { state.instagram?.retired = true }
+            state.instagram?.restoringDisabledPreset = nil
+            state.instagram?.installing = false
+        }
+        let prior = state.instagram
+        let wasActiveCooldown = prior?.isActiveCooldown(at: now) == true
+        state.instagram?.advance(now, calendar: calendar, activity: activity, threshold: threshold)
+        if let current = state.instagram, !current.installing, !current.retired, current.disabled != true {
+            let currentWindow = InstagramCycle.occurrence(now.wall, calendar: calendar)
+            if let prevWindow = current.guardWindow, let prevAnchor = current.guardAnchor {
+                let priorSpan = min(max(0, prevWindow.end.timeIntervalSince(prevAnchor.wall)), prevWindow.duration)
+                let measured = FlintUsageClockMath.elapsed(from: prevAnchor, carried: 0, to: now)
+                if let window,
+                   prevWindow != window,
+                   window.start == currentWindow?.start,
+                   measured.elapsed >= priorSpan,
+                   window.end > prevWindow.end,
+                   now.wall >= prevWindow.end {
+                    let rolloverBoundary = max(window.start, prevWindow.end)
+                    let finiteOnRollover = consent.finiteDisclosedAt.map { $0 <= rolloverBoundary } == true ? consent.finite : nil
+                    let hardcoreOnRollover = consent.hardcore && consent.hardcoreDisclosedAt.map { $0 <= rolloverBoundary } == true
+                    state.instagram?.guardWindow = window
+                    state.instagram?.guardAnchor = now
+                    state.instagram?.allFiniteGuard = finiteOnRollover
+                    state.instagram?.removalGuard = hardcoreOnRollover
+                    state.instagram?.hardcoreGeneration = hardcoreOnRollover ? consent.hardcoreGeneration : nil
+                } else if measured.confirmedReboot {
+                    let wallRemaining = max(0, prevWindow.end.timeIntervalSince(now.wall))
+                    let boundedRemaining = min(priorSpan, wallRemaining)
+                    state.instagram?.guardAnchor = FlintLedgerInstant(
+                        wall: prevWindow.end.addingTimeInterval(-boundedRemaining),
+                        monotonic: now.monotonic,
+                        bootID: now.bootID
+                    )
+                } else if FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: prevAnchor, now: now) {
+                    let boundedRemaining = max(0, priorSpan - max(0, now.monotonic - prevAnchor.monotonic))
+                    state.instagram?.guardAnchor = FlintLedgerInstant(
+                        wall: prevWindow.end.addingTimeInterval(-boundedRemaining),
+                        monotonic: now.monotonic,
+                        bootID: now.bootID
+                    )
+                }
+            } else if let window, window.start == currentWindow?.start {
+                state.instagram?.guardWindow = window
+                state.instagram?.guardAnchor = now
+                state.instagram?.allFiniteGuard = finiteRollover
+                state.instagram?.removalGuard = hardcoreRollover
+                state.instagram?.hardcoreGeneration = hardcoreRollover ? consent.hardcoreGeneration : nil
+            }
+            if !wasActiveCooldown && current.isActiveCooldown(at: now) {
+                state.instagram?.cooldownGuard = consent.finite
+                state.instagram?.cooldownRemovalGuard = consent.hardcore
+                state.instagram?.cooldownHardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
+            }
+        }
+        if state.instagram != prior { state.instagram?.pending = true }
+    }
+
+    static func reconcileAndVerify(activity: String? = nil, event: String? = nil,
+                                   reconcileRemovalGuard: Bool = true) -> Bool {
+        defer { if reconcileRemovalGuard { FlintRemovalGuardReconciler.reconcile() } }
         guard let ledger = FlintProtectionLedger.appGroup(),
               let first = try? ledger.peek().get() else { return false }
         guard let initial = first.instagram else { return true }
         if let activity, !admitsCallback(activity, for: initial) { return false }
         let center = DeviceActivityCenter()
         for attempt in 0..<4 {
-            let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, disclosed in
+            let advanced = FlintRemovalGuardSettings.withConsent(defaults: .flintGroup) { consent in
                 let now = FlintLedgerInstant(clock: .system)
-                let window = InstagramCycle.occurrence(now.wall, calendar: .current)
-                let rollover = window.flatMap { period in disclosed.map { $0 <= period.start } == true ? consent : nil }
+                let calendar = Calendar.current
                 return ledger.transaction { state -> FlintLedgerState in
-                    if let cycle = state.instagram, cycle.installing, cycle.elapsed(at: now) >= 120 {
-                        if cycle.restoringDisabledPreset == true { state.instagram?.disable() }
-                        else { state.instagram?.retired = true }
-                        state.instagram?.restoringDisabledPreset = nil
-                        state.instagram?.installing = false
-                    }
-                    let prior = state.instagram
-                    state.instagram?.advance(now, calendar: .current, activity: activity,
-                                             threshold: attempt == 0 ? event : nil)
-                    if let current = state.instagram, !current.installing, !current.retired, current.disabled != true {
-                        if current.guardWindow != window, window?.start != nil, window?.start == InstagramCycle.occurrence(now.wall, calendar: .current)?.start {
-                            state.instagram?.guardWindow = window
-                            state.instagram?.guardAnchor = now
-                            state.instagram?.allFiniteGuard = rollover
-                        }
-                        if current.cooling && prior?.cooling == false { state.instagram?.cooldownGuard = consent }
-                    }
-                    if state.instagram != prior { state.instagram?.pending = true }
+                    advanceState(&state, now: now, calendar: calendar, consent: consent,
+                                 activity: activity, threshold: attempt == 0 ? event : nil)
                     return state
                 }
             }
@@ -439,12 +531,12 @@ public enum FlintInstagram {
                     _ expected: [DeviceActivityEvent.Name: DeviceActivityEvent]) -> Bool {
             func installed() -> Bool {
                 guard center.activities.contains(name), let actual = center.schedule(for: name),
-                      actual.intervalStart == schedule.intervalStart, actual.intervalEnd == schedule.intervalEnd,
-                      actual.repeats == schedule.repeats, actual.warningTime == schedule.warningTime else { return false }
+                      FlintActivityDefinition.schedulesMatch(actual, schedule) else { return false }
                 let observed = center.events(for: name)
                 return observed.count == expected.count && expected.allSatisfy { key, event in
                     guard let value = observed[key] else { return false }
-                    return value.applications == event.applications && value.threshold == event.threshold
+                    return value.applications == event.applications
+                        && FlintActivityDefinition.thresholdsMatch(value.threshold, event.threshold)
                         && value.categories.isEmpty && value.webDomains.isEmpty && !value.includesPastActivity
                 }
             }

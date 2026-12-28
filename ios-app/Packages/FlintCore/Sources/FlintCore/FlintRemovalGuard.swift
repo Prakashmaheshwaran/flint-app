@@ -16,13 +16,15 @@ public enum FlintRemovalGuard {
                   (cause.tier == .hardcore && owner.removalGuard == true) || owner.allFiniteGuard != nil,
                   owner.passRecovered == false, cause.end != nil else { continue }
             guard owner.timeKnown else { return .keep }
-            guard owner.registration == .observed,
-                  (cause.tier == .hardcore && owner.removalGuard == true)
-                    || (owner.allFiniteGuard != nil && owner.finiteWakeVerified) else { continue }
             switch remaining(owner, at: now) {
-            case .unavailable: return .keep
-            case .uncertain: return .keep
-            case let .known(seconds): deny = deny || seconds > 0
+            case .unavailable, .uncertain: return .keep
+            case let .known(seconds):
+                guard seconds > 0 else { continue }
+                if owner.registration == .pendingRepair { return .keep }
+                guard owner.registration == .observed,
+                      (cause.tier == .hardcore && owner.removalGuard == true)
+                        || (owner.allFiniteGuard != nil && owner.finiteWakeVerified) else { continue }
+                deny = true
             }
         }
         return deny ? .deny : .release

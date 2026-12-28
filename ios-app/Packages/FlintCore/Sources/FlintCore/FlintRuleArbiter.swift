@@ -709,6 +709,10 @@ final class FlintRuleArbiter {
                 next.breakLevel == .hardcore && env.captureRemovalGuard(env.defaults)
             }
             metadata.hardcoreGeneration = metadata.removalGuard == true ? FlintRemovalGuardSettings.hardcoreGeneration(env.defaults) : nil
+        } else if old?.breakLevel != .hardcore && next.breakLevel == .hardcore && metadata.occurrence != nil {
+            let captured = env.captureRemovalGuard(env.defaults)
+            metadata.removalGuard = captured
+            metadata.hardcoreGeneration = captured ? FlintRemovalGuardSettings.hardcoreGeneration(env.defaults) : nil
         }
         next.protection = metadata
         FlintRuleOccurrenceClock.observe(&next, clock: env.clock)

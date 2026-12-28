@@ -5,7 +5,7 @@ import FlintCore
 /// guidance stays aligned with the up-to-60-minute recovery contract.
 enum InstagramPresetCopy {
     static let hardcoreSummary =
-        "No ordinary breaks, early stop or changes to the app. The rule renews at 11:00 daily. Disable it for the next boundary, then delete the preset once all protection has ended."
+        "No ordinary breaks, early stop or changes to the app. The rule renews at 11:00 daily. Disable it for the next boundary, then delete the preset once all protection has ended. If you turned on App deletion protection (Hardcore & strict rules or any timed block), it also applies while this preset is active."
 
     static let emergencyPassSummary =
         "An available Emergency Pass pauses all protection for up to 60 minutes (you can resume sooner) and allows disabling rules. Usage can still count during recovery."

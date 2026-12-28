@@ -29,11 +29,32 @@ struct FlintWebProtectionLayer: FlintProtectionLayer {
 }
 
 extension FlintProtectionReconciler {
+    /// Live environments for `shared` domain layers that defer removal-guard reconciliation
+    /// until the final `removalGuard` layer, strictly AFTER every domain has repaired any
+    /// clock- or timezone-shifted schedules (P0-5).
+    private static var liveRulesDeferringGuard: FlintRuleReloadEnvironment {
+        var env = FlintRuleReloadEnvironment.live
+        env.reconcileRemovalGuard = {}
+        return env
+    }
+
+    private static var liveSessionDeferringGuard: FlintSessionEnvironment {
+        var env = FlintSessionEnvironment.live
+        env.reconcileRemovalGuard = {}
+        return env
+    }
+
+    private static var liveUsageDeferringGuard: FlintUsageEngineEnvironment {
+        var env = FlintUsageEngineEnvironment.live
+        env.rulesEnvironment = liveRulesDeferringGuard
+        return env
+    }
+
     /// Shared across scenes as well as tabs. No view model owns protection startup.
     public static let shared = FlintProtectionReconciler(layers: [
         FlintLiveProtectionLayer(domain: "session") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            let controller = FlintSessionController()
+            let controller = FlintSessionController(environment: liveSessionDeferringGuard)
             let recovery = controller.reconcile()
             // Recovery can replace the session's monitor name. Observe the newly persisted
             // session, and require its schedule as well as its presence in the native list.
@@ -49,27 +70,27 @@ extension FlintProtectionReconciler {
         },
         FlintLiveProtectionLayer(domain: "schedules") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            FlintSchedulesController().reload()
+            FlintSchedulesController(environment: liveRulesDeferringGuard).reload()
             return group.loadArmingHealth().domains["schedules"] ?? missingReport("schedules")
         },
         FlintLiveProtectionLayer(domain: "limits") { _ in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
-            FlintLimitsController().reload()
+            FlintLimitsController(environment: liveRulesDeferringGuard).reload()
             return group.loadArmingHealth().domains["limits"] ?? missingReport("limits")
         },
         FlintOpenLimitProtectionLayer { reapplyShields in
             guard let group = FlintGroupStore() else { throw FlintSessionError.appGroupUnavailable }
             // Preserve launch re-shielding. Foreground/time/config reconciliation must not
             // revoke a released grant by blindly applying the full selection (B5 owns grants).
-            FlintOpenLimitsController().reload(reapplyShields: reapplyShields)
+            FlintOpenLimitsController(environment: liveRulesDeferringGuard).reload(reapplyShields: reapplyShields)
             return group.loadArmingHealth().domains["openLimits"] ?? missingReport("openLimits")
         },
         FlintWebProtectionLayer(),
         FlintLiveProtectionLayer(domain: "usageCooldowns") { _ in
-            FlintUsageCooldownController().reconcile()
+            FlintUsageCooldownController(environment: liveUsageDeferringGuard).reconcile(reconcileRemovalGuard: false)
         },
         FlintLiveProtectionLayer(domain: "delayedBlock") { _ in
-            FlintDelayedBlockController().reconcile()
+            FlintDelayedBlockController(environment: liveUsageDeferringGuard).reconcile(reconcileRemovalGuard: false)
         },
         FlintLiveProtectionLayer(domain: "removalGuard") { _ in
             removalGuardReport(FlintRemovalGuardReconciler.reconcile())
@@ -85,7 +106,9 @@ extension FlintProtectionReconciler {
             }.value
         }
         if #available(iOS 17.4, *) {
-            await Task.detached(priority: .utility) { FlintInstagram.reconcile() }.value
+            await Task.detached(priority: .utility) {
+                FlintInstagram.reconcile(reconcileRemovalGuard: false)
+            }.value
         }
     }, publish: {
         // The host initializes the ledger (and runs its one-time legacy pass import) so

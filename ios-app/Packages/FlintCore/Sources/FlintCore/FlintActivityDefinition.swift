@@ -58,17 +58,103 @@ struct FlintActivityDefinition: Codable, Equatable {
         return live == events
     }
 
+    /// Compares two `DeviceActivitySchedule` values with iOS round-trip normalization.
+    /// Tolerates OS-added `calendar`, `timeZone`, `isLeapMonth`, Gregorian `era` nil-vs-1,
+    /// explicit `second: 0`, and normalized `warningTime` durations, while strictly preserving
+    /// `repeats`, date fields (`year`, `month`, `day`, `weekOfYear`, `weekOfMonth`, `weekday`),
+    /// and rejecting negative component cancellation or integer overflow.
+    static func schedulesMatch(_ actual: DeviceActivitySchedule, _ expected: DeviceActivitySchedule) -> Bool {
+        guard actual.repeats == expected.repeats,
+              scheduleComponentsMatch(actual.intervalStart, expected.intervalStart),
+              scheduleComponentsMatch(actual.intervalEnd, expected.intervalEnd) else {
+            return false
+        }
+        switch (actual.warningTime, expected.warningTime) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            guard let lhsSeconds = durationSeconds(lhs), let rhsSeconds = durationSeconds(rhs) else {
+                return false
+            }
+            return lhsSeconds == rhsSeconds
+        default:
+            return false
+        }
+    }
+
+    static func thresholdsMatch(_ actual: DateComponents, _ expected: DateComponents) -> Bool {
+        guard let lhs = durationSeconds(actual), let rhs = durationSeconds(expected) else { return false }
+        return lhs == rhs
+    }
+
+    private static func scheduleComponentsMatch(_ lhs: DateComponents, _ rhs: DateComponents) -> Bool {
+        guard (lhs.era ?? 1) == (rhs.era ?? 1),
+              lhs.year == rhs.year,
+              lhs.month == rhs.month,
+              lhs.day == rhs.day,
+              lhs.weekOfYear == rhs.weekOfYear,
+              lhs.weekOfMonth == rhs.weekOfMonth,
+              lhs.weekday == rhs.weekday,
+              lhs.weekdayOrdinal == rhs.weekdayOrdinal,
+              lhs.quarter == rhs.quarter,
+              lhs.yearForWeekOfYear == rhs.yearForWeekOfYear,
+              (lhs.nanosecond ?? 0) == (rhs.nanosecond ?? 0) else {
+            return false
+        }
+        guard let lhsTime = timeOfDaySeconds(lhs), let rhsTime = timeOfDaySeconds(rhs) else {
+            return false
+        }
+        return lhsTime == rhsTime
+    }
+
+    private static func timeOfDaySeconds(_ components: DateComponents) -> Int? {
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+        let second = components.second ?? 0
+        guard hour >= 0, minute >= 0, second >= 0 else { return nil }
+        let h = hour.multipliedReportingOverflow(by: 3_600)
+        let m = minute.multipliedReportingOverflow(by: 60)
+        guard !h.overflow, !m.overflow else { return nil }
+        let hm = h.partialValue.addingReportingOverflow(m.partialValue)
+        guard !hm.overflow else { return nil }
+        let total = hm.partialValue.addingReportingOverflow(second)
+        guard !total.overflow else { return nil }
+        return total.partialValue
+    }
+
     private static func seconds(_ components: DateComponents) -> Int {
-        (components.day ?? 0) * 86400 + (components.hour ?? 0) * 3600
-            + (components.minute ?? 0) * 60 + (components.second ?? 0)
+        let day = components.day ?? 0
+        let hour = components.hour ?? 0
+        let minute = components.minute ?? 0
+        let second = components.second ?? 0
+        guard day >= 0, hour >= 0, minute >= 0, second >= 0 else { return -1 }
+        let d = day.multipliedReportingOverflow(by: 86_400)
+        let h = hour.multipliedReportingOverflow(by: 3_600)
+        let m = minute.multipliedReportingOverflow(by: 60)
+        guard !d.overflow, !h.overflow, !m.overflow else { return -1 }
+        let dh = d.partialValue.addingReportingOverflow(h.partialValue)
+        guard !dh.overflow else { return -1 }
+        let dhm = dh.partialValue.addingReportingOverflow(m.partialValue)
+        guard !dhm.overflow else { return -1 }
+        let total = dhm.partialValue.addingReportingOverflow(second)
+        guard !total.overflow else { return -1 }
+        return total.partialValue
     }
 
     private static func eventSeconds(_ components: DateComponents) -> Int? {
+        durationSeconds(components)
+    }
+
+    private static func durationSeconds(_ components: DateComponents) -> Int? {
         guard (components.era ?? 0) == 0,
               (components.year ?? 0) == 0,
               (components.month ?? 0) == 0,
               (components.weekOfYear ?? 0) == 0,
               (components.weekOfMonth ?? 0) == 0,
+              (components.weekday ?? 0) == 0,
+              (components.weekdayOrdinal ?? 0) == 0,
+              (components.quarter ?? 0) == 0,
+              (components.yearForWeekOfYear ?? 0) == 0,
               (components.nanosecond ?? 0) == 0 else {
             return nil
         }

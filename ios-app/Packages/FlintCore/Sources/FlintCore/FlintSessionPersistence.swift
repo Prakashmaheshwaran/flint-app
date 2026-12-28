@@ -133,7 +133,7 @@ final class FlintSessionPersistence {
     func finishInstallation(_ generation: FlintSessionAuthority.Generation,
                             in store: FlintSessionStateStoring) -> Bool {
         guard env.recoveryGate().permitsApplication else { return false }
-        let session = generation.session.checkpointed(clock: env.clock)
+        var session = generation.session.checkpointed(clock: env.clock)
         let selection = generation.selection.flatMap { try? JSONDecoder().decode(FamilyActivitySelection.self, from: $0) }
         if generation.selection != nil && selection == nil { return false }
         if session.isLogicallyExpired(clock: env.clock) {
@@ -210,9 +210,19 @@ final class FlintSessionPersistence {
         }
         if !session.isLogicallyExpired(clock: env.clock), let end = session.logicalEnd(clock: env.clock),
            !env.registrar.registeredActivityNames().contains(session.monitorName) {
-            let plan = FlintSessionAutoClearPlan.make(start: env.clock.now(), end: end,
+            let rearmStart = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: env.clock.now())
+            let rearmEnd = session.stableLogicalEnd(clock: env.clock) ?? FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
+            let plan = FlintSessionAutoClearPlan.make(start: rearmStart, end: max(rearmEnd, rearmStart),
                 calendar: env.clock.calendar(), strategy: .endWarning)
             do { try env.registrar.startMonitoring(session.monitorName, plan: plan) } catch { return false }
+            let updated = session.rearmed(monitorName: session.monitorName, plan: plan,
+                at: rearmStart, countsTowardLimit: false).checkpointed(clock: env.clock)
+            guard let ledger = env.ledger(), case .success = ledger.transaction({ state in
+                guard var authority = state.sessionAuthority else { throw FlintSessionAuthorityError.generationMismatch }
+                try authority.recordInstallingMonitor(updated)
+                state.sessionAuthority = authority
+            }) else { return false }
+            session = updated
         }
         guard store.persistProjection(session, selection: selection) else { return false }
         if !session.isLogicallyExpired(clock: env.clock) {

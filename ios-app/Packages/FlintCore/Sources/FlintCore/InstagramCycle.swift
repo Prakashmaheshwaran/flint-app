@@ -24,7 +24,11 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     var guardWindow: DateInterval?
     var guardAnchor: FlintLedgerInstant?
     var allFiniteGuard: UUID?
+    var removalGuard: Bool?
+    var hardcoreGeneration: UUID?
     var cooldownGuard: UUID?
+    var cooldownRemovalGuard: Bool?
+    var cooldownHardcoreGeneration: UUID?
     var removalAnchor: FlintLedgerInstant?
     var needsRepair = false
     var wakeUnavailable = false
@@ -270,7 +274,11 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     }
 
     func elapsed(at now: FlintLedgerInstant) -> TimeInterval {
-        carried + (anchor.elapsed(until: now) ?? max(0, now.wall.timeIntervalSince(anchor.wall)))
+        FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now).elapsed
+    }
+
+    func isActiveCooldown(at now: FlintLedgerInstant) -> Bool {
+        !installing && !retired && disabled != true && cooling && elapsed(at: now) < Self.cooldown
     }
 
     func disableEstimate(_ now: FlintLedgerInstant) -> Date? {
@@ -283,6 +291,8 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         disabled = true; disableAt = nil; disableAnchor = nil
         removeAt = nil; removalAnchor = nil
         allFiniteGuard = nil; cooldownGuard = nil
+        removalGuard = nil; hardcoreGeneration = nil
+        cooldownRemovalGuard = nil; cooldownHardcoreGeneration = nil
         pending = true
     }
 
@@ -322,7 +332,8 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         }
         if let end = disableEstimate(now), now.wall >= end { disable(); return }
         prepareWindows(now.wall, calendar: calendar)
-        let elapsed = elapsed(at: now)
+        let measured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
+        let elapsed = measured.elapsed
         if cooling {
             let remaining = Self.cooldown - elapsed
             if remaining > 0 {
@@ -334,9 +345,11 @@ struct InstagramCycle: Codable, Equatable, Sendable {
                     retryAnchor = now.wall
                     retryReanchored = true
                 }
-                // Re-anchor once across reboot. A backwards wall change must not
-                // keep a finite rest waiting for an old boot's clock to catch up.
-                if anchor.elapsed(until: now) == nil {
+                // Re-anchor once across a confirmed reboot or sub-second NTP jitter
+                // on iOS 27 `boottime:`. Never treat a same-boot `boottime:` wall jump
+                // as a reboot or bank unelapsed wall time.
+                if measured.confirmedReboot
+                    || FlintUsageClockMath.isSameBootFallbackWithinNTPJitter(anchor: anchor, now: now) {
                     anchor = now
                     carried = elapsed
                 }
@@ -352,6 +365,8 @@ struct InstagramCycle: Codable, Equatable, Sendable {
             }
             cooling = false
             cooldownGuard = nil
+            cooldownRemovalGuard = nil
+            cooldownHardcoreGeneration = nil
             retryAnchor = nil
             wake = nil
             offset = nil

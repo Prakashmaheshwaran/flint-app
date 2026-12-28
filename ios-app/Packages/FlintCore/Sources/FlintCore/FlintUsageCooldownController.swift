@@ -271,10 +271,7 @@ struct FlintUsageEngineEnvironment {
         func installedReason() -> FlintUsageCooldownTrace.Reason? {
             guard center.activities.contains(name) else { return .missingActivity }
             guard let actual = center.schedule(for: name) else { return .missingSchedule }
-            guard actual.intervalStart == schedule.intervalStart,
-                  actual.intervalEnd == schedule.intervalEnd,
-                  actual.repeats == schedule.repeats,
-                  actual.warningTime == schedule.warningTime else { return .scheduleMismatch }
+            guard FlintActivityDefinition.schedulesMatch(actual, schedule) else { return .scheduleMismatch }
             let observed = center.events(for: name)
             guard observed.count == events.count else { return .eventCount }
             for (key, expected) in events {
@@ -288,7 +285,7 @@ struct FlintUsageEngineEnvironment {
                 guard actualEvent.applications == expected.applications
                     && actualEvent.categories == expected.categories
                     && actualEvent.webDomains == expected.webDomains
-                    && actualEvent.threshold == expected.threshold
+                    && FlintActivityDefinition.thresholdsMatch(actualEvent.threshold, expected.threshold)
                     && pastMatches else {
                     return .eventMismatch
                 }
@@ -654,8 +651,13 @@ public final class FlintUsageCooldownController {
     /// monitors, register replacements before retiring old ones, project per-rule shields with
     /// readback, and stop exact displaced registrations only after commit.
     @discardableResult
-    public func reconcile(activity: String? = nil, event: String? = nil) -> FlintArmingHealth.DomainReport {
-        defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
+    public func reconcile(activity: String? = nil, event: String? = nil,
+                          reconcileRemovalGuard: Bool = true) -> FlintArmingHealth.DomainReport {
+        defer {
+            if reconcileRemovalGuard, let rules = env.rulesEnvironment {
+                FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard)
+            }
+        }
         guard let ledger = env.ledger(), case .success(let initial) = ledger.peek() else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [
                 .init(activityName: "usageCooldowns", reason: "Protection ledger is unavailable.")
@@ -781,7 +783,7 @@ public final class FlintUsageCooldownController {
         }
         for attempt in 0..<3 {
             // 1. Advance state transactionally.
-            let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: env.rulesEnvironment?.defaults) { capture, _ in
+            let advanced = FlintRemovalGuardSettings.withConsent(defaults: env.rulesEnvironment?.defaults) { consent in
                 return ledger.transaction { state -> FlintLedgerState in
                     let now = FlintLedgerInstant(clock: env.clock)
                     guard var cooldowns = state.usageCooldowns, cooldowns.ownsRetainedResources else { return state }
@@ -808,7 +810,9 @@ public final class FlintUsageCooldownController {
                             event: attempt == 0 ? event : nil
                         )
                         if !wasActive && cooldowns.rules[index].isActiveCooldown(at: now) {
-                            cooldowns.rules[index].allFiniteGuard = capture
+                            cooldowns.rules[index].allFiniteGuard = consent.finite
+                            cooldowns.rules[index].removalGuard = consent.hardcore
+                            cooldowns.rules[index].hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
                         }
                     }
                     if cooldowns != beforeAdvance {
@@ -1378,7 +1382,7 @@ public final class FlintDelayedBlockController {
             case failed(FlintDelayedBlockError)
         }
 
-        let txResult = FlintRemovalGuardSettings.withFiniteConsent(defaults: env.rulesEnvironment?.defaults) { capture, _ in
+        let txResult = FlintRemovalGuardSettings.withConsent(defaults: env.rulesEnvironment?.defaults) { consent in
             return ledger.transaction { state -> TxOutcome in
                 let now = FlintLedgerInstant(clock: env.clock)
                 guard FlintPassRecoveryGate.evaluate(state, at: now).permitsApplication,
@@ -1418,7 +1422,9 @@ public final class FlintDelayedBlockController {
                     return .failed(.capacityExceeded(used: cap.currentUnionCount, limit: cap.limit))
                 }
                 let originalPass = PassOperationIdentity(state)
-                candidate.allFiniteGuard = capture
+                candidate.allFiniteGuard = consent.finite
+                candidate.removalGuard = consent.hardcore
+                candidate.hardcoreGeneration = consent.hardcore ? consent.hardcoreGeneration : nil
                 state.delayedBlock = candidate
                 return .created(candidate, originalPass)
             }
@@ -1803,12 +1809,18 @@ public final class FlintDelayedBlockController {
     }
 
     @discardableResult
-    public func reconcile(activity: String? = nil, edge: CallbackEdge? = nil) -> FlintArmingHealth.DomainReport {
-        reconcileInternal(activity: activity, edge: edge).report
+    public func reconcile(activity: String? = nil, edge: CallbackEdge? = nil,
+                          reconcileRemovalGuard: Bool = true) -> FlintArmingHealth.DomainReport {
+        reconcileInternal(activity: activity, edge: edge, reconcileRemovalGuard: reconcileRemovalGuard).report
     }
 
-    private func reconcileInternal(activity: String? = nil, edge: CallbackEdge? = nil) -> ReconcileOutcome {
-        defer { if let rules = env.rulesEnvironment { FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard) } }
+    private func reconcileInternal(activity: String? = nil, edge: CallbackEdge? = nil,
+                                   reconcileRemovalGuard: Bool = true) -> ReconcileOutcome {
+        defer {
+            if reconcileRemovalGuard, let rules = env.rulesEnvironment {
+                FlintRuleStoreLock.afterUnlock(environment: rules, rules.reconcileRemovalGuard)
+            }
+        }
         guard let ledger = env.ledger(), case .success(let initial) = ledger.peek(),
               initial.delayedBlock.map({ $0.hasValidStructure || Self.canRetireExpiredDamaged($0, at: .init(clock: env.clock)) }) != false else {
             let report = FlintArmingHealth.DomainReport(enabled: 0, attempted: 0, armed: 0, failures: [

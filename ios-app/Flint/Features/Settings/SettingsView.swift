@@ -652,7 +652,7 @@ struct SettingsDomainHealthPresentation: Equatable {
         case "usageCooldowns": return "Usage Cooldowns"
         case "delayedBlock": return "Delayed Block"
         case "webRestrictions": return "Website rules"
-        case "removalGuard": return "App deletion restriction"
+        case "removalGuard": return "App deletion guard"
         default: return "Protection"
         }
     }
@@ -686,7 +686,7 @@ struct SettingsDomainHealthPresentation: Equatable {
             return
         }
         if domain == "removalGuard" {
-            text = "App deletion restriction: \(report.armed == 1 ? "requested from Screen Time" : "not requested"). Behavior varies by iOS version."
+            text = "App deletion guard: \(report.armed == 1 ? "requested from Screen Time" : "not requested"). Results vary by iOS version."
             style = .muted
             return
         }
