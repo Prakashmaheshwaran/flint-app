@@ -1,7 +1,25 @@
 import XCTest
+import Combine
+import FlintCore
 @testable import Flint
 
 final class FlintGlanceTests: XCTestCase {
+    func testHistoryWriterDeliversOnlyMainQueueSignalsToTheWidgetObserver() {
+        let center = NotificationCenter()
+        let received = expectation(description: "main queue history update")
+        received.assertForOverFulfill = true
+        let subscription = FlintGlanceObservation.historyChanges(in: center).sink {
+            XCTAssertTrue(Thread.isMainThread)
+            received.fulfill()
+        }
+        defer { subscription.cancel() }
+        DispatchQueue.global(qos: .utility).async {
+            center.post(name: Notification.Name("unrelated-change"), object: nil)
+            center.post(name: FlintHistoryStore.didChangeNotification, object: nil)
+        }
+        wait(for: [received], timeout: 3)
+    }
+
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func input(_ state: FlintGlanceInput.Protection = .enforcing,

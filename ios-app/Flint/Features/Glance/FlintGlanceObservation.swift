@@ -1,4 +1,5 @@
 import ActivityKit
+import Combine
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -14,11 +15,19 @@ struct FlintGlanceObservation: ViewModifier {
     @Environment(\.scenePhase) private var phase
     @AppStorage(FlintLiveActivityPreference.key) private var optedIn = false
 
+    /// History drains and compaction post on the writer's queue. Only the signal belongs in
+    /// SwiftUI. Leave storage and its synchronous observers on the original queue.
+    nonisolated static func historyChanges(in center: NotificationCenter = .default) -> AnyPublisher<Void, Never> {
+        center.publisher(for: FlintHistoryStore.didChangeNotification)
+            .map { _ in () }
+            .receive(on: DispatchQueue.main)
+            .eraseToAnyPublisher()
+    }
+
     func body(content: Content) -> some View {
         content
-            .onReceive(NotificationCenter.default.publisher(for: FlintHistoryStore.didChangeNotification)) { _ in
-                // F's clear/drain signal is independent of protection. B still owns the
-                // canonical reload after enforcement publishes a new status snapshot.
+            .onReceive(Self.historyChanges()) { _ in
+                // Independent of the protection refresh after enforcement publishes a new status.
                 WidgetCenter.shared.reloadTimelines(ofKind: FlintGlanceReader.widgetKind)
             }
             .task(id: phase) {
