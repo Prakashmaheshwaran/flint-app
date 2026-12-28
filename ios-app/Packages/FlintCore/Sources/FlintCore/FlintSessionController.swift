@@ -2057,7 +2057,6 @@ final class LiveSessionShield: FlintSessionShielding {
         try store.applyAllowList(allowedApplications: selection.applicationTokens)
     }
 
-
     func clear() { store.clear() }
 
     func retainsAppliedSettings() -> Bool { store.hasAppliedSettings }

@@ -954,4 +954,3 @@ final class FlintSleepRuleArbiterTests: XCTestCase {
         XCTAssertEqual(disabled.config.nightBreakLevel, .easy, "a disabled window has no tier in force")
     }
 }
-

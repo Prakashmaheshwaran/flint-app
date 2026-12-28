@@ -35,14 +35,14 @@ final class FlintRuleArbiterTests: XCTestCase {
         try matrix(make: { tier, active in
             FlintScheduleRule(id: "schedule", name: "Work", schedule: .init(startHour: 9, endHour: 17),
                 breakLevel: tier, allowListMode: true, enabled: active, protection: .init(timeZoneID: "UTC"))
-        }, strengthen: { $0.schedule.endHour = 18 }, weaken: { $0.schedule.endHour = 16 })
+        }, nameKey: \.name, strengthen: { $0.schedule.endHour = 18 }, weaken: { $0.schedule.endHour = 16 })
     }
 
     func testSleepMatrixEveryRowTierAndActivityPC11To14() throws {
         try matrix(make: { tier, active in
             FlintScheduleRule(id: "sleep.night", name: "Sleep", schedule: .init(startHour: 9, endHour: 17),
                 breakLevel: tier, allowListMode: true, enabled: active, protection: .init(timeZoneID: "UTC"))
-        }, strengthen: { $0.schedule.endHour = 18 }, weaken: { $0.schedule.endHour = 16 })
+        }, nameKey: \.name, strengthen: { $0.schedule.endHour = 18 }, weaken: { $0.schedule.endHour = 16 })
     }
 
     func testBothLimitControllersSaveAndReloadUnderBootlessPassGate() throws {
@@ -73,25 +73,25 @@ final class FlintRuleArbiterTests: XCTestCase {
         try matrix(make: { tier, active in
             FlintLimitRule(id: "time", name: "Time", thresholdMinutes: 30, breakLevel: tier,
                 enabled: active, protection: .init(timeZoneID: "UTC"))
-        }, strengthen: { $0.thresholdMinutes = 20 }, weaken: { $0.thresholdMinutes = 60 })
+        }, nameKey: \.name, strengthen: { $0.thresholdMinutes = 20 }, weaken: { $0.thresholdMinutes = 60 })
     }
 
     func testOpenLimitMatrixIncludingAvailableCreditPC16() throws {
         try matrix(make: { tier, active in
             FlintOpenLimitRule(id: "open", name: "Open", opensAllowed: 3, breakLevel: tier,
                 enabled: active, protection: .init(timeZoneID: "UTC"))
-        }, strengthen: { $0.opensAllowed = 2 }, weaken: { $0.opensAllowed = 5 })
+        }, nameKey: \.name, strengthen: { $0.opensAllowed = 2 }, weaken: { $0.opensAllowed = 5 })
     }
 
     private func matrix<Rule: FlintGatedRule>(make: (BreakLevel, Bool) -> Rule,
-        strengthen: (inout Rule) -> Void, weaken: (inout Rule) -> Void) throws {
+        nameKey: WritableKeyPath<Rule, String>, strengthen: (inout Rule) -> Void, weaken: (inout Rule) -> Void) throws {
         for tier in BreakLevel.allCases {
             for active in [false, true] {
                 for row in ["rename", "strengthen", "weaken", "off", "delete"] {
                     let h = try RuleHarness(); defer { h.clean() }
                     let old = h.install(make(tier, active))
                     var draft = old
-                    if row == "rename" { draft = renamed(draft) }
+                    if row == "rename" { draft[keyPath: nameKey] = "Renamed" }
                     if row == "strengthen" { strengthen(&draft) }
                     if row == "weaken" { weaken(&draft) }
                     let arbiter = FlintRuleArbiter(environment: h.environment)
@@ -134,12 +134,6 @@ final class FlintRuleArbiterTests: XCTestCase {
                 }
             }
         }
-    }
-
-    private func renamed<Rule: FlintGatedRule>(_ value: Rule) -> Rule {
-        if var rule = value as? FlintScheduleRule { rule.name = "Renamed"; return rule as! Rule }
-        if var rule = value as? FlintLimitRule { rule.name = "Renamed"; return rule as! Rule }
-        var rule = value as! FlintOpenLimitRule; rule.name = "Renamed"; return rule as! Rule
     }
 
     func testStaleConfirmationCannotReleaseNewRevisionPC10() throws {

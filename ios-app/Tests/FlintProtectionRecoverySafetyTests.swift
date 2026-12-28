@@ -272,10 +272,10 @@ final class FlintScheduleOccurrenceEqualityTests: XCTestCase {
     /// The upgrade-baseline test compares persisted records against freshly built ones. Only
     /// `protection.occurrence` is wall-clock-derived and must be normalized; every other field
     /// still has to match, or the helper would hide a real regression.
-    func testIgnoringOccurrenceStripsOnlyTheWallClockWindow() {
+    func testIgnoringOccurrenceStripsOnlyTheWallClockWindow() throws {
         let base = FlintScheduleRule(id: "x", name: "Original", schedule: .init(startHour: 9, endHour: 17))
         var withWindow = base
-        var protection = try! XCTUnwrap(base.protection)
+        var protection = try XCTUnwrap(base.protection)
         protection.occurrence = .init(start: Date(timeIntervalSince1970: 100),
                                       end: Date(timeIntervalSince1970: 200))
         withWindow.protection = protection

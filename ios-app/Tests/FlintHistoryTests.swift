@@ -409,7 +409,7 @@ final class FlintHistoryTests: XCTestCase {
             XCTAssertEqual(snapshot.availability, .degraded)
             XCTAssertEqual(snapshot.events.filter { $0.session == "c" }, c)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.appendingPathComponent("inbox").path).count, 2)
-            let durable = try JSONSerialization.jsonObject(with: Data(contentsOf: metadataURL)) as! [String: Any]
+            let durable = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: metadataURL)) as? [String: Any])
             XCTAssertEqual(durable["pendingClear"] as? Bool, true)
         }
         XCTAssertEqual(store().read().events.filter { $0.session == "c" }, c)
@@ -507,7 +507,8 @@ final class FlintHistoryTests: XCTestCase {
         var data = Data()
         for index in 0..<300 {
             for type in [FlintHistoryEventType.started, .completed] {
-                var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event(type, Double(index), id: "s\(index)"))) as! [String: Any]
+                let encoded = try JSONEncoder().encode(event(type, Double(index), id: "s\(index)"))
+                var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
                 object["futureExtra"] = String(repeating: "x", count: 8400)
                 data.append(try JSONSerialization.data(withJSONObject: object)); data.append(10)
             }

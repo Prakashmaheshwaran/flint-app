@@ -85,9 +85,13 @@ final class FlintOpenCreditTests: XCTestCase {
             self.order.append("release")
             self.released.append(grant.targetKey)
             // A separate transaction would be nested here, so inspect durable bytes directly.
-            let bytes = try! Data(contentsOf: self.directory.appendingPathComponent("ledger.json"))
-            let durable = try! FlintProtectionLedger.makeDecoder().decode(FlintLedgerState.self, from: bytes)
-            XCTAssertEqual(durable.openCredits.grants[grant.targetKey], grant, "persist before native release")
+            do {
+                let bytes = try Data(contentsOf: self.directory.appendingPathComponent("ledger.json"))
+                let durable = try FlintProtectionLedger.makeDecoder().decode(FlintLedgerState.self, from: bytes)
+                XCTAssertEqual(durable.openCredits.grants[grant.targetKey], grant, "persist before native release")
+            } catch {
+                XCTFail("Expected a readable committed grant before release")
+            }
             XCTAssertNotNil(self.registrations[grant.activityName], "expiry registered before native release")
         }, reshield: { grant in self.shielded.append(grant.targetKey); self.order.append("reshield") },
         stop: { self.registrations[$0] = nil }, transition: { body in

@@ -37,7 +37,12 @@ final class FlintCompletionNotificationTests: XCTestCase {
         center.onAdd = { request, completion in
             XCTAssertEqual(request.identifier, "flint.session.complete.a")
             XCTAssertEqual(request.content.title, "Planned focus time ended")
-            let trigger = request.trigger as! UNCalendarNotificationTrigger
+            guard let trigger = request.trigger as? UNCalendarNotificationTrigger else {
+                XCTFail("Expected a calendar notification")
+                added.fulfill()
+                completion(nil)
+                return
+            }
             XCTAssertFalse(trigger.repeats)
             XCTAssertEqual(trigger.dateComponents.calendar?.date(from: trigger.dateComponents), self.now.addingTimeInterval(1801))
             added.fulfill(); completion(nil)
@@ -48,7 +53,7 @@ final class FlintCompletionNotificationTests: XCTestCase {
         drain(sut)
         XCTAssertEqual(center.requests.count, 1)
         XCTAssertEqual(center.requests.first?.content.body, "Your focus session has reached its planned end.")
-        XCTAssertTrue(center.requests.first!.content.userInfo.isEmpty)
+        XCTAssertEqual(center.requests.first?.content.userInfo.isEmpty, true)
         XCTAssertEqual(center.requestCount, 0)
         withExtendedLifetime(sut) {}
     }

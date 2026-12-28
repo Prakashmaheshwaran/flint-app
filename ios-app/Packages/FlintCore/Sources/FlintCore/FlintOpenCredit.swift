@@ -415,7 +415,7 @@ public enum FlintOpenCredit {
         _ policy: ShieldSettings.ActivityCategoryPolicy<Activity>?, key: (Token<Activity>) -> String
     ) -> Set<String>? {
         switch policy {
-        case .some(.none), .none: return nil
+        case .some(.none), nil: return nil
         case let .some(.all(except: allowed)): return Set(allowed.map(key))
         case let .some(.specific(categories, except: allowed)):
             return categories.isEmpty ? nil : Set(allowed.map(key))

@@ -137,4 +137,3 @@ struct FlintGlanceWidgetView: View {
             .monospacedDigit()
     }
 }
-

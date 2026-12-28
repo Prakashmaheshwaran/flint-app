@@ -24,7 +24,6 @@ final class FlintArmingHealthTests: XCTestCase {
         XCTAssertEqual(failed.scheduleListFailure(readFailed: false), domain.reason)
     }
 
-
     func testEmptyLedgerIsHealthyAndQuiet() {
         let health = FlintArmingHealth()
         XCTAssertTrue(health.isHealthy)

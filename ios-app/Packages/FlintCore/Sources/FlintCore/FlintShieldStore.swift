@@ -54,7 +54,7 @@ public final class FlintShieldStore {
         guard FlintShieldLimits.withinCap(webDomains.count) else {
             throw FlintShieldError.tooManyTokens(count: webDomains.count, cap: FlintShieldLimits.tokenCap)
         }
-        guard let _ = try FlintSessionController().withTransition({
+        let applied: Void? = try FlintSessionController().withTransition {
             switch FlintPassRecoveryGate.read() {
             case .enforcing: break
             case .suspended: throw FlintShieldError.recoverySuspended
@@ -69,7 +69,8 @@ public final class FlintShieldStore {
             // A block list never blocks all web domains; release an earlier allow list's blanket
             // category so a mode change can't keep every website shielded.
             store.shield.webDomainCategories = nil
-        }) else { throw FlintShieldError.transitionBusy }
+        }
+        guard applied != nil else { throw FlintShieldError.transitionBusy }
     }
 
     /// Allow-list ("brick phone"): shield ALL apps except the allowed applications.
@@ -82,7 +83,7 @@ public final class FlintShieldStore {
         guard FlintShieldLimits.withinCap(allowedApplications.count) else {
             throw FlintShieldError.tooManyTokens(count: allowedApplications.count, cap: FlintShieldLimits.tokenCap)
         }
-        guard let _ = try FlintSessionController().withTransition({
+        let applied: Void? = try FlintSessionController().withTransition {
             switch FlintPassRecoveryGate.read() {
             case .enforcing: break
             case .suspended: throw FlintShieldError.recoverySuspended
@@ -96,7 +97,8 @@ public final class FlintShieldStore {
             store.shield.webDomains = nil
             store.shield.applicationCategories = .all(except: effective.applicationTokens)
             store.shield.webDomainCategories = .all()
-        }) else { throw FlintShieldError.transitionBusy }
+        }
+        guard applied != nil else { throw FlintShieldError.transitionBusy }
     }
 
     /// Positive native evidence that this store still restricts something: any shield or

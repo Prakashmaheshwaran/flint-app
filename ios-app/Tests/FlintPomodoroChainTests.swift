@@ -289,7 +289,6 @@ final class FlintPomodoroSessionTests: XCTestCase {
         XCTAssertEqual(events.kinds.filter { $0 == "failedToArm" }.count, 1)
     }
 
-
     func testHeadroomCountsTheParentOnceSoAnExactFitStartsF01() throws {
         let c = controller()
         // 14 held + the parent + 3 rests = 18, exactly the spare-preserving ceiling.
