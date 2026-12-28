@@ -4,7 +4,7 @@ This page covers work on the iOS development branch. The [capability ledger](../
 
 ## Verified locally on 28 December 2026
 
-The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `009e32c` passed 1,924 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
+The app and five extensions built in the unsigned iPhone 17 simulator environment. The combined run at `f3addb4` passed 1,936 simulator tests with zero failures. One test required a signed App Group host with an active session and was skipped. The local iOS gate also passed 51 checks. SwiftLint and SwiftFormat reported no findings in scope.
 
 | Area | What the tests exercise | Useful test suites |
 | --- | --- | --- |
@@ -39,6 +39,8 @@ Five more delayed block tests reproduced failures before their respective fixes.
 Three Instagram timer tests failed before the retry adjustment and passed after it. They cover invalid dates, old or future dates and the 23-hour and 25-hour days around daylight saving changes. Valid backup times and usage monitors stayed unchanged.
 
 The Emergency Pass card now starts 460 points down in both large-text samples with unreadable open limits. The full button fits inside the first 600 points of rendered content in those samples and when all seven sources are unavailable. These measurements exclude navigation bars and safe areas.
+
+Five new cooldown tests failed on the previous branch tip. A separate test caught a regression in the first proposed fix when all 20 simulated monitor slots were occupied. The combined repair passed all 92 tests in FlintDelayedBlockTests. The checks cover a deleted rule retaining its last retry after a failed clear, clean removal after retry, accurate status for damaged records and another rule staying blocked as a slot becomes available.
 
 Independent review remains open for cooldown cleanup when the last automatic retry could be lost, interrupted preset recovery and delayed blocks. Confirm Emergency Pass placement and VoiceOver order in a live sheet. The simulator run used iOS 27.2. The linker warned that the XCTest libraries require iOS 17 while the test target specifies iOS 16. Verify the paired editors through Save and Cancel with the native app picker. Simulator results cannot establish how iOS delivers callbacks or applies shields on a phone.
 
