@@ -195,7 +195,10 @@ final class FlintSessionAuthorityProjectionTests: XCTestCase {
         try install()
         let first = try scope().revision
         let edited = session(name: "Changed scope").checkpointed(clock: clock)
-        try state.sessionAuthority?.checkpoint(edited)
+        XCTAssertThrowsError(try state.sessionAuthority?.checkpoint(edited)) {
+            XCTAssertEqual($0 as? FlintSessionAuthorityError, .generationMismatch)
+        }
+        state.sessionAuthority?.latest?.session = edited
         group.saveActiveSession(edited)
         XCTAssertNotEqual(try scope().revision, first)
     }

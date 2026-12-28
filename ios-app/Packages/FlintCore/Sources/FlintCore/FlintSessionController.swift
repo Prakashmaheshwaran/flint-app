@@ -783,10 +783,16 @@ public final class FlintSessionController {
         let updated = session.observingPomodoroPhase(current)
         // The marker and its ledger checkpoint move together, or not at all.
         guard let store, store.loadActiveSession() == session else { return }
-        store.saveActiveSession(updated)
-        _ = env.ledger()?.transaction { state in
-            try? state.sessionAuthority?.checkpoint(updated)
+        if let ledger = env.ledger() {
+            guard case .success = ledger.transaction({ state in
+                guard var authority = state.sessionAuthority else {
+                    throw FlintSessionAuthorityError.generationMismatch
+                }
+                try authority.checkpoint(updated)
+                state.sessionAuthority = authority
+            }) else { return }
         }
+        store.saveActiveSession(updated)
     }
 
     /// How late a rest boundary observation may be and still count as observed rather than
@@ -1002,7 +1008,12 @@ public final class FlintSessionController {
                 ? .allowList(allowedApplications: targets.applications)
                 : .blockList(applications: targets.applications, categories: targets.categories,
                              webDomains: targets.webDomains)
-            let new = FlintProtectionSnapshot(mode: mode, tier: breakLevel, end: endsAt)
+            let plannedRests = pomodoro?.rests.map {
+                FlintPlannedRestWindow(start: now.addingTimeInterval($0.start),
+                                       end: now.addingTimeInterval($0.end))
+            } ?? []
+            let new = FlintProtectionSnapshot(mode: mode, tier: breakLevel, end: endsAt,
+                                              plannedRests: plannedRests)
             let cause = causeState(of: running, at: now)
             // Dominance needs the running session's own frozen targets **and its mode**. Without
             // them (a session from an older build, or a lost snapshot) it can't be proven — the
@@ -1025,7 +1036,7 @@ public final class FlintSessionController {
             case .wait:
                 let scope = Self.replacementScope(tier: breakLevel, duration: committedDuration,
                                                   targets: env.shield.fingerprint(of: sessionTargets),
-                                                  allowList: allowList)
+                                                  allowList: allowList, pomodoro: pomodoro)
                 switch harderGate(for: running, kind: "replace", scope: scope,
                                   confirmed: confirmed && origin == .appUI) {
                 case .proceed: break
@@ -1493,9 +1504,23 @@ public final class FlintSessionController {
             ? .allowList(allowedApplications: targets.applications)
             : .blockList(applications: targets.applications, categories: targets.categories,
                          webDomains: targets.webDomains)
+        let plannedRests: [FlintPlannedRestWindow]
+        if let plan = session.pomodoro, let elapsed = session.pomodoroElapsed(clock: env.clock) {
+            let wallNow = env.clock.now()
+            let anchor = wallNow.addingTimeInterval(-elapsed)
+            plannedRests = plan.rests.compactMap { rest in
+                let end = anchor.addingTimeInterval(rest.end)
+                guard end > wallNow else { return nil }
+                return FlintPlannedRestWindow(start: max(wallNow, anchor.addingTimeInterval(rest.start)),
+                                              end: end)
+            }
+        } else {
+            plannedRests = []
+        }
         return FlintProtectionSnapshot(mode: mode,
                                        // Logical: a forward jump must not shorten what it protects (§9).
-                                       tier: session.breakLevel, end: session.stableLogicalEnd(clock: env.clock))
+                                       tier: session.breakLevel, end: session.stableLogicalEnd(clock: env.clock),
+                                       plannedRests: plannedRests)
     }
 
     /// The Focus filter owns sessions it started; older builds marked them only by name.
@@ -1519,9 +1544,12 @@ public final class FlintSessionController {
     /// from before allow lists existed (persisted waits still match); the mode is named only by
     /// an Allow List request, so switching modes restarts the wait.
     static func replacementScope(tier: BreakLevel, duration: TimeInterval, targets: String,
-                                 allowList: Bool = false) -> [String] {
+                                 allowList: Bool = false, pomodoro: FlintPomodoroPlan? = nil) -> [String] {
         var parts = ["tier:\(tier.rawValue)", "duration:\(Int(duration))", "targets:\(targets)"]
         if allowList { parts.append("mode:\(FlintSessionStartParameters.allowListMode)") }
+        if let pomodoro {
+            parts.append("pomodoro:\(pomodoro.focusMinutes):\(pomodoro.restMinutes):\(pomodoro.rounds):\(pomodoro.longRestMinutes ?? 0):\(pomodoro.longRestEvery ?? 0)")
+        }
         return parts
     }
 
@@ -1732,28 +1760,20 @@ public final class FlintSessionController {
             }
         }
         guard registeredAny else { return }
-        // Spend one clock re-arm so the repair loop stays bounded across launches.
-        let bounded = FlintActiveSession(
-            id: session.id, name: session.name, startedAt: session.startedAt,
-            endsAt: session.endsAt, breakLevel: session.breakLevel,
-            monitorName: session.monitorName, monotonicStart: session.monotonicStart,
-            bootSessionID: session.bootSessionID,
-            autoClearTimeZoneID: session.autoClearTimeZoneID,
-            autoClearUTCOffset: session.autoClearUTCOffset,
-            usesEndWarning: session.usesEndWarning, rearmCount: session.rearmCount,
-            lastRearmAt: session.lastRearmAt, contractVersion: session.contractVersion,
-            origin: session.origin, ownerID: session.ownerID,
-            plannedDuration: session.plannedDuration, startRequestID: session.startRequestID,
-            clockRearmCount: (session.clockRearmCount ?? 0) + 1,
-            remainingCheckpoint: session.remainingCheckpoint,
-            naturalEndObservedAt: session.naturalEndObservedAt,
-            removalGuard: session.removalGuard, allFiniteGuard: session.allFiniteGuard,
-            hardcoreGeneration: session.hardcoreGeneration, pomodoro: session.pomodoro,
-            pomodoroObservedPhase: session.pomodoroObservedPhase)
-        if store.loadActiveSession() == session { store.saveActiveSession(bounded) }
-        _ = env.ledger()?.transaction { state in
-            try? state.sessionAuthority?.checkpoint(bounded)
+        // Spend one clock re-arm so the repair loop stays bounded across launches, preserving
+        // every commitment field (including `allowListMode`) and keeping ledger + store aligned.
+        guard store.loadActiveSession() == session else { return }
+        let bounded = session.withClockRearmCount((session.clockRearmCount ?? 0) + 1)
+        if let ledger = env.ledger() {
+            guard case .success = ledger.transaction({ state in
+                guard var authority = state.sessionAuthority else {
+                    throw FlintSessionAuthorityError.generationMismatch
+                }
+                try authority.recordPomodoroCarrierRepair(bounded)
+                state.sessionAuthority = authority
+            }) else { return }
         }
+        store.saveActiveSession(bounded)
     }
 
     /// Every `flint.pomo.*` registration that does not belong to the current parent is stale:
@@ -2000,6 +2020,10 @@ public final class FlintSessionController {
                 if wallAhead || waited {
                     recordTimeVerdict(verdict, for: session, at: now)
                     rearm(session, in: store, now: now, reason: .clockChange)
+                    if wallAhead, let current = store.loadActiveSession(), current.id == session.id,
+                       let plan = current.pomodoro {
+                        repairPomodoroCarriers(current, plan: plan, in: store, now: now, wallMoved: true)
+                    }
                 } else {
                     recordAnomaly(.prematureEnd, seconds: session.logicalRemaining(clock: env.clock) ?? 0,
                                   session: session, at: now)

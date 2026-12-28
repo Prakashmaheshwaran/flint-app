@@ -147,11 +147,13 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
                     selected = stored
                 }
             } else if let saved, let currentBoot = clock.bootSessionID(),
-                      saved.bootID == currentBoot, let observedBoot = observed.bootID,
-                      observedBoot != currentBoot {
-                // The durable observation is in this boot; the projection predates it. Wall
+                      FlintClock.isSameBootCandidate(saved.bootID, currentBoot),
+                      saved.monotonic <= clock.monotonic(),
+                      let observedBoot = observed.bootID,
+                      !FlintClock.isSameBootCandidate(observedBoot, currentBoot) || observed.monotonic <= saved.monotonic {
+                // The durable observation is in this boot (including across an iOS 27 `boottime:`
+                // shift with non-decreasing monotonic time); the projection predates it. Wall
                 // timestamps cannot order boots after a rollback. Never restore its duration.
-                guard saved.monotonic <= clock.monotonic() else { return nil }
             } else {
                 guard ceiling.map({ observed.remaining <= $0 + 0.000_001 }) != false else { return nil }
                 if saved == nil, let boot = observed.bootID, canonical.bootSessionID == boot,
@@ -314,10 +316,27 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
         }
     }
 
-    /// Time observations do not invalidate a confirmation. A changed registration does.
+    /// Time observations do not invalidate a confirmation. A changed commitment or registration does.
     public mutating func checkpoint(_ session: FlintActiveSession) throws {
-        guard latest?.matches(session) == true, !provesIdle else { throw FlintSessionAuthorityError.generationMismatch }
-        latest?.session = session
+        guard let latest, latest.matches(session), !provesIdle,
+              Self.sameCommitment(latest.session, session) else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        self.latest?.session = session
+    }
+
+    /// Record a bounded Pomodoro carrier repair (`clockRearmCount` + 1) without altering any
+    /// commitment field (mode, tier, targets, guards, plan, or registration identity).
+    public mutating func recordPomodoroCarrierRepair(_ session: FlintActiveSession) throws {
+        guard let latest, latest.matches(session), !provesIdle else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        let next = (latest.session.clockRearmCount ?? 0).addingReportingOverflow(1)
+        guard !next.overflow, session.clockRearmCount == next.partialValue,
+              Self.sameCommitment(latest.session.withClockRearmCount(next.partialValue), session) else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        self.latest?.session = session
     }
 
     public mutating func rearm(_ session: FlintActiveSession, selection: Data? = nil) throws {

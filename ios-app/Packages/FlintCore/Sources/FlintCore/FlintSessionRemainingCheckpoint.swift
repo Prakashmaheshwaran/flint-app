@@ -27,8 +27,8 @@ public struct FlintSessionRemainingCheckpoint: Codable, Equatable, Sendable {
     }
 
     func elapsed(clock: FlintClock) -> TimeInterval? {
-        guard let bootID, !bootID.isEmpty, bootID == clock.bootSessionID() else { return nil }
+        guard FlintClock.isSameBootCandidate(bootID, clock.bootSessionID()) else { return nil }
         let elapsed = clock.monotonic() - monotonic
-        return elapsed >= 0 ? elapsed : nil
+        return elapsed.isFinite && elapsed >= 0 ? elapsed : nil
     }
 }

@@ -142,14 +142,28 @@ public struct FlintClock {
     /// value as proof of a reboot.
     static let fallbackIDPrefix = "boottime:"
 
+    /// Whether two boot identities can belong to the same boot.
+    ///
+    /// Exact non-empty matches prove the same boot. On iOS 27, `kern.bootsessionuuid` returns
+    /// EPERM so `readBootSessionID()` falls back to `boottime:<tv_sec>`, which shifts whenever
+    /// Settings > Date & Time changes without a reboot. Callers pair this with `monotonicNow >=
+    /// anchor` so same-boot wall jumps keep trusting monotonic elapsed time while a real reboot
+    /// (where monotonic resets below the anchor) still falls back safely.
+    static func isSameBootCandidate(_ saved: String?, _ current: String?) -> Bool {
+        guard let saved, !saved.isEmpty, let current, !current.isEmpty else { return false }
+        if saved == current { return true }
+        return saved.hasPrefix(fallbackIDPrefix) && current.hasPrefix(fallbackIDPrefix)
+    }
+
     static func readBootSessionID() -> String? {
         if let uuid = readBootSessionUUID() { return uuid }
         // iOS 27 denies kern.bootsessionuuid to third-party apps (EPERM). kern.boottime is
         // still available and is stable across the host and its extensions for one boot, so
         // use its whole-second boot instant as the shared identity. Because it is wall-clock
-        // derived, a clock change moves it: `verdict` and `elapsed` treat a *changed* fallback
-        // identity as an unknown boot (never as extra time), while a matching one still anchors
-        // monotonic elapsed time.
+        // derived, a clock change moves it: `verdict` and `elapsed` never treat a shifted
+        // fallback identity with non-decreasing monotonic time as a reboot (preventing a
+        // forward wall jump from ending active sessions early), while monotonic resets still
+        // take the bounded reboot path.
         var bootTime = timeval()
         var size = MemoryLayout<timeval>.stride
         guard sysctlbyname("kern.boottime", &bootTime, &size, nil, 0) == 0, bootTime.tv_sec > 0 else {
@@ -247,11 +261,10 @@ public enum FlintTimeIntegrity {
             // A real id on one side and the fallback on the other leaves the boot unknown.
         }
         let skew = now.timeIntervalSince(wallStart) - (monotonicNow - monotonicStart)
-        // A forward skew under a moved fallback identity is not attributed to a reboot: with the
-        // wall-derived identity a clock change and an undetected reboot are indistinguishable,
-        // and anchors must never be reset on a mere identity change (`elapsed` already refuses to
-        // credit the moved boot). Report the anomaly rather than silence it (ADR-012 §9), and let
-        // callers keep their bounded wall fallback. Only a real boot-id change is a reboot.
+        // A forward skew under a moved fallback identity is not attributed to a reboot: report
+        // the anomaly rather than silence it (ADR-012 §9), while same-boot monotonic elapsed
+        // keeps governing remaining duration as long as monotonic uptime has not reset. Only a
+        // real boot-id change or monotonic reset is a reboot.
         let reportedAsClockChange = sameBootKnown || fallbackMismatch
         if skew > discontinuityThreshold { return reportedAsClockChange ? .wallAhead(seconds: skew) : .unverifiable }
         // A reboot can never make the wall clock look behind (the monotonic guard above already

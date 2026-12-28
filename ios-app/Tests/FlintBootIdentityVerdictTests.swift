@@ -80,17 +80,33 @@ final class FlintBootIdentityVerdictTests: XCTestCase {
             .wallBehind(seconds: 360))
     }
 
-    /// Sessions anchored under the fallback identity keep monotonic remaining across a reboot
-    /// that the OS did not report: elapsed is refused, so the remainder is never refreshed.
-    func testFallbackIdentityPreservesTheBoundedRemainingAcrossAnUnknownBoot() throws {
+    /// Sessions anchored under the iOS 27 `boottime:` fallback keep trusting monotonic elapsed time
+    /// when the wall clock jumps (which shifts `boottime:`) and monotonic time has not reset —
+    /// preventing a forward jump from terminating an active session early while still never adding
+    /// remaining time. A monotonic reset (real reboot) or a real/mixed boot id change still
+    /// refuses `elapsed` so the bounded reboot fallback runs.
+    func testFallbackIdentityTrustsMonotonicAcrossClockShiftAndFailsClosedOnReboot() throws {
         let clock = FlintClock(now: { self.wall }, monotonic: { self.monotonicStart },
             bootSessionID: { "boottime:700" }, calendar: { Calendar(identifier: .gregorian) })
         let checkpoint = FlintSessionRemainingCheckpoint(remaining: 600, wall: wall,
             monotonic: monotonicStart, bootID: "boottime:700")
         XCTAssertEqual(checkpoint.elapsed(clock: clock), 0)
-        let moved = FlintClock(now: { self.wall }, monotonic: { self.monotonicStart },
+
+        let movedSameBoot = FlintClock(now: { self.wall.addingTimeInterval(7_500) },
+            monotonic: { self.monotonicStart + 10 },
+            bootSessionID: { "boottime:8200" }, calendar: { Calendar(identifier: .gregorian) })
+        XCTAssertEqual(checkpoint.elapsed(clock: movedSameBoot), 10,
+            "a shifted boottime: with non-decreasing monotonic time keeps monotonic elapsed")
+
+        let rebooted = FlintClock(now: { self.wall.addingTimeInterval(200) },
+            monotonic: { 10 },
             bootSessionID: { "boottime:900" }, calendar: { Calendar(identifier: .gregorian) })
-        XCTAssertNil(checkpoint.elapsed(clock: moved),
-            "a moved identity must not credit elapsed time, so it can never add remaining time")
+        XCTAssertNil(checkpoint.elapsed(clock: rebooted),
+            "a monotonic reset proves a reboot and must take the bounded reboot path")
+
+        let mixed = FlintClock(now: { self.wall }, monotonic: { self.monotonicStart + 10 },
+            bootSessionID: { "boot-real" }, calendar: { Calendar(identifier: .gregorian) })
+        XCTAssertNil(checkpoint.elapsed(clock: mixed),
+            "a mixed real/fallback boot id cannot assume the same boot")
     }
 }

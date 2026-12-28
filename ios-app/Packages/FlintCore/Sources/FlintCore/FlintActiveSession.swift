@@ -147,9 +147,9 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             }
             return min(planned, checkpoint.remaining, max(0, endsAt.timeIntervalSince(clock.now())))
         }
-        if let start = monotonicStart, let boot = bootSessionID, boot == clock.bootSessionID() {
+        if let start = monotonicStart, FlintClock.isSameBootCandidate(bootSessionID, clock.bootSessionID()) {
             let elapsed = clock.monotonic() - start
-            if elapsed >= 0 { return max(0, planned - elapsed) }
+            if elapsed.isFinite && elapsed >= 0 { return max(0, planned - elapsed) }
         }
         return min(planned, max(0, endsAt.timeIntervalSince(clock.now())))
     }
@@ -167,9 +167,9 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             if let remaining = logicalRemaining(clock: clock), remaining > 0 { return -remaining }
             return max(checkpoint.overrun, clock.now().timeIntervalSince(endsAt))
         }
-        if let start = monotonicStart, let boot = bootSessionID, boot == clock.bootSessionID() {
+        if let start = monotonicStart, FlintClock.isSameBootCandidate(bootSessionID, clock.bootSessionID()) {
             let elapsed = clock.monotonic() - start
-            if elapsed >= 0 { return elapsed - planned }
+            if elapsed.isFinite && elapsed >= 0 { return elapsed - planned }
         }
         return clock.now().timeIntervalSince(endsAt)
     }
@@ -187,8 +187,11 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
         let sameBoot: Bool
         if let checkpoint = remainingCheckpoint { sameBoot = checkpoint.elapsed(clock: clock) != nil }
         else {
-            sameBoot = bootSessionID != nil && bootSessionID == clock.bootSessionID()
-                && monotonicStart.map { clock.monotonic() >= $0 } == true
+            sameBoot = FlintClock.isSameBootCandidate(bootSessionID, clock.bootSessionID())
+                && monotonicStart.map {
+                    let delta = clock.monotonic() - $0
+                    return delta.isFinite && delta >= 0
+                } == true
         }
         let checkpoint = FlintSessionRemainingCheckpoint(
             remaining: remaining, wall: clock.now(), monotonic: clock.monotonic(),
@@ -297,8 +300,26 @@ public struct FlintActiveSession: Codable, Equatable, Sendable, Identifiable {
             contractVersion: contractVersion, origin: origin, ownerID: ownerID,
             plannedDuration: plannedDuration, startRequestID: startRequestID,
             clockRearmCount: clockRearmCount, remainingCheckpoint: remainingCheckpoint,
-            naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard, allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
-            pomodoro: pomodoro, pomodoroObservedPhase: index)
+            naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard,
+            allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
+            pomodoro: pomodoro, pomodoroObservedPhase: index, allowListMode: allowListMode)
+    }
+
+    /// The same session with an updated clock-rearm counter, preserving every commitment field
+    /// (including `allowListMode`, removal guards, and the frozen Pomodoro plan).
+    func withClockRearmCount(_ count: Int?) -> FlintActiveSession {
+        FlintActiveSession(
+            id: id, name: name, startedAt: startedAt, endsAt: endsAt, breakLevel: breakLevel,
+            monitorName: monitorName, monotonicStart: monotonicStart, bootSessionID: bootSessionID,
+            autoClearTimeZoneID: autoClearTimeZoneID, autoClearUTCOffset: autoClearUTCOffset,
+            usesEndWarning: usesEndWarning, rearmCount: rearmCount, lastRearmAt: lastRearmAt,
+            contractVersion: contractVersion, origin: origin, ownerID: ownerID,
+            plannedDuration: plannedDuration, startRequestID: startRequestID,
+            clockRearmCount: count, remainingCheckpoint: remainingCheckpoint,
+            naturalEndObservedAt: naturalEndObservedAt, removalGuard: removalGuard,
+            allFiniteGuard: allFiniteGuard, hardcoreGeneration: hardcoreGeneration,
+            pomodoro: pomodoro, pomodoroObservedPhase: pomodoroObservedPhase,
+            allowListMode: allowListMode)
     }
 
     // MARK: Pomodoro phase (F01)

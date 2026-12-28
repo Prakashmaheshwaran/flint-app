@@ -331,6 +331,18 @@ extension FlintProtectionPolicy {
 
 // MARK: - Targets, dominance and edit classification (§2, §3)
 
+/// A half-open planned-rest window `[start, end)` during which a session suspends its own
+/// enforcement (such as a Pomodoro chain's planned rests).
+public struct FlintPlannedRestWindow: Codable, Equatable, Sendable {
+    public var start: Date
+    public var end: Date
+
+    public init(start: Date, end: Date) {
+        self.start = start
+        self.end = end
+    }
+}
+
 /// A cause's protection as comparable sets. `Target` is an opaque, stable identity (e.g. an
 /// encoded token); categories are compared as opaque identities and never inferred.
 public struct FlintProtectionSnapshot<Target: Hashable>: Equatable {
@@ -348,12 +360,18 @@ public struct FlintProtectionSnapshot<Target: Hashable>: Equatable {
     /// The cause's daily budget or credit cap. nil means the cause kind has no budget at all —
     /// not "unlimited"; adding or removing one is a change of kind, never a proven strengthening.
     public var budget: Int?
+    /// Planned rest windows during which the cause suspends enforcement (empty for continuous
+    /// protection). Introducing rests over a continuous cause or extending/shifting rest time
+    /// outside the old cause's planned rests is never provably dominating (§2, §3).
+    public var plannedRests: [FlintPlannedRestWindow]
 
-    public init(mode: Mode, tier: BreakLevel, end: Date?, budget: Int? = nil) {
+    public init(mode: Mode, tier: BreakLevel, end: Date?, budget: Int? = nil,
+                plannedRests: [FlintPlannedRestWindow] = []) {
         self.mode = mode
         self.tier = tier
         self.end = end
         self.budget = budget
+        self.plannedRests = plannedRests
     }
 }
 
@@ -382,6 +400,7 @@ extension FlintProtectionPolicy {
         case (nil, .some), (.some, nil): return false
         case let (.some(oldBudget), .some(newBudget)): if newBudget > oldBudget { return false }
         }
+        guard plannedRestsCovered(new.plannedRests, by: old.plannedRests) else { return false }
         switch (old.mode, new.mode) {
         case let (.blockList(oa, oc, ow), .blockList(na, nc, nw)):
             return na.isSuperset(of: oa) && nc.isSuperset(of: oc) && nw.isSuperset(of: ow)
@@ -389,6 +408,41 @@ extension FlintProtectionPolicy {
             return newAllowed.isSubset(of: oldAllowed)
         default:
             return false
+        }
+    }
+
+    /// True when every planned-rest instant in `newRests` is already covered by `oldRests`.
+    /// Empty `newRests` (continuous protection) always satisfies this; any non-empty `newRests`
+    /// over an empty `oldRests` (continuous) or any widened/shifted rest instant fails closed.
+    private static func plannedRestsCovered(
+        _ newRests: [FlintPlannedRestWindow],
+        by oldRests: [FlintPlannedRestWindow]
+    ) -> Bool {
+        if newRests.isEmpty { return true }
+        var validNew: [FlintPlannedRestWindow] = []
+        for window in newRests {
+            let start = window.start.timeIntervalSinceReferenceDate
+            let end = window.end.timeIntervalSinceReferenceDate
+            guard start.isFinite, end.isFinite, end >= start else { return false }
+            if end > start { validNew.append(window) }
+        }
+        if validNew.isEmpty { return true }
+        let validOld = oldRests.filter { window in
+            let start = window.start.timeIntervalSinceReferenceDate
+            let end = window.end.timeIntervalSinceReferenceDate
+            return start.isFinite && end.isFinite && end > start
+        }.sorted { $0.start < $1.start }
+        guard !validOld.isEmpty else { return false }
+        var merged: [FlintPlannedRestWindow] = []
+        for window in validOld {
+            if let last = merged.last, window.start <= last.end {
+                if window.end > last.end { merged[merged.count - 1].end = window.end }
+            } else {
+                merged.append(window)
+            }
+        }
+        return validNew.allSatisfy { proposed in
+            merged.contains { $0.start <= proposed.start && proposed.end <= $0.end }
         }
     }
 
@@ -498,6 +552,30 @@ extension FlintProtectionPolicy {
 // MARK: - Persisting snapshots (§4 pending waits record their exact target scope)
 
 extension FlintProtectionSnapshot.Mode: Codable where Target: Codable {}
-extension FlintProtectionSnapshot: Codable where Target: Codable {}
+extension FlintProtectionSnapshot: Codable where Target: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case mode, tier, end, budget, plannedRests
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try container.decode(Mode.self, forKey: .mode)
+        tier = try container.decode(BreakLevel.self, forKey: .tier)
+        end = try container.decodeIfPresent(Date.self, forKey: .end)
+        budget = try container.decodeIfPresent(Int.self, forKey: .budget)
+        plannedRests = try container.decodeIfPresent([FlintPlannedRestWindow].self, forKey: .plannedRests) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mode, forKey: .mode)
+        try container.encode(tier, forKey: .tier)
+        try container.encodeIfPresent(end, forKey: .end)
+        try container.encodeIfPresent(budget, forKey: .budget)
+        if !plannedRests.isEmpty {
+            try container.encode(plannedRests, forKey: .plannedRests)
+        }
+    }
+}
 extension FlintProtectionSnapshot.Mode: Sendable where Target: Sendable {}
 extension FlintProtectionSnapshot: Sendable where Target: Sendable {}
