@@ -44,9 +44,13 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var pomodoroPhase: FlintPomodoroPlan.Phase?
     @Published private(set) var phaseRemaining: TimeInterval = 0
     @Published private(set) var savedGroups: [FlintAppGroup] = []
+    @Published private(set) var groupsUnavailable = false
     @Published var groupFeedback: String?
     @Published var blockedGroupDeletion: RuleDeletionGuardPresentation?
-    private let appGroupsController = FlintAppGroupsController()
+    private let loadGroups: () -> [FlintAppGroup]?
+    private let saveGroup: (FlintAppGroup) -> Result<[FlintAppGroup], FlintAppGroupMutationError>
+    private let deleteGroupByID: (String) -> Result<[FlintAppGroup], FlintAppGroupMutationError>
+    private let persistBlockSelection: (FamilyActivitySelection) -> Void
     @Published var finished: Finished? {
         didSet {
             if finished == nil, let oldValue {
@@ -110,14 +114,23 @@ final class SessionViewModel: ObservableObject {
          resumeOrdinaryBreak: @escaping (String) -> FlintOrdinaryBreakResumeOutcome = FlintOrdinaryBreaks.resumeNowOutcome,
          reconcileOrdinaryBreak: @escaping () async -> Void = {
              _ = await Task.detached(priority: .utility) { FlintOrdinaryBreaks.reconcile() }.value
-         }) {
+         },
+         loadGroups: (() -> [FlintAppGroup]?)? = nil,
+         saveGroup: ((FlintAppGroup) -> Result<[FlintAppGroup], FlintAppGroupMutationError>)? = nil,
+         deleteGroup: ((String) -> Result<[FlintAppGroup], FlintAppGroupMutationError>)? = nil,
+         persistBlockSelection: ((FamilyActivitySelection) -> Void)? = nil) {
         readBreakStatus = breakStatus; readBreakPreview = breakPreview; observesLifecycle = observeLifecycle
         self.readNoticeAcknowledgement = readNoticeAcknowledgement; self.saveNoticeAcknowledgement = saveNoticeAcknowledgement
         self.resumeOrdinaryBreak = resumeOrdinaryBreak
         self.reconcileOrdinaryBreak = reconcileOrdinaryBreak
+        let groupsController = FlintAppGroupsController()
+        self.loadGroups = loadGroups ?? { groupsController.loadGroupsIfAvailable() }
+        self.saveGroup = saveGroup ?? { groupsController.saveGroup($0) }
+        self.deleteGroupByID = deleteGroup ?? { groupsController.deleteGroup(id: $0) }
+        self.persistBlockSelection = persistBlockSelection ?? { FlintGroupStore()?.saveSelection($0) }
         if !observeLifecycle { active = initialSession; return }
         if let saved = FlintGroupStore()?.loadSelection() { selection = saved }
-        savedGroups = appGroupsController.loadGroupsIfAvailable() ?? []
+        refreshGroups()
         let savedPomodoro = FlintPomodoroConfig.load()
         pomodoroFocusMinutes = savedPomodoro.focusMinutes
         pomodoroRestMinutes = savedPomodoro.breakMinutes
@@ -192,37 +205,141 @@ final class SessionViewModel: ObservableObject {
     // MARK: Saved app groups (presets)
 
     func refreshGroups() {
-        if let loaded = appGroupsController.loadGroupsIfAvailable() {
+        if let loaded = loadGroups() {
+            if groupsUnavailable { groupFeedback = nil }
             savedGroups = loaded
+            groupsUnavailable = false
+        } else {
+            savedGroups = []
+            groupsUnavailable = true
         }
     }
 
-    func saveSelectionAsGroup(name: String) {
-        guard selectionCount > 0 else { return }
-        let group = FlintAppGroup(name: name.isEmpty ? "Group" : name, selection: selection)
-        switch appGroupsController.saveGroup(group) {
+    /// Only the individually picked apps from the Allow List draft. Categories and websites are
+    /// never allowed, counted, shown, or saved as kept apps.
+    var allowListAppsSelection: FamilyActivitySelection {
+        var apps = FamilyActivitySelection()
+        apps.applicationTokens = allowListSelection.applicationTokens
+        return apps
+    }
+
+    /// True when Apple's Allow List picker holds category or website picks that Flint ignores.
+    var allowListHasIgnoredSelections: Bool {
+        !allowListSelection.categoryTokens.isEmpty || !allowListSelection.webDomainTokens.isEmpty
+    }
+
+    /// Explicit mode-specific copy for the Save-as-group confirmation dialog.
+    var saveGroupPromptMessage: String {
+        guard allowListMode else {
+            return "Saves this Block List selection so you can reuse it later."
+        }
+        let count = allowListAppsSelection.applicationTokens.count
+        let countText = FlintDisplayText.appCount(count)
+        if allowListHasIgnoredSelections {
+            return "Saves only the \(countText) kept open. Category and website picks aren’t saved, and your Block List stays unchanged."
+        }
+        let demonstrative = count == 1 ? "this" : "these"
+        return "Saves only \(demonstrative) \(countText) kept open as a reusable group. Your Block List stays unchanged."
+    }
+
+    /// Applies an apps-only copy into the Allow List draft without touching the Block List,
+    /// saving a group, or starting a session.
+    @discardableResult
+    func applyAllowListGroupSelection(_ candidate: FamilyActivitySelection) -> RuleGroupDraft.Problem? {
+        guard allowListMode else {
+            groupFeedback = RuleGroupDraft.Problem.draftChanged.message
+            return .draftChanged
+        }
+        guard candidate.categoryTokens.isEmpty && candidate.webDomainTokens.isEmpty else {
+            groupFeedback = RuleGroupDraft.Problem.allowAppsOnly.message
+            return .allowAppsOnly
+        }
+        if let issue = FlintSelectionValidation.issue(for: candidate, context: .allowList) {
+            let problem = RuleGroupDraft.Problem.invalid(issue, .allowList)
+            groupFeedback = problem.message
+            return problem
+        }
+        allowListSelection = candidate
+        groupFeedback = nil
+        errorText = nil
+        return nil
+    }
+
+    @discardableResult
+    func saveSelectionAsGroup(name: String) -> Bool {
+        let context: FlintSelectionContext = allowListMode ? .allowList : .blockList
+        let candidate = startSelection
+        if let issue = FlintSelectionValidation.issue(for: candidate, context: context) {
+            groupFeedback = issue.message(for: context)
+            return false
+        }
+        let resolvedName = FlintDisplayText.trimmedName(name, fallback: "Group")
+        let group = FlintAppGroup(name: resolvedName, selection: candidate)
+        switch saveGroup(group) {
         case let .success(updated):
             savedGroups = updated
+            groupsUnavailable = false
             groupFeedback = nil
+            return true
         case .failure(.staleState):
             refreshGroups()
             groupFeedback = "Saved groups changed. Try saving again."
+            return false
         case .failure(.unavailable), .failure(.protectedGroup), .failure(.deletionBlocked):
-            groupFeedback = "Couldn’t save app group right now. Try again."
+            refreshGroups()
+            groupFeedback = allowListMode
+                ? "Couldn’t save kept apps as a group right now. Try again."
+                : "Couldn’t save app group right now. Try again."
+            return false
         }
     }
 
-    func applyGroup(_ group: FlintAppGroup) {
-        selection = group.selection
-        appliedGroupSelection = group.selection
-        persistSelection()
+    @discardableResult
+    func applyGroup(_ group: FlintAppGroup) -> Result<FamilyActivitySelection, RuleGroupDraft.Problem> {
+        var reloaded: [FlintAppGroup]?
+        var didReload = false
+        let draft = RuleGroupDraft(original: selection, context: .blockList)
+        let outcome = draft.copy(
+            group,
+            current: selection,
+            mode: allowListMode ? .allowList : .blockList,
+            editable: true,
+            reloading: {
+                didReload = true
+                let latest = self.loadGroups()
+                reloaded = latest
+                return latest
+            }
+        )
+        if didReload {
+            if let reloaded {
+                savedGroups = reloaded
+                groupsUnavailable = false
+            } else {
+                savedGroups = []
+                groupsUnavailable = true
+            }
+        }
+        switch outcome {
+        case let .success(verified):
+            selection = verified
+            appliedGroupSelection = verified
+            groupFeedback = nil
+            errorText = nil
+            persistSelection()
+        case let .failure(problem):
+            groupFeedback = problem.message
+        }
+        return outcome
     }
 
     func deleteGroup(_ group: FlintAppGroup) {
         let displayName = FlintDisplayText.trimmedName(group.name, fallback: "Group")
-        switch appGroupsController.deleteGroup(id: group.id) {
+        switch deleteGroupByID(group.id) {
         case let .success(updated):
             savedGroups = updated
+            groupsUnavailable = false
+            if appliedGroupSelection == group.selection { appliedGroupSelection = nil }
             groupFeedback = nil
             blockedGroupDeletion = nil
         case let .failure(.deletionBlocked(blockers, nextOpportunity, hasOpenEnded)):
@@ -239,6 +356,7 @@ final class SessionViewModel: ObservableObject {
             refreshGroups()
             groupFeedback = "Saved groups changed. Check the list and try again."
         case .failure(.unavailable):
+            refreshGroups()
             blockedGroupDeletion = RuleDeletionGuardPresentation(
                 itemName: displayName,
                 itemType: "group",
@@ -284,10 +402,7 @@ final class SessionViewModel: ObservableObject {
     /// list's exceptions are individually picked apps only (as the controller enforces), so its
     /// category and website picks are never counted, shown or sent as kept apps.
     var startSelection: FamilyActivitySelection {
-        guard allowListMode else { return selection }
-        var apps = FamilyActivitySelection()
-        apps.applicationTokens = allowListSelection.applicationTokens
-        return apps
+        allowListMode ? allowListAppsSelection : selection
     }
 
     /// What would stop the next start, using the same validation the controller enforces. An
@@ -336,7 +451,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func persistSelection() {
-        FlintGroupStore()?.saveSelection(selection)
+        persistBlockSelection(selection)
     }
 
     /// Set when a Hardcore start needs the user's explicit confirmation of its rights (ADR-012

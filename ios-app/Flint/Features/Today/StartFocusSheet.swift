@@ -12,6 +12,7 @@ struct StartFocusSheet: View {
     @State private var showSaveGroup = false
     @State private var groupName = ""
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
 
     private let durations = [25, 45, 60, 90]
 
@@ -60,7 +61,13 @@ struct StartFocusSheet: View {
                                     .padding(.horizontal, gutter)
                                 blockRow
                                     .padding(.horizontal, gutter)
-                                if !vm.allowListMode, !vm.savedGroups.isEmpty || vm.selectionCount > 0 {
+                                if vm.groupsUnavailable {
+                                    RuleReadFailureCard(list: .groups, retry: vm.refreshGroups)
+                                        .padding(.horizontal, gutter)
+                                } else if vm.allowListMode {
+                                    allowListGroupControls
+                                        .padding(.horizontal, gutter)
+                                } else if !vm.savedGroups.isEmpty || vm.selectionCount > 0 {
                                     groupChips(gutter: gutter)
                                 }
                                 if let groupFeedback = vm.groupFeedback {
@@ -71,7 +78,15 @@ struct StartFocusSheet: View {
                                         .padding(.horizontal, gutter + 4)
                                 }
                                 if vm.allowListMode {
-                                    Text("Only individually picked apps stay open. Everything else Screen Time can block is blocked, including websites; category and website picks aren't kept open.")
+                                    if vm.allowListHasIgnoredSelections {
+                                        Text("Flint skips category and website picks when keeping apps open or saving this group.")
+                                            .font(FlintFont.text(12, weight: .medium, relativeTo: .footnote))
+                                            .foregroundStyle(FlintBrand.emberText)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .lineSpacing(3)
+                                            .padding(.horizontal, gutter + 4)
+                                    }
+                                    Text("Only the apps you pick stay open. Screen Time blocks other apps and websites. Your Block List stays unchanged.")
                                         .flintSecondary(12)
                                         .fixedSize(horizontal: false, vertical: true)
                                         .lineSpacing(3)
@@ -116,7 +131,16 @@ struct StartFocusSheet: View {
         .presentationDragIndicator(.hidden)
         .familyActivityPicker(isPresented: $showPicker, selection: pickerSelection)
         .onChange(of: vm.selection) { _ in vm.persistSelection() }
-        .onChange(of: vm.allowListMode) { _ in vm.errorText = nil }
+        .onChange(of: vm.allowListMode) { _ in
+            showSaveGroup = false
+            groupName = ""
+            vm.errorText = nil
+            vm.groupFeedback = nil
+            vm.refreshGroups()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { vm.refreshGroups() }
+        }
         .confirmationDialog(vm.breakLevel == .hardcore ? "Start a Hardcore block?" : "Replace the running session?",
                             isPresented: $vm.confirmingHardcore,
                             titleVisibility: .visible) {
@@ -138,10 +162,14 @@ struct StartFocusSheet: View {
                 Text("The session that's running now ends and this one takes its place.")
             }
         }
-        .alert("Save as group", isPresented: $showSaveGroup) {
+        .alert(vm.allowListMode ? "Save kept apps as group" : "Save as group", isPresented: $showSaveGroup) {
             TextField("Name", text: $groupName)
-            Button("Save") { vm.saveSelectionAsGroup(name: groupName); groupName = "" }
+            Button("Save") {
+                if vm.saveSelectionAsGroup(name: groupName) { groupName = "" }
+            }
             Button("Cancel", role: .cancel) { groupName = "" }
+        } message: {
+            Text(vm.saveGroupPromptMessage)
         }
         .sheet(item: Binding(
             get: { vm.blockedGroupDeletion.map { GroupBlockedSheetItem(presentation: $0) } },
@@ -418,6 +446,46 @@ struct StartFocusSheet: View {
         vm.allowListMode ? $vm.allowListSelection : $vm.selection
     }
 
+    private var allowListGroupSelection: Binding<FamilyActivitySelection> {
+        Binding(
+            get: { vm.allowListAppsSelection },
+            set: { _ = vm.applyAllowListGroupSelection($0) }
+        )
+    }
+
+    private var allowListGroupControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SavedRuleGroup(selection: allowListGroupSelection, context: .allowList)
+            if vm.startSelectionCount > 0 {
+                saveGroupButton(
+                    title: "Save kept apps as group",
+                    hint: "Saves only individually picked apps without changing your Block List."
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func saveGroupButton(title: String, hint: String) -> some View {
+        let cornerRadius: CGFloat = typeSize.isAccessibilitySize ? 18 : 22
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return Button { showSaveGroup = true } label: {
+            Text(title)
+                .font(FlintFont.text(13, weight: .semibold))
+                .foregroundStyle(FlintBrand.mist)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .overlay(shape.strokeBorder(FlintBrand.controlBorder,
+                                            style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(hint)
+    }
+
     private var blockRow: some View {
         Button { showPicker = true } label: {
             VStack(alignment: .leading, spacing: 12) {
@@ -433,7 +501,7 @@ struct StartFocusSheet: View {
                                     .foregroundStyle(FlintBrand.mist)
                             }
                         }
-                        Text(vm.allowListMode ? "Tap to choose the apps that stay open"
+                        Text(vm.allowListMode ? "Tap to choose individual apps that stay open"
                                               : "Tap to change apps or pick a group")
                             .flintSecondary(12)
                     }
@@ -489,7 +557,7 @@ struct StartFocusSheet: View {
         let content = Group {
             ForEach(vm.savedGroups) { group in
                 let name = FlintDisplayText.trimmedName(group.name, fallback: "Group")
-                Button { vm.applyGroup(group) } label: {
+                Button { _ = vm.applyGroup(group) } label: {
                     HStack(spacing: 8) {
                         FlintAppIconStack(
                             targets: group.selection.flintPickedTargets,
@@ -506,6 +574,8 @@ struct StartFocusSheet: View {
                 }
                 .buttonStyle(GroupChipButtonStyle(selected: group.selection == vm.selection))
                 .accessibilityLabel("\(name), \(FlintDisplayText.itemCount(group.itemCount))")
+                .accessibilityAddTraits(group.selection == vm.selection ? .isSelected : [])
+                .accessibilityHint("Copies this group into your Block List draft.")
                 .contextMenu {
                     Button(role: .destructive) { vm.deleteGroup(group) } label: {
                         Label("Delete group", systemImage: "trash")
@@ -513,13 +583,10 @@ struct StartFocusSheet: View {
                 }
             }
             if vm.selectionCount > 0 {
-                Button("Save as group") { showSaveGroup = true }
-                    .font(FlintFont.text(13, weight: .semibold))
-                    .foregroundStyle(FlintBrand.mist)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .overlay(Capsule().strokeBorder(FlintBrand.controlBorder,
-                                                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                saveGroupButton(
+                    title: "Save as group",
+                    hint: "Saves this Block List selection as a reusable group."
+                )
             }
         }
         if typeSize.isAccessibilitySize {
@@ -630,15 +697,18 @@ struct StartFocusSheet: View {
 /// Group selection chip: two overlapping real icons and the name.
 struct GroupChipButtonStyle: ButtonStyle {
     var selected = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: typeSize.isAccessibilitySize ? 18 : 22, style: .continuous)
         configuration.label
             .foregroundStyle(FlintBrand.bone)
             .padding(.leading, 8)
             .padding(.trailing, 14)
+            .padding(.vertical, typeSize.isAccessibilitySize ? 8 : 6)
             .frame(minHeight: 44)
-            .background(Capsule().fill(selected ? FlintBrand.ember.opacity(0.14) : FlintBrand.card))
-            .overlay(Capsule().strokeBorder(selected ? FlintBrand.emberText.opacity(0.75) : FlintBrand.controlBorder.opacity(0.7)))
-            .contentShape(Capsule())
+            .background(shape.fill(selected ? FlintBrand.ember.opacity(0.14) : FlintBrand.card))
+            .overlay(shape.strokeBorder(selected ? FlintBrand.emberText.opacity(0.75) : FlintBrand.controlBorder.opacity(0.7)))
+            .contentShape(shape)
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
