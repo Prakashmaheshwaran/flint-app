@@ -67,7 +67,10 @@ struct InstagramRegistration {
 
     init(_ cycle: InstagramCycle, calendar: Calendar, now: Date? = nil) {
         owned = cycle.owned
-        priorCleanup = (cycle.cleanup ?? []).intersection(cycle.owned).subtracting(cycle.names).union(cycle.reservations)
+        priorCleanup = (cycle.cleanup ?? [])
+            .intersection(cycle.owned)
+            .subtracting(cycle.protectedNames)
+            .union(cycle.reservations)
         reservations = cycle.reservations.map {
             Monitor($0, start: cycle.windows?.last?.day, end: cycle.windows?.last?.end)
         }
@@ -180,24 +183,32 @@ struct InstagramRegistration {
                  stop: (Set<String>) -> Void) -> Bool {
         let pending = inventory.intersection(priorCleanup)
         if !pending.isEmpty { stop(pending) }
-        let inventory = inventory.subtracting(pending)
-        let deficit = max(0, inventory.union(required).count - Self.limit)
-        let distant = meters.dropFirst(essentialMeters).reversed().map(\.name).filter(inventory.contains)
+        var remaining = inventory.subtracting(pending)
+        let deficit = max(0, remaining.union(required).count - Self.limit)
+        let distant = meters.dropFirst(essentialMeters).reversed().map(\.name).filter(remaining.contains)
         let reclaimed = Set(distant.prefix(deficit))
         if !reclaimed.isEmpty { stop(reclaimed) }
-        let result = install(ensure)
+        remaining.subtract(reclaimed)
+        var stopped = Set<String>()
+        var result = install(ensure)
+        remaining.formUnion(result.keep)
         guard project(result), commit(result) else { return false }
-        let retired = retirements(result, inventory: inventory.subtracting(reclaimed))
-        if !retired.isEmpty {
+        while true {
+            let retired = retirements(result, inventory: remaining).subtracting(stopped)
+            guard !retired.isEmpty else { return true }
             stop(retired)
+            stopped.formUnion(retired)
+            remaining.subtract(retired)
             // At five slots the verified successor is the expiry. Retire
-            // the spent meter only after readback + commit, then use the
-            // released slot for backup before attempting distant windows.
-            if !result.ready || !meters.allSatisfy({ result.keep.contains($0.name) }) {
-                let restored = install(ensure)
-                guard project(restored), commit(restored) else { return false }
+            // the spent meter or superseded retry only after readback + commit,
+            // then use released slots for backup, distant windows, and any
+            // follow-up retirement revealed by the restored commit.
+            guard !result.ready || !meters.allSatisfy({ result.keep.contains($0.name) }) else {
+                return true
             }
+            result = install(ensure)
+            remaining.formUnion(result.keep)
+            guard project(result), commit(result) else { return false }
         }
-        return true
     }
 }

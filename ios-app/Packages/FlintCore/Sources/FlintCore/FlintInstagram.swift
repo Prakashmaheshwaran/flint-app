@@ -251,14 +251,16 @@ public enum FlintInstagram {
         _ = reconcileAndVerify(activity: activity, event: event)
     }
 
+    static func admitsCallback(_ activity: String, for cycle: InstagramCycle) -> Bool {
+        cycle.admitsCallback(activity)
+    }
+
     static func reconcileAndVerify(activity: String? = nil, event: String? = nil) -> Bool {
         defer { FlintRemovalGuardReconciler.reconcile() }
         guard let ledger = FlintProtectionLedger.appGroup(),
               let first = try? ledger.peek().get() else { return false }
         guard let initial = first.instagram else { return true }
-        if let activity, !initial.names.contains(activity),
-           initial.validRetryReceipt?.name != activity,
-           initial.pending != true, !initial.needsRepair, !initial.retired { return false }
+        if let activity, !admitsCallback(activity, for: initial) { return false }
         let center = DeviceActivityCenter()
         for attempt in 0..<4 {
             let advanced = FlintRemovalGuardSettings.withFiniteConsent(defaults: .flintGroup) { consent, disclosed in

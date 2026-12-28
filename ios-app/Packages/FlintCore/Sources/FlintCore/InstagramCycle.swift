@@ -131,6 +131,67 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         return result
     }
 
+    /// Active monitor identities that `priorCleanup` must never stop before a
+    /// verified replacement exists. An intact computed `retry` name stays
+    /// protected only while it is still a live recovery opportunity.
+    var protectedNames: Set<String> {
+        guard !retired, disabled != true else { return [] }
+        var result = Set((windows ?? []).map(\.meter))
+        result.insert(night)
+        result.insert(daytime)
+        if cooling {
+            result.insert(backup)
+            if let receipt = validRetryReceipt { result.insert(receipt.name) }
+            if (wakeUnavailable || !usageRegistered), let retry { result.insert(retry) }
+        }
+        return result
+    }
+
+    var pendingCleanupActivities: Set<String> {
+        verifiedDisplaced.union((cleanup ?? []).intersection(owned))
+    }
+
+    func admitsCallback(_ activity: String) -> Bool {
+        guard activity.hasPrefix(Self.prefix) else { return false }
+        if names.contains(activity) || validRetryReceipt?.name == activity
+            || pendingCleanupActivities.contains(activity) {
+            return true
+        }
+        return pending == true || needsRepair || retired
+    }
+
+    private func isValidDisplacedName(_ name: String) -> Bool {
+        if name == night || name == daytime || reservations.contains(name) {
+            return true
+        }
+        guard name.hasPrefix(Self.prefix) else { return false }
+        let rest = name.dropFirst(Self.prefix.count)
+        if rest.hasPrefix("usage.") {
+            let raw = String(rest.dropFirst("usage.".count))
+            return UUID(uuidString: raw)?.uuidString == raw
+        }
+        if rest.hasPrefix("wake.") {
+            let raw = String(rest.dropFirst("wake.".count))
+            return UUID(uuidString: raw)?.uuidString == raw
+        }
+        if rest.hasPrefix("retry.") {
+            let body = rest.dropFirst("retry.".count)
+            guard let dot = body.firstIndex(of: ".") else { return false }
+            let rawUUID = String(body[..<dot])
+            let rawSuffix = String(body[body.index(after: dot)...])
+            guard let gen = UUID(uuidString: rawUUID), gen.uuidString == rawUUID,
+                  let suffix = Int(rawSuffix), String(suffix) == rawSuffix else {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    var verifiedDisplaced: Set<String> {
+        (displaced ?? []).filter(isValidDisplacedName)
+    }
+
     var owned: Set<String> {
         var result = Set((windows ?? []).map(\.meter))
         result.formUnion([night, daytime])
@@ -139,8 +200,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
             if let retry { result.insert(retry) }
             if let receipt = validRetryReceipt { result.insert(receipt.name) }
         }
-        return result.union(displaced ?? []).union(reservations).union(cleanup ?? [])
-            .filter { $0.hasPrefix(Self.prefix) }
+        return result.union(verifiedDisplaced).union(reservations)
     }
 
     /// A registration may complete after another process finished retirement.
@@ -246,10 +306,13 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         let previousRetry = validRetryReceipt?.name
         let previousGeneration = generation
         let previousAnchor = retryAnchor?.timeIntervalSince1970.bitPattern
+        var retryReanchored = false
         defer {
-            if previous != names { displaced = (displaced ?? []).union(previous).subtracting(names) }
+            let removed = previous.subtracting(names)
+            if !removed.isEmpty { displaced = (displaced ?? []).union(removed) }
             if let previousRetry,
                !cooling || disabled == true || retired || generation != previousGeneration
+                || retryReanchored
                 || retryAnchor?.timeIntervalSince1970.bitPattern != previousAnchor {
                 if !names.contains(previousRetry) {
                     displaced = (displaced ?? []).union([previousRetry])
@@ -263,8 +326,13 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         if cooling {
             let remaining = Self.cooldown - elapsed
             if remaining > 0 {
-                if wakeUnavailable, let retry, activity == retry, threshold == retry + ".event" {
+                if wakeUnavailable,
+                   let activity,
+                   let threshold,
+                   threshold == activity + ".event",
+                   activity == retry || activity == validRetryReceipt?.name {
                     retryAnchor = now.wall
+                    retryReanchored = true
                 }
                 // Re-anchor once across reboot. A backwards wall change must not
                 // keep a finite rest waiting for an old boot's clock to catch up.
@@ -347,7 +415,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     mutating func commitRegistration(_ result: InstagramRegistration.Result,
                                      plan: InstagramRegistration,
                                      observed: Set<String>) {
-        var nextDisplaced = (displaced ?? []).intersection(observed)
+        var nextDisplaced = verifiedDisplaced.intersection(observed)
         let previousRetry = validRetryReceipt
         if let receipt = plan.retryReceipt,
            receipt.matches(owner: id, generation: generation),
@@ -357,6 +425,7 @@ struct InstagramCycle: Codable, Equatable, Sendable {
             if let previousRetry, previousRetry.name != receipt.name, observed.contains(previousRetry.name) {
                 nextDisplaced.insert(previousRetry.name)
             }
+            nextDisplaced.remove(receipt.name)
             retryReceipt = receipt
         } else if let previousRetry, observed.contains(previousRetry.name) {
             if result.canRetire {
@@ -368,8 +437,25 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         } else {
             retryReceipt = nil
         }
+        let retiredNow = plan.retirements(result, inventory: observed)
+        nextDisplaced.formUnion(retiredNow.subtracting(reservations))
+        nextDisplaced.subtract(result.keep)
         displaced = nextDisplaced.isEmpty ? nil : nextDisplaced
-        let nextCleanup = plan.retirements(result, inventory: observed)
+        var nextCleanup = retiredNow
+        if result.meter && result.wake {
+            var prior = plan.priorCleanup
+            if let existing = cleanup {
+                prior.formUnion(existing.intersection(plan.owned).subtracting(protectedNames))
+            }
+            if let activeRetry = retryReceipt?.name {
+                prior.remove(activeRetry)
+            }
+            nextCleanup.formUnion(
+                prior.intersection(observed)
+                    .subtracting(result.keep)
+                    .subtracting(plan.required)
+            )
+        }
         cleanup = nextCleanup.isEmpty ? nil : nextCleanup
         needsRepair = !result.ready
         wakeUnavailable = cooling && !result.wake
@@ -378,12 +464,12 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     }
 
     mutating func pruneAbsent(from observed: Set<String>) {
-        if let displaced {
-            let remaining = displaced.intersection(observed)
+        if displaced != nil {
+            let remaining = verifiedDisplaced.intersection(observed)
             self.displaced = remaining.isEmpty ? nil : remaining
         }
         if let cleanup {
-            let remaining = cleanup.intersection(observed)
+            let remaining = cleanup.intersection(owned).intersection(observed)
             self.cleanup = remaining.isEmpty ? nil : remaining
         }
         if let receipt = retryReceipt,
