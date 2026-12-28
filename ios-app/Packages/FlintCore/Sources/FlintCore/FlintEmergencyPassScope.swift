@@ -103,7 +103,9 @@ enum FlintEmergencyPassScope {
                 || threshold?.provesExhaustion(of: candidate, at: trustedDate) == true
                 || (previous?.wasEnforcing == true && previous?.timeLimitThreshold?.provesExhaustion(of: candidate, at: trustedDate) == true)
                 || FlintLimitThresholds.hasReached(rule, at: now.wall, in: defaults, clock: ruleClock)
-                || (threshold == nil && state.emergencyRecovery == nil && hasThresholdShield(rule.storeName))
+                || (threshold == nil && state.emergencyRecovery == nil
+                    && hasThresholdShield(rule.storeName)
+                    && FlintLimitThresholds.canInferCurrentDayShield(for: rule, at: now.wall, in: defaults, clock: ruleClock))
             commitments.append(.init(id: "timeLimit:\(rule.id)", name: rule.name, kind: .timeLimit,
                 naturalStart: day.start, naturalEnd: day.end,
                 storeName: rule.storeName, activityName: rule.activityName, wasEnforcing: wasEnforcing,

@@ -356,7 +356,7 @@ struct FlintRuleReloadEnvironment {
 
     /// Natural transitions are committed once, before resetting a daily budget or releasing a
     /// shield. A callback's wall date is never sufficient authority for either operation.
-    func freezeOccurrences<Rule: FlintGatedRule>(_ rules: [Rule], resetShields: Bool = true) -> [Rule]? {
+    func freezeOccurrences<Rule: FlintGatedRule>(_ rules: [Rule], preservingLimitShields: Set<String> = []) -> [Rule]? {
         var next = rules
         var changed: [Rule] = []
         for index in next.indices {
@@ -382,8 +382,16 @@ struct FlintRuleReloadEnvironment {
         _ = FlintWebRestrictionRuleAdapter.freeze(next, environment: self, existingWebStores: existingWebStores, completeRuleSnapshot: true)
         for rule in changed {
             if let limit = rule as? FlintLimitRule {
-                if resetShields { clearStore(limit.storeName) }
-                clearLimitThreshold(limit.id)
+                let activeZero = limit.enabled && limit.thresholdMinutes == 0
+                    && limit.occurrence(at: clock.now(), clock: clock) != nil
+                let reachedToday = FlintLimitThresholds.hasReached(limit, at: clock.now(), in: defaults, clock: clock)
+                    || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: clock.now(), ledger: ledger(), clock: clock)
+                if !preservingLimitShields.contains(limit.id) && !activeZero && !reachedToday {
+                    clearStore(limit.storeName)
+                }
+                if !reachedToday {
+                    clearLimitThreshold(limit.id)
+                }
             } else if rule.kind != .openLimit, rule.occurrence(at: clock.now(), clock: clock) == nil {
                 clearStore(rule.storeName)
             }
@@ -417,10 +425,12 @@ struct FlintRuleReloadEnvironment {
                 .appendingPathComponent("FlintRules", isDirectory: true),
             timeLimitIsShielded: { limit, now in
                 let store = ManagedSettingsStore(named: .init(limit.storeName))
+                let nativeShielded = store.shield.applications != nil || store.shield.applicationCategories != nil
+                    || store.shield.webDomains != nil || store.shield.webDomainCategories != nil
                 return FlintLimitThresholds.hasReached(limit, at: now, in: .flintGroup)
                     || FlintEmergencyPassRuleEffects.timeLimitReached(limit, at: now, ledger: .appGroup())
-                    || store.shield.applications != nil || store.shield.applicationCategories != nil
-                    || store.shield.webDomains != nil || store.shield.webDomainCategories != nil
+                    || (nativeShielded && FlintLimitThresholds.canInferCurrentDayShield(
+                        for: limit, at: now, in: .flintGroup))
             }, withTransitionBoundary: { body in
                 // One cross-process order: session transition → rule domain → ledger.
                 FlintSessionController().withTransition {

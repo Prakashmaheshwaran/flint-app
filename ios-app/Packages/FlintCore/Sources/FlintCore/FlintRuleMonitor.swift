@@ -363,9 +363,10 @@ public final class FlintRuleMonitor {
             repairCarrier(rule, reason: prematureEnd ? "prematureEnd" : "prematureStart")
             return
         }
-        let resetShields: Bool
-        if case .threshold = callback { resetShields = false } else { resetShields = true }
-        guard let frozen = env.freezeOccurrences(all, resetShields: resetShields) else {
+        let preservingLimitShields: Set<String>
+        if case .threshold = callback, Rule.domain == .limits { preservingLimitShields = [rule.id] }
+        else { preservingLimitShields = [] }
+        guard let frozen = env.freezeOccurrences(all, preservingLimitShields: preservingLimitShields) else {
             if case .end = callback {} else if current != nil { applyPositive(rule, callback: callback) }
             env.recordState(Rule.domain.domain, FlintDesiredRules.saveFailure(Rule.domain.domain, previous: env.loadHealth()))
             return

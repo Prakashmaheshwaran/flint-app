@@ -210,6 +210,28 @@ public enum FlintLimitThresholds {
         return true
     }
 
+    /// Whether an existing native shield on `limit.storeName` may be treated as unproven
+    /// current-day enforcement (e.g., pre-ADR-012 legacy rule or uncertain time). Returns
+    /// `false` once trusted time has demonstrably crossed into a newer daily window than
+    /// the rule's saved occurrence or last recorded threshold mark, so yesterday's stale
+    /// shield cannot be mistaken for today's exhaustion.
+    static func canInferCurrentDayShield(for limit: FlintLimitRule, at now: Date,
+                                         in defaults: UserDefaults?, clock: FlintClock? = nil) -> Bool {
+        var resolved = clock ?? .system; resolved.now = { now }
+        guard let current = limit.occurrence(at: now, clock: resolved) else { return false }
+        if let frozen = limit.protection?.occurrence,
+           frozen != current,
+           FlintRuleOccurrenceClock.isOver(frozen, for: limit, clock: resolved) {
+            return false
+        }
+        if let defaults, let mark = load(from: defaults)?[limit.id], matches(mark, rule: limit),
+           mark.window != current,
+           FlintRuleOccurrenceClock.isOver(mark.window, for: limit, clock: resolved) {
+            return false
+        }
+        return true
+    }
+
     private static func matches(_ mark: Mark, rule: FlintLimitRule) -> Bool {
         rule.enabled && rule.validationIssue == nil && mark.activity == rule.activityName
             && mark.fingerprint == fingerprint(rule)
