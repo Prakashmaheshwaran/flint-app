@@ -126,6 +126,162 @@ final class FlintDelayedBlockTests: XCTestCase {
         monotonic += seconds
     }
 
+    private func startCooldowns(_ count: Int = 1) throws -> [FlintUsageCooldownRule] {
+        let normal = cooldownController()
+        var original: [FlintUsageCooldownRule] = []
+        for index in 0..<count {
+            var selection = FamilyActivitySelection()
+            selection.applicationTokens = [try fictionalRuleToken("test-\(index)")]
+            original.append(try normal.addRule(name: "Reading \(index)", selection: selection,
+                                               usageMinutes: 5, cooldownMinutes: 25).get())
+        }
+        advance(seconds: 300)
+        for rule in original {
+            XCTAssertTrue(normal.reconcile(activity: rule.meterActivity, event: rule.thresholdEvent).failures.isEmpty)
+        }
+        let active = try XCTUnwrap(normal.rulesIfAvailable())
+        XCTAssertEqual(active.count, count)
+        XCTAssertTrue(active.allSatisfy { $0.cooling && $0.usageRegistered && self.shields[$0.storeName] != nil })
+        return active
+    }
+
+    func testPassDuringSecondCooldownShieldWriteSuspendsBothWithoutResettingEitherTimer() throws {
+        let original = try startCooldowns(2)
+        let target = try XCTUnwrap(original.last)
+        let pass = emergencyPass()
+        var env = makeEnv()
+        let apply = env.applyShield
+        shields["unrelated"] = Data([0x88])
+        var raced = false
+        env.applyShield = { name, data in
+            if !raced, name == target.storeName, data != nil {
+                raced = true
+                do {
+                    let preview = try pass.preview().get()
+                    _ = try pass.use(previewRevision: preview.revision, operationID: "two-cooldowns").get()
+                } catch { XCTFail("Emergency Pass was not usable: \(error)") }
+            }
+            return apply(name, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(raced)
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertNotNil(result.suspendedUntil)
+        XCTAssertEqual(shields, ["unrelated": Data([0x88])])
+        let state = try ledger().peek().get()
+        XCTAssertEqual(state.usageCooldowns?.rules, original)
+        XCTAssertTrue(FlintPassRecoveryGate.evaluate(state, at: instant()).isRecovering)
+        XCTAssertEqual(state.operations.filter { $0.kind == "pass" }.count, 1)
+    }
+
+    func testResumeDuringCooldownClearCannotRemoveAResumedBlock() throws {
+        let original = try startCooldowns()
+        let target = try XCTUnwrap(original.first)
+        let pass = emergencyPass()
+        let preview = try pass.preview().get()
+        _ = try pass.use(previewRevision: preview.revision, operationID: "resume-cooldown").get()
+        XCTAssertNil(shields[target.storeName])
+        var env = makeEnv()
+        let apply = env.applyShield
+        var raced = false
+        env.applyShield = { name, data in
+            if !raced, name == target.storeName, data == nil {
+                raced = true
+                do {
+                    _ = try pass.resumeNow().get()
+                    // Model the live pass bridge restoring its registered timers on resume.
+                    _ = self.cooldownController().reconcile()
+                    XCTAssertEqual(self.shields[target.storeName], target.selectionData)
+                } catch { XCTFail("Could not resume: \(error)") }
+            }
+            return apply(name, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(raced)
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertNil(result.suspendedUntil)
+        XCTAssertEqual(shields[target.storeName], target.selectionData)
+        let state = try ledger().peek().get()
+        XCTAssertEqual(state.usageCooldowns?.rules, original)
+        XCTAssertTrue(FlintPassRecoveryGate.evaluate(state, at: instant()).permitsApplication)
+        XCTAssertEqual(state.operations.filter { $0.kind == "pass" }.count, 1)
+    }
+
+    func testNaturalExpiryDuringACooldownShieldWriteDoesNotLeaveAStaleBlock() throws {
+        let original = try XCTUnwrap(startCooldowns().first)
+        advance(seconds: original.cooldownDuration - 1)
+        var env = makeEnv()
+        let apply = env.applyShield
+        var raced = false
+        env.applyShield = { name, data in
+            if !raced && data != nil {
+                raced = true
+                self.advance(seconds: 1)
+            }
+            return apply(name, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(raced)
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertNil(shields[original.storeName])
+        let fresh = try XCTUnwrap(cooldownController().rules().first)
+        XCTAssertFalse(fresh.cooling)
+        XCTAssertEqual(fresh.meterActivity, original.meterActivity)
+    }
+
+    func testRevocationDuringACooldownShieldWriteClearsTheBlockAndReportsLostAccess() throws {
+        let original = try XCTUnwrap(startCooldowns().first)
+        var env = makeEnv()
+        let apply = env.applyShield
+        env.applyShield = { name, data in
+            if data != nil {
+                self.authorizedEnforcement = false
+                self.authorizedSetup = false
+            }
+            return apply(name, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertFalse(result.failures.isEmpty)
+        XCTAssertNil(shields[original.storeName])
+        let fresh = try XCTUnwrap(cooldownController().rules().first)
+        XCTAssertTrue(fresh.needsRepair)
+        XCTAssertEqual(fresh.cooldownEnd, original.cooldownEnd)
+    }
+
+    func testAccessRestoredDuringARevocationClearRestoresOnlyTheUnexpiredCooldown() throws {
+        let original = try XCTUnwrap(startCooldowns().first)
+        authorizedEnforcement = false
+        var env = makeEnv()
+        let apply = env.applyShield
+        env.applyShield = { name, data in
+            if data == nil { self.authorizedEnforcement = true }
+            return apply(name, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertEqual(shields[original.storeName], original.selectionData)
+        XCTAssertEqual(cooldownController().rules(), [original])
+    }
+
+    func testContinualAccessChangesCannotReportAStableCooldownOrLoop() throws {
+        let original = try XCTUnwrap(startCooldowns().first)
+        var env = makeEnv()
+        let apply = env.applyShield
+        var writes = 0
+        env.applyShield = { name, data in
+            self.authorizedEnforcement.toggle()
+            writes += 1
+            return apply(name, data)
+        }
+        let result = FlintUsageCooldownController(environment: env).reconcile()
+        XCTAssertEqual(result.armed, 0)
+        XCTAssertFalse(result.failures.isEmpty)
+        XCTAssertEqual(writes, 3)
+        XCTAssertEqual(cooldownController().rules(), [original])
+        XCTAssertFalse(cooldownController().reconcile().failures.isEmpty)
+        XCTAssertNil(shields[original.storeName])
+    }
+
     func testLostRegistrationBeforeShieldWriteNeverClaimsAnActiveLockOrExtendsIt() throws {
         let normal = controller()
         _ = try normal.trigger(scopeName: "Reading", selection: nineAppsSelection()).get()
