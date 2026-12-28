@@ -5,6 +5,7 @@
 - The shared protection ledger stores usage cooldowns and the delayed block, including local selections, monitor ownership, timing checkpoints and recovery state. The app and its extensions use the App Group to coordinate protection.
 - When the boot session identifier is unavailable, `FlintSessionTiming` reads `kern.boottime`. That value can shift with wall time. Timer recovery also considers elapsed time before treating a change as a restart.
 - `FlintUsageCooldownTrace` keeps up to 30 local entries under `flint.cooldown.trace.v2`. Each may include a timestamp, process role, event and reason codes, counts and a 32-bit meter alias salted by the process and UTC day. Aliases may collide. The trace excludes app selections, raw activity names, event names and arbitrary error text. The system log receives a fixed event code. Writing the trace removes the previous v1 key.
+- `FlintShieldCounterStore` stores local aggregate daily shield-shown counts (`[YYYY-MM-DD: Int]`, rolling 90-day retention, zero app names, domains, tokens, rule IDs, or timestamps) under `flint.shieldCounter.v1` in App Group defaults (`UserDefaults`, `1C8F.1`) and clears them with local focus history. `FlintShieldCounterDebounce` reads `ProcessInfo.systemUptime` (`SystemBootTime`, `35F9.1`) solely for a local 3-second in-process repeat guard; the value never leaves the device.
 - This source review covers the development branch. Signed archives, native enforcement, policy updates and account disclosures still require separate checks before distribution.
 
 ## Historical manifest review
