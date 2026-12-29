@@ -125,6 +125,14 @@ struct FocusHistorySection: View {
         return "Daily target: \(target.spokenTitle)."
     }
 
+    static func dailyTargetMenuItemTitle(for option: FocusDailyTarget) -> String {
+        option.spokenTitle
+    }
+
+    static func dailyTargetTriggerTitle(for target: FocusDailyTarget) -> String {
+        "Daily target: \(target.pickerTitle)"
+    }
+
     static func activeFocusDaysAccessibilityLabel(_ consistency: FlintFocusConsistency) -> String {
         let base: String
         if consistency.isPartialWindow, let first = consistency.firstObservedDay {
@@ -500,16 +508,17 @@ struct FocusHistorySection: View {
                 Button {
                     dailyTargetMinutes = option.rawValue
                 } label: {
+                    let title = Self.dailyTargetMenuItemTitle(for: option)
                     if option == target {
-                        Label(option.pickerTitle, systemImage: "checkmark")
+                        Label(title, systemImage: "checkmark")
                     } else {
-                        Text(option.pickerTitle)
+                        Text(title)
                     }
                 }
             }
         } label: {
             HStack(spacing: 4) {
-                Text("Daily target: \(target.pickerTitle)")
+                Text(Self.dailyTargetTriggerTitle(for: target))
                     .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
                     .foregroundStyle(tint)
                     .multilineTextAlignment(.leading)

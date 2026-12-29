@@ -1359,7 +1359,7 @@ struct TodayView: View {
         recoveryGate: FlintPassRecoveryGate = .enforcing
     ) -> ProtectionPill {
         guard authorized else {
-            return ("Setup needed", FlintBrand.emberText, FlintBrand.ember, "exclamationmark.triangle")
+            return ("Setup needed", FlintBrand.emberText, FlintBrand.emberText, "exclamationmark.triangle")
         }
         switch recoveryGate {
         case .suspended:
@@ -1384,7 +1384,7 @@ struct TodayView: View {
             return ("Not verified", FlintBrand.emberText, FlintBrand.stone, nil)
         }
         // Registration can predate a regrant. It cannot prove live blocking.
-        return ("\(count) \(count == 1 ? "schedule" : "schedules") enabled", FlintBrand.bone, FlintBrand.ember, nil)
+        return ("\(count) \(count == 1 ? "schedule" : "schedules") enabled", FlintBrand.bone, FlintBrand.emberText, nil)
     }
 
     private static func selectionTotal(_ selection: FamilyActivitySelection) -> Int {

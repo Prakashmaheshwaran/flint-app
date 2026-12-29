@@ -434,6 +434,10 @@ struct LimitEditor: View {
                         .accessibilityHint("Opens Apple’s picker")
                         .padding(.top, 16)
 
+                        PickerFreezeTip()
+                            .padding(.horizontal, 4)
+                            .padding(.top, 8)
+
                         SavedRuleGroup(selection: $selection)
                             .padding(.top, 4)
 

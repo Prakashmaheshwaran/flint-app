@@ -102,6 +102,13 @@ struct SleepModeView: View {
 
                 sectionLabel("Allowed apps").padding(.top, 22)
                 allowedApps.padding(.top, 10)
+                if vm.config.enabled && FlintAllowListGuidance.showsEssentialsGuardrail(
+                    allowListMode: true,
+                    allowedAppCount: selectedAllowedAppCount
+                ) {
+                    AllowListEssentialsGuardrail()
+                        .padding(.top, 10)
+                }
                 footnote(allowedAppsFooter)
 
                 goodToKnow.padding(.top, 24)
@@ -236,12 +243,16 @@ struct SleepModeView: View {
         return parts.joined(separator: ", ")
     }
 
+    private var selectedAllowedAppCount: Int {
+        vm.savedGroups.first { $0.id == vm.config.allowGroupID }?
+            .selection.applicationTokens.count ?? 0
+    }
+
     private var summaryLine: String {
         guard vm.config.enabled else { return "Off" }
         var parts = [SleepPresentation.daysSummary(vm.config.schedule),
                      SleepPresentation.assistSummary(vm.config.sleepAssist, tier: vm.config.nightBreakLevel)]
-        let allowed = vm.savedGroups.first { $0.id == vm.config.allowGroupID }?
-            .selection.applicationTokens.count ?? 0
+        let allowed = selectedAllowedAppCount
         if allowed > 0 {
             parts.append("\(allowed) \(allowed == 1 ? "app" : "apps") stay open")
         }
@@ -249,14 +260,12 @@ struct SleepModeView: View {
     }
 
     private var spokenSummaryLine: String {
-        let allowed = vm.savedGroups.first { $0.id == vm.config.allowGroupID }?
-            .selection.applicationTokens.count ?? 0
-        return Self.spokenSummaryLine(
+        Self.spokenSummaryLine(
             enabled: vm.config.enabled,
             schedule: vm.config.schedule,
             sleepAssist: vm.config.sleepAssist,
             nightBreakLevel: vm.config.nightBreakLevel,
-            allowedAppCount: allowed
+            allowedAppCount: selectedAllowedAppCount
         )
     }
 

@@ -104,6 +104,7 @@ struct InstagramPresetView: View {
                             interactionDisabled: feedback.isInteractionDisabled
                         )
                     )
+                    PickerFreezeTip()
                     Text("Pick exactly one app, without categories or websites. Verify the label above. Apple hides app identities from Flint, so this preset follows whichever app you choose.")
                 }
                 InstagramPresetCheckRow(feedback: feedback.checkFeedback, checkAgain: checkAgain)

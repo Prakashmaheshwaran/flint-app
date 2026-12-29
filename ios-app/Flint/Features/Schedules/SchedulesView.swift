@@ -1664,6 +1664,10 @@ struct ScheduleEditor: View {
                         .accessibilityHint("Opens Apple’s picker")
                         .padding(.top, 20)
 
+                        PickerFreezeTip()
+                            .padding(.horizontal, 4)
+                            .padding(.top, 8)
+
                         SavedRuleGroup(selection: $selection, context: allowList ? .allowList : .blockList)
                             .padding(.top, 4)
 
@@ -1696,6 +1700,13 @@ struct ScheduleEditor: View {
                         }
 
                         if allowList {
+                            if FlintAllowListGuidance.showsEssentialsGuardrail(
+                                allowListMode: allowList,
+                                allowedAppCount: selection.applicationTokens.count
+                            ) {
+                                AllowListEssentialsGuardrail()
+                                    .padding(.top, 10)
+                            }
                             Text(Self.allowListSafariNote)
                                 .flintSecondary(12)
                                 .fixedSize(horizontal: false, vertical: true)

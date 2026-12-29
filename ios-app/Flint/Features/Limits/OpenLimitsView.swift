@@ -356,57 +356,62 @@ struct OpenLimitEditor: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 16) {
-                        Button { showPicker = true } label: {
-                            let textBlock = VStack(alignment: .leading, spacing: 2) {
-                                Text(tokenCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(tokenCount))
-                                    .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
-                                    .foregroundStyle(FlintBrand.bone)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Text(tokenCount == 0 ? "Apple’s picker" : "Tap to change")
-                                    .font(FlintFont.text(13, relativeTo: .subheadline))
-                                    .foregroundStyle(FlintBrand.mist)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Group {
-                                if typeSize.isAccessibilitySize {
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        if tokenCount > 0 {
-                                            FlintAppIconStack(
-                                                targets: selection.flintPickedTargets,
-                                                size: 40,
-                                                border: FlintBrand.card,
-                                                limit: 3,
-                                                totalCount: tokenCount
-                                            )
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button { showPicker = true } label: {
+                                let textBlock = VStack(alignment: .leading, spacing: 2) {
+                                    Text(tokenCount == 0 ? "Choose apps and sites" : FlintDisplayText.itemCount(tokenCount))
+                                        .font(FlintFont.text(17, weight: .bold, relativeTo: .headline))
+                                        .foregroundStyle(FlintBrand.bone)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(tokenCount == 0 ? "Apple’s picker" : "Tap to change")
+                                        .font(FlintFont.text(13, relativeTo: .subheadline))
+                                        .foregroundStyle(FlintBrand.mist)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Group {
+                                    if typeSize.isAccessibilitySize {
+                                        VStack(alignment: .leading, spacing: 10) {
+                                            if tokenCount > 0 {
+                                                FlintAppIconStack(
+                                                    targets: selection.flintPickedTargets,
+                                                    size: 40,
+                                                    border: FlintBrand.card,
+                                                    limit: 3,
+                                                    totalCount: tokenCount
+                                                )
+                                            }
+                                            textBlock
                                         }
-                                        textBlock
-                                    }
-                                } else {
-                                    HStack(spacing: 12) {
-                                        if tokenCount > 0 {
-                                            FlintAppIconStack(
-                                                targets: selection.flintPickedTargets,
-                                                size: 40,
-                                                border: FlintBrand.card,
-                                                limit: 3,
-                                                totalCount: tokenCount
-                                            )
+                                    } else {
+                                        HStack(spacing: 12) {
+                                            if tokenCount > 0 {
+                                                FlintAppIconStack(
+                                                    targets: selection.flintPickedTargets,
+                                                    size: 40,
+                                                    border: FlintBrand.card,
+                                                    limit: 3,
+                                                    totalCount: tokenCount
+                                                )
+                                            }
+                                            textBlock
+                                            Spacer(minLength: 8)
+                                            FlintChevron()
                                         }
-                                        textBlock
-                                        Spacer(minLength: 8)
-                                        FlintChevron()
                                     }
                                 }
+                                .padding(16)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
+                                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
+                                .contentShape(Rectangle())
                             }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(FlintBrand.card))
-                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityHint("Opens Apple’s picker")
+
+                            PickerFreezeTip()
+                                .padding(.horizontal, 4)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityHint("Opens Apple’s picker")
 
                         SavedRuleGroup(selection: $selection, context: .openLimit)
 

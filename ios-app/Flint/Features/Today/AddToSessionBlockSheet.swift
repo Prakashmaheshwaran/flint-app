@@ -197,36 +197,41 @@ struct AddToSessionBlockSheet: View {
     private func chooseAdditionsCard(gutter: CGFloat) -> some View {
         let eligibleGroups = vm.tightenEligibleSavedGroups
         return VStack(alignment: .leading, spacing: 14) {
-            Button { showPicker = true } label: {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        Label("Choose apps & websites", systemImage: "plus.app")
-                            .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                            .foregroundStyle(FlintBrand.bone)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        FlintChevron()
+            VStack(alignment: .leading, spacing: 8) {
+                Button { showPicker = true } label: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            Label("Choose apps & websites", systemImage: "plus.app")
+                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                                .foregroundStyle(FlintBrand.bone)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            FlintChevron()
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Choose apps & websites", systemImage: "plus.app")
+                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                                .foregroundStyle(FlintBrand.bone)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Opens Apple’s picker")
+                                .flintSecondary(12)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("Choose apps & websites", systemImage: "plus.app")
-                            .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
-                            .foregroundStyle(FlintBrand.bone)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("Opens Apple’s picker")
-                            .flintSecondary(12)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(FlintBrand.bone(0.05)))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(FlintBrand.controlBorder))
+                    .contentShape(Rectangle())
                 }
-                .padding(.vertical, 12)
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(FlintBrand.bone(0.05)))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(FlintBrand.controlBorder))
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("tighten.choose.button")
+                .accessibilityHint("Opens Apple’s picker to choose extra apps, categories, or websites to add.")
+
+                PickerFreezeTip()
+                    .padding(.horizontal, 2)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("tighten.choose.button")
-            .accessibilityHint("Opens Apple’s picker to choose extra apps, categories, or websites to add.")
 
             if vm.groupsUnavailable {
                 RuleReadFailureCard(list: .groups, retry: vm.refreshGroups)

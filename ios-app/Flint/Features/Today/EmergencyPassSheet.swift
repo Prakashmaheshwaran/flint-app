@@ -162,8 +162,7 @@ struct EmergencyPassSheet: View {
             Button("Disable listed commitments", role: .destructive, action: disable)
             Button("Keep commitments", role: .cancel) {}
         } message: {
-            Text((disablingScope?.rules.map { EmergencyPassDisclosure.rule($0, redacted: redacted) }.joined(separator: "\n") ?? "")
-                 + "\nThese templates will be disabled. Usage counters are kept.")
+            Text(EmergencyPassDisclosure.disableConfirmationMessage(scope: disablingScope, redacted: redacted))
         }
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { onKeep() }
@@ -351,11 +350,7 @@ struct EmergencyPassSheet: View {
     }
 
     private var confirmationText: String {
-        guard let preview = accessiblePreview else { return "Refresh the recovery scope first." }
-        return (preview.scope.sessions.map { EmergencyPassDisclosure.session($0, redacted: redacted) }
-            + preview.scope.rules.map { EmergencyPassDisclosure.rule($0, redacted: redacted) }).joined(separator: "\n")
-            + "\nResume estimate: \(FlintEmergencyPassStatus.dateText(preview.resumeAt))"
-            + "\nNext pass estimate: \(FlintEmergencyPassStatus.dateText(preview.nextPassAt))"
+        EmergencyPassDisclosure.accessibleConfirmationMessage(preview: accessiblePreview, redacted: redacted)
     }
 
     private func redeem(_ preview: FlintPassPreview) {
@@ -498,6 +493,28 @@ enum EmergencyPassDisclosure {
     static func spokenRule(_ rule: FlintPassCommitment, redacted: Bool, clock: FlintClock = .system) -> String {
         let parts = ruleParts(rule, redacted: redacted, clock: clock)
         return "\(parts.label), \(parts.detail)"
+    }
+
+    static func accessibleConfirmationMessage(
+        preview: FlintPassPreview?,
+        redacted: Bool,
+        clock: FlintClock = .system
+    ) -> String {
+        guard let preview else { return "Refresh the recovery scope first." }
+        let lines = preview.scope.sessions.map { spokenSession($0, redacted: redacted, clock: clock) }
+            + preview.scope.rules.map { spokenRule($0, redacted: redacted, clock: clock) }
+        return lines.joined(separator: "\n")
+            + "\nResume estimate: \(FlintEmergencyPassStatus.dateText(preview.resumeAt))"
+            + "\nNext pass estimate: \(FlintEmergencyPassStatus.dateText(preview.nextPassAt))"
+    }
+
+    static func disableConfirmationMessage(
+        scope: FlintPassScope?,
+        redacted: Bool,
+        clock: FlintClock = .system
+    ) -> String {
+        let lines = scope?.rules.map { spokenRule($0, redacted: redacted, clock: clock) }.joined(separator: "\n") ?? ""
+        return lines + "\nThese templates will be disabled. Usage counters are kept."
     }
 
     private static func formatSession(

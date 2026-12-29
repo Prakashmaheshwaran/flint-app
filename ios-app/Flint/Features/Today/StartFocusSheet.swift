@@ -63,6 +63,8 @@ struct StartFocusSheet: View {
                                     .padding(.horizontal, gutter)
                                 blockRow
                                     .padding(.horizontal, gutter)
+                                PickerFreezeTip()
+                                    .padding(.horizontal, gutter + 4)
                                 if vm.groupsUnavailable {
                                     RuleReadFailureCard(list: .groups, retry: vm.refreshGroups)
                                         .padding(.horizontal, gutter)
@@ -87,6 +89,13 @@ struct StartFocusSheet: View {
                                             .fixedSize(horizontal: false, vertical: true)
                                             .lineSpacing(3)
                                             .padding(.horizontal, gutter + 4)
+                                    }
+                                    if FlintAllowListGuidance.showsEssentialsGuardrail(
+                                        allowListMode: vm.allowListMode,
+                                        allowedAppCount: vm.allowListAppsSelection.applicationTokens.count
+                                    ) {
+                                        AllowListEssentialsGuardrail()
+                                            .padding(.horizontal, gutter)
                                     }
                                     Text(Self.allowListSafariNote)
                                         .flintSecondary(12)

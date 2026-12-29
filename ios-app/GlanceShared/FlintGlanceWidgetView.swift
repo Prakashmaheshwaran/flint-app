@@ -36,6 +36,25 @@ struct FlintGlanceWidgetView: View {
         isTitlePrivacySensitive(model.status) || (model.status == .idle && model.phaseSummary != nil)
     }
 
+    static func visualEndText(
+        for model: FlintGlancePresentation,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String? {
+        guard let end = model.plannedEnd else { return nil }
+        let resolvedCalendar = resolvedCalendar(calendar: calendar, timeZone: timeZone)
+        let formatted = FlintEndTimeFormatting.display(
+            end,
+            relativeTo: model.checkedAt ?? now,
+            calendar: resolvedCalendar,
+            timeZone: resolvedCalendar.timeZone,
+            locale: locale
+        )
+        return "Ends \(formatted)"
+    }
+
     static func homeAccessibility(
         for model: FlintGlancePresentation,
         privacyRedacted: Bool
@@ -358,12 +377,9 @@ struct FlintGlanceWidgetView: View {
                     HStack(spacing: 3) {
                         Label("FLINT", systemImage: "flame.fill")
                         Spacer(minLength: 0)
-                        if let end = model.plannedEnd {
-                            HStack(spacing: 3) {
-                                Text("Ends")
-                                Text(end, style: .time)
-                            }
-                            .privacySensitive()
+                        if let endText = Self.visualEndText(for: model, now: entry.date) {
+                            Text(endText)
+                                .privacySensitive()
                         }
                     }
                     .font(.caption2.weight(.semibold))
@@ -384,7 +400,11 @@ struct FlintGlanceWidgetView: View {
                                 nextOccurrence.font(.caption2).lineLimit(2).privacySensitive()
                                 Spacer(minLength: 0)
                                 Text("Focused today").font(.caption2)
-                                Text(model.historyValue).font(.headline).lineLimit(2).privacySensitive()
+                                Text(model.historyValue)
+                                    .font(.headline)
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.8)
+                                    .privacySensitive()
                                 if let note = model.historyNote {
                                     Text(note).font(.caption2).lineLimit(2).privacySensitive()
                                 }
