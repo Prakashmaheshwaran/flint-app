@@ -214,6 +214,7 @@ public final class FlintOrdinaryBreakService {
     private let reportRecovery: ([String]) -> Void
     private let history: FlintProtectionHistoryProjection.BreakAppend?
     private let publish: () -> Void
+    private let wait: (TimeInterval) -> Void
 
     public init(ledger: FlintProtectionLedger, clock: FlintClock,
                 transition: @escaping (() -> Void) -> Bool,
@@ -225,13 +226,15 @@ public final class FlintOrdinaryBreakService {
                 reportFailure: @escaping (String, String) -> Void = { _, _ in },
                 reportRecovery: @escaping ([String]) -> Void = { _ in },
                 history: FlintProtectionHistoryProjection.BreakAppend? = nil,
-                publish: @escaping () -> Void = {}) {
+                publish: @escaping () -> Void = {},
+                wait: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) {
         self.ledger = ledger; self.clock = clock; self.transition = transition; self.context = context
         self.register = register; self.registered = registered; self.stop = stop; self.apply = apply; self.gate = gate
         self.reportFailure = reportFailure
         self.reportRecovery = reportRecovery
         self.history = history
         self.publish = publish
+        self.wait = wait
     }
 
     private struct ReconcileResult {
@@ -399,6 +402,26 @@ public final class FlintOrdinaryBreakService {
 
     @discardableResult
     public func reconcile(activity: String? = nil, callback: Callback? = nil) -> Bool {
+        // An end or warning callback arriving up to `endSlack` early (DeviceActivity resolves
+        // whole seconds) waits out the brief remainder before taking `transition`, so no lock
+        // is held during the wait and a <= 1s early warning cleanly finishes the break instead
+        // of re-arming a new 15-minute carrier. This peek is advisory: `reconcileEnforcementLocked`
+        // re-verifies `remaining(at: now) == 0` under the lock so re-shielding never fires early.
+        if let activity, callback == .warning || callback == .end,
+           case let .success(state) = ledger.peek(),
+           let record = state.ordinaryGrants?.records.first(where: {
+               $0.endReason == nil && $0.activityName == activity
+           }) {
+            let advisoryNow = FlintLedgerInstant(clock: clock)
+            if FlintOrdinaryGrantState.validObservation(advisoryNow),
+               FlintLedgerInstant.isSameBootWithinTolerance(record.grant.acceptedAt.bootID, advisoryNow.bootID),
+               advisoryNow.monotonic >= record.grant.acceptedAt.monotonic {
+                let remaining = record.remaining(at: advisoryNow)
+                if remaining.isFinite, remaining > 0, remaining <= FlintTimeIntegrity.endSlack {
+                    wait(remaining)
+                }
+            }
+        }
         var success = false
         guard transition({ success = self.reconcileLocked(activity: activity, callback: callback).applied }) else { return false }
         return success

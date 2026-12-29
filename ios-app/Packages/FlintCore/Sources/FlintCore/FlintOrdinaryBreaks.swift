@@ -294,7 +294,8 @@ public enum FlintOrdinaryBreaks {
         guard let ledger = FlintProtectionLedger.appGroup() else { return nil }
         let env = FlintRuleReloadEnvironment.live
         let center = DeviceActivityCenter()
-        return .init(ledger: ledger, clock: .system, transition: { body in
+        let clock: FlintClock = .system
+        return .init(ledger: ledger, clock: clock, transition: { body in
             FlintSessionController().withTransition {
                 guard FlintEmergencyPassController.prepareForPolicyMutation() else { return false }
                 let acquired: Void? = FlintRuleStoreLock.withLock(environment: env, body)
@@ -302,7 +303,7 @@ public enum FlintOrdinaryBreaks {
             } ?? false
         }, context: { state, now in context(state, at: now) }, register: { record, remaining in
             guard remaining > 0 else { throw FlintOrdinaryBreakError.unavailable }
-            let plan = FlintOpenCreditCarrierPlan(start: Date(), remaining: remaining)
+            let plan = FlintOpenCreditCarrierPlan(start: clock.now(), remaining: remaining)
             try center.startMonitoring(.init(record.activityName), during: .init(intervalStart: plan.intervalStart,
                 intervalEnd: plan.intervalEnd, repeats: false, warningTime: plan.warningTime))
             guard center.activities.contains(.init(record.activityName)), center.schedule(for: .init(record.activityName)) != nil else {

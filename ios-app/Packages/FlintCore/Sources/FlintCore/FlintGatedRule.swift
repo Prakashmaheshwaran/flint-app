@@ -209,6 +209,7 @@ extension FlintGatedRule {
                 from: FlintSessionAutoClearPlan.wholeSecond(atOrAfter: absoluteWindow.start))
             var end = ruleCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second],
                 from: FlintSessionAutoClearPlan.wholeSecond(atOrAfter: absoluteWindow.end))
+            start.calendar = ruleCalendar; end.calendar = ruleCalendar
             start.timeZone = zone; end.timeZone = zone
             schedule = .init(intervalStart: start, intervalEnd: end, repeats: false)
         } else if let window {

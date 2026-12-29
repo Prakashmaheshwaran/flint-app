@@ -566,6 +566,7 @@ public struct FlintOpenCreditCarrierPlan: Equatable, Sendable {
         let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
         var from = calendar.dateComponents(fields, from: rounded)
         var to = calendar.dateComponents(fields, from: rounded.addingTimeInterval(900))
+        from.calendar = calendar; to.calendar = calendar
         from.timeZone = calendar.timeZone; to.timeZone = calendar.timeZone
         intervalStart = from; intervalEnd = to
         warningTime = DateComponents(second: 900 - seconds)
