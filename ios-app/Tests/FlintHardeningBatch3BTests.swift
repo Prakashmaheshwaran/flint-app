@@ -199,6 +199,158 @@ final class FlintHardeningBatch3BTests: XCTestCase {
         )
     }
 
+    func test3B1_UninitializedLedgerAllowsCleanFreshInstallDeletion() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        // Inactive Easy schedule (20:00–22:00 UTC at h.now = 12:00 UTC) with never-initialized ledger.
+        let sched = h.install(FlintScheduleRule(
+            id: "sched-fresh-del",
+            name: "Evening",
+            schedule: .init(startHour: 20, endHour: 22),
+            breakLevel: .easy,
+            allowListMode: true,
+            protection: .init(timeZoneID: "UTC")
+        ))
+
+        if case let .failure(.unavailable(reason)) = h.ledger.peek() {
+            XCTAssertEqual(reason, "ledger is not initialized")
+        } else {
+            XCTFail("3B-B1: fresh harness ledger should start uninitialized")
+        }
+
+        XCTAssertTrue(
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
+            "3B-B1: clean never-initialized ledger with no legacy markers must pass current-boot anchor validation"
+        )
+        let result = FlintRuleArbiter(environment: h.environment).delete(
+            FlintScheduleRule.self,
+            id: sched.id,
+            revision: sched.revision,
+            confirmation: nil
+        )
+        XCTAssertEqual(result, .applied, "3B-B1: clean fresh-install rule deletion must succeed before first publish()")
+        XCTAssertTrue(h.load(FlintScheduleRule.self).isEmpty)
+    }
+
+    func test3B1_UninitializedLedgerFailsClosedWithLegacyActiveSessionOrEditDelayMarker() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let sched = h.install(FlintScheduleRule(
+            id: "sched-legacy-failclosed",
+            name: "Evening",
+            schedule: .init(startHour: 20, endHour: 22),
+            breakLevel: .easy,
+            allowListMode: true,
+            protection: .init(timeZoneID: "UTC")
+        ))
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+        let store = FlintGroupStore(projectionDefaults: h.defaults)
+
+        // (a) Legacy flint.activeSession record present while ledger is uninitialized -> fail closed.
+        let legacySession = FlintActiveSession(
+            id: "legacy-sess",
+            name: "Legacy Focus",
+            startedAt: h.now,
+            endsAt: h.now.addingTimeInterval(15 * 60),
+            breakLevel: .hardcore,
+            monitorName: "flint.session.legacy",
+            monotonicStart: h.monotonic,
+            bootSessionID: h.boot,
+            plannedDuration: 15 * 60
+        )
+        store.saveActiveSession(legacySession)
+        if case let .failure(.unavailable(reason)) = h.ledger.peek() {
+            XCTAssertEqual(reason, "ledger is not initialized")
+        } else {
+            XCTFail("3B-B1: ledger must still be uninitialized")
+        }
+        XCTAssertFalse(
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
+            "3B-B1: uninitialized ledger with legacy activeSession record must fail closed"
+        )
+        XCTAssertEqual(
+            arbiter.delete(FlintScheduleRule.self, id: sched.id, revision: sched.revision, confirmation: nil),
+            .unavailable
+        )
+        XCTAssertEqual(h.load(FlintScheduleRule.self).map(\.id), [sched.id])
+
+        // Corrupt legacy activeSession bytes must also fail closed.
+        store.clearActiveSession()
+        XCTAssertTrue(FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment))
+        h.defaults.set(Data("corrupt-legacy-session".utf8), forKey: "flint.activeSession")
+        XCTAssertFalse(
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
+            "3B-B1: uninitialized ledger with unreadable legacy activeSession bytes must fail closed"
+        )
+        h.defaults.removeObject(forKey: "flint.activeSession")
+        XCTAssertTrue(FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment))
+
+        // (b) Edit Delay configured marker present while ledger is uninitialized -> fail closed.
+        XCTAssertTrue(FlintEditDelayStore.writeConfiguredMarker(in: h.defaults))
+        if case let .failure(.unavailable(reason)) = h.ledger.peek() {
+            XCTAssertEqual(reason, "ledger is not initialized")
+        } else {
+            XCTFail("3B-B1: ledger must still be uninitialized")
+        }
+        XCTAssertFalse(
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
+            "3B-B1: uninitialized ledger with Edit Delay configured marker must fail closed"
+        )
+        XCTAssertEqual(
+            arbiter.delete(FlintScheduleRule.self, id: sched.id, revision: sched.revision, confirmation: nil),
+            .unavailable
+        )
+        XCTAssertEqual(h.load(FlintScheduleRule.self).map(\.id), [sched.id])
+    }
+
+    func test3B1_MissingAfterInitAndCorruptLedgerFailClosed() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let sched = h.install(FlintScheduleRule(
+            id: "sched-ledger-failclosed",
+            name: "Evening",
+            schedule: .init(startHour: 20, endHour: 22),
+            breakLevel: .easy,
+            allowListMode: true,
+            protection: .init(timeZoneID: "UTC")
+        ))
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+
+        // Initialize ledger so initializedMarker != nil and ledger.json exists.
+        _ = try h.ledger.read().get()
+        XCTAssertNotNil(h.marker)
+        XCTAssertTrue(FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment))
+
+        // (a) Delete ledger.json after initialization -> "ledger missing after initialization" fails closed.
+        try FileManager.default.removeItem(at: h.ledger.fileURL)
+        if case let .failure(.unavailable(reason)) = h.ledger.peek() {
+            XCTAssertEqual(reason, "ledger missing after initialization")
+        } else {
+            XCTFail("3B-B1: deleting ledger.json with marker present must report missing after initialization")
+        }
+        XCTAssertFalse(
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
+            "3B-B1: missing ledger after initialization must strictly fail closed"
+        )
+        XCTAssertEqual(
+            arbiter.delete(FlintScheduleRule.self, id: sched.id, revision: sched.revision, confirmation: nil),
+            .unavailable
+        )
+        XCTAssertEqual(h.load(FlintScheduleRule.self).map(\.id), [sched.id])
+
+        // (b) Truncated/corrupt ledger JSON -> fails closed.
+        try Data("{truncated-corrupt-json".utf8).write(to: h.ledger.fileURL, options: .atomic)
+        if case .success = h.ledger.peek() {
+            XCTFail("3B-B1: corrupt ledger JSON must fail peek()")
+        }
+        XCTAssertFalse(
+            FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
+            "3B-B1: corrupt ledger JSON must strictly fail closed"
+        )
+        XCTAssertEqual(
+            arbiter.delete(FlintScheduleRule.self, id: sched.id, revision: sched.revision, confirmation: nil),
+            .unavailable
+        )
+        XCTAssertEqual(h.load(FlintScheduleRule.self).map(\.id), [sched.id])
+    }
+
     // MARK: - 3B-2: Cold-launch .launch + .foreground double-pass hold & lock timeout fail-closed
 
     @MainActor

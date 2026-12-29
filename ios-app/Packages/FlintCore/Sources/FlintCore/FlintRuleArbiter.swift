@@ -642,8 +642,21 @@ final class FlintRuleArbiter {
             return false
         }
         guard let defaults = env.defaults, defaults.ruleReadReady,
-              let ledger = env.ledger(),
-              case let .success(state) = ledger.peek() else {
+              let ledger = env.ledger() else {
+            return false
+        }
+        let state: FlintLedgerState
+        switch ledger.peek() {
+        case let .success(decoded):
+            state = decoded
+        case let .failure(.unavailable(reason)) where reason == "ledger is not initialized":
+            // Never-initialized ledger (ledger.json absent AND initializedMarker == nil):
+            // no ledger-backed sessionAuthority, usageCooldowns, delayedBlock, or instagram
+            // commitment exists yet. Still fail closed if any legacy pre-ledger active session
+            // or Edit Delay configured marker exists in UserDefaults.
+            return !FlintGroupStore(projectionDefaults: defaults).hasActiveSessionRecord()
+                && !FlintEditDelayStore.hasConfiguredMarker(in: defaults)
+        case .failure:
             return false
         }
         func rawInstantValid(_ anchor: FlintLedgerInstant) -> Bool {

@@ -37,8 +37,10 @@ final class FlintHardeningBatch3ATests: XCTestCase {
         _ = h.install(sched)
         XCTAssertTrue(FlintDesiredRules.save([FlintLimitRule](), key: .limits, to: h.defaults))
         XCTAssertTrue(FlintDesiredRules.save([FlintOpenLimitRule](), key: .openLimits, to: h.defaults))
-        // Uninitialized/unreadable ledger must fail closed (`3B-1`).
+        // Unavailable ledger must fail closed (`3B-1` / `3B-B1`).
+        h.ledgerAvailable = false
         XCTAssertFalse(FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment))
+        h.ledgerAvailable = true
         _ = try h.ledger.read().get()
 
         // ±1s NTP drift on iOS 27 boottime: fallback with non-decreasing monotonic must pass.
