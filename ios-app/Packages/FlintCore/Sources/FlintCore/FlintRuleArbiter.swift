@@ -952,7 +952,29 @@ final class FlintRuleArbiter {
             }
             let retiring = self.retiringActivities(prepared, replacing: due, at: now, resetTimeBudget: true)
             FlintPendingRuleCleanup.record(retiring, in: self.env.defaults)
-            guard self.save(all) else {
+            let dueSleepIDs = Rule.domain == .schedules
+                ? Set(due.map(\.id).filter { $0 == FlintSleepRulesController.nightID || $0 == FlintSleepRulesController.morningID })
+                : Set<String>()
+            let savedAll: Bool
+            if !dueSleepIDs.isEmpty {
+                guard let defaults = self.env.defaults, let schedules = all as? [FlintScheduleRule] else {
+                    FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
+                    return failed()
+                }
+                savedAll = FlintSleepPair.access(defaults) { () -> Bool in
+                    switch self.reconciledSleepConfigFromRules(for: schedules, changedSleepIDs: dueSleepIDs) {
+                    case .noConfig, .unchanged:
+                        return self.save(all)
+                    case let .synced(sleepData):
+                        return self.save(all, sleepData: sleepData)
+                    case .unavailable:
+                        return false
+                    }
+                } == true
+            } else {
+                savedAll = self.save(all)
+            }
+            guard savedAll else {
                 FlintPendingRuleCleanup.clear(retiring, in: self.env.defaults)
                 return failed()
             }
@@ -1145,7 +1167,7 @@ final class FlintRuleArbiter {
             var editSleepDataToPublish: Data?
             if Rule.domain == .schedules, !succeededSleepIDs.isEmpty {
                 if let schedules = all as? [FlintScheduleRule],
-                   let reconciled = self.reconciledSleepConfigData(
+                   case let .reconciled(reconciled) = self.reconciledSleepConfigData(
                        for: schedules,
                        candidateData: maturedEditSleepData,
                        maturedEditIDs: succeededSleepIDs
@@ -1205,13 +1227,19 @@ final class FlintRuleArbiter {
                 }
                 if let remainingSchedules = remaining as? [FlintScheduleRule] {
                     if touchesSleep {
-                        if let reconciled = self.reconciledSleepConfigData(
+                        switch self.reconciledSleepConfigData(
                             for: remainingSchedules,
                             candidateData: deferredSleepData,
                             maturedEditIDs: []
                         ) {
+                        case .noConfig:
+                            // Standalone legacy sleep.night/sleep.morning (flint.sleepConfig == nil and
+                            // no .original.adr012 recovery record) may delete through FlintRuleDeletionGuard
+                            // when no paired Sleep config was deferred (B6-P2-3).
+                            write = deferredSleepData == nil ? .schedules(remainingSchedules, nil) : nil
+                        case let .reconciled(reconciled):
                             write = .schedules(remainingSchedules, reconciled)
-                        } else {
+                        case .unavailable:
                             write = nil
                         }
                     } else {
@@ -1249,6 +1277,19 @@ final class FlintRuleArbiter {
         return true
     }
 
+    private enum SleepConfigReconciliation {
+        case noConfig
+        case reconciled(Data)
+        case unavailable
+    }
+
+    private enum SleepConfigSync {
+        case noConfig
+        case unchanged
+        case synced(Data)
+        case unavailable
+    }
+
     /// Reconciles `flint.sleepConfig` against the actual post-commit Sleep schedule array inside
     /// `FlintSleepPair.access`, verifying `FlintDesiredRules.matchesSleep` before returning encoded
     /// bytes. Handles partial-cancel paired Sleep deletes and matured Sleep edits without ever
@@ -1257,13 +1298,15 @@ final class FlintRuleArbiter {
         for proposedRules: [FlintScheduleRule],
         candidateData: Data?,
         maturedEditIDs: Set<String>
-    ) -> Data? {
-        guard let defaults = env.defaults else { return nil }
-        return FlintSleepPair.access(defaults) { () -> Data? in
+    ) -> SleepConfigReconciliation {
+        guard let defaults = env.defaults else { return .unavailable }
+        return FlintSleepPair.access(defaults) { () -> SleepConfigReconciliation in
             let current: FlintSleepConfig?
             do { current = try FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults) }
-            catch { return nil }
-            guard let current else { return nil }
+            catch { return .unavailable }
+            guard let current else {
+                return defaults.ruleObject("flint.sleepConfig.original.adr012") == nil ? .noConfig : .unavailable
+            }
             let candidate = candidateData.flatMap { try? JSONDecoder().decode(FlintSleepConfig.self, from: $0) }
             let nightRule = proposedRules.first { $0.id == FlintSleepRulesController.nightID && $0.enabled }
             let morningRule = proposedRules.first { $0.id == FlintSleepRulesController.morningID && $0.enabled }
@@ -1327,14 +1370,98 @@ final class FlintRuleArbiter {
             }
 
             let nextRevision = (current.revision ?? 0) + 1
-            guard nextRevision < Int.max / 2 else { return nil }
+            guard nextRevision < Int.max / 2 else { return .unavailable }
             config.prepareForPublication(revision: nextRevision)
             guard FlintDesiredRules.matchesSleep(config, rules: proposedRules),
                   let encoded = try? JSONEncoder().encode(config) else {
-                return nil
+                return .unavailable
             }
-            return encoded
-        } ?? nil
+            return .reconciled(encoded)
+        } ?? .unavailable
+    }
+
+    /// Reconciles `flint.sleepConfig` back onto the surviving `sleep.night` / `sleep.morning` rules
+    /// when a queued Sleep change is cancelled or matures without a paired `deferredSleepData` payload
+    /// (`B6-P2-1`), so stale schedule, tier, morning duration, or `allowGroupID` drafts cannot persist.
+    private func reconciledSleepConfigFromRules(
+        for proposedRules: [FlintScheduleRule],
+        changedSleepIDs: Set<String>
+    ) -> SleepConfigSync {
+        guard let defaults = env.defaults else { return .unavailable }
+        return FlintSleepPair.access(defaults) { () -> SleepConfigSync in
+            let current: FlintSleepConfig?
+            do { current = try FlintEmergencyPassRuleEffects.sleepConfiguration(from: defaults) }
+            catch { return .unavailable }
+            guard let current else {
+                return defaults.ruleObject("flint.sleepConfig.original.adr012") == nil ? .noConfig : .unavailable
+            }
+            let nightRule = proposedRules.first { $0.id == FlintSleepRulesController.nightID && $0.enabled }
+            let morningRule = proposedRules.first { $0.id == FlintSleepRulesController.morningID && $0.enabled }
+            var config = current
+
+            if changedSleepIDs.contains(FlintSleepRulesController.nightID) {
+                if let nightRule {
+                    config.enabled = true
+                    config.schedule = nightRule.schedule
+                    config.nightBreakLevel = nightRule.breakLevel
+                    if config.sleepAssist == .off { config.sleepAssist = .windDown }
+                } else {
+                    config.sleepAssist = .off
+                    if morningRule == nil { config.enabled = false }
+                }
+            }
+
+            if changedSleepIDs.contains(FlintSleepRulesController.morningID) {
+                if let morningRule {
+                    config.enabled = true
+                    config.morningAssist = .fullAssist
+                    config.morningBreakLevel = morningRule.breakLevel
+                    let minutes = morningRule.schedule.windowMinutes
+                    if minutes >= FlintSchedule.minimumWindowMinutes && minutes <= 720 {
+                        config.morningAssistMinutes = minutes
+                    }
+                    if nightRule == nil {
+                        config.sleepAssist = .off
+                        config.schedule.endHour = morningRule.schedule.startHour
+                        config.schedule.endMinute = morningRule.schedule.startMinute
+                    }
+                } else {
+                    if config.morningAssist == .fullAssist { config.morningAssist = .off }
+                    if nightRule == nil { config.enabled = false }
+                }
+            }
+
+            let selectionRule: FlintScheduleRule?
+            if changedSleepIDs.contains(FlintSleepRulesController.nightID), let nightRule {
+                selectionRule = nightRule
+            } else if changedSleepIDs.contains(FlintSleepRulesController.morningID), let morningRule {
+                selectionRule = morningRule
+            } else {
+                selectionRule = nightRule ?? morningRule
+            }
+
+            if let selectionRule {
+                guard let groups = FlintGroupStore(projectionDefaults: defaults).loadAppGroupsIfAvailable() else {
+                    return .unavailable
+                }
+                let currentGroupMatches = config.allowGroupID.flatMap { groupID in
+                    groups.first(where: { $0.id == groupID })
+                }?.selection == selectionRule.selection
+                if !currentGroupMatches {
+                    config.allowGroupID = groups.first(where: { $0.selection == selectionRule.selection })?.id
+                }
+            }
+
+            guard config != current else { return .unchanged }
+            let nextRevision = (current.revision ?? 0) + 1
+            guard nextRevision < Int.max / 2 else { return .unavailable }
+            config.prepareForPublication(revision: nextRevision)
+            guard FlintDesiredRules.matchesSleep(config, rules: proposedRules),
+                  let encoded = try? JSONEncoder().encode(config) else {
+                return .unavailable
+            }
+            return .synced(encoded)
+        } ?? .unavailable
     }
 
     @discardableResult
@@ -1368,9 +1495,30 @@ final class FlintRuleArbiter {
             if deleting { return self.discardDeletes(all) == nil ? .unavailable : .applied }
             // Removing a future weakening preserves the effective native revision and counters.
             // Match the stored queue itself; a discarded wait/confirmation ticket is irrelevant.
+            // Reconcile persisted flint.sleepConfig atomically when cancelling a queued Sleep edit
+            // so stale schedule/allowGroupID/tier drafts never linger (B6-P2-1).
             current.queuedChange = nil; current.revision += 1
             all[index].protection = current
-            guard self.save(all) else { return .unavailable }
+            let saved: Bool
+            if Rule.domain == .schedules,
+               id == FlintSleepRulesController.nightID || id == FlintSleepRulesController.morningID {
+                guard let defaults = self.env.defaults, let schedules = all as? [FlintScheduleRule] else {
+                    return .unavailable
+                }
+                saved = FlintSleepPair.access(defaults) { () -> Bool in
+                    switch self.reconciledSleepConfigFromRules(for: schedules, changedSleepIDs: [id]) {
+                    case .noConfig, .unchanged:
+                        return self.save(all)
+                    case let .synced(sleepData):
+                        return self.save(all, sleepData: sleepData)
+                    case .unavailable:
+                        return false
+                    }
+                } == true
+            } else {
+                saved = self.save(all)
+            }
+            guard saved else { return .unavailable }
             self.notify()
             return .applied
         }
@@ -1575,7 +1723,7 @@ final class FlintRuleArbiter {
         if hasDeferredSleepMutation {
             if !createdSleepIDs.isEmpty {
                 guard let schedules = all as? [FlintScheduleRule],
-                      let reconciled = reconciledSleepConfigData(
+                      case let .reconciled(reconciled) = reconciledSleepConfigData(
                           for: schedules,
                           candidateData: sleepData,
                           maturedEditIDs: createdSleepIDs
@@ -1684,8 +1832,10 @@ final class FlintRuleArbiter {
 
     private func successor<Rule: FlintGatedRule>(_ proposed: Rule, replacing old: Rule?, at now: Date) -> Rule? {
         var next = proposed
-        var metadata = old?.protection ?? .init(timeZoneID: next.protection?.timeZoneID ?? TimeZone.current.identifier,
-            requiresTierReview: next.protection?.requiresTierReview ?? false)
+        var metadata = old?.protection ?? .init(
+            timeZoneID: next.protection?.timeZoneID ?? env.clock.calendar().timeZone.identifier,
+            requiresTierReview: next.protection?.requiresTierReview ?? false
+        )
         let impact = old.flatMap { try? next.impact(comparedTo: $0, at: now, clock: env.clock) }
         let skipOnly = old.map { Self.isSkipOnlyChange(from: $0, to: next) } ?? false
         let timeline = old.map { FlintRuleOccurrenceClock.date(for: $0, clock: env.clock) } ?? now
@@ -1702,7 +1852,8 @@ final class FlintRuleArbiter {
             schedule.protection = metadata
             if !schedule.enabled || schedule.validSkippedWindow != storedSkip || storedSkip.end <= timeline {
                 schedule.skippedOccurrence = nil
-                next = schedule as! Rule
+                guard let updated = schedule as? Rule else { return nil }
+                next = updated
             }
         }
         if let window = old?.occurrence(at: now, clock: env.clock), next.enabled {
@@ -1762,13 +1913,16 @@ final class FlintRuleArbiter {
             future.protection?.activityRevision = revision + 1
             if var schedule = future as? FlintScheduleRule {
                 schedule.name = newName
-                future = schedule as! Rule
+                guard let updated = schedule as? Rule else { return nil }
+                future = updated
             } else if var limit = future as? FlintLimitRule {
                 limit.name = newName
-                future = limit as! Rule
+                guard let updated = limit as? Rule else { return nil }
+                future = updated
             } else if var open = future as? FlintOpenLimitRule {
                 open.name = newName
-                future = open as! Rule
+                guard let updated = open as? Rule else { return nil }
+                future = updated
             }
             guard let encoded = try? JSONEncoder().encode(future),
                   let nextFP = try? future.fingerprint(action: pending.action.rawValue) else { return nil }

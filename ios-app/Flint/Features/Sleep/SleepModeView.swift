@@ -601,15 +601,20 @@ final class SleepModeViewModel: ObservableObject {
     private let snapshot: () -> Snapshot?
     private let groups: () -> [FlintAppGroup]
     private let health: () -> FlintArmingHealth.DomainReport?
+    private let cancelQueuedChange: (String, FlintRuleProtection) -> FlintRuleMutationResult
 
     init(controller: SleepModeController = .init(),
          snapshot: @escaping () -> Snapshot? = { FlintSleepRulesController().editorSnapshot() },
          groups: @escaping () -> [FlintAppGroup] = { FlintGroupStore()?.loadAppGroups() ?? [] },
-         health: @escaping () -> FlintArmingHealth.DomainReport? = { FlintGroupStore()?.loadArmingHealth().domains["schedules"] }) {
+         health: @escaping () -> FlintArmingHealth.DomainReport? = { FlintGroupStore()?.loadArmingHealth().domains["schedules"] },
+         cancelQueuedChange: @escaping (String, FlintRuleProtection) -> FlintRuleMutationResult = {
+             FlintSchedulesController().cancelQueuedChange($0, expected: $1)
+         }) {
         self.controller = controller
         self.snapshot = snapshot
         self.groups = groups
         self.health = health
+        self.cancelQueuedChange = cancelQueuedChange
         config = .default // Hidden until a verified snapshot supplies a draft.
         savedGroups = groups()
         adoptedTiers = nil
@@ -678,6 +683,7 @@ final class SleepModeViewModel: ObservableObject {
     }
 
     static let savedConfirmationMessage = "Sleep settings saved."
+    static let canceledQueuedConfirmationMessage = "Queued Sleep change canceled. Current Sleep settings stay active."
 
     private func unconfirmed() -> FlintRuleMutationResult {
         needsReopen = true
@@ -689,8 +695,13 @@ final class SleepModeViewModel: ObservableObject {
     func cancelQueued(_ rule: FlintScheduleRule, expected: FlintRuleProtection) -> Bool {
         if !needsReopen { saveMessage = nil }
         return flow.run(scope: rule.name, operation: { _ in
-            let result = FlintSchedulesController().cancelQueuedChange(rule.id, expected: expected)
-            self.refresh()
+            let result = self.cancelQueuedChange(rule.id, expected)
+            let shouldSync = result.didSave && !self.needsReopen
+            self.savedGroups = self.groups()
+            self.refreshHealth(syncDraft: shouldSync)
+            if shouldSync && !self.readFailed {
+                self.saveMessage = Self.canceledQueuedConfirmationMessage
+            }
             return result
         })
     }
@@ -741,7 +752,7 @@ final class SleepModeViewModel: ObservableObject {
             authorized: AuthorizationCenter.shared.authorizationStatus.flintAllowsScreenTime)
     }
 
-    func refreshHealth() {
+    func refreshHealth(syncDraft: Bool = false) {
         retry.clear()
         guard let snapshot = snapshot() else {
             if !needsReopen { saveMessage = nil }
@@ -758,8 +769,8 @@ final class SleepModeViewModel: ObservableObject {
         }
         armingReport = health()
         effectiveRules = snapshot.rules
-        if !hasDraft { config = snapshot.config }
-        if !needsReopen { adoptTiersInForce(force: !hasDraft) }
+        if !hasDraft || syncDraft { config = snapshot.config }
+        if !needsReopen { adoptTiersInForce(force: !hasDraft || syncDraft) }
         hasDraft = true
     }
 

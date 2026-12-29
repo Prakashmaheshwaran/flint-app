@@ -223,21 +223,23 @@ struct InstagramRegistration {
 import DeviceActivity
 
 extension InstagramRegistration {
-    /// Builds a Gregorian-normalized `DeviceActivitySchedule` preserving `calendar.timeZone`
-    /// so non-Gregorian system calendars never mismatch `FlintActivityDefinition` or drop
-    /// `FlintRemovalGuard` ownership (CORE-P1-1).
+    /// Builds a Gregorian UTC `DeviceActivitySchedule` for finite one-shot intervals so
+    /// non-Gregorian system calendars and DST fall-back repeated hours never collapse
+    /// (`nextInterval == nil`), fire 1h early, or drop `FlintRemovalGuard` ownership
+    /// (`CORE-P1-1`, `REL-B4`).
     static func deviceActivitySchedule(for monitor: Monitor,
                                        calendar: Calendar = .current) -> DeviceActivitySchedule {
         if let interval = monitor.interval {
             let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-            var gregorian = Calendar(identifier: .gregorian)
-            gregorian.timeZone = calendar.timeZone
-            var startComponents = gregorian.dateComponents(fields, from: interval.start)
-            var endComponents = gregorian.dateComponents(fields, from: interval.end)
-            startComponents.calendar = gregorian
-            endComponents.calendar = gregorian
-            startComponents.timeZone = gregorian.timeZone
-            endComponents.timeZone = gregorian.timeZone
+            let gmt = TimeZone(secondsFromGMT: 0)!
+            var utcGregorian = Calendar(identifier: .gregorian)
+            utcGregorian.timeZone = gmt
+            var startComponents = utcGregorian.dateComponents(fields, from: interval.start)
+            var endComponents = utcGregorian.dateComponents(fields, from: interval.end)
+            startComponents.calendar = utcGregorian
+            endComponents.calendar = utcGregorian
+            startComponents.timeZone = gmt
+            endComponents.timeZone = gmt
             return .init(intervalStart: startComponents, intervalEnd: endComponents, repeats: false)
         } else if monitor.daytime {
             return .init(intervalStart: .init(hour: 11, minute: 0),
