@@ -477,7 +477,7 @@ final class FlintHardeningBatch3FPrivacyTests: XCTestCase {
             (.harder, 1, "Harder, 1 minute, ending needs a wait"),
             (.harder, 60, "Harder, 60 minutes, ending needs a wait"),
             (.hardcore, 30, "Hardcore, 30 minutes, runs until the set end"),
-            (.harder, 0, "Harder needs a set length — set Minutes, or this won’t start"),
+            (.harder, 0, "Harder to stop needs a set length — set Minutes, or this won’t start"),
             (.hardcore, 0, "Hardcore needs a set length — set Minutes, or this won’t start"),
             (.easy, -5, "Minutes can’t be negative — set 0 or more"),
             (.hardcore, 1_440, "Minutes can’t exceed \(FlintShortcutsRunner.maxSessionMinutes) — choose a shorter length"),
