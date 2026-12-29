@@ -202,11 +202,21 @@ extension FlintGatedRule {
                 var displayed = FlintRuleOccurrenceClock.display($0, for: self, clock: clock)
                 if window == nil && absoluteWindow == nil && occurrence(at: clock.now(), clock: clock) != nil {
                     if let realign = protection?.postRebootRealign, realign.isValid,
-                       FlintRuleOccurrenceClock.date(for: self, clock: clock) < realign.bridgeEnd,
-                       let bridgeStart = realign.bridgeStart,
-                       bridgeStart <= FlintSessionAutoClearPlan.wholeSecond(atOrAfter: clock.now()),
-                       bridgeStart < displayed.end {
-                        displayed.start = min(displayed.start, bridgeStart)
+                       FlintRuleOccurrenceClock.date(for: self, clock: clock) < realign.bridgeEnd {
+                        if abs(displayed.end.timeIntervalSince(realign.targetMidnight)) <= FlintTimeIntegrity.discontinuityThreshold {
+                            displayed.end = realign.targetMidnight
+                        }
+                        if let bridgeStart = realign.bridgeStart {
+                            let shiftedStart = displayed.end.addingTimeInterval(-realign.targetMidnight.timeIntervalSince(bridgeStart))
+                            if shiftedStart <= FlintSessionAutoClearPlan.wholeSecond(atOrAfter: clock.now()),
+                               shiftedStart < displayed.end {
+                                displayed.start = min(displayed.start, shiftedStart)
+                            } else if displayed.start > clock.now() {
+                                displayed.start = min(displayed.start, clock.now())
+                            }
+                        } else if displayed.start > clock.now() {
+                            displayed.start = min(displayed.start, protection?.timeAnchor?.wall ?? clock.now())
+                        }
                     } else if displayed.start > clock.now() {
                         displayed.start = min(displayed.start, protection?.timeAnchor?.wall ?? clock.now())
                     }

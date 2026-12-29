@@ -67,7 +67,8 @@ public enum FlintRemovalGuard {
               owner.passRecovered != nil,
               owner.postRebootHoldRemaining.isFinite,
               owner.postRebootHoldRemaining >= 0,
-              owner.postRebootHoldRemaining <= FlintProtectionConstants.maximumOccurrenceDuration else { return false }
+              owner.postRebootHoldRemaining <= FlintProtectionConstants.maximumOccurrenceDuration,
+              owner.postRebootHoldRemaining == 0 || cause.kind == .timeLimit || cause.kind == .openLimit else { return false }
         if let end = cause.end, !end.timeIntervalSince1970.isFinite { return false }
         if let end = owner.logicalEnd {
             guard end.wall.timeIntervalSince1970.isFinite, end.monotonic.isFinite,

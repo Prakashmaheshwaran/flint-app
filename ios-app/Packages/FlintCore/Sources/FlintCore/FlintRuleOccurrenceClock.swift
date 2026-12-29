@@ -212,14 +212,24 @@ enum FlintRuleOccurrenceClock {
                     // `realign.targetMidnight + overshoot` via `date(for:clock:)`.
                     metadata.postRebootRealign = nil
                     metadata.rebootedInPeriod = false
-                } else if elapsed >= 1 {
-                    realign.holdRemaining = max(0, realign.holdRemaining - elapsed)
-                    metadata.postRebootRealign = realign
                 } else {
-                    // Sub-second refresh during active hold: keep anchor and hold intact so
-                    // read-only refreshes cannot double-decrement `holdRemaining`.
-                    rule.protection = metadata
-                    return note
+                    if realign.bridgeStart == nil {
+                        let inferredStart = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: clock.now())
+                        if inferredStart < realign.targetMidnight {
+                            realign.bridgeStart = inferredStart
+                        }
+                    }
+                    if elapsed >= 1 {
+                        realign.holdRemaining = max(0, realign.holdRemaining - elapsed)
+                        metadata.postRebootRealign = realign
+                    } else {
+                        // Sub-second refresh during active hold: keep anchor and hold intact so
+                        // read-only refreshes cannot double-decrement `holdRemaining`, while
+                        // persisting any one-time legacy `bridgeStart` backfill.
+                        metadata.postRebootRealign = realign
+                        rule.protection = metadata
+                        return note
+                    }
                 }
             } else if metadata.rebootedInPeriod,
                       metadata.postRebootRealign == nil,

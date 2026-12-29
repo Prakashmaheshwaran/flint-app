@@ -879,9 +879,9 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
             "B4-P1-1: schedule must not shift second-by-second during hold"
         )
 
-        let sessionStore = FlintGroupStore(projectionDefaults: h.defaults)
+        let (guardEnv, sessionStore) = try makeDefaultsBackedGuardEnvironment(for: h)
         let owners = try XCTUnwrap(FlintRemovalGuardInventory.load(
-            environment: h.environment,
+            environment: guardEnv,
             store: sessionStore,
             clock: h.clock
         ))
@@ -895,6 +895,14 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
         } else {
             XCTFail("B4-P2-2: expected Removal Guard preference deferral until Dec 31 00:00Z")
         }
+        if case let .deferUntil(deferredAllFinite) = FlintRemovalGuard.decidePreferenceChange(
+            to: false, owners: owners, clock: h.clock, scope: .allFiniteActiveBlocks
+        ) {
+            XCTAssertEqual(deferredAllFinite.timeIntervalSince(expectedMidnight), 0, accuracy: 1.0,
+                           "B4-P2-2: allFiniteActiveBlocks preference deferral must match true bridge end")
+        } else {
+            XCTFail("B4-P2-2: expected allFiniteActiveBlocks preference deferral until Dec 31 00:00Z")
+        }
         XCTAssertEqual(
             try XCTUnwrap(owners.first?.logicalEnd?.wall).timeIntervalSince(expectedMidnight),
             0,
@@ -902,7 +910,7 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
             "B4-P2-2: FlintRemovalGuard logicalEnd must include remainingPostRebootHold"
         )
 
-        let deletionState = FlintRuleDeletionGuard.locked(h.environment)
+        let deletionState = FlintRuleDeletionGuard.locked(guardEnv)
         guard case let .blocked(blockers, nextOpportunity, hasOpenEnded) = deletionState else {
             return XCTFail("B4-P2-2: expected Deletion Guard .blocked during PostRebootRealign, got \(deletionState)")
         }
@@ -1190,5 +1198,384 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
         XCTAssertFalse(restored.protection?.rebootedInPeriod ?? true)
         XCTAssertTrue(restored.registration(clock: h.clock).schedule.repeats,
                       "B4-P2-3: repeating 00:00->23:59:59 carrier must be restored after queued edit + bridge")
+    }
+
+    // MARK: - Batch 4 v3 Blocker Regressions (B4V2-P1-1, B4V2-P1-2, B4V2-P2-1, P3)
+
+    private func makeDefaultsBackedGuardEnvironment(
+        for h: RuleHarness,
+        ledgerDirName: String = "ledger-defaults-backed"
+    ) throws -> (env: FlintRuleReloadEnvironment, store: FlintGroupStore) {
+        let ledger = FlintProtectionLedger(
+            directory: h.directory.appendingPathComponent(ledgerDirName),
+            clock: h.clock,
+            initializedMarker: { h.defaults.object(forKey: FlintProtectionLedger.initializedMarkerKey) as? Date },
+            setInitializedMarker: { h.defaults.set($0, forKey: FlintProtectionLedger.initializedMarkerKey) }
+        )
+        _ = try ledger.read().get()
+        var env = h.environment
+        env.ledger = { ledger }
+        let store = FlintGroupStore(projectionDefaults: h.defaults)
+        XCTAssertTrue(store.isProtectionStateReadable(),
+                      "B4V2-P1-1: defaults-backed initialized ledger must make FlintGroupStore.isProtectionStateReadable() true")
+        return (env, store)
+    }
+
+    /// B4V2-P2-1: `+100µs` / `-200µs` wall-vs-monotonic jitter during `PostRebootRealign` must
+    /// snap `displayed.end` back to `realign.targetMidnight` (`00:00:00`) so `reload()` performs
+    /// 0 re-registrations and `FlintRemovalGuard` stays `.observed` and `.deny`.
+    func testB4V2_P2_1_PostRebootRealignWallMonotonicJitterDoesNotChurnOrStallRemovalGuard() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let day1At10 = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00Z")!
+        h.now = day1At10
+        h.monotonic = 1_000
+        h.boot = "boot-1"
+
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [try fictionalRuleToken("b4v2-p2-1-jitter")]
+
+        let hcConsentID = UUID()
+        let allFiniteConsentID = UUID()
+        var rule = FlintLimitRule(
+            id: "lim-b4v2-jitter", name: "Jitter Limit", thresholdMinutes: 15,
+            selection: selection, breakLevel: .hardcore,
+            protection: .init(timeZoneID: "UTC")
+        )
+        rule.protection?.removalGuard = true
+        rule.protection?.hardcoreGeneration = hcConsentID
+        rule.protection?.allFiniteGuard = allFiniteConsentID
+        let installed = h.install(rule)
+        h.center.held[.init(installed.activityName)] = installed.registration(clock: h.clock)
+
+        // 8h reboot -> Dec 28 18:00:00Z (boot-2, mono=10).
+        h.now = day1At10.addingTimeInterval(8 * 3600)
+        h.monotonic = 10
+        h.boot = "boot-2"
+        let afterReboot = try XCTUnwrap(h.environment.observedRules(FlintLimitRule.self)?.first)
+        h.center.held[.init(afterReboot.activityName)] = afterReboot.registration(clock: h.clock)
+
+        // 14h05m monotonic uptime -> Dec 29 08:05:00Z (PostRebootRealign bridge starts -> Dec 31 00:00:00Z).
+        h.advance(14 * 3600 + 300)
+        let hcPref = FlintRemovalGuardPreference.Store(defaults: h.defaults, key: FlintRemovalGuardPreference.key)
+        try hcPref.save(.init(enabled: true, disclosedAt: day1At10, disclosureVersion: 1, consentID: hcConsentID))
+        let allFinitePref = FlintRemovalGuardPreference.Store(defaults: h.defaults, key: FlintRemovalGuardPreference.allActiveBlocksKey)
+        try allFinitePref.save(.init(enabled: true, disclosedAt: day1At10, disclosureVersion: 1, consentID: allFiniteConsentID))
+
+        let (guardEnv, sessionStore) = try makeDefaultsBackedGuardEnvironment(for: h)
+        let controller = FlintLimitsController(environment: guardEnv)
+        controller.reload()
+
+        let atBridgeStart = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        let initialSchedule = try XCTUnwrap(h.center.held[.init(atBridgeStart.activityName)]?.schedule)
+        XCTAssertEqual(initialSchedule.intervalEnd.hour, 0)
+        XCTAssertEqual(initialSchedule.intervalEnd.minute, 0)
+        XCTAssertEqual(initialSchedule.intervalEnd.second, 0)
+        let startsAfterBridgeInit = h.center.starts.count
+
+        // +100µs positive wall-vs-monotonic jitter at T+14m: must NOT round intervalEnd up to 00:00:01!
+        h.now = h.now.addingTimeInterval(14 * 60 + 0.0001)
+        h.monotonic += 14 * 60
+        controller.reload()
+        XCTAssertEqual(h.center.starts.count, startsAfterBridgeInit,
+                       "B4V2-P2-1: +100us wall-vs-monotonic jitter must cause 0 re-registrations")
+        let schedPlus100 = try XCTUnwrap(h.center.held[.init(atBridgeStart.activityName)]?.schedule)
+        XCTAssertEqual(schedPlus100.intervalEnd.second, 0)
+        XCTAssertTrue(FlintActivityDefinition.schedulesMatch(schedPlus100, initialSchedule))
+
+        let ownersPlus100 = try XCTUnwrap(FlintRemovalGuardInventory.load(
+            environment: guardEnv, store: sessionStore, clock: h.clock
+        ))
+        XCTAssertEqual(ownersPlus100.count, 1)
+        XCTAssertEqual(ownersPlus100.first?.registration, .observed,
+                       "B4V2-P2-1: +100us jitter must keep Removal Guard .observed (not .pendingRepair)")
+        XCTAssertEqual(FlintRemovalGuard.decide(owners: ownersPlus100, clock: h.clock), .deny,
+                       "B4V2-P2-1: +100us jitter must keep FlintRemovalGuard.decide == .deny")
+
+        // Oscillate to -200µs negative wall-vs-monotonic jitter at T+15m: must still stay 00:00:00 with 0 re-registrations.
+        h.now = h.now.addingTimeInterval(60 - 0.0003)
+        h.monotonic += 60
+        controller.reload()
+        XCTAssertEqual(h.center.starts.count, startsAfterBridgeInit,
+                       "B4V2-P2-1: -200us wall-vs-monotonic jitter oscillation must cause 0 re-registrations")
+        let schedMinus200 = try XCTUnwrap(h.center.held[.init(atBridgeStart.activityName)]?.schedule)
+        XCTAssertEqual(schedMinus200.intervalEnd.second, 0)
+        XCTAssertTrue(FlintActivityDefinition.schedulesMatch(schedMinus200, initialSchedule))
+
+        let ownersMinus200 = try XCTUnwrap(FlintRemovalGuardInventory.load(
+            environment: guardEnv, store: sessionStore, clock: h.clock
+        ))
+        XCTAssertEqual(ownersMinus200.first?.registration, .observed,
+                       "B4V2-P2-1: -200us jitter must keep Removal Guard .observed")
+        XCTAssertEqual(FlintRemovalGuard.decide(owners: ownersMinus200, clock: h.clock), .deny,
+                       "B4V2-P2-1: -200us jitter must keep FlintRemovalGuard.decide == .deny")
+    }
+
+    /// B4V2-P1-2: `-10h` and `-48h` backward wall jumps during `PostRebootRealign` must shift
+    /// `[intervalStart, intervalEnd]` once in lockstep and perform 0 extra re-registrations across
+    /// subsequent `FlintLimitsController.reload()` calls.
+    func testB4V2_P1_2_PostRebootRealignBackwardWallJumpKeepsBridgeWindowImmutable() throws {
+        for jumpHours in [10.0, 48.0] {
+            let h = try RuleHarness(); defer { h.clean() }
+            let day1At10 = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00Z")!
+            h.now = day1At10
+            h.monotonic = 1_000
+            h.boot = "boot-1"
+
+            var selection = FamilyActivitySelection()
+            selection.applicationTokens = [try fictionalRuleToken("b4v2-p1-2-back-\(Int(jumpHours))")]
+            let installed = h.install(FlintLimitRule(
+                id: "lim-b4v2-back-\(Int(jumpHours))", name: "Back Jump Limit", thresholdMinutes: 15,
+                selection: selection, breakLevel: .hardcore,
+                protection: .init(timeZoneID: "UTC")
+            ))
+            h.center.held[.init(installed.activityName)] = installed.registration(clock: h.clock)
+
+            // 8h reboot -> Dec 28 18:00:00Z (boot-2, mono=10), then 14h05m -> Dec 29 08:05:00Z.
+            h.now = day1At10.addingTimeInterval(8 * 3600)
+            h.monotonic = 10
+            h.boot = "boot-2"
+            let afterReboot = try XCTUnwrap(h.environment.observedRules(FlintLimitRule.self)?.first)
+            h.center.held[.init(afterReboot.activityName)] = afterReboot.registration(clock: h.clock)
+            h.advance(14 * 3600 + 300)
+
+            let controller = FlintLimitsController(environment: h.environment)
+            controller.reload()
+            let bridgeRule = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+            XCTAssertNotNil(bridgeRule.protection?.postRebootRealign?.bridgeStart)
+
+            // Backward wall jump (-10h or -48h) on same boot with elapsed == 0 (< 1).
+            h.now = h.now.addingTimeInterval(-jumpHours * 3600)
+            controller.reload()
+
+            let afterJumpSchedule = try XCTUnwrap(h.center.held[.init(bridgeRule.activityName)]?.schedule)
+            let startAfterJump = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: afterJumpSchedule.intervalStart))
+            let endAfterJump = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: afterJumpSchedule.intervalEnd))
+            XCTAssertLessThanOrEqual(
+                startAfterJump, h.now,
+                "B4V2-P1-2 (-\(Int(jumpHours))h): intervalStart must not sit in the future after backward wall jump"
+            )
+            XCTAssertEqual(
+                endAfterJump.timeIntervalSince(startAfterJump),
+                39 * 3600 + 55 * 60,
+                accuracy: 1.0,
+                "B4V2-P1-2 (-\(Int(jumpHours))h): [start, end] must shift in lockstep preserving exact bridge span"
+            )
+            let startsAfterJump = h.center.starts.count
+
+            // Subsequent reloads at +14m and +28m MUST perform 0 extra re-registrations!
+            h.advance(14 * 60)
+            controller.reload()
+            XCTAssertEqual(
+                h.center.starts.count, startsAfterJump,
+                "B4V2-P1-2 (-\(Int(jumpHours))h): +14m reload after backward jump must cause 0 extra re-registrations"
+            )
+            let sched14 = try XCTUnwrap(h.center.held[.init(bridgeRule.activityName)]?.schedule)
+            XCTAssertTrue(FlintActivityDefinition.schedulesMatch(sched14, afterJumpSchedule))
+
+            h.advance(14 * 60)
+            controller.reload()
+            XCTAssertEqual(
+                h.center.starts.count, startsAfterJump,
+                "B4V2-P1-2 (-\(Int(jumpHours))h): +28m reload after backward jump must cause 0 extra re-registrations"
+            )
+            let sched28 = try XCTUnwrap(h.center.held[.init(bridgeRule.activityName)]?.schedule)
+            XCTAssertTrue(FlintActivityDefinition.schedulesMatch(sched28, afterJumpSchedule))
+        }
+    }
+
+    /// B4V2-P1-2: Legacy persisted `PostRebootRealign` (`bridgeStart == nil`) must backfill
+    /// `bridgeStart` once on first observation (including `elapsed < 1`) and stay stable with 0
+    /// extra re-registrations on subsequent `reload()` calls.
+    func testB4V2_P1_2_LegacyNilBridgeStartBackfillsOnceAndStaysStable() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let day1At10 = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00Z")!
+        h.now = day1At10
+        h.monotonic = 1_000
+        h.boot = "boot-1"
+
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [try fictionalRuleToken("b4v2-p1-2-legacy")]
+        let installed = h.install(FlintLimitRule(
+            id: "lim-b4v2-legacy", name: "Legacy Realign Limit", thresholdMinutes: 15,
+            selection: selection, breakLevel: .hardcore,
+            protection: .init(timeZoneID: "UTC")
+        ))
+        h.center.held[.init(installed.activityName)] = installed.registration(clock: h.clock)
+
+        // Enter PostRebootRealign at Dec 29 08:05:00Z.
+        h.now = day1At10.addingTimeInterval(8 * 3600)
+        h.monotonic = 10
+        h.boot = "boot-2"
+        let afterReboot = try XCTUnwrap(h.environment.observedRules(FlintLimitRule.self)?.first)
+        h.center.held[.init(afterReboot.activityName)] = afterReboot.registration(clock: h.clock)
+        h.advance(14 * 3600 + 300)
+
+        let controller = FlintLimitsController(environment: h.environment)
+        controller.reload()
+
+        // Simulate a legacy v1 record decoded without `bridgeStart` (bridgeStart == nil).
+        var legacyRule = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        var legacyRealign = try XCTUnwrap(legacyRule.protection?.postRebootRealign)
+        let expectedBridgeStart = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: h.now)
+        legacyRealign.bridgeStart = nil
+        legacyRule.protection?.postRebootRealign = legacyRealign
+        XCTAssertTrue(FlintDesiredRules.save([legacyRule], key: FlintLimitRule.domain, to: h.defaults))
+        XCTAssertNil(try XCTUnwrap(h.load(FlintLimitRule.self).first).protection?.postRebootRealign?.bridgeStart)
+
+        // First reload with elapsed == 0 (< 1) must backfill & persist bridgeStart once.
+        controller.reload()
+        let backfilled = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        XCTAssertEqual(
+            backfilled.protection?.postRebootRealign?.bridgeStart,
+            expectedBridgeStart,
+            "B4V2-P1-2: legacy nil bridgeStart must be backfilled and persisted on first observe (even when elapsed < 1)"
+        )
+        let scheduleAfterBackfill = try XCTUnwrap(h.center.held[.init(backfilled.activityName)]?.schedule)
+        let startsAfterBackfill = h.center.starts.count
+
+        // Subsequent reloads at +14m and +28m MUST perform 0 extra re-registrations.
+        h.advance(14 * 60)
+        controller.reload()
+        XCTAssertEqual(h.center.starts.count, startsAfterBackfill,
+                       "B4V2-P1-2: +14m reload after legacy backfill must perform 0 extra re-registrations")
+        let sched14 = try XCTUnwrap(h.center.held[.init(backfilled.activityName)]?.schedule)
+        XCTAssertTrue(FlintActivityDefinition.schedulesMatch(sched14, scheduleAfterBackfill))
+
+        h.advance(14 * 60)
+        controller.reload()
+        XCTAssertEqual(h.center.starts.count, startsAfterBackfill,
+                       "B4V2-P1-2: +28m reload after legacy backfill must perform 0 extra re-registrations")
+        let sched28 = try XCTUnwrap(h.center.held[.init(backfilled.activityName)]?.schedule)
+        XCTAssertTrue(FlintActivityDefinition.schedulesMatch(sched28, scheduleAfterBackfill))
+    }
+
+    /// B4V2-P1-1 + P3: Verify Removal Guard ordinary `26h` cap, invalid `postRebootHoldRemaining`
+    /// rejection, `48h59m30s` Fall-Back DST bridge acceptance, `>52h` fail-closed bound, and
+    /// non-daily-limit `postRebootHoldRemaining > 0` fail-closed tightening.
+    func testB4V2_P1_1_And_P3_RemovalGuardPostRebootHoldBoundsDSTAndNonDailyFailClosed() throws {
+        let baseWall = ISO8601DateFormatter().date(from: "2026-12-29T08:05:00Z")!
+        let baseMono: TimeInterval = 5_000
+        let baseClock = FlintClock(
+            now: { baseWall },
+            monotonic: { baseMono },
+            bootSessionID: { "boot-1" },
+            calendar: { self.makeCalendar(.gregorian, tzID: "UTC") }
+        )
+
+        func makeOwner(
+            kind: FlintCauseState.Kind,
+            remaining: TimeInterval,
+            holdRemaining: TimeInterval,
+            nowWall: Date = baseWall,
+            nowMono: TimeInterval = baseMono
+        ) -> FlintRemovalGuardOwner {
+            let endWall = nowWall.addingTimeInterval(remaining)
+            let cause = FlintCauseState(
+                causeID: "owner-\(kind.rawValue)",
+                occurrenceID: "occ-1",
+                revision: 1,
+                kind: kind,
+                tier: .hardcore,
+                isActive: true,
+                end: endWall
+            )
+            return FlintRemovalGuardOwner(
+                cause: cause,
+                registration: .observed,
+                removalGuard: true,
+                logicalEnd: .init(wall: endWall, monotonic: nowMono + remaining, bootID: "boot-1"),
+                timeKnown: true,
+                passRecovered: false,
+                allFiniteGuard: UUID(),
+                hardcoreGeneration: UUID(),
+                postRebootHoldRemaining: holdRemaining
+            )
+        }
+
+        // 1. Ordinary 26h cap strictly preserved when postRebootHoldRemaining == 0.
+        let ordinaryAt26h = makeOwner(kind: .timeLimit, remaining: 26 * 3600, holdRemaining: 0)
+        XCTAssertEqual(FlintRemovalGuard.decide(owners: [ordinaryAt26h], clock: baseClock), .deny)
+
+        let ordinaryOver26h = makeOwner(kind: .timeLimit, remaining: 26 * 3600 + 1, holdRemaining: 0)
+        XCTAssertEqual(FlintRemovalGuard.decide(owners: [ordinaryOver26h], clock: baseClock), .keep,
+                       "B4V2-P1-1: ordinary owner with 26h + 1s remaining must fail closed (.keep)")
+        XCTAssertEqual(
+            FlintRemovalGuard.decidePreferenceChange(to: false, owners: [ordinaryOver26h], clock: baseClock),
+            .deny(.stateUnavailable)
+        )
+
+        // 2. Invalid postRebootHoldRemaining (-1, .nan, .infinity, -.infinity, 26h + 1s) fail closed.
+        let invalidHolds: [TimeInterval] = [-1, .nan, .infinity, -.infinity, 26 * 3600 + 1]
+        for badHold in invalidHolds {
+            for kind in [FlintCauseState.Kind.timeLimit, .openLimit] {
+                let badOwner = makeOwner(kind: kind, remaining: 3_600, holdRemaining: badHold)
+                XCTAssertEqual(
+                    FlintRemovalGuard.decide(owners: [badOwner], clock: baseClock), .keep,
+                    "B4V2-P1-1: invalid postRebootHoldRemaining (\(badHold)) on \(kind) must fail closed"
+                )
+                XCTAssertEqual(
+                    FlintRemovalGuard.decidePreferenceChange(to: false, owners: [badOwner], clock: baseClock),
+                    .deny(.stateUnavailable),
+                    "B4V2-P1-1: invalid postRebootHoldRemaining (\(badHold)) preference change must fail closed"
+                )
+            }
+        }
+
+        // 3. 48h59m30s Fall-Back DST bridge (America/New_York: 2026-10-31 00:00:30 EDT -> 2026-11-02 00:00:00 EST).
+        let nycCal = makeCalendar(.gregorian, tzID: "America/New_York")
+        let dstStart = ISO8601DateFormatter().date(from: "2026-10-31T04:00:30Z")! // 2026-10-31 00:00:30 EDT
+        let dstTarget = ISO8601DateFormatter().date(from: "2026-11-02T05:00:00Z")! // 2026-11-02 00:00:00 EST
+        let dstSpan = dstTarget.timeIntervalSince(dstStart) // 48h59m30s = 176,370s (23h59m30s hold + 25h DST bridge day)
+        XCTAssertEqual(dstSpan, 48 * 3600 + 59 * 60 + 30, accuracy: 0.001)
+        let dstHold: TimeInterval = 23 * 3600 + 59 * 60 + 30
+        let dstClock = FlintClock(
+            now: { dstStart },
+            monotonic: { baseMono },
+            bootSessionID: { "boot-1" },
+            calendar: { nycCal }
+        )
+        for kind in [FlintCauseState.Kind.timeLimit, .openLimit] {
+            let dstOwner = makeOwner(kind: kind, remaining: dstSpan, holdRemaining: dstHold, nowWall: dstStart, nowMono: baseMono)
+            XCTAssertEqual(FlintRemovalGuard.decide(owners: [dstOwner], clock: dstClock), .deny,
+                           "B4V2-P1-1: 48h59m30s Fall-Back DST bridge on \(kind) must stay .deny")
+            if case let .deferUntil(deferredUntil) = FlintRemovalGuard.decidePreferenceChange(
+                to: false, owners: [dstOwner], clock: dstClock, scope: .allFiniteActiveBlocks
+            ) {
+                XCTAssertEqual(deferredUntil.timeIntervalSince(dstTarget), 0, accuracy: 1.0)
+            } else {
+                XCTFail("B4V2-P1-1: expected .deferUntil(dstTarget) for 48h59m30s Fall-Back DST bridge on \(kind)")
+            }
+        }
+
+        // > 52h even with max 26h hold fails closed.
+        let over52h = makeOwner(kind: .timeLimit, remaining: 52 * 3600 + 1, holdRemaining: 26 * 3600)
+        XCTAssertEqual(FlintRemovalGuard.decide(owners: [over52h], clock: baseClock), .keep,
+                       "B4V2-P1-1: >52h remaining even with 26h hold must fail closed")
+        XCTAssertEqual(
+            FlintRemovalGuard.decidePreferenceChange(to: false, owners: [over52h], clock: baseClock),
+            .deny(.stateUnavailable)
+        )
+
+        // 4. P3 tightening: non-daily-limit owners with postRebootHoldRemaining > 0 must fail closed.
+        let nonDailyKinds: [FlintCauseState.Kind] = [.session, .pomodoro, .recurringSchedule, .oneShotSchedule, .sleep]
+        for nonDaily in nonDailyKinds {
+            let invalidNonDaily = makeOwner(kind: nonDaily, remaining: 3_600, holdRemaining: 3_600)
+            XCTAssertEqual(
+                FlintRemovalGuard.decide(owners: [invalidNonDaily], clock: baseClock), .keep,
+                "P3: non-daily-limit owner (\(nonDaily)) with postRebootHoldRemaining > 0 must fail closed"
+            )
+            XCTAssertEqual(
+                FlintRemovalGuard.decidePreferenceChange(to: false, owners: [invalidNonDaily], clock: baseClock),
+                .deny(.stateUnavailable),
+                "P3: non-daily-limit owner (\(nonDaily)) with postRebootHoldRemaining > 0 must deny preference change"
+            )
+        }
+        for dailyKind in [FlintCauseState.Kind.timeLimit, .openLimit] {
+            let validDaily = makeOwner(kind: dailyKind, remaining: 3_600, holdRemaining: 3_600)
+            XCTAssertEqual(
+                FlintRemovalGuard.decide(owners: [validDaily], clock: baseClock), .deny,
+                "P3: daily-limit owner (\(dailyKind)) with valid postRebootHoldRemaining > 0 must stay .deny"
+            )
+        }
     }
 }
