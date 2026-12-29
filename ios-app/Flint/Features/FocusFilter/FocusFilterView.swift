@@ -14,6 +14,12 @@ struct FocusFilterView: View {
 
     private var availableGroups: [FlintAppGroup] { savedGroups ?? [] }
 
+    static let durationRange: ClosedRange<Int> = 15...1435
+    static let setupStepsAccessibilityLabel =
+        "Open Settings, then Focus, pick a Focus, then Add Filter, then Flint."
+    static let setupFooterAccessibilityLabel =
+        "These defaults apply to new filters. Edit existing filters in Settings, then Focus."
+
     static func showsUnavailableSavedGroupTag(appGroupID: String?, savedGroups: [FlintAppGroup]?) -> Bool {
         guard let id = appGroupID else { return false }
         guard let groups = savedGroups else { return true }
@@ -41,6 +47,11 @@ struct FocusFilterView: View {
         }
         return "New Focus filters start from this preset; you can override it per-Focus in "
             + "Settings → Focus."
+    }
+
+    static func groupFooterAccessibilityLabel(appGroupID: String?, savedGroups: [FlintAppGroup]?) -> String {
+        groupFooter(appGroupID: appGroupID, savedGroups: savedGroups)
+            .replacingOccurrences(of: "Settings → Focus", with: "Settings, then Focus")
     }
 
     static func strictnessFooter(for breakLevel: BreakLevel) -> String {
@@ -122,6 +133,10 @@ struct FocusFilterView: View {
                 Text(Self.groupFooter(appGroupID: config.appGroupID, savedGroups: savedGroups))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Self.groupFooterAccessibilityLabel(
+                        appGroupID: config.appGroupID,
+                        savedGroups: savedGroups
+                    ))
             }
 
             Section {
@@ -142,7 +157,7 @@ struct FocusFilterView: View {
                     RuleCountControl(
                         title: "Block duration",
                         value: $config.durationMinutes,
-                        range: 15...1440,
+                        range: Self.durationRange,
                         unit: .minutes,
                         step: 15
                     )
@@ -164,6 +179,7 @@ struct FocusFilterView: View {
                         .font(FlintFont.text(13, relativeTo: .footnote))
                         .foregroundStyle(FlintBrand.bone)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(Self.setupStepsAccessibilityLabel)
                 }
                 .padding(.vertical, 2)
             } header: {
@@ -172,6 +188,7 @@ struct FocusFilterView: View {
                 Text("These defaults apply to new filters. Edit existing filters in Settings → Focus.")
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Self.setupFooterAccessibilityLabel)
             }
         }
         // .flintForm() already applies .flintTabBarInset() for floating tab bar clearance.

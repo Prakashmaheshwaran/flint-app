@@ -69,7 +69,7 @@ private struct DynamicIslandExpandedLeadingView: View {
                         .minimumScaleFactor(0.8)
                 } icon: {
                     Image(systemName: "flame.fill")
-                        .foregroundStyle(FlintBrand.ember)
+                        .foregroundStyle(FlintBrand.emberText)
                         .accessibilityHidden(true)
                 }
             } else if resting {
@@ -102,7 +102,7 @@ private struct DynamicIslandExpandedLeadingView: View {
                         .privacySensitive()
                 } icon: {
                     Image(systemName: "flame.fill")
-                        .foregroundStyle(FlintBrand.ember)
+                        .foregroundStyle(FlintBrand.emberText)
                         .accessibilityHidden(true)
                 }
             }
@@ -112,8 +112,7 @@ private struct DynamicIslandExpandedLeadingView: View {
     }
 
     private var iconTint: Color {
-        if isPrivacyRedacted { return FlintBrand.ember }
-        return state.isEmergencyRecovery ? FlintBrand.emberText : FlintBrand.ember
+        FlintBrand.emberText
     }
 }
 
@@ -245,7 +244,7 @@ private struct DynamicIslandCompactLeadingView: View {
         case "key.viewfinder": return FlintBrand.emberText
         case "pause.circle.fill": return FlintBrand.mist
         case "questionmark": return FlintBrand.bone
-        default: return FlintBrand.ember
+        default: return FlintBrand.emberText
         }
     }
 }
@@ -314,7 +313,7 @@ private struct DynamicIslandMinimalView: View {
         case "key.viewfinder": return FlintBrand.emberText
         case "pause.circle.fill": return FlintBrand.mist
         case "questionmark": return FlintBrand.bone
-        default: return FlintBrand.ember
+        default: return FlintBrand.emberText
         }
     }
 }

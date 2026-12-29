@@ -165,7 +165,7 @@ final class FlintStatusIntentAndReapplyTests: XCTestCase {
         )
         XCTAssertFalse(shortTitleKeys.contains("Check Focus Status"))
         XCTAssertFalse(GetFocusStatusIntent.openAppWhenRun)
-        XCTAssertEqual(GetFocusStatusIntent.authenticationPolicy, .alwaysAllowed)
+        XCTAssertEqual(GetFocusStatusIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
         if #available(iOS 17.0, *) {
             XCTAssertTrue(GetFocusStatusIntent.isDiscoverable)
         }

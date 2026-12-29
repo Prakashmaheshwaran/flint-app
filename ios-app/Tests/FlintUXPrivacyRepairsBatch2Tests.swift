@@ -33,7 +33,9 @@ final class FlintUXPrivacyRepairsBatch2Tests: XCTestCase {
         XCTAssertEqual(passModel.status, .pass)
         XCTAssertTrue(FlintGlanceWidgetView.isTitlePrivacySensitive(.pass))
         XCTAssertTrue(FlintGlanceWidgetView.isTitlePrivacySensitive(.suspended))
-        XCTAssertFalse(FlintGlanceWidgetView.isTitlePrivacySensitive(.enforcing))
+        XCTAssertTrue(FlintGlanceWidgetView.isTitlePrivacySensitive(.enforcing))
+        XCTAssertTrue(FlintGlanceWidgetView.isTitlePrivacySensitive(.armed))
+        XCTAssertTrue(FlintGlanceWidgetView.isTitlePrivacySensitive(.degraded))
         XCTAssertFalse(FlintGlanceWidgetView.isTitlePrivacySensitive(.idle))
 
         for family in [WidgetFamily.accessoryInline, .accessoryCircular, .accessoryRectangular] {
@@ -128,7 +130,9 @@ final class FlintUXPrivacyRepairsBatch2Tests: XCTestCase {
 
             XCTAssertEqual(
                 FlintGlanceWidgetView.homeAccessibility(for: model, privacyRedacted: false),
-                .combineChildren
+                .ignoreChildren(
+                    label: FlintGlanceWidgetView.homeAccessibilityLabel(for: model, privacyRedacted: false)
+                )
             )
         }
 

@@ -308,7 +308,7 @@ struct GetFocusStatusIntent: AppIntent {
         "Checks whether a Flint focus session, break, or Emergency Pass recovery is running without changing any rules."
     )
     static var openAppWhenRun = false
-    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     func perform() async throws -> some IntentResult & ReturnsValue<FlintFocusStatusEntity> & ProvidesDialog {
         let snapshot = try FlintFocusStatusSnapshot.read()

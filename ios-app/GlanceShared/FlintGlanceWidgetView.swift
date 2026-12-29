@@ -20,51 +20,121 @@ struct FlintGlanceWidgetView: View {
     private var isPrivacyRedacted: Bool { redactionReasons.contains(.privacy) }
 
     enum HomeAccessibilityBehavior: Equatable {
-        case combineChildren
         case ignoreChildren(label: String)
     }
 
     static func isTitlePrivacySensitive(_ status: FlintGlancePresentation.Status) -> Bool {
-        status == .pass || status == .suspended
+        switch status {
+        case .pass, .suspended, .degraded, .enforcing, .armed:
+            return true
+        case .idle, .saved, .unavailable, .stale, .expired:
+            return false
+        }
+    }
+
+    static func isTitlePrivacySensitive(for model: FlintGlancePresentation) -> Bool {
+        isTitlePrivacySensitive(model.status) || (model.status == .idle && model.phaseSummary != nil)
     }
 
     static func homeAccessibility(
         for model: FlintGlancePresentation,
         privacyRedacted: Bool
     ) -> HomeAccessibilityBehavior {
+        .ignoreChildren(label: homeAccessibilityLabel(for: model, privacyRedacted: privacyRedacted))
+    }
+
+    static func homeAccessibilityLabel(
+        for model: FlintGlancePresentation,
+        privacyRedacted: Bool,
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
         if privacyRedacted {
-            return .ignoreChildren(label: redactedAccessibilityLabel)
+            return redactedAccessibilityLabel
         }
-        return .combineChildren
+        let resolvedCalendar = resolvedCalendar(calendar: calendar, timeZone: timeZone)
+        let resolvedZone = resolvedCalendar.timeZone
+        var parts = ["Flint. \(model.spokenTitle)."]
+        if let phase = model.spokenPhaseSummary {
+            parts.append("\(phase).")
+        }
+        if let cause = model.spokenCauseSummary {
+            parts.append("\(cause).")
+        }
+        if let end = model.countdownEnd {
+            if model.plannedEnd == end {
+                parts.append("Ends \(spokenAt(end, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+            } else {
+                parts.append("Check in by \(spokenTime(end, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+                if let planned = model.plannedEnd, planned != end {
+                    parts.append("Ends \(spokenAt(planned, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+                }
+            }
+        } else if let planned = model.plannedEnd {
+            parts.append("Ends \(spokenAt(planned, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+        }
+        if let start = model.nextStart {
+            let formatted = spokenWeekdayTime(start, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)
+            if let nextName = model.nextName {
+                parts.append("Next, \(nextName), \(formatted).")
+            } else {
+                parts.append("Next, \(formatted).")
+            }
+        } else {
+            parts.append("Next: open Flint to check.")
+        }
+        parts.append("Focused today: \(model.spokenHistoryValue).")
+        if let note = model.spokenHistoryNote, note != "In progress, as of update" {
+            parts.append("\(note).")
+        }
+        if let checked = model.checkedAt {
+            let checkedText = clockTime(checked, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)
+            parts.append("Checked at \(checkedText).")
+        } else {
+            parts.append("Open Flint.")
+        }
+        return parts.joined(separator: " ")
     }
 
     static func accessoryAccessibilityLabel(
         for model: FlintGlancePresentation,
         family: WidgetFamily,
-        privacyRedacted: Bool
+        privacyRedacted: Bool,
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
     ) -> String {
         if privacyRedacted {
             return redactedAccessibilityLabel
         }
+        let resolvedCalendar = resolvedCalendar(calendar: calendar, timeZone: timeZone)
+        let resolvedZone = resolvedCalendar.timeZone
         switch family {
         case .accessoryCircular:
-            return "Flint. \(model.title). Open Flint to check."
+            return "Flint. \(model.spokenTitle). Open Flint to check."
         case .accessoryInline:
-            var parts = ["Flint. \(model.title)."]
+            var parts = ["Flint. \(model.spokenTitle)."]
             if let end = model.countdownEnd {
-                let time = end.formatted(date: .omitted, time: .shortened)
-                parts.append(model.plannedEnd == end ? "Ends at \(time)." : "Check in by \(time).")
+                if model.plannedEnd == end {
+                    parts.append("Ends \(spokenAt(end, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+                } else {
+                    parts.append("Check in by \(spokenTime(end, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+                }
             }
             parts.append("Open Flint to check.")
             return parts.joined(separator: " ")
         case .accessoryRectangular:
-            var parts = ["Flint. \(model.title)."]
+            var parts = ["Flint. \(model.spokenTitle)."]
             if let end = model.countdownEnd {
-                let time = end.formatted(date: .omitted, time: .shortened)
-                parts.append(model.plannedEnd == end ? "Ends at \(time)." : "Check in by \(time).")
+                if model.plannedEnd == end {
+                    parts.append("Ends \(spokenAt(end, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+                } else {
+                    parts.append("Check in by \(spokenTime(end, relativeTo: model.checkedAt, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)).")
+                }
             }
             if let start = model.nextStart {
-                let formatted = start.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+                let formatted = spokenWeekdayTime(start, calendar: resolvedCalendar, timeZone: resolvedZone, locale: locale)
                 parts.append("Next \(formatted).")
             } else {
                 parts.append("Next: open Flint to check.")
@@ -72,8 +142,89 @@ struct FlintGlanceWidgetView: View {
             parts.append("Focused today: \(model.spokenHistoryValue).")
             return parts.joined(separator: " ")
         default:
-            return "Flint. \(model.title)."
+            return "Flint. \(model.spokenTitle)."
         }
+    }
+
+    private static func resolvedCalendar(calendar: Calendar, timeZone: TimeZone?) -> Calendar {
+        var resolved = calendar
+        if let timeZone {
+            resolved.timeZone = timeZone
+        }
+        return resolved
+    }
+
+    private static func clockTime(
+        _ date: Date,
+        calendar: Calendar,
+        timeZone: TimeZone,
+        locale: Locale
+    ) -> String {
+        date.formatted(
+            Date.FormatStyle(
+                date: .omitted,
+                time: .shortened,
+                locale: locale,
+                calendar: calendar,
+                timeZone: timeZone
+            )
+        )
+    }
+
+    private static func spokenTime(
+        _ date: Date,
+        relativeTo reference: Date?,
+        calendar: Calendar,
+        timeZone: TimeZone,
+        locale: Locale
+    ) -> String {
+        if let reference {
+            return FlintEndTimeFormatting.spoken(
+                date,
+                relativeTo: reference,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+        }
+        return clockTime(date, calendar: calendar, timeZone: timeZone, locale: locale)
+    }
+
+    private static func spokenAt(
+        _ date: Date,
+        relativeTo reference: Date?,
+        calendar: Calendar,
+        timeZone: TimeZone,
+        locale: Locale
+    ) -> String {
+        if let reference {
+            return FlintEndTimeFormatting.atSpoken(
+                date,
+                relativeTo: reference,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+        }
+        return "at \(clockTime(date, calendar: calendar, timeZone: timeZone, locale: locale))"
+    }
+
+    private static func spokenWeekdayTime(
+        _ date: Date,
+        calendar: Calendar,
+        timeZone: TimeZone,
+        locale: Locale
+    ) -> String {
+        date.formatted(
+            Date.FormatStyle(
+                locale: locale,
+                calendar: calendar,
+                timeZone: timeZone
+            )
+            .weekday(.wide)
+            .hour()
+            .minute()
+        )
     }
 
     var body: some View {
@@ -95,11 +246,20 @@ struct FlintGlanceWidgetView: View {
     @ViewBuilder private var content: some View {
         switch family {
         case .accessoryInline:
-            HStack {
-                Image(systemName: "flame")
-                Text(model.title)
-                    .privacySensitive(Self.isTitlePrivacySensitive(model.status))
-                if let end = model.countdownEnd { countdown(end).privacySensitive() }
+            Group {
+                if isPrivacyRedacted {
+                    HStack {
+                        Image(systemName: "flame")
+                        Text("Flint")
+                    }
+                } else {
+                    HStack {
+                        Image(systemName: "flame")
+                        Text(model.title)
+                            .privacySensitive(Self.isTitlePrivacySensitive(for: model))
+                        if let end = model.countdownEnd { countdown(end).privacySensitive() }
+                    }
+                }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.accessoryAccessibilityLabel(
@@ -108,8 +268,11 @@ struct FlintGlanceWidgetView: View {
         case .accessoryCircular:
             VStack(spacing: 2) {
                 Image(systemName: "flame")
-                if let end = model.countdownEnd { countdown(end).font(.caption2).privacySensitive() }
-                else { Text("Check").font(.caption2) }
+                if !isPrivacyRedacted, let end = model.countdownEnd {
+                    countdown(end).font(.caption2).privacySensitive()
+                } else {
+                    Text("Check").font(.caption2)
+                }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.accessoryAccessibilityLabel(
@@ -117,33 +280,45 @@ struct FlintGlanceWidgetView: View {
             ))
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .privacySensitive(Self.isTitlePrivacySensitive(model.status))
-                if let end = model.countdownEnd {
-                    HStack(spacing: 4) {
-                        countdown(end).privacySensitive()
-                        Text("·").accessibilityHidden(true)
-                        nextOccurrence.privacySensitive()
-                    }
-                    .font(.caption)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                if isPrivacyRedacted {
+                    Text("Flint")
+                        .font(.headline)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text("Open Flint to check")
+                        .font(.caption)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
                 } else {
-                    nextOccurrence
+                    Text(model.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .privacySensitive(Self.isTitlePrivacySensitive(for: model))
+                    if let end = model.countdownEnd {
+                        HStack(spacing: 4) {
+                            countdown(end).privacySensitive()
+                            Text("·").accessibilityHidden(true)
+                            nextOccurrence.privacySensitive()
+                        }
                         .font(.caption)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                        .privacySensitive()
+                    } else {
+                        nextOccurrence
+                            .font(.caption)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .privacySensitive()
+                    }
+                    HStack(spacing: 3) {
+                        Text("Focused today:").layoutPriority(1)
+                        Text(model.historyValue).privacySensitive()
+                    }
+                    .font(.caption2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 }
-                HStack(spacing: 3) {
-                    Text("Focused today:").layoutPriority(1)
-                    Text(model.historyValue).privacySensitive()
-                }
-                .font(.caption2)
-                .lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.accessoryAccessibilityLabel(
@@ -155,75 +330,96 @@ struct FlintGlanceWidgetView: View {
     }
 
     private var home: some View {
-        VStack(alignment: .leading, spacing: family == .systemSmall ? 2 : 6) {
-            HStack(spacing: 3) {
-                Label("FLINT", systemImage: "flame.fill")
-                Spacer(minLength: 0)
-                if let end = model.plannedEnd {
-                    HStack(spacing: 3) {
-                        Text("Ends")
-                        Text(end, style: .time)
-                    }
-                    .privacySensitive()
-                }
-            }
-            .font(.caption2.weight(.semibold)).foregroundStyle(FlintBrand.emberText).lineLimit(1)
-            if family == .systemMedium {
-                HStack(alignment: .top, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        protection
-                        Spacer(minLength: 0)
-                        checked
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    VStack(alignment: .leading, spacing: 5) {
-                        if let name = model.nextName {
-                            Text(name).font(.caption.weight(.semibold)).lineLimit(1).privacySensitive()
-                        }
-                        nextOccurrence.font(.caption2).lineLimit(2).privacySensitive()
-                        Spacer(minLength: 0)
-                        Text("Focused today").font(.caption2)
-                        Text(model.historyValue).font(.headline).lineLimit(2).privacySensitive()
-                        if let note = model.historyNote { Text(note).font(.caption2).lineLimit(2) }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        Group {
+            if isPrivacyRedacted {
+                VStack(alignment: .leading, spacing: family == .systemSmall ? 4 : 6) {
+                    Label("FLINT", systemImage: "flame.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text("Flint")
+                        .font(family == .systemSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text("Open Flint to check")
+                        .font(.caption2)
+                        .foregroundStyle(FlintBrand.mist)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 0)
+                    Text("Open Flint")
+                        .font(.caption2)
+                        .foregroundStyle(FlintBrand.emberText)
+                        .lineLimit(1)
                 }
             } else {
-                protection
-                nextOccurrence.font(.caption2).foregroundStyle(FlintBrand.mist).lineLimit(1).privacySensitive()
-                Spacer(minLength: 0)
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Focused today").font(.caption2)
-                    Spacer(minLength: 2)
-                    Text(model.historyValue).font(.caption2.weight(.semibold)).lineLimit(2).privacySensitive()
+                VStack(alignment: .leading, spacing: family == .systemSmall ? 2 : 6) {
+                    HStack(spacing: 3) {
+                        Label("FLINT", systemImage: "flame.fill")
+                        Spacer(minLength: 0)
+                        if let end = model.plannedEnd {
+                            HStack(spacing: 3) {
+                                Text("Ends")
+                                Text(end, style: .time)
+                            }
+                            .privacySensitive()
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(FlintBrand.emberText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    if family == .systemMedium {
+                        HStack(alignment: .top, spacing: 14) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                protection
+                                Spacer(minLength: 0)
+                                checked
+                            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            VStack(alignment: .leading, spacing: 5) {
+                                if let name = model.nextName {
+                                    Text(name).font(.caption.weight(.semibold)).lineLimit(1).privacySensitive()
+                                }
+                                nextOccurrence.font(.caption2).lineLimit(2).privacySensitive()
+                                Spacer(minLength: 0)
+                                Text("Focused today").font(.caption2)
+                                Text(model.historyValue).font(.headline).lineLimit(2).privacySensitive()
+                                if let note = model.historyNote {
+                                    Text(note).font(.caption2).lineLimit(2).privacySensitive()
+                                }
+                            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        }
+                    } else {
+                        protection
+                        nextOccurrence.font(.caption2).foregroundStyle(FlintBrand.mist).lineLimit(1).privacySensitive()
+                        Spacer(minLength: 0)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Focused today")
+                                .font(.caption2)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Text(model.historyValue)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                                .privacySensitive()
+                        }
+                        checked
+                    }
                 }
-                checked
             }
         }
         .foregroundStyle(FlintBrand.bone)
-        .modifier(HomeAccessibilityModifier(
-            behavior: Self.homeAccessibility(for: model, privacyRedacted: isPrivacyRedacted)
-        ))
-    }
-
-    private struct HomeAccessibilityModifier: ViewModifier {
-        let behavior: HomeAccessibilityBehavior
-
-        func body(content: Content) -> some View {
-            switch behavior {
-            case .combineChildren:
-                content.accessibilityElement(children: .combine)
-            case .ignoreChildren(let label):
-                content
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(label)
-            }
-        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.homeAccessibilityLabel(for: model, privacyRedacted: isPrivacyRedacted))
     }
 
     private var protection: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(model.title).font(family == .systemSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                 .lineLimit(2).minimumScaleFactor(0.8)
-                .privacySensitive(Self.isTitlePrivacySensitive(model.status))
+                .privacySensitive(Self.isTitlePrivacySensitive(for: model))
             if let phase = model.phaseSummary {
                 Text(phase).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7).privacySensitive()
             }
@@ -231,7 +427,13 @@ struct FlintGlanceWidgetView: View {
                 Text(cause).font(.caption2).lineLimit(1).minimumScaleFactor(0.7).privacySensitive()
             }
             if let end = model.countdownEnd {
-                HStack { countdown(end).font(.headline).privacySensitive(); Text("to check").font(.caption2) }
+                HStack(spacing: 4) {
+                    countdown(end).font(.headline)
+                    Text("to check").font(.caption2)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .privacySensitive()
             }
         }
     }

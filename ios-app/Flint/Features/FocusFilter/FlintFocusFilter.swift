@@ -54,20 +54,25 @@ struct FlintFocusFilter: SetFocusFilterIntent {
         )
     }
 
-    private var subtitle: LocalizedStringResource {
+    var subtitleText: String {
         if minutes < 0 {
             return "Minutes can’t be negative — set 0 or more"
         }
         if minutes > FlintShortcutsRunner.maxSessionMinutes {
             return "Minutes can’t exceed \(FlintShortcutsRunner.maxSessionMinutes) — choose a shorter length"
         }
+        let unit = minutes == 1 ? "minute" : "minutes"
         switch (strictness.breakLevel, minutes > 0) {
-        case (.easy, true): return "Easy · \(minutes) min"
-        case (.easy, false): return "Easy · while the Focus is on"
-        case (.harder, true): return "Harder · \(minutes) min · ending needs a wait"
-        case (.hardcore, true): return "Hardcore · \(minutes) min · runs until the set end"
+        case (.easy, true): return "Easy, \(minutes) \(unit)"
+        case (.easy, false): return "Easy, while the Focus is on"
+        case (.harder, true): return "Harder, \(minutes) \(unit), ending needs a wait"
+        case (.hardcore, true): return "Hardcore, \(minutes) \(unit), runs until the set end"
         case (_, false): return "\(strictness.label) needs a set length — set Minutes, or this won’t start"
         }
+    }
+
+    private var subtitle: LocalizedStringResource {
+        "\(subtitleText)"
     }
 
     /// The block this filter's parameters describe. Preserves raw `minutes` so negative values are

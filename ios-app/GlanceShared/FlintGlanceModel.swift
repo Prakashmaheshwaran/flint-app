@@ -96,10 +96,14 @@ struct FlintGlancePresentation: Equatable {
 
     let status: Status
     let title: String
+    /// Natural VoiceOver title (`0` literal `"·"`).
+    let spokenTitle: String
     let detail: String
     let countdownEnd: Date?
     let plannedEnd: Date?
     let causeSummary: String?
+    /// Natural VoiceOver cause summary (`0` literal `"·"`).
+    let spokenCauseSummary: String?
     /// "Focus · round 2 of 4" or "Rest · focus resumes 10:25 AM". nil when the phase is unknown or
     /// past its own published boundary — a stale phase is never shown as current (design §8).
     let phaseSummary: String?
@@ -110,6 +114,8 @@ struct FlintGlancePresentation: Equatable {
     let historyValue: String
     let spokenHistoryValue: String
     let historyNote: String?
+    /// Natural VoiceOver history note (`0` literal `"·"`).
+    let spokenHistoryNote: String?
     let checkedAt: Date?
 
     init(_ input: FlintGlanceInput, at date: Date, calendar: Calendar = .current, locale: Locale = .current) {
@@ -182,22 +188,28 @@ struct FlintGlancePresentation: Equatable {
             // A planned rest pauses the parent's own shield on purpose; the chain is still the
             // active commitment, so the phase names the rest instead of "no protection".
             title = phaseText == nil ? "No protection at last check" : "Pomodoro · planned rest"
+            spokenTitle = phaseText == nil ? "No protection at last check" : "Pomodoro, planned rest"
             detail = phaseText == nil ? "Open Flint" : "Focus resumes at its scheduled time"
-        case .saved: title = "Not armed"; detail = "Open Flint to review"
-        case .armed: title = "Armed at last check"; detail = "Registration accepted"
-        case .enforcing: title = "Enforcing at last check"; detail = "Reported by Flint"
-        case .suspended: title = "Protection suspended"; detail = "Open Flint to review"
-        case .pass: title = "Emergency Pass active"; detail = "Protection in recovery"
-        case .degraded: title = "Protection degraded"; detail = "Open Flint to review"
-        case .unavailable: title = "State unavailable"; detail = "Open Flint to check"
-        case .stale: title = "Status needs checking"; detail = "Open Flint to refresh"
-        case .expired: title = "Planned end reached"; detail = "Open Flint to check"
+        case .saved: title = "Not armed"; spokenTitle = title; detail = "Open Flint to review"
+        case .armed: title = "Armed at last check"; spokenTitle = title; detail = "Registration accepted"
+        case .enforcing: title = "Enforcing at last check"; spokenTitle = title; detail = "Reported by Flint"
+        case .suspended: title = "Protection suspended"; spokenTitle = title; detail = "Open Flint to review"
+        case .pass: title = "Emergency Pass active"; spokenTitle = title; detail = "Protection in recovery"
+        case .degraded: title = "Protection degraded"; spokenTitle = title; detail = "Open Flint to review"
+        case .unavailable: title = "State unavailable"; spokenTitle = title; detail = "Open Flint to check"
+        case .stale: title = "Status needs checking"; spokenTitle = title; detail = "Open Flint to refresh"
+        case .expired: title = "Planned end reached"; spokenTitle = title; detail = "Open Flint to check"
         }
         phaseSummary = phaseText
         spokenPhaseSummary = phaseTexts?.spoken
         if valid, [.armed, .enforcing, .degraded].contains(status), let cause = input.headline {
-            causeSummary = "\(Self.sanitizedName(cause.name)) · \(cause.tier)"
-        } else { causeSummary = nil }
+            let safeName = Self.sanitizedName(cause.name)
+            causeSummary = "\(safeName) · \(cause.tier)"
+            spokenCauseSummary = "\(safeName), \(cause.tier)"
+        } else {
+            causeSummary = nil
+            spokenCauseSummary = nil
+        }
         plannedEnd = valid && [.armed, .enforcing, .pass].contains(status) ? displayEnd : nil
         // Stop the timer at the first unsupported boundary, including snapshot freshness.
         if valid, [.armed, .enforcing].contains(status), let end = displayEnd,
@@ -211,13 +223,22 @@ struct FlintGlancePresentation: Equatable {
 
         let history = input.history
         if !calendar.isDate(date, inSameDayAs: history.readAt) || history.readAt > date {
-            historyValue = "Unavailable"; spokenHistoryValue = "Unavailable"; historyNote = "Open Flint to refresh"
+            historyValue = "Unavailable"
+            spokenHistoryValue = "Unavailable"
+            historyNote = "Open Flint to refresh"
+            spokenHistoryNote = historyNote
         } else {
             switch history.availability {
             case .unavailable:
-                historyValue = "Unavailable"; spokenHistoryValue = "Unavailable"; historyNote = "Focus history unavailable"
+                historyValue = "Unavailable"
+                spokenHistoryValue = "Unavailable"
+                historyNote = "Focus history unavailable"
+                spokenHistoryNote = historyNote
             case .empty:
-                historyValue = "No sessions yet"; spokenHistoryValue = "No sessions yet"; historyNote = nil
+                historyValue = "No sessions yet"
+                spokenHistoryValue = "No sessions yet"
+                historyNote = nil
+                spokenHistoryNote = nil
             case .degraded, .value:
                 let duration = history.seconds.map(Self.duration) ?? "No data"
                 let spoken = history.seconds.map(Self.spokenDuration) ?? "No data"
@@ -229,9 +250,16 @@ struct FlintGlancePresentation: Equatable {
                     historyValue = duration
                     spokenHistoryValue = spoken
                 }
-                if history.availability == .degraded { historyNote = "Some history couldn't be read" }
-                else if history.inProgress { historyNote = supported ? "In progress · as of update" : "Open Flint to refresh" }
-                else { historyNote = nil }
+                if history.availability == .degraded {
+                    historyNote = "Some history couldn't be read"
+                    spokenHistoryNote = historyNote
+                } else if history.inProgress {
+                    historyNote = supported ? "In progress · as of update" : "Open Flint to refresh"
+                    spokenHistoryNote = supported ? "In progress, as of update" : "Open Flint to refresh"
+                } else {
+                    historyNote = nil
+                    spokenHistoryNote = nil
+                }
             }
         }
     }
