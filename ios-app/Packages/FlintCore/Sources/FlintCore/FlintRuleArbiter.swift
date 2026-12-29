@@ -1422,8 +1422,14 @@ final class FlintRuleArbiter {
                     }
                     if nightRule == nil {
                         config.sleepAssist = .off
+                        config.schedule.daysOfWeek = morningRule.schedule.daysOfWeek
                         config.schedule.endHour = morningRule.schedule.startHour
                         config.schedule.endMinute = morningRule.schedule.startMinute
+                        if config.schedule.windowMinutes < FlintSchedule.minimumWindowMinutes {
+                            let fallbackStart = (morningRule.schedule.startMinuteOfDay - 9 * 60 + FlintSchedule.minutesPerDay) % FlintSchedule.minutesPerDay
+                            config.schedule.startHour = fallbackStart / 60
+                            config.schedule.startMinute = fallbackStart % 60
+                        }
                     }
                 } else {
                     if config.morningAssist == .fullAssist { config.morningAssist = .off }

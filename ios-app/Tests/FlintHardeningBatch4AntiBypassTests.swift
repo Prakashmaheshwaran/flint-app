@@ -103,11 +103,12 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
                 )
             }
 
-            // 2. Instagram one-shot schedule builder
+            // 2. Instagram one-shot schedule builder (Gregorian UTC for DST safety)
             let igSchedule = InstagramRegistration.deviceActivitySchedule(for: igMonitor, calendar: cal)
             XCTAssertEqual(igSchedule.intervalStart.calendar?.identifier, .gregorian, "Instagram \(calID) must normalize to Gregorian")
             XCTAssertEqual(igSchedule.intervalEnd.calendar?.identifier, .gregorian, "Instagram \(calID) must normalize to Gregorian")
-            XCTAssertEqual(igSchedule.intervalStart.timeZone?.identifier, cal.timeZone.identifier)
+            XCTAssertEqual(igSchedule.intervalStart.timeZone?.identifier, gmt.identifier)
+            XCTAssertEqual(igSchedule.intervalEnd.timeZone?.identifier, gmt.identifier)
             XCTAssertEqual(igSchedule.intervalStart.year, expectedStart.year)
             XCTAssertEqual(igSchedule.intervalEnd.year, expectedEnd.year)
 

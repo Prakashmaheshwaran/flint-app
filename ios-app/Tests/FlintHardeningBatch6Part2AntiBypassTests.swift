@@ -156,6 +156,244 @@ final class FlintHardeningBatch6Part2AntiBypassTests: XCTestCase {
         XCTAssertEqual(survivingNight.activityName, nightRule.activityName)
     }
 
+    func testRelB4P21_MorningOnlyCancelQueuedRestoresWeekdaysAndPreventsZeroLengthScheduleAcrossSixCalendars() throws {
+        // Monday 2026-11-02 07:15 UTC (weekday 2): inside Morning Assist 07:00-08:00 UTC.
+        let iso = ISO8601DateFormatter()
+        let mon0715 = try XCTUnwrap(iso.date(from: "2026-11-02T07:15:00Z"))
+        let mon1200 = try XCTUnwrap(iso.date(from: "2026-11-02T12:00:00Z"))
+        let weekdays: Set<Int> = [2, 3, 4, 5, 6]
+
+        for calID in Self.sixCalendarIDs {
+            // M1: Morning-only Hardcore Sleep (Mon-Fri) cancels weekday weakening -> daysOfWeek restored
+            // and a follow-up unrelated Sleep save preserves full Mon-Fri protection.
+            do {
+                let h = try RuleHarness(); defer { h.clean() }
+                h.advance(to: mon0715)
+                let calClock = FlintClock(
+                    now: { h.now },
+                    monotonic: { h.monotonic },
+                    bootSessionID: { h.boot },
+                    calendar: {
+                        var c = Calendar(identifier: calID)
+                        c.timeZone = TimeZone(identifier: "UTC")!
+                        return c
+                    }
+                )
+                let calLedger = FlintProtectionLedger(
+                    directory: h.directory.appendingPathComponent("ledger"),
+                    clock: calClock,
+                    initializedMarker: { h.marker },
+                    setInitializedMarker: { h.marker = $0 },
+                    migrate: { state, now in state.importLegacyPass(.absent, at: now) }
+                )
+                var env = h.environment
+                env.clock = calClock
+                env.ledger = { h.ledgerAvailable ? calLedger : nil }
+
+                let selA = try makeSelection("morning-m1-\(calID)")
+                XCTAssertTrue(FlintGroupStore(projectionDefaults: h.defaults).saveVerified([
+                    FlintAppGroup(id: "grp-a", name: "Morning Essentials", selection: selA),
+                ]))
+
+                let initialSleepSchedule = FlintSchedule(daysOfWeek: weekdays, startHour: 22, startMinute: 0, endHour: 7, endMinute: 0)
+                let morningSchedule = FlintSchedule(daysOfWeek: weekdays, startHour: 7, startMinute: 0, endHour: 8, endMinute: 0)
+                var morningRule = FlintScheduleRule(
+                    id: FlintSleepRulesController.morningID,
+                    name: "Morning Assist",
+                    schedule: morningSchedule,
+                    breakLevel: .hardcore,
+                    selection: selA,
+                    allowListMode: true,
+                    enabled: true,
+                    protection: .init(timeZoneID: "UTC")
+                )
+                XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: env))
+                let occ = morningRule.templateOccurrence(at: h.now)
+                morningRule.protection?.occurrence = occ
+                FlintRuleOccurrenceClock.observe(&morningRule, clock: calClock)
+                h.center.held[.init(morningRule.activityName)] = morningRule.registration(clock: calClock)
+
+                var initialConfig = FlintSleepConfig(
+                    enabled: true,
+                    schedule: initialSleepSchedule,
+                    sleepAssist: .off,
+                    morningAssist: .fullAssist,
+                    allowGroupID: "grp-a",
+                    morningAssistMinutes: 60,
+                    nightBreakLevel: nil,
+                    morningBreakLevel: .hardcore
+                )
+                initialConfig.prepareForPublication(revision: 1)
+                XCTAssertTrue(FlintDesiredRules.save(
+                    [morningRule],
+                    key: .schedules,
+                    to: h.defaults,
+                    sleepData: try JSONEncoder().encode(initialConfig)
+                ))
+
+                let sleep = FlintSleepRulesController(environment: env)
+                let schedController = FlintSchedulesController(environment: env)
+
+                // Weaken daysOfWeek from Mon-Fri to Mon-only while active Hardcore Morning is enforcing.
+                var weakened = try XCTUnwrap(sleep.editorSnapshot()).config
+                weakened.schedule.daysOfWeek = [2]
+                guard case let .deferRequired(ticket, _) = sleep.save(weakened, origin: .interactive) else {
+                    return XCTFail("M1 (\(calID)): expected .deferRequired when dropping Tue-Fri from active Hardcore Morning")
+                }
+                guard case .queued = sleep.save(weakened, confirmation: ticket, origin: .interactive) else {
+                    return XCTFail("M1 (\(calID)): expected .queued")
+                }
+
+                let queuedSnap = try XCTUnwrap(sleep.editorSnapshot())
+                let queuedMorning = try XCTUnwrap(queuedSnap.rules.first { $0.id == FlintSleepRulesController.morningID })
+                XCTAssertEqual(
+                    schedController.cancelQueuedChange(queuedMorning.id, expected: try XCTUnwrap(queuedMorning.protection)),
+                    .applied,
+                    "M1 (\(calID)): cancelQueuedChange must apply"
+                )
+
+                let afterCancel = try XCTUnwrap(sleep.editorSnapshot())
+                XCTAssertEqual(afterCancel.config.schedule.daysOfWeek, weekdays, "M1 (\(calID)): daysOfWeek must restore to Mon-Fri")
+                XCTAssertTrue(afterCancel.config.schedule.issues.isEmpty, "M1 (\(calID)): restored schedule must be valid")
+                XCTAssertEqual(afterCancel.rules.first?.schedule.daysOfWeek, weekdays, "M1 (\(calID)): surviving rule keeps Mon-Fri")
+                XCTAssertTrue(FlintDesiredRules.matchesSleep(afterCancel.config, rules: afterCancel.rules))
+
+                // Advance to idle (12:00 UTC) and save an unrelated strengthening edit (60m -> 75m).
+                h.advance(to: mon1200)
+                var followUp = try XCTUnwrap(sleep.editorSnapshot()).config
+                followUp.morningAssistMinutes = 75
+                let followUpOutcome = sleep.save(followUp, origin: .interactive)
+                if case let .confirmationRequired(confirmTicket, _) = followUpOutcome {
+                    XCTAssertEqual(
+                        sleep.save(followUp, confirmation: confirmTicket, origin: .interactive),
+                        .applied,
+                        "M1 (\(calID)): confirmed unrelated Hardcore strengthening save must succeed"
+                    )
+                } else {
+                    XCTAssertEqual(followUpOutcome, .applied, "M1 (\(calID)): unrelated strengthening save must succeed")
+                }
+
+                let finalSnap = try XCTUnwrap(sleep.editorSnapshot())
+                XCTAssertEqual(finalSnap.config.schedule.daysOfWeek, weekdays, "M1 (\(calID)): follow-up save must keep Mon-Fri config")
+                XCTAssertEqual(finalSnap.rules.first?.schedule.daysOfWeek, weekdays, "M1 (\(calID)): follow-up save must preserve Mon-Fri rule")
+                XCTAssertEqual(finalSnap.rules.first?.schedule.endHour, 8, "M1 (\(calID)): 75m morning ends at 08:15")
+                XCTAssertEqual(finalSnap.rules.first?.schedule.endMinute, 15, "M1 (\(calID)): 75m morning ends at 08:15")
+            }
+
+            // M2: Morning-only Hardcore Sleep (22:00 -> 07:00) moves dial to collided endpoint (07:00 -> 08:00)
+            // and cancels -> schedule falls back to valid 9h window (22:00 -> 07:00, issues.isEmpty) so
+            // re-enabling sleepAssist = .windDown succeeds cleanly.
+            do {
+                let h = try RuleHarness(); defer { h.clean() }
+                h.advance(to: mon0715)
+                let calClock = FlintClock(
+                    now: { h.now },
+                    monotonic: { h.monotonic },
+                    bootSessionID: { h.boot },
+                    calendar: {
+                        var c = Calendar(identifier: calID)
+                        c.timeZone = TimeZone(identifier: "UTC")!
+                        return c
+                    }
+                )
+                let calLedger = FlintProtectionLedger(
+                    directory: h.directory.appendingPathComponent("ledger"),
+                    clock: calClock,
+                    initializedMarker: { h.marker },
+                    setInitializedMarker: { h.marker = $0 },
+                    migrate: { state, now in state.importLegacyPass(.absent, at: now) }
+                )
+                var env = h.environment
+                env.clock = calClock
+                env.ledger = { h.ledgerAvailable ? calLedger : nil }
+
+                let selA = try makeSelection("morning-m2-\(calID)")
+                XCTAssertTrue(FlintGroupStore(projectionDefaults: h.defaults).saveVerified([
+                    FlintAppGroup(id: "grp-a", name: "Morning Essentials", selection: selA),
+                ]))
+
+                let initialSleepSchedule = FlintSchedule(daysOfWeek: weekdays, startHour: 22, startMinute: 0, endHour: 7, endMinute: 0)
+                let morningSchedule = FlintSchedule(daysOfWeek: weekdays, startHour: 7, startMinute: 0, endHour: 8, endMinute: 0)
+                var morningRule = FlintScheduleRule(
+                    id: FlintSleepRulesController.morningID,
+                    name: "Morning Assist",
+                    schedule: morningSchedule,
+                    breakLevel: .hardcore,
+                    selection: selA,
+                    allowListMode: true,
+                    enabled: true,
+                    protection: .init(timeZoneID: "UTC")
+                )
+                XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: env))
+                let occ = morningRule.templateOccurrence(at: h.now)
+                morningRule.protection?.occurrence = occ
+                FlintRuleOccurrenceClock.observe(&morningRule, clock: calClock)
+                h.center.held[.init(morningRule.activityName)] = morningRule.registration(clock: calClock)
+
+                var initialConfig = FlintSleepConfig(
+                    enabled: true,
+                    schedule: initialSleepSchedule,
+                    sleepAssist: .off,
+                    morningAssist: .fullAssist,
+                    allowGroupID: "grp-a",
+                    morningAssistMinutes: 60,
+                    nightBreakLevel: nil,
+                    morningBreakLevel: .hardcore
+                )
+                initialConfig.prepareForPublication(revision: 1)
+                XCTAssertTrue(FlintDesiredRules.save(
+                    [morningRule],
+                    key: .schedules,
+                    to: h.defaults,
+                    sleepData: try JSONEncoder().encode(initialConfig)
+                ))
+
+                let sleep = FlintSleepRulesController(environment: env)
+                let schedController = FlintSchedulesController(environment: env)
+
+                // Drag dial so bedtime == old wake time (07:00 -> 08:00), shifting Morning Assist to 08:00-09:00.
+                var collided = try XCTUnwrap(sleep.editorSnapshot()).config
+                collided.schedule = FlintSchedule(daysOfWeek: weekdays, startHour: 7, startMinute: 0, endHour: 8, endMinute: 0)
+                guard case let .deferRequired(ticket, _) = sleep.save(collided, origin: .interactive) else {
+                    return XCTFail("M2 (\(calID)): expected .deferRequired when moving active Hardcore Morning wake 07:00 -> 08:00")
+                }
+                guard case .queued = sleep.save(collided, confirmation: ticket, origin: .interactive) else {
+                    return XCTFail("M2 (\(calID)): expected .queued")
+                }
+
+                let queuedSnap = try XCTUnwrap(sleep.editorSnapshot())
+                let queuedMorning = try XCTUnwrap(queuedSnap.rules.first { $0.id == FlintSleepRulesController.morningID })
+                XCTAssertEqual(
+                    schedController.cancelQueuedChange(queuedMorning.id, expected: try XCTUnwrap(queuedMorning.protection)),
+                    .applied,
+                    "M2 (\(calID)): cancelQueuedChange must apply"
+                )
+
+                let afterCancel = try XCTUnwrap(sleep.editorSnapshot())
+                XCTAssertTrue(afterCancel.config.schedule.issues.isEmpty, "M2 (\(calID)): cancelled schedule must never be zero-length")
+                XCTAssertGreaterThanOrEqual(afterCancel.config.schedule.windowMinutes, FlintSchedule.minimumWindowMinutes)
+                XCTAssertEqual(afterCancel.config.schedule.startHour, 22, "M2 (\(calID)): fallback start 9h before 07:00")
+                XCTAssertEqual(afterCancel.config.schedule.startMinute, 0, "M2 (\(calID)): fallback start minute")
+                XCTAssertEqual(afterCancel.config.schedule.endHour, 7, "M2 (\(calID)): wake time restored to 07:00")
+                XCTAssertEqual(afterCancel.config.schedule.endMinute, 0, "M2 (\(calID)): wake minute restored to 00")
+                XCTAssertEqual(afterCancel.config.schedule.daysOfWeek, weekdays)
+                XCTAssertTrue(FlintDesiredRules.matchesSleep(afterCancel.config, rules: afterCancel.rules))
+
+                // Advance to idle (12:00 UTC) and re-enable sleepAssist = .windDown -> must succeed cleanly.
+                h.advance(to: mon1200)
+                var reEnabled = try XCTUnwrap(sleep.editorSnapshot()).config
+                reEnabled.sleepAssist = .windDown
+                XCTAssertEqual(sleep.save(reEnabled, origin: .interactive), .applied, "M2 (\(calID)): re-enabling windDown must succeed")
+
+                let finalSnap = try XCTUnwrap(sleep.editorSnapshot())
+                XCTAssertEqual(finalSnap.config.sleepAssist, .windDown)
+                XCTAssertTrue(finalSnap.config.schedule.issues.isEmpty)
+                XCTAssertTrue(finalSnap.rules.contains { $0.id == FlintSleepRulesController.nightID && $0.enabled })
+                XCTAssertTrue(finalSnap.rules.contains { $0.id == FlintSleepRulesController.morningID && $0.enabled })
+            }
+        }
+    }
+
     func testB6P21_EditDelaySiblingCancelStillSyncsSleepConfigWhenActiveHardcoreNightMatures() throws {
         let h = try RuleHarness(); defer { h.clean() }
         // 23:00 UTC: sleep.night (22:00-07:00) is active Hardcore; sleep.morning (07:00-08:00) is inactive Easy.
