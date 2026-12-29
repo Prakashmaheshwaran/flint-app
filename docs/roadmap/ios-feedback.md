@@ -45,12 +45,12 @@ The improvements below are implemented on `ios/continuous-improvement` and verif
 - **Screen Time authorization clarity & full-app accessibility polish (Wave 6 #1 + Batch 3D/3E):** Plain-language guidance for all Screen Time authorization errors plus a collapsible Help troubleshooting checklist, WCAG Light-mode `FlintBrand.emberText` contrast for status pills and tab icons, and natural comma-separated VoiceOver copy across Emergency Pass, Limits, Sleep, Web Restrictions, Onboarding, and Stats.
 - **Optional local daily focus target reference line (`foqos#373`):** Default-off local reference line (15m to 6h) over the 7-day Focus chart in Insights with zero streaks, badges, notifications, or enforcement changes.
 - **Non-Gregorian calendar & early-warning break hardening (Batch 3C Part 1):** Explicit Gregorian `.calendar` tagging on carrier schedules (`D1`) and pre-lock `endSlack` wait on early Easy break callbacks (`D2`).
+- **Overnight & DST end-time formatting (Batch 3C Part 2B) and Lock Screen / Siri privacy hardening (Batch 3F):** Calendar- and DST-aware weekday end-time formatting across host screens, widgets, Live Activities, Shortcuts, and queued rule cards, paired with locked-Siri authentication (`GetFocusStatusIntent`), broadened StandBy/Lock Screen widget redaction, 15-minute-aligned Focus Filter duration limits, and Focus Filter / widget VoiceOver polish.
 
 ## In progress on this branch
 
 These items are specified or in verification on `ios/continuous-improvement` and will move to **On this branch** once simulator and review checks pass:
 
-- **Overnight & DST end-time formatting (Batch 3C Part 2B) and Lock Screen / Siri privacy hardening (Batch 3F):** Calendar- and DST-aware weekday end-time formatting across host screens, widgets, Live Activities, Shortcuts, and queued rule cards, paired with locked-Siri authentication (`GetFocusStatusIntent`), broadened StandBy/Lock Screen widget redaction, and Focus Filter / widget VoiceOver polish.
 - **Session DST auto-clear guards (Batch 3C Part 2A `D3`):** Calendar- and DST-aware checks for `startBlockNow` and remaining open-credit clock follow-ups.
 
 ## Next candidates under review
