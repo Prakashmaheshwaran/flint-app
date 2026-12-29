@@ -980,6 +980,26 @@ public final class FlintSessionController {
         let monotonicNow = env.clock.monotonic()
         let now = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: wallNow)
         let endsAt = committedDuration > 0 ? now.addingTimeInterval(committedDuration.rounded(.up)) : nil
+        let calendar = env.clock.calendar()
+        if let endsAt {
+            switch FlintSessionAutoClearPlan.issue(
+                from: now,
+                to: endsAt,
+                calendar: calendar,
+                strategy: env.shortSessionStrategy
+            ) {
+            case .tooShort?:
+                let floor = env.shortSessionStrategy == .floor
+                    ? FlintSessionAutoClearPlan.minimumInterval : FlintSessionAutoClearPlan.minimumDuration
+                throw FlintSessionError.durationTooShort(minimumMinutes: Int(floor / 60))
+            case .tooLong?:
+                throw FlintSessionError.durationTooLong(
+                    maximumMinutes: FlintSessionAutoClearPlan.maximumDurationMinutes(startingAt: now, in: calendar)
+                )
+            case nil:
+                break
+            }
+        }
 
         // Arbitrate against a running session before anything changes (ADR-012 §2/§3). A record
         // that exists but can't be read is unknown protection: never overwrite it (§8).

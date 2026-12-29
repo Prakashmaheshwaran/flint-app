@@ -40,21 +40,27 @@ public enum FlintOpenCredit {
     @discardableResult
     public static func reconcile(activity: String? = nil, callback: FlintOpenCreditService.Callback? = nil) -> Bool {
         guard activity == nil || isCarrier(activity!) else { return false }
-        return FlintSessionController().withTransition {
-            guard FlintEmergencyPassController.prepareForPolicyMutation() else { return false }
-            let gate = FlintPassRecoveryGate.read()
-            guard gate.permitsApplication else { return gate.isRecovering }
-            defer {
-                if activity != nil { FlintProtectionStatus.publishAfterCommit(writer: .monitor) }
-            }
-            // Unknown rules keep the frozen grant. Positive observed rule restoration also
-            // takes the transition so it cannot race a newly committed release.
-            guard let service = service(target: nil, blockedBy: { _ in .init(reason: nil, contributors: []) }) else {
+        guard let service = service(target: nil, blockedBy: { _ in .init(reason: nil, contributors: []) }) else {
+            return FlintSessionController().withTransition {
+                guard FlintEmergencyPassController.prepareForPolicyMutation() else { return false }
+                let gate = FlintPassRecoveryGate.read()
+                guard gate.permitsApplication else { return gate.isRecovering }
+                defer {
+                    if activity != nil { FlintProtectionStatus.publishAfterCommit(writer: .monitor) }
+                }
+                // Unknown rules keep the frozen grant. Positive observed rule restoration also
+                // takes the transition so it cannot race a newly committed release.
                 restoreObservedRules()
                 return false
-            }
-            return service.reconcile(activity: activity, callback: callback)
-        } ?? false
+            } ?? false
+        }
+        // `service.reconcile` runs its advisory `endSlack` wait strictly before acquiring
+        // `transition`, so the session-transition lock is never held during the brief sleep.
+        let reconciled = service.reconcile(activity: activity, callback: callback)
+        if activity != nil, FlintPassRecoveryGate.read().permitsApplication {
+            FlintProtectionStatus.publishAfterCommit(writer: .monitor)
+        }
+        return reconciled
     }
 
     static func importLegacy(into state: inout FlintLedgerState, defaults: UserDefaults,
@@ -183,11 +189,16 @@ public enum FlintOpenCredit {
         } ?? .failure(.denied(.unavailable))
     }
 
+    static func makeCarrierPlan(clock: FlintClock, remaining: TimeInterval) -> FlintOpenCreditCarrierPlan {
+        FlintOpenCreditCarrierPlan(start: clock.now(), remaining: remaining)
+    }
+
     private static func service(target: String?, blockedBy: @escaping (Set<String>) -> FlintOpenCreditBlocking,
                                 restoration: @escaping (Set<String>) -> FlintOpenCreditRestoration? = { _ in nil }) -> FlintOpenCreditService? {
         guard let ledger = FlintProtectionLedger.appGroup() else { return nil }
         let center = DeviceActivityCenter()
-        return FlintOpenCreditService(ledger: ledger, clock: .system, context: {
+        let clock: FlintClock = .system
+        return FlintOpenCreditService(ledger: ledger, clock: clock, context: {
             guard FlintPassRecoveryGate.read().permitsApplication else { return nil }
             guard let rules = FlintDesiredRules.load(FlintOpenLimitRule.self, key: .openLimits, from: .flintGroup, migrating: false),
                   Set(rules.map(\.id)).count == rules.count else { return nil }
@@ -211,7 +222,7 @@ public enum FlintOpenCredit {
                          activities: Dictionary(uniqueKeysWithValues: covering.map { ($0.id, $0.activityName) }))
         }, register: { grant, remaining in
             guard remaining > 0 else { throw FlintOpenCreditRefusal.denied(.unavailable) }
-            let plan = FlintOpenCreditCarrierPlan(start: Date(), remaining: remaining)
+            let plan = makeCarrierPlan(clock: clock, remaining: remaining)
             let schedule = DeviceActivitySchedule(intervalStart: plan.intervalStart, intervalEnd: plan.intervalEnd,
                                                    repeats: false, warningTime: plan.warningTime)
             try center.startMonitoring(DeviceActivityName(grant.activityName), during: schedule)

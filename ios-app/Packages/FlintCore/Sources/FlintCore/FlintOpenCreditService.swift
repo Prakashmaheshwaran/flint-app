@@ -41,6 +41,7 @@ public final class FlintOpenCreditService {
     private let authorized: (FlintOpenCreditGrant) -> Bool?
     private let unavailable: () -> Void
     private let recoveryGate: () -> FlintPassRecoveryGate
+    private let wait: (TimeInterval) -> Void
 
     public init(ledger: FlintProtectionLedger, clock: FlintClock,
                 context: @escaping () -> FlintOpenCreditContext?,
@@ -50,11 +51,12 @@ public final class FlintOpenCreditService {
                 transition: @escaping (() -> Void) -> Bool = { body in body(); return true },
                 authorized: @escaping (FlintOpenCreditGrant) -> Bool? = { _ in true },
                 unavailable: @escaping () -> Void = {},
-                recoveryGate: @escaping () -> FlintPassRecoveryGate = { .enforcing }) {
+                recoveryGate: @escaping () -> FlintPassRecoveryGate = { .enforcing },
+                wait: @escaping (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) {
         self.ledger = ledger; self.clock = clock; self.context = context; self.register = register
         self.registered = registered; self.release = release; self.reshield = reshield; self.stop = stop
         self.transition = transition; self.authorized = authorized; self.unavailable = unavailable
-        self.recoveryGate = recoveryGate
+        self.recoveryGate = recoveryGate; self.wait = wait
     }
 
     /// Does not consume, register, or release. Advancing a snapshot never replaces the ledger.
@@ -162,6 +164,25 @@ public final class FlintOpenCreditService {
     /// Exact grant identity only. Early callbacks keep the logical deadline; a missed warning
     /// at carrier end is recorded as recovery rather than an on-time five-minute result.
     public func reconcile(activity: String? = nil, callback: Callback? = nil) -> Bool {
+        // An end or warning callback arriving up to `endSlack` early (DeviceActivity resolves
+        // whole seconds) waits out the brief remainder before taking `transition`, so no lock
+        // is held during the wait and a <= 1s early warning cleanly finishes the open credit
+        // instead of re-arming a new 15-minute carrier. This peek is advisory: `reconcileLocked`
+        // re-verifies `remaining(at: now) <= 0` under the lock so re-shielding never fires early.
+        if let activity, callback == .warning || callback == .end,
+           case let .success(state) = ledger.peek(),
+           state.openCredits.isValid,
+           let grant = state.openCredits.grants.values.first(where: { $0.activityName == activity }) {
+            let advisoryNow = FlintLedgerInstant(clock: clock)
+            if FlintOrdinaryGrantState.validObservation(advisoryNow),
+               FlintLedgerInstant.isSameBootWithinTolerance(grant.grantedAt.bootID, advisoryNow.bootID),
+               advisoryNow.monotonic >= grant.grantedAt.monotonic {
+                let remaining = grant.remaining(at: advisoryNow)
+                if remaining.isFinite, remaining > 0, remaining <= FlintTimeIntegrity.endSlack {
+                    wait(remaining)
+                }
+            }
+        }
         var result = false
         guard transition({ result = reconcileLocked(activity: activity, callback: callback) }) else { return false }
         return result

@@ -159,14 +159,18 @@ public enum FlintSessionExtensionMath {
         let realSpan = newEnd.timeIntervalSince(start)
         let offsetStart = calendar.timeZone.secondsFromGMT(for: start)
         let offsetEnd = calendar.timeZone.secondsFromGMT(for: newEnd)
-        let wallClockSpan = realSpan + TimeInterval(offsetEnd - offsetStart)
+        let wallClockSpan = FlintSessionAutoClearPlan.wallClockSpan(from: start, to: newEnd, in: calendar)
         let withinCap = realSpan.isFinite
             && wallClockSpan.isFinite
             && realSpan > 0
             && newRemaining <= maxDurationSeconds
             && realSpan <= maxDurationSeconds
             && wallClockSpan <= maxDurationSeconds
-        let isFallBackZeroWallSpan = offsetEnd < offsetStart && abs(wallClockSpan) < 1e-6
+        let isFallBackZeroWallSpan = FlintSessionAutoClearPlan.isFallBackZeroWallSpan(
+            from: start,
+            to: newEnd,
+            in: calendar
+        )
         return Evaluation(
             start: start,
             newEnd: newEnd,

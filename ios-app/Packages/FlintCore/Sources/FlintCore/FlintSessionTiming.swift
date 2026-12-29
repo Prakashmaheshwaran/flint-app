@@ -42,10 +42,52 @@ public struct FlintSessionAutoClearPlan: Equatable, Sendable {
     public let utcOffsetAtEnd: Int
 
     public var usesEndWarning: Bool { warningTime != nil }
+    /// `true` when `make` upgraded a DST-ambiguous local span to explicit Gregorian UTC date
+    /// components so `DeviceActivitySchedule` never wraps or delays auto-clear across DST.
+    public var usesExplicitUTCDates: Bool {
+        intervalStart.year != nil && intervalEnd.year != nil
+    }
 
     public enum Issue: Equatable, Sendable {
         case tooShort
         case tooLong
+    }
+
+    /// Wall-clock span between `start` and `end` in `calendar.timeZone`, accounting for any DST
+    /// UTC-offset transition between the two instants.
+    public static func wallClockSpan(from start: Date, to end: Date, in calendar: Calendar) -> TimeInterval {
+        let realSpan = end.timeIntervalSince(start)
+        let offsetStart = calendar.timeZone.secondsFromGMT(for: start)
+        let offsetEnd = calendar.timeZone.secondsFromGMT(for: end)
+        return realSpan + TimeInterval(offsetEnd - offsetStart)
+    }
+
+    /// Whether `start -> end` crosses a DST fall-back transition and lands on the exact same
+    /// local wall-clock time (`wallClockSpan == 0` with `offsetEnd < offsetStart` and `end > start`).
+    public static func isFallBackZeroWallSpan(from start: Date, to end: Date, in calendar: Calendar) -> Bool {
+        let offsetStart = calendar.timeZone.secondsFromGMT(for: start)
+        let offsetEnd = calendar.timeZone.secondsFromGMT(for: end)
+        guard offsetEnd < offsetStart else { return false }
+        let realSpan = end.timeIntervalSince(start)
+        guard realSpan.isFinite, realSpan > 0 else { return false }
+        return abs(wallClockSpan(from: start, to: end, in: calendar)) < 1e-6
+    }
+
+    /// Exact largest whole-minute duration (`0...1439`) starting at `start` in `calendar` whose
+    /// real span and local wall-clock span both stay within `maximumDuration` (`23h 59m`).
+    public static func maximumDurationMinutes(startingAt start: Date, in calendar: Calendar) -> Int {
+        let maxMinutes = Int(maximumDuration / 60)
+        for minutes in stride(from: maxMinutes, through: 0, by: -1) {
+            let candidateEnd = start.addingTimeInterval(TimeInterval(minutes) * 60)
+            let realSpan = candidateEnd.timeIntervalSince(start)
+            let wallSpan = wallClockSpan(from: start, to: candidateEnd, in: calendar)
+            if realSpan.isFinite, wallSpan.isFinite,
+               realSpan <= maximumDuration,
+               wallSpan <= maximumDuration {
+                return minutes
+            }
+        }
+        return 0
     }
 
     /// Validates a requested timed duration against the strategy in force.
@@ -59,8 +101,37 @@ public struct FlintSessionAutoClearPlan: Equatable, Sendable {
         return nil
     }
 
+    /// Calendar- and DST-aware validation for a finite `[start, end]` auto-clear span.
+    /// Enforces both the real duration bounds (`issue(forDuration:)`) and the `23h 59m`
+    /// local wall-clock cap (preventing spring-forward spans like `00:30 EST -> 01:00 EDT`
+    /// from wrapping past `23h 59m`).
+    public static func issue(
+        from start: Date,
+        to end: Date,
+        calendar: Calendar,
+        strategy: ShortSessionStrategy = shortSessionStrategy
+    ) -> Issue? {
+        let realSpan = end.timeIntervalSince(start)
+        guard realSpan.isFinite else { return .tooLong }
+        if let realIssue = issue(forDuration: realSpan, strategy: strategy) {
+            return realIssue
+        }
+        let wallSpan = wallClockSpan(from: start, to: end, in: calendar)
+        guard wallSpan.isFinite else { return .tooLong }
+        if wallSpan > maximumDuration { return .tooLong }
+        return nil
+    }
+
     /// The registration that ends a session at `end`, starting now (`start`). `end` may be any
     /// remaining span — a re-registration after a time-zone change passes the remainder.
+    ///
+    /// Unambiguous intervals use local `[.hour, .minute, .second]` components. Intervals that
+    /// cross a DST transition into an ambiguous or wrapping local wall-clock span (for example,
+    /// fall-back repeated hours like `01:30 EDT -> 01:30 EST` / `01:30 EDT -> 01:45 EST` or a
+    /// timezone-change `rearm` whose spring-forward wall span exceeds `23h 59m`) emit explicit
+    /// Gregorian UTC `[.year, .month, .day, .hour, .minute, .second]` components with both
+    /// `.calendar` and `.timeZone` tagged so `DeviceActivitySchedule` resolves the exact real
+    /// instant across Gregorian and non-Gregorian system calendars alike.
     public static func make(
         start: Date,
         end: Date,
@@ -79,9 +150,56 @@ public struct FlintSessionAutoClearPlan: Equatable, Sendable {
         }
         let fields: Set<Calendar.Component> = [.hour, .minute, .second]
         let zone = calendar.timeZone
+        let localStart = calendar.dateComponents(fields, from: start)
+        let localEnd = calendar.dateComponents(fields, from: intervalEndDate)
+        let offsetStart = zone.secondsFromGMT(for: start)
+        let offsetIntervalEnd = zone.secondsFromGMT(for: intervalEndDate)
+        let wallSpan = intervalEndDate.timeIntervalSince(start) + TimeInterval(offsetIntervalEnd - offsetStart)
+
+        let requiresExplicitUTCDates: Bool
+        if intervalEndDate > start, offsetIntervalEnd != offsetStart {
+            let repeatedFallBackEnd: Bool
+            if offsetIntervalEnd < offsetStart {
+                // During a fall-back transition, an end time inside the repeated hour also
+                // occurred `offsetStart - offsetIntervalEnd` seconds earlier; a time-of-day
+                // schedule would fire on that earlier occurrence instead of `intervalEndDate`.
+                let earlier = intervalEndDate.addingTimeInterval(TimeInterval(offsetIntervalEnd - offsetStart))
+                repeatedFallBackEnd = earlier >= start && calendar.dateComponents(fields, from: earlier) == localEnd
+            } else {
+                repeatedFallBackEnd = false
+            }
+            requiresExplicitUTCDates = !wallSpan.isFinite
+                || wallSpan <= 0
+                || wallSpan > maximumDuration
+                || localStart == localEnd
+                || repeatedFallBackEnd
+        } else {
+            requiresExplicitUTCDates = false
+        }
+
+        let startComponents: DateComponents
+        let endComponents: DateComponents
+        if requiresExplicitUTCDates {
+            var utcGregorian = Calendar(identifier: .gregorian)
+            let gmt = TimeZone(secondsFromGMT: 0)!
+            utcGregorian.timeZone = gmt
+            let datedFields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+            var from = utcGregorian.dateComponents(datedFields, from: start)
+            var to = utcGregorian.dateComponents(datedFields, from: intervalEndDate)
+            from.calendar = utcGregorian
+            to.calendar = utcGregorian
+            from.timeZone = gmt
+            to.timeZone = gmt
+            startComponents = from
+            endComponents = to
+        } else {
+            startComponents = localStart
+            endComponents = localEnd
+        }
+
         return FlintSessionAutoClearPlan(
-            intervalStart: calendar.dateComponents(fields, from: start),
-            intervalEnd: calendar.dateComponents(fields, from: intervalEndDate),
+            intervalStart: startComponents,
+            intervalEnd: endComponents,
             warningTime: warning,
             timeZoneIdentifier: zone.identifier,
             utcOffsetAtEnd: zone.secondsFromGMT(for: end)
