@@ -7,6 +7,7 @@ struct WebRestrictionsView: View {
     static let safariOnlyDisclosure = "This filter applies only to Safari. Other browsers are not filtered."
     static let safariCouplingDisclosure = "Blocking an app on iOS can also block its matching website in Safari even when no websites are listed here, and Flint can’t override Apple’s Screen Time coupling."
     static let savingBannerText = "Saving website rules…"
+    static let deletionBlockedActionTitle = "Why can’t I change blocked sites?"
 
     @State private var restrictions: FlintWebRestrictions
     @State private var savedConfig: FlintWebRestrictions?
@@ -174,7 +175,7 @@ struct WebRestrictionsView: View {
                             .foregroundStyle(style.color)
                             .fixedSize(horizontal: false, vertical: true)
                         if case let .deletionBlocked(blockers, nextOpportunity, hasOpenEnded) = outcome {
-                            Button("Why can’t I remove blocked sites?") {
+                            Button(Self.deletionBlockedActionTitle) {
                                 blockedDeletion = RuleDeletionGuardPresentation(
                                     itemName: "blocked websites",
                                     itemType: "web",
@@ -324,7 +325,7 @@ struct WebRestrictionsView: View {
     static func message(for outcome: FlintWebRestrictionEditor.Outcome) -> String {
         switch outcome {
         case .deletionBlocked:
-            return "Blocked websites can’t be removed while protection is active. Your draft was kept; nothing will be removed automatically."
+            return "Blocked websites can’t be removed or allowed as exceptions while protection is active. Your draft was kept; nothing will change automatically."
         case .saved: return "Website rules saved."
         case let .protected(end):
             let deadline = end.map { "Protected until \($0.formatted(date: .abbreviated, time: .shortened)). " }

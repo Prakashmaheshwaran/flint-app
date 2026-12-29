@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import FlintCore
 
 /// Dual opt-in app-deletion restriction controls in You -> App deletion.
@@ -195,6 +196,23 @@ struct FlintRemovalGuardSetting: View {
         busy = false
     }
 
+    static func feedbackMessage(
+        for result: FlintRemovalGuardSettings.Change,
+        scope: FlintRemovalGuardScope
+    ) -> String? {
+        switch result {
+        case .saved:
+            return nil
+        case let .deferred(until):
+            let label = scope == .allFiniteActiveBlocks ? "Current timed blocks" : "Current Hardcore & strict rules"
+            return "Off requested. \(label) keep their accepted guard until \(until.formatted(date: .abbreviated, time: .shortened))."
+        case .unavailable:
+            return "Protection state is unavailable. Your saved preference was retained. Try again after recovery."
+        case .disclosureRequired:
+            return "Read and accept the disclosure before enabling."
+        }
+    }
+
     @MainActor private func change(scope: FlintRemovalGuardScope, enabled: Bool) {
         guard !busy else { return }
         busy = true
@@ -202,16 +220,9 @@ struct FlintRemovalGuardSetting: View {
             let result = await Task.detached(priority: .userInitiated) {
                 FlintRemovalGuardSettings().request(scope: scope, enabled: enabled, disclosureAccepted: enabled)
             }.value
-            switch result {
-            case .saved:
-                feedback = nil
-            case let .deferred(until):
-                let label = scope == .allFiniteActiveBlocks ? "Current timed blocks" : "Current Hardcore & strict rules"
-                feedback = "Off requested. \(label) keep their accepted guard until \(until.formatted(date: .abbreviated, time: .shortened))."
-            case .unavailable:
-                feedback = "Protection state is unavailable. Your saved preference was retained. Try again after recovery."
-            case .disclosureRequired:
-                feedback = "Read and accept the disclosure before enabling."
+            feedback = Self.feedbackMessage(for: result, scope: scope)
+            if let feedback {
+                UIAccessibility.post(notification: .announcement, argument: feedback)
             }
             await refresh()
         }

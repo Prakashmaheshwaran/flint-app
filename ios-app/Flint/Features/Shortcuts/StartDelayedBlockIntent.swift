@@ -8,7 +8,7 @@ struct StartDelayedBlockIntent: AppIntent {
     static var title: LocalizedStringResource = "Start Delayed Block"
     static var description = IntentDescription("Wait from the time this runs, then block a saved list. Existing restrictions stay in place.")
     static var openAppWhenRun = false
-    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     static let graceMinutesDescription = "Minutes to wait before blocking (0–60). Use 0 to block right away."
     static let blockMinutesDescription = "How long to block after the wait (1–720 minutes)."
