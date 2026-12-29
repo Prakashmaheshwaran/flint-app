@@ -14,7 +14,7 @@ struct FocusFilterView: View {
 
     private var availableGroups: [FlintAppGroup] { savedGroups ?? [] }
 
-    static let durationRange: ClosedRange<Int> = 15...1435
+    static let durationRange: ClosedRange<Int> = 15...1425
     static let setupStepsAccessibilityLabel =
         "Open Settings, then Focus, pick a Focus, then Add Filter, then Flint."
     static let setupFooterAccessibilityLabel =

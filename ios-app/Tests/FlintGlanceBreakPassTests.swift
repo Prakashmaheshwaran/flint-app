@@ -816,43 +816,82 @@ final class FlintGlanceBreakPassTests: XCTestCase {
             mode: .emergencyRecovery, windowEndsAt: passEnd
         )
 
-        let breakEndStr = breakEnd.formatted(date: .omitted, time: .shortened)
-        let checkInStr = checkInAt.formatted(date: .omitted, time: .shortened)
-        let passEndStr = passEnd.formatted(date: .omitted, time: .shortened)
+        let utcZone = TimeZone(secondsFromGMT: 0)!
+        let enUS = Locale(identifier: "en_US")
+        let timeStyle = Date.FormatStyle(
+            date: .omitted,
+            time: .shortened,
+            locale: enUS,
+            calendar: utcCalendar,
+            timeZone: utcZone
+        )
+        let breakEndStr = breakEnd.formatted(timeStyle)
+        let checkInStr = checkInAt.formatted(timeStyle)
+        let passEndStr = passEnd.formatted(timeStyle)
 
         XCTAssertEqual(
-            FlintFocusActivityView.accessibilitySummary(state: breakNormal, needsCheck: false, privacyRedacted: false),
+            FlintFocusActivityView.accessibilitySummary(
+                state: breakNormal, needsCheck: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
             "Flint 5-minute break, Harder. Break ends at \(breakEndStr). At zero, open Flint to check."
         )
         XCTAssertEqual(
-            FlintFocusActivityView.accessibilitySummary(state: breakCheckIn, needsCheck: false, privacyRedacted: false),
+            FlintFocusActivityView.accessibilitySummary(
+                state: breakCheckIn, needsCheck: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
             "Flint 5-minute break, Easy. Check in before \(checkInStr). Break ends at \(breakEndStr)."
         )
         XCTAssertEqual(
-            FlintFocusActivityView.accessibilitySummary(state: passNormal, needsCheck: false, privacyRedacted: false),
+            FlintFocusActivityView.accessibilitySummary(
+                state: passNormal, needsCheck: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
             "Flint Emergency Pass recovery. Protection scheduled to resume around \(passEndStr). At zero, open Flint to check."
         )
         XCTAssertEqual(
-            FlintFocusActivityView.accessibilitySummary(state: passCheckIn, needsCheck: false, privacyRedacted: false),
+            FlintFocusActivityView.accessibilitySummary(
+                state: passCheckIn, needsCheck: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
             "Flint Emergency Pass recovery. Check in before \(checkInStr). Protection scheduled to resume around \(passEndStr)."
         )
         XCTAssertEqual(
-            FlintFocusActivityView.accessibilitySummary(state: passNormal, needsCheck: true, privacyRedacted: false),
+            FlintFocusActivityView.accessibilitySummary(
+                state: passNormal, needsCheck: true, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
             "Flint Emergency Pass recovery. Status needs checking. Open Flint to check."
         )
 
         // Privacy redaction collapses VoiceOver, Lock Screen header icon, and Dynamic Island icons.
         for state in [breakNormal, breakCheckIn, passNormal, passCheckIn] {
             XCTAssertEqual(
-                FlintFocusActivityView.accessibilitySummary(state: state, needsCheck: false, privacyRedacted: true),
+                FlintFocusActivityView.accessibilitySummary(
+                    state: state, needsCheck: false, privacyRedacted: true,
+                    calendar: utcCalendar, timeZone: utcZone, locale: enUS
+                ),
                 "Flint. Open Flint to check."
             )
             XCTAssertEqual(FlintFocusActivityView.headerSymbol(state: state, privacyRedacted: true), "flame.fill")
             XCTAssertEqual(state.compactLeadingSymbol(stale: false, privacyRedacted: true), "flame.fill")
             XCTAssertEqual(state.minimalSymbol(stale: false, privacyRedacted: true), "flame.fill")
             XCTAssertEqual(state.minimalAccessibilityLabel(stale: false, privacyRedacted: true), "Flint")
-            XCTAssertEqual(state.expandedCenterAccessibilityLabel(stale: false, privacyRedacted: true), "Flint")
-            XCTAssertEqual(state.expandedCenterAccessibilityLabel(stale: true, privacyRedacted: true), "Flint")
+            XCTAssertEqual(
+                state.expandedCenterAccessibilityLabel(
+                    stale: false, privacyRedacted: true,
+                    calendar: utcCalendar, timeZone: utcZone, locale: enUS
+                ),
+                "Flint"
+            )
+            XCTAssertEqual(
+                state.expandedCenterAccessibilityLabel(
+                    stale: true, privacyRedacted: true,
+                    calendar: utcCalendar, timeZone: utcZone, locale: enUS
+                ),
+                "Flint"
+            )
         }
 
         // Unredacted Lock Screen header icon, Dynamic Island symbols, and static Expanded Center labels.
@@ -863,24 +902,54 @@ final class FlintGlanceBreakPassTests: XCTestCase {
         XCTAssertEqual(breakNormal.compactTrailingAccessibilityLabel(stale: false, privacyRedacted: false), "5-minute break")
         XCTAssertEqual(breakCheckIn.compactTrailingAccessibilityLabel(stale: false, privacyRedacted: false), "Check in")
         XCTAssertEqual(breakNormal.minimalAccessibilityLabel(stale: false, privacyRedacted: false), "Flint 5-minute break")
-        XCTAssertEqual(breakNormal.expandedCenterAccessibilityLabel(stale: false, privacyRedacted: false),
-                       "Break time left, ends at \(breakEndStr)")
-        XCTAssertEqual(breakCheckIn.expandedCenterAccessibilityLabel(stale: false, privacyRedacted: false),
-                       "Check in before \(checkInStr)")
-        XCTAssertEqual(breakNormal.expandedCenterAccessibilityLabel(stale: true, privacyRedacted: false),
-                       "Open Flint to check")
+        XCTAssertEqual(
+            breakNormal.expandedCenterAccessibilityLabel(
+                stale: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
+            "Break time left, ends at \(breakEndStr)"
+        )
+        XCTAssertEqual(
+            breakCheckIn.expandedCenterAccessibilityLabel(
+                stale: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
+            "Check in before \(checkInStr)"
+        )
+        XCTAssertEqual(
+            breakNormal.expandedCenterAccessibilityLabel(
+                stale: true, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
+            "Open Flint to check"
+        )
 
         XCTAssertEqual(passNormal.compactLeadingSymbol(stale: false, privacyRedacted: false), "key.viewfinder")
         XCTAssertEqual(passNormal.minimalSymbol(stale: false, privacyRedacted: false), "key.viewfinder")
         XCTAssertEqual(passNormal.compactTrailingAccessibilityLabel(stale: false, privacyRedacted: false), "Emergency Pass recovery")
         XCTAssertEqual(passCheckIn.compactTrailingAccessibilityLabel(stale: false, privacyRedacted: false), "Check in")
         XCTAssertEqual(passNormal.minimalAccessibilityLabel(stale: false, privacyRedacted: false), "Flint Emergency Pass recovery")
-        XCTAssertEqual(passNormal.expandedCenterAccessibilityLabel(stale: false, privacyRedacted: false),
-                       "Recovery left, resumes around \(passEndStr)")
-        XCTAssertEqual(passCheckIn.expandedCenterAccessibilityLabel(stale: false, privacyRedacted: false),
-                       "Check in before \(checkInStr)")
-        XCTAssertEqual(passNormal.expandedCenterAccessibilityLabel(stale: true, privacyRedacted: false),
-                       "Open Flint to check")
+        XCTAssertEqual(
+            passNormal.expandedCenterAccessibilityLabel(
+                stale: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
+            "Recovery left, resumes around \(passEndStr)"
+        )
+        XCTAssertEqual(
+            passCheckIn.expandedCenterAccessibilityLabel(
+                stale: false, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
+            "Check in before \(checkInStr)"
+        )
+        XCTAssertEqual(
+            passNormal.expandedCenterAccessibilityLabel(
+                stale: true, privacyRedacted: false,
+                calendar: utcCalendar, timeZone: utcZone, locale: enUS
+            ),
+            "Open Flint to check"
+        )
     }
 
     // MARK: - B2: Ordinary break service publishes status on confirm, resumeNow, and natural reconcile

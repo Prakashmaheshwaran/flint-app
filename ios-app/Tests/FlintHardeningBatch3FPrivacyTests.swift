@@ -497,12 +497,25 @@ final class FlintHardeningBatch3FPrivacyTests: XCTestCase {
     }
 
     func testL3_FocusFilterDurationRangeMatchesShortcutsMaximum() {
-        XCTAssertEqual(FocusFilterView.durationRange, 15...1435)
+        XCTAssertEqual(FocusFilterView.durationRange, 15...1425)
         XCTAssertLessThanOrEqual(
             FocusFilterView.durationRange.upperBound,
             FlintShortcutsRunner.maxSessionMinutes,
             "Focus Filter duration picker max must not exceed FlintShortcutsRunner.maxSessionMinutes (1439)"
         )
+        XCTAssertGreaterThan(
+            FocusFilterView.durationRange.upperBound + 15,
+            FlintShortcutsRunner.maxSessionMinutes,
+            "Focus Filter duration picker upper bound must be the largest 15-minute step <= maxSessionMinutes"
+        )
+        let draft = RuleNumberDraft(original: 60, range: FocusFilterView.durationRange, step: 15)
+        XCTAssertTrue(draft.accepts(FocusFilterView.durationRange.lowerBound))
+        XCTAssertTrue(
+            draft.accepts(FocusFilterView.durationRange.upperBound),
+            "RuleNumberDraft must accept FocusFilterView.durationRange.upperBound as a valid 15-minute step"
+        )
+        XCTAssertFalse(draft.accepts(1435))
+        XCTAssertFalse(draft.accepts(1440))
     }
     #endif
 
