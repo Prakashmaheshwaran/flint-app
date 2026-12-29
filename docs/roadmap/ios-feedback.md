@@ -1,6 +1,6 @@
 # What people want from an iPhone blocker
 
-**Updated 28 December 2026.** People need to know which rule applies, when it ends, and what happens when rules overlap. They also want to tighten a session in progress, plan breaks without losing strictness, and trust that Lock Screen widgets stay private.
+**Updated 29 December 2026.** People need to know which rule applies, when it ends, and what happens when rules overlap. They also want to tighten a session in progress, plan breaks without losing strictness, and trust that Lock Screen widgets stay private.
 
 These notes come from public requests, reviews, and support cases. They identify everyday problems worth testing. They do not measure how common a problem is or prove how Flint behaves on a physical iPhone. The proposed solutions are Flint design decisions. No reviewer identities, app selections, or device records are collected.
 
@@ -49,14 +49,15 @@ The improvements below are implemented on `ios/continuous-improvement` and verif
 - **Session DST auto-clear guards & Open Credit timing hardening (Batch 3C Part 2A):** Spring-forward 23h 59m wall-clock caps for regular sessions and Pomodoro chains, explicit Gregorian UTC auto-clear carriers across fall-back and timezone-switch clock changes, and lock-free pre-transition `endSlack` wait with injected-clock carrier planning for Open Credits.
 - **Picker freeze guidance, allow-list essentials guardrail & UI polish (Wave 6 #3 + Polish Batch 3G):** Calm one-line Apple picker search-freeze tip outside all 7 Screen Time pickers (hidden on edit-locked cooldowns), non-blocking token-count-only 1–2 essentials reminder across all 3 Allow List surfaces, Light-mode `FlintBrand.emberText` status pill dot contrast, overnight/DST Home widget visual end-time formatting with `systemMedium` AX5 scaling, spoken Emergency Pass confirmation dialogs preserving PIN-route redaction, and natural spoken Daily Focus Target menu titles.
 - **Non-Gregorian removal-guard & wall-clock anti-bypass hardening (Hardening Batch 4):** Explicit Gregorian schedule tags across all 6 system calendars for Usage Cooldown, Delayed Block, and Instagram one-shot schedules preserving App Deletion protection, same-boot monotonic wall-clock jump guards for Usage Cooldowns and Instagram Hardcore Night / daytime thresholds, immutable post-reboot midnight bridge realignment with jitter snapping and non-daily fail-closed bounds, and fail-closed corrupt-monotonic / edit-delay recovery-gate checks.
+- **Shortcuts Lock Screen/PIN, Emergency Pass recovery timing & immediate-Hardcore confirmation hardening (Hardening Batch 5):** Lock-Screen-safe local-auth guards for `StartSessionIntent`/`StartPomodoroIntent`, pre-lock `endSlack` wait on Emergency Pass recovery expiry, live SHA-256 ticket-backed confirmation before idle schedule edits, mid-window cancel-skips, or travel rebases immediately activate a Hardcore schedule, pending-skip edit guards, atomic session re-arm rollback, and matured Harder replacement wait cleanup.
 
-## In progress on this branch
+## In progress on this branch (Flint 1.0 launch-readiness freeze active)
 
-These items are specified or in verification on `ios/continuous-improvement` and will move to **On this branch** once simulator and review checks pass:
+Feature discovery and new features are paused for Flint 1.0 launch readiness until scope is reopened. Only documented 1.0 release blockers are in verification on `ios/continuous-improvement`:
 
-- **Shortcuts Lock Screen/PIN, Emergency Pass recovery timing & immediate-Hardcore confirmation hardening (Hardening Batch 5):** Lock-Screen-safe local-auth guards for `StartSessionIntent`/`StartPomodoroIntent`, pre-lock `endSlack` wait on Emergency Pass recovery expiry, explicit confirmation before idle edits or travel rebases immediately activate a Hardcore schedule, pending-skip edit guards, atomic session re-arm rollback, and matured Harder replacement wait cleanup.
+- **DST UTC carriers, Web Restrictions domain-overlap guards, App Lock post-reboot recovery & Sleep/Edit-Delay hardening (Hardening Batch 6):** UTC `.datedOneShot` and DST fall-back tail carriers, Web Restrictions subdomain/parent-domain/`www.` anti-bypass guards, App Lock post-reboot lockout recovery, `StartDelayedBlockIntent` local-device auth, and Sleep `cancelQueued`/legacy rule Edit Delay repairs.
 
-## Next candidates under review
+## Deferred post-1.0 candidates (frozen for 1.0 release)
 
 | Priority and need | Proposed change | Acceptance check |
 | --- | --- | --- |
