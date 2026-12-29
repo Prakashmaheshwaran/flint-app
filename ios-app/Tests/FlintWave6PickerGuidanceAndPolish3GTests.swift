@@ -266,7 +266,7 @@ final class FlintWave6PickerGuidanceAndPolish3GTests: XCTestCase {
             for: idleModel, now: sameDayRef, calendar: nyCalendar, timeZone: nyZone, locale: enUS
         ))
 
-        // Nil checkedAt falls back cleanly to `now`.
+        // Nil checkedAt fails closed in FlintGlancePresentation (`.unavailable`, `plannedEnd == nil`).
         let fallbackInput = FlintGlanceInput(
             protection: .enforcing,
             checkedAt: nil,
@@ -285,10 +285,30 @@ final class FlintWave6PickerGuidanceAndPolish3GTests: XCTestCase {
             history: .init(availability: .unavailable, seconds: nil, inProgress: false, readAt: overnightRef)
         )
         let fallbackModel = FlintGlancePresentation(fallbackInput, at: overnightRef, calendar: nyCalendar, locale: enUS)
-        let fallbackText = normalizeSpaces(try XCTUnwrap(FlintGlanceWidgetView.visualEndText(
+        XCTAssertEqual(fallbackModel.status, .unavailable)
+        XCTAssertNil(fallbackModel.plannedEnd)
+        XCTAssertNil(FlintGlanceWidgetView.visualEndText(
             for: fallbackModel, now: overnightRef, calendar: nyCalendar, timeZone: nyZone, locale: enUS
+        ))
+
+        // Direct coverage of the defensive `checkedAt ?? now` fallback on the pure helper overload.
+        let directFallbackText = normalizeSpaces(try XCTUnwrap(FlintGlanceWidgetView.visualEndText(
+            plannedEnd: overnightEnd,
+            checkedAt: nil,
+            now: overnightRef,
+            calendar: nyCalendar,
+            timeZone: nyZone,
+            locale: enUS
         )))
-        XCTAssertEqual(fallbackText, "Ends Tue, 12:02 AM")
+        XCTAssertEqual(directFallbackText, "Ends Tue, 12:02 AM")
+        XCTAssertNil(FlintGlanceWidgetView.visualEndText(
+            plannedEnd: nil,
+            checkedAt: nil,
+            now: overnightRef,
+            calendar: nyCalendar,
+            timeZone: nyZone,
+            locale: enUS
+        ))
     }
 
     // MARK: - 3G-U03: Emergency Pass Confirmation Dialogs Strip Middle Dot & Preserve Redaction

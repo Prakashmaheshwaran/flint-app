@@ -43,11 +43,29 @@ struct FlintGlanceWidgetView: View {
         timeZone: TimeZone? = nil,
         locale: Locale = .current
     ) -> String? {
-        guard let end = model.plannedEnd else { return nil }
+        visualEndText(
+            plannedEnd: model.plannedEnd,
+            checkedAt: model.checkedAt,
+            now: now,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
+    }
+
+    static func visualEndText(
+        plannedEnd: Date?,
+        checkedAt: Date?,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String? {
+        guard let end = plannedEnd else { return nil }
         let resolvedCalendar = resolvedCalendar(calendar: calendar, timeZone: timeZone)
         let formatted = FlintEndTimeFormatting.display(
             end,
-            relativeTo: model.checkedAt ?? now,
+            relativeTo: checkedAt ?? now,
             calendar: resolvedCalendar,
             timeZone: resolvedCalendar.timeZone,
             locale: locale

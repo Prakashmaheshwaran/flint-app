@@ -834,8 +834,10 @@ struct UsageCooldownEditor: View {
 
                         VStack(alignment: .leading, spacing: 8) {
                             pickerButton
-                            PickerFreezeTip()
-                                .padding(.horizontal, 4)
+                            if !editsLocked {
+                                PickerFreezeTip()
+                                    .padding(.horizontal, 4)
+                            }
                         }
 
                         if !editsLocked {
