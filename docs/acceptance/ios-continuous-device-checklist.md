@@ -1,4 +1,4 @@
-# iOS Physical-iPhone Verification Addendum (`ios/continuous-improvement` through Hardening Batch 6 @ `51d0625a`)
+# iOS Physical-iPhone Verification Addendum (`ios/continuous-improvement` through 1.0 RC @ `463d19f3`)
 
 **No physical-device results are recorded by this document.** Every physical-iPhone row starts `Status: NOT RUN`.
 
@@ -16,7 +16,7 @@ This addendum complements the v1 [physical-device acceptance plan](./device-acce
 | Field | Value |
 | --- | --- |
 | Tester & date | |
-| Git commit / branch | `51d0625a` (`ios/continuous-improvement`, including Hardening Batches 5 v2 & 6) |
+| Git commit / branch | `463d19f3` (`ios/continuous-improvement`, including Hardening Batches 5 v2 & 6, `REL-B5`, `REL-B7`, and `REL-B6` visual fixes) |
 | iOS version / build & iPhone model | |
 | Build type & signing provenance (no secrets) | |
 | Screen Time & Notification grants at start | |
@@ -101,20 +101,20 @@ Allowed status values: `NOT RUN`, `PASS`, `FAIL`, `BLOCKED`, `NOT APPLICABLE` (w
 
 ## Separate: Simulator-Visual & Accessibility Checks (Non-Hardware — `10` rows)
 
-*Not hardware-only — verify in pinned 375pt Light/Dark Default & AX5 Simulator captures; never conflate with physical-iPhone `PASS`.*
+*Not hardware-only — verified in pinned 375pt Light/Dark Default & AX5 Simulator captures through `463d19f3` (with `REL-B6-F1` button-pill AX5 wrapping fixed in `2a870954` and `REL-B6-F2` widget `systemSmall` end-time & `systemMedium` history display fixed in `f15ebb97`/`463d19f3`); never conflate with physical-iPhone `PASS`. Live VoiceOver/Reduced Motion/Increase Contrast runtime, 402pt viewport, and hardware checks remain separate.*
 
 | ID | Feature / Batch | Simulator Check Scope | UX / Layout Focus | Status |
 | --- | --- | --- | --- | --- |
-| **W6-3-S01** | Wave 6 #3 (`0134cfe1`/`794b89f6`) | `PickerFreezeTip` placement outside all 7 `FamilyActivityPicker` trigger buttons (and hidden when Usage Cooldown `editsLocked == true`) at 375pt Light/Dark Default & AX5. | Clean vertical rhythm under `blockRow` in `StartFocusSheet`; zero duplicate tips. | `NOT RUN` |
-| **W6-3-S02** | Wave 6 #3 (`0134cfe1`) | `AllowListEssentialsGuardrail` visibility strictly for `1...2` apps (hidden at `0` and `3+`) across `StartFocusSheet`, `SchedulesView`, and `SleepModeView` at 375pt Light/Dark Default & AX5. | Non-blocking Start/Save button remains enabled; `FlintBrand.emberText` icon contrast holds on Light card. | `NOT RUN` |
-| **3G-S01** | Polish Batch 3G (`0134cfe1`) | `TodayView.protectionPill` dot contrast (`FlintBrand.emberText`) in Light & Dark modes, Default & AX5. | Zero raw `FlintBrand.ember` foregrounds. | `NOT RUN` |
-| **3G-S02 / W63-N2** | Polish Batch 3G (`0134cfe1`/`794b89f6`) | `FlintGlanceWidgetView` `systemSmall` & `systemMedium` with overnight/DST `visualEndText` (e.g., `Ends Tue, 12:02 AM` / `Ends Sun, 1:30 AM EDT`) and long `historyValue`. | Check `systemSmall` single-row `HStack` for tail truncation on long overnight/DST strings with weekday + AM/PM + timezone abbreviation. | `NOT RUN` |
-| **3G-S03** | Polish Batch 3G (`0134cfe1`) | `EmergencyPassSheet` confirmation dialog (`EmergencyPassDisclosure`) spoken VoiceOver copy + PIN-route redaction. | Zero literal `"·"`; zero leaked rule names behind PIN route. | `NOT RUN` |
-| **3G-S04** | Polish Batch 3G (`0134cfe1`) | `FocusHistorySection` **Daily target** `Menu` natural spoken titles at 375pt Light/Dark Default & AX5. | Natural `"1 hour"` / `"1 hour 30 minutes"` spoken labels (no raw `"1h"` / `"min"`). | `NOT RUN` |
-| **B5-S01** | Hardening Batch 5 v2 (`51d69146`/`597e3d9b`) | `RuleMutationSheet` immediate Hardcore activation confirmation, `TravelTimeZoneBanner` immediate-activation badge/confirmation, and pending-skip edit/disable/rebase refusal copy at 375pt Light/Dark Default & AX5. | `>= 44pt` targets, zero raw `FlintBrand.ember` foregrounds, `FlintEndTimeFormatting.atSpoken` VoiceOver labels (zero `"·"` or `"→"`), clean AX5 wrapping. | `NOT RUN` |
-| **B5-S02** | Hardening Batch 5 v2 (`51d69146`/`597e3d9b`) | `StartFocusSheet` matured Harder replacement wait state & VoiceOver announcement at 375pt Light/Dark Default & AX5. | No stuck `"wait 1 minute"` dead-end; accessible final confirmation control and clear VoiceOver announcement. | `NOT RUN` |
-| **B6-S01** | Hardening Batch 6 (`b0761c11`, `9f047339`) | `WebRestrictionsView` updated `.deletionBlocked` copy (`"removed or allowed as exceptions"` / `"Why can’t I change blocked sites?"`) and `SleepModeView` post-cancel config reload & confirmation announcement at 375pt Light/Dark Default & AX5. | Clean wrapping with zero clipping, `>= 44pt` hit targets, `0` raw `FlintBrand.ember` foregrounds, single VoiceOver announcement without double-chatter. | `NOT RUN` |
-| **B6-S02** | Hardening Batch 6 (`b0761c11`, `VO-S1`) | `FlintRemovalGuardSetting` deferred/unavailable/disclosureRequired VoiceOver announcements at 375pt Light/Dark Default & AX5. | No silent mutation failure when toggling app-deletion restriction off during an active protected block. | `NOT RUN` |
+| **W6-3-S01** | Wave 6 #3 (`0134cfe1`/`794b89f6`) | `PickerFreezeTip` placement outside all 7 `FamilyActivityPicker` trigger buttons (and hidden when Usage Cooldown `editsLocked == true`) at 375pt Light/Dark Default & AX5. | Clean vertical rhythm under `blockRow` in `StartFocusSheet`; zero duplicate tips; `ViewThatFits` vertical reflow at AX5. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **W6-3-S02** | Wave 6 #3 (`0134cfe1`) | `AllowListEssentialsGuardrail` visibility strictly for `1...2` apps (hidden at `0` and `3+`) across `StartFocusSheet`, `SchedulesView`, and `SleepModeView` at 375pt Light/Dark Default & AX5. | Non-blocking Start/Save button remains enabled and unclipped; `FlintBrand.emberText` icon contrast holds on Light card. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **3G-S01** | Polish Batch 3G (`0134cfe1`) | `TodayView.protectionPill` dot contrast (`FlintBrand.emberText`) in Light & Dark modes, Default & AX5. | Zero raw `FlintBrand.ember` foregrounds; all 5 pill states wrap cleanly at AX5. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **3G-S02 / W63-N2** | Polish Batch 3G (`0134cfe1`/`794b89f6`) + `REL-B6-F2` (`f15ebb97`/`463d19f3`) | `FlintGlanceWidgetView` `systemSmall` & `systemMedium` with overnight/DST `visualEndText` (e.g., `Ends Tue, 12:02 AM` / `Ends Sun, 1:02 AM EST`) and long `historyValue`. | Dedicated full-width end-time row in `systemSmall` fits weekday + AM/PM + timezone without truncation while keeping `Checked` unclipped; `systemMedium` omits redundant `" · in progress at update"` when `historyNote` already shows it. | `PASS (Sim 375pt Light/Dark Default; fixed f15ebb97)` |
+| **3G-S03** | Polish Batch 3G (`0134cfe1`) | `EmergencyPassSheet` confirmation dialog (`EmergencyPassDisclosure`) spoken VoiceOver copy + PIN-route redaction. | Zero literal `"·"`; zero leaked rule names behind PIN route; clean AX5 wrapping. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **3G-S04** | Polish Batch 3G (`0134cfe1`) | `FocusHistorySection` **Daily target** `Menu` natural spoken titles at 375pt Light/Dark Default & AX5. | Natural `"1 hour"` / `"1 hour 30 minutes"` spoken labels (no raw `"1h"` / `"min"`); populated Insights card and AX5 CSV button wrap cleanly. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **B5-S01** | Hardening Batch 5 v2 (`51d69146`/`597e3d9b`) + `REL-B6-F1` (`2a870954`) | `RuleMutationSheet` immediate Hardcore activation confirmation, `TravelTimeZoneBanner` immediate-activation badge/confirmation, and pending-skip edit/disable/rebase refusal copy at 375pt Light/Dark Default & AX5. | Shared button styles (`EmberButtonStyle`, `BoneButtonStyle`, `QuietButtonStyle`, `GhostButtonStyle`, `ChipButtonStyle`) enclose 3-line AX5 labels cleanly with `>= 44pt` targets, zero pill overflow/text collision, and zero raw `FlintBrand.ember` foregrounds. | `PASS (Sim 375pt Light/Dark Default & AX5; fixed 2a870954)` |
+| **B5-S02** | Hardening Batch 5 v2 (`51d69146`/`597e3d9b`) | `StartFocusSheet` matured Harder replacement wait state & VoiceOver announcement at 375pt Light/Dark Default & AX5. | No stuck `"wait 1 minute"` dead-end; accessible final confirmation control fits cleanly across Light/Dark Default & AX5. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **B6-S01** | Hardening Batch 6 (`b0761c11`, `9f047339`) | `WebRestrictionsView` updated `.deletionBlocked` copy (`"removed or allowed as exceptions"` / `"Why can’t I change blocked sites?"`) and `SleepModeView` post-cancel config reload & confirmation announcement at 375pt Light/Dark Default & AX5. | Clean wrapping with zero clipping, `>= 44pt` hit targets, `0` raw `FlintBrand.ember` foregrounds, single VoiceOver announcement without double-chatter. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
+| **B6-S02** | Hardening Batch 6 (`b0761c11`, `VO-S1`) | `FlintRemovalGuardSetting` deferred/unavailable/disclosureRequired VoiceOver announcements at 375pt Light/Dark Default & AX5. | Dual toggles reflow vertically beneath descriptions at AX5 with zero overlap or silent mutation failure. | `PASS (Sim 375pt Light/Dark Default & AX5)` |
 
 ---
 
