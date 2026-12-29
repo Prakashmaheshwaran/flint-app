@@ -707,6 +707,7 @@ final class FlintHarderTypingChallengeTests: XCTestCase {
 
         clock.advance(25 * 60 + 1)
         controller.finishIfExpired()
+        focusFilter.deactivate()
 
         // 2. Preference ON: Shortcuts and Focus Filter Harder starts freeze typingChallenge == true.
         FlintTypingChallengePreference.setEnabled(true)
@@ -749,6 +750,7 @@ final class FlintHarderTypingChallengeTests: XCTestCase {
         // 3. Preference ON still keeps Easy starts at typingChallenge == nil across both entry points.
         clock.advance(25 * 60 + 1)
         controller.finishIfExpired()
+        focusFilter.deactivate()
 
         let shortcutEasy = try FlintShortcutsRunner.start(
             easyRequest,
@@ -826,7 +828,9 @@ private final class TypingFakeShield: FlintSessionShielding {
     }
 
     func fingerprint(of selection: FamilyActivitySelection) -> String {
-        let data = (try? JSONEncoder().encode(selection)) ?? Data()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(selection)) ?? Data()
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 

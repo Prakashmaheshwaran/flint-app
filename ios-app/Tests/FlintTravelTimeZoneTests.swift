@@ -409,18 +409,28 @@ final class FlintTravelTimeZoneTests: XCTestCase {
         )
         XCTAssertEqual(openLimitsFailed, .unavailable)
 
-        // Corrupt schedules storage -> rebaseIdleTimeZone returns .unavailable with 0 writes
+        // Corrupt authoritative FlintSleepPair schedules image -> rebaseIdleTimeZone returns .unavailable with 0 writes
         let h = try RuleHarness(); defer { h.clean() }
         h.now = try date("2026-10-26T11:00:00Z")
         _ = installSchedules([rule], in: h)
         let corruptBytes = Data("{not-valid-json".utf8)
-        h.defaults.set(corruptBytes, forKey: FlintRuleStoreKey.schedules.rawValue)
-        XCTAssertTrue(h.defaults.synchronize())
+        try h.defaults.replacePairField("rules", with: corruptBytes)
 
         let controller = FlintSchedulesController(environment: h.environment)
         let outcome = controller.rebaseIdleTimeZone(ruleIDs: ["work"], to: tokyo, origin: .interactive)
         XCTAssertEqual(outcome, .unavailable)
-        XCTAssertEqual(h.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), corruptBytes)
+        XCTAssertEqual(h.defaults.scheduleBytes, corruptBytes)
+
+        // Corrupt unmigrated legacy schedules UserDefaults -> also fails closed with 0 writes
+        let hLegacy = try RuleHarness(); defer { hLegacy.clean() }
+        hLegacy.now = try date("2026-10-26T11:00:00Z")
+        hLegacy.defaults.set(corruptBytes, forKey: FlintRuleStoreKey.schedules.rawValue)
+        XCTAssertTrue(hLegacy.defaults.synchronize())
+
+        let legacyController = FlintSchedulesController(environment: hLegacy.environment)
+        let legacyOutcome = legacyController.rebaseIdleTimeZone(ruleIDs: ["work"], to: tokyo, origin: .interactive)
+        XCTAssertEqual(legacyOutcome, .unavailable)
+        XCTAssertEqual(hLegacy.defaults.data(forKey: FlintRuleStoreKey.schedules.rawValue), corruptBytes)
     }
 
     // MARK: - TZ-U04: Idle schedule rebase (Edit Delay OFF)
