@@ -46,12 +46,14 @@ The improvements below are implemented on `ios/continuous-improvement` and verif
 - **Optional local daily focus target reference line (`foqos#373`):** Default-off local reference line (15m to 6h) over the 7-day Focus chart in Insights with zero streaks, badges, notifications, or enforcement changes.
 - **Non-Gregorian calendar & early-warning break hardening (Batch 3C Part 1):** Explicit Gregorian `.calendar` tagging on carrier schedules (`D1`) and pre-lock `endSlack` wait on early Easy break callbacks (`D2`).
 - **Overnight & DST end-time formatting (Batch 3C Part 2B) and Lock Screen / Siri privacy hardening (Batch 3F):** Calendar- and DST-aware weekday end-time formatting across host screens, widgets, Live Activities, Shortcuts, and queued rule cards, paired with locked-Siri authentication (`GetFocusStatusIntent`), broadened StandBy/Lock Screen widget redaction, 15-minute-aligned Focus Filter duration limits, and Focus Filter / widget VoiceOver polish.
+- **Session DST auto-clear guards & Open Credit timing hardening (Batch 3C Part 2A):** Spring-forward 23h 59m wall-clock caps for regular sessions and Pomodoro chains, explicit Gregorian UTC auto-clear carriers across fall-back and timezone-switch clock changes, and lock-free pre-transition `endSlack` wait with injected-clock carrier planning for Open Credits.
 
 ## In progress on this branch
 
 These items are specified or in verification on `ios/continuous-improvement` and will move to **On this branch** once simulator and review checks pass:
 
-- **Session DST auto-clear guards (Batch 3C Part 2A `D3`):** Calendar- and DST-aware checks for `startBlockNow` and remaining open-credit clock follow-ups.
+- **Non-Gregorian removal-guard & wall-clock anti-bypass hardening (Hardening Batch 4):** Explicit Gregorian schedule tags for non-Gregorian calendars, same-boot monotonic wall-clock jump guards for Usage Cooldowns and Instagram Hardcore Night, and post-reboot midnight alignment for daily limits.
+- **Picker freeze guidance, allow-list essentials guardrail & UI polish (Wave 6 #3 + Polish Batch 3G):** Calm 1-line Apple picker guidance across all 7 Screen Time pickers, token-count-only 1–2 essentials callout on Allow List editors, and final Light-mode contrast/VoiceOver/overnight widget polish.
 
 ## Next candidates under review
 
