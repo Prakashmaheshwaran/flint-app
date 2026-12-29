@@ -9,6 +9,7 @@ struct FocusHistorySection: View {
     @ObservedObject var history: FocusHistoryModel
     var range: InsightsRange = .week
     var isAppLocked: Bool = false
+    @AppStorage(FocusDailyTarget.storageKey) private var dailyTargetMinutes: Int = FocusDailyTarget.off.rawValue
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
 
@@ -117,6 +118,11 @@ struct FocusHistorySection: View {
     static func dayAccessibilityLabel(dateText: String, seconds: TimeInterval?) -> String {
         guard let seconds else { return "\(dateText), no data" }
         return "\(dateText), \(FocusHistoryText.spokenDuration(seconds))"
+    }
+
+    static func dailyTargetAccessibilitySummary(for target: FocusDailyTarget) -> String? {
+        guard target != .off else { return nil }
+        return "Daily target: \(target.spokenTitle)."
     }
 
     static func activeFocusDaysAccessibilityLabel(_ consistency: FlintFocusConsistency) -> String {
@@ -349,20 +355,24 @@ struct FocusHistorySection: View {
 
     // MARK: Week chart
 
+    private var dailyTarget: FocusDailyTarget {
+        FocusDailyTarget(storedMinutes: dailyTargetMinutes)
+    }
+
     private var weekSection: some View {
         let week = Array(allDays.suffix(7))
-        let peak = max(1, week.compactMap(\.focusedSeconds).max() ?? 1)
+        let target = dailyTarget
+        let peak = FocusWeekChartGeometry.effectivePeak(
+            daySeconds: week.map(\.focusedSeconds),
+            targetSeconds: target.targetSeconds
+        )
+        let plotHeight = FocusWeekChartGeometry.barPlotHeight
+        let verticalPadding = FocusWeekChartGeometry.barPlotVerticalPadding
+
         return FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
             VStack(alignment: .leading, spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    if !typeSize.isAccessibilitySize {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("Focus this week").flintSection().fixedSize().accessibilityAddTraits(.isHeader)
-                            Spacer(minLength: 8)
-                            Text("daily total").font(FlintFont.text(12)).foregroundStyle(FlintBrand.mist).fixedSize()
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text("Focus this week")
                             .flintSection()
                             .fixedSize(horizontal: false, vertical: true)
@@ -371,8 +381,38 @@ struct FocusHistorySection: View {
                             .font(FlintFont.text(12))
                             .foregroundStyle(FlintBrand.mist)
                             .fixedSize(horizontal: false, vertical: true)
+                        dailyTargetPicker(target: target, fullWidth: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Focus this week")
+                                    .flintSection()
+                                    .fixedSize()
+                                    .accessibilityAddTraits(.isHeader)
+                                Text("daily total")
+                                    .font(FlintFont.text(12))
+                                    .foregroundStyle(FlintBrand.mist)
+                                    .fixedSize()
+                            }
+                            Spacer(minLength: 8)
+                            dailyTargetPicker(target: target, fullWidth: false)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Focus this week")
+                                .flintSection()
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityAddTraits(.isHeader)
+                            Text("daily total")
+                                .font(FlintFont.text(12))
+                                .foregroundStyle(FlintBrand.mist)
+                                .fixedSize(horizontal: false, vertical: true)
+                            dailyTargetPicker(target: target, fullWidth: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 if hasValues, let summary = history.summary {
                     let consistency = FlintFocusConsistency(summary: summary)
@@ -380,10 +420,23 @@ struct FocusHistorySection: View {
                         activeFocusDaysRow(consistency)
                     }
                 }
-                HStack(alignment: .bottom, spacing: 8) {
+                if let compactLabel = target.compactLabel,
+                   let targetSummary = Self.dailyTargetAccessibilitySummary(for: target) {
+                    Text("Target \(compactLabel)")
+                        .font(FlintFont.text(11, weight: .semibold, relativeTo: .caption2))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(
+                            maxWidth: .infinity,
+                            alignment: typeSize.isAccessibilitySize ? .leading : .trailing
+                        )
+                        .accessibilityIdentifier("history.dailyTarget.label")
+                        .accessibilityLabel(targetSummary)
+                }
+                HStack(alignment: .top, spacing: 8) {
                     ForEach(week) { day in
                         let isToday = Calendar.current.isDateInToday(day.start)
-                        let height = day.focusedSeconds.map { max(6, 48 * min(1, ($0 / peak))) }
+                        let height = day.focusedSeconds.map { max(6, plotHeight * min(1, CGFloat($0 / peak))) }
                         VStack(spacing: 6) {
                             VStack {
                                 Spacer(minLength: 0)
@@ -401,7 +454,8 @@ struct FocusHistorySection: View {
                                         .frame(height: 5)
                                 }
                             }
-                            .frame(height: 48, alignment: .bottom)
+                            .frame(height: plotHeight, alignment: .bottom)
+                            .padding(.vertical, verticalPadding)
                             Text(day.start.formatted(.dateTime.weekday(.narrow)))
                                 .font(FlintFont.text(11, weight: isToday ? .bold : .medium, relativeTo: .caption2))
                                 .foregroundStyle(isToday ? FlintBrand.bone : FlintBrand.stone)
@@ -412,8 +466,73 @@ struct FocusHistorySection: View {
                         .accessibilityLabel(dayAccessibilityLabel(day))
                     }
                 }
+                .overlay(alignment: .top) {
+                    if let targetSeconds = target.targetSeconds {
+                        GeometryReader { proxy in
+                            let y = FocusWeekChartGeometry.targetLineY(
+                                targetSeconds: targetSeconds,
+                                peak: peak,
+                                plotHeight: plotHeight
+                            )
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: y))
+                                path.addLine(to: CGPoint(x: proxy.size.width, y: y))
+                            }
+                            .stroke(
+                                FlintBrand.emberText.opacity(0.65),
+                                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                            )
+                        }
+                        .frame(height: plotHeight)
+                        .padding(.top, verticalPadding)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
             }
         }
+    }
+
+    private func dailyTargetPicker(target: FocusDailyTarget, fullWidth: Bool) -> some View {
+        let tint = target == .off ? FlintBrand.mist : FlintBrand.emberText
+        return Menu {
+            ForEach(FocusDailyTarget.allCases) { option in
+                Button {
+                    dailyTargetMinutes = option.rawValue
+                } label: {
+                    if option == target {
+                        Label(option.pickerTitle, systemImage: "checkmark")
+                    } else {
+                        Text(option.pickerTitle)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("Daily target: \(target.pickerTitle)")
+                    .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
+                    .foregroundStyle(tint)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: !fullWidth, vertical: true)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(FlintFont.text(10, weight: .semibold, relativeTo: .caption2))
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                if fullWidth {
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(.horizontal, fullWidth ? 0 : 4)
+            .padding(.vertical, 8)
+            .frame(minHeight: 44, alignment: fullWidth ? .leading : .trailing)
+            .frame(maxWidth: fullWidth ? .infinity : nil, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("history.dailyTarget.picker")
+        .accessibilityLabel("Daily focus target")
+        .accessibilityValue(target.spokenTitle)
+        .accessibilityHint("Optional reference line on the 7-day chart.")
     }
 
     // MARK: Dated duration rows
