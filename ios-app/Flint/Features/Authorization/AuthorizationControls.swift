@@ -10,6 +10,9 @@ struct AuthorizationControls: View {
     @Environment(\.openURL) private var openURL
     @State private var settingsUnavailable = false
 
+    static let settingsUnavailableMessage =
+        "Settings couldn’t be opened. Open the Settings app manually, then check Flint’s Screen Time access."
+
     static func primaryActionTitle(
         isApproved: Bool,
         isDenied: Bool,
@@ -43,7 +46,7 @@ struct AuthorizationControls: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("\(identifierPrefix).check")
                 if settingsUnavailable {
-                    feedback("Settings couldn’t be opened. Open the Settings app manually, then check Flint’s Screen Time access.")
+                    feedback(LocalizedStringKey(Self.settingsUnavailableMessage))
                 }
             } else if auth.isApproved {
                 Button(action: onApproved) {
@@ -80,6 +83,10 @@ struct AuthorizationControls: View {
         .onChange(of: auth.lastError) { error in
             guard let error else { return }
             UIAccessibility.post(notification: .announcement, argument: error)
+        }
+        .onChange(of: settingsUnavailable) { unavailable in
+            guard unavailable else { return }
+            UIAccessibility.post(notification: .announcement, argument: Self.settingsUnavailableMessage)
         }
     }
 

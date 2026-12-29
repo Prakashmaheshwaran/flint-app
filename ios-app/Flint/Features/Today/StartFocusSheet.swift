@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import FamilyControls
 import FlintCore
 
@@ -144,6 +145,14 @@ struct StartFocusSheet: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active { vm.refreshGroups() }
+        }
+        .onChange(of: vm.errorText) { message in
+            guard let message, !message.isEmpty else { return }
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+        .onChange(of: vm.groupFeedback) { message in
+            guard let message, !message.isEmpty else { return }
+            UIAccessibility.post(notification: .announcement, argument: message)
         }
         .confirmationDialog(vm.breakLevel == .hardcore ? "Start a Hardcore block?" : "Replace the running session?",
                             isPresented: $vm.confirmingHardcore,
@@ -830,14 +839,22 @@ struct StartFocusSheet: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    static func levelBadgeCornerRadius(accessibilitySize: Bool) -> CGFloat {
+        accessibilitySize ? 12 : 999
+    }
+
     private func levelBadge(_ level: BreakLevel, selected: Bool) -> some View {
-        Text(badge(for: level))
+        let ax = typeSize.isAccessibilitySize
+        let shape = RoundedRectangle(cornerRadius: Self.levelBadgeCornerRadius(accessibilitySize: ax), style: .continuous)
+        return Text(badge(for: level))
             .font(FlintFont.text(11, weight: .semibold, relativeTo: .caption2))
             .foregroundStyle(selected ? FlintBrand.emberText : FlintBrand.mist)
+            .multilineTextAlignment(.leading)
             .padding(.horizontal, 8)
+            .padding(.vertical, ax ? 4 : 0)
             .frame(minHeight: 24)
-            .background(Capsule().fill(selected ? FlintBrand.ember.opacity(0.18) : FlintBrand.bone(0.06)))
-            .fixedSize()
+            .background(shape.fill(selected ? FlintBrand.ember.opacity(0.18) : FlintBrand.bone(0.06)))
+            .fixedSize(horizontal: !ax, vertical: true)
     }
 
     private func title(for level: BreakLevel) -> String {

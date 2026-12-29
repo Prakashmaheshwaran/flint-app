@@ -51,6 +51,10 @@ struct TotalActivityContent: View {
         .padding(24)
     }
 
+    static func headerAccessibilityLabel(isWeek: Bool) -> String {
+        isWeek ? "Screen Time, last 7 days" : "Screen Time today"
+    }
+
     private var activityContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
@@ -59,6 +63,7 @@ struct TotalActivityContent: View {
                     .tracking(2)
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Self.headerAccessibilityLabel(isWeek: isWeek))
                     .accessibilityAddTraits(.isHeader)
                 Text(Self.format(summary.total))
                     .font(ReportFont.display(52, dynamicTypeSize: dynamicTypeSize))

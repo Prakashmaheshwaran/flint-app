@@ -32,7 +32,7 @@ enum FlintSessionHealthPresentation {
             case .lateEnd: description = "iOS delivered a session end late"
             }
             let amount = anomaly.kind == .timeZoneChanged && anomaly.seconds == 0
-                ? "" : " (\(Int(anomaly.seconds.rounded())) seconds)"
+                ? "" : " (\(Self.formatDuration(seconds: anomaly.seconds)))"
             messages.append("\(description)\(amount). "
                 + "Recorded at \(timestamp(anomaly.detectedAt)).")
         }
@@ -53,6 +53,21 @@ enum FlintSessionHealthPresentation {
                 + (reason ?? "See the session failure above."))
         }
         return messages
+    }
+
+    static func formatDuration(seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 60 {
+            return total == 1 ? "1 second" : "\(total) seconds"
+        }
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let remainder = total % 60
+        var parts: [String] = []
+        if hours > 0 { parts.append(hours == 1 ? "1 hour" : "\(hours) hours") }
+        if minutes > 0 { parts.append(minutes == 1 ? "1 minute" : "\(minutes) minutes") }
+        if hours == 0 && remainder > 0 { parts.append(remainder == 1 ? "1 second" : "\(remainder) seconds") }
+        return parts.joined(separator: ", ")
     }
 
     private static func timestamp(_ date: Date) -> String {

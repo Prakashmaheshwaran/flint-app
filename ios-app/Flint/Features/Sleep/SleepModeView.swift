@@ -30,6 +30,10 @@ struct SleepModeView: View {
         }
         .onAppear { vm.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
+        .onChange(of: vm.saveMessage) { message in
+            guard let message, !message.isEmpty else { return }
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
         .ruleMutationFlow(vm.flow)
     }
 
@@ -59,6 +63,7 @@ struct SleepModeView: View {
                     .font(FlintFont.text(14))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(spokenSummaryLine)
                     .padding(.top, 4)
 
                 SleepDialHeader(vm: vm)
@@ -212,6 +217,25 @@ struct SleepModeView: View {
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(FlintBrand.border))
     }
 
+    static func spokenSummaryLine(
+        enabled: Bool,
+        schedule: FlintSchedule,
+        sleepAssist: FlintSleepAssistLevel,
+        nightBreakLevel: BreakLevel?,
+        allowedAppCount: Int,
+        locale: Locale = .current
+    ) -> String {
+        guard enabled else { return "Off" }
+        var parts = [
+            SleepPresentation.daysSummary(schedule, locale: locale),
+            SleepPresentation.spokenAssistSummary(sleepAssist, tier: nightBreakLevel),
+        ]
+        if allowedAppCount > 0 {
+            parts.append("\(allowedAppCount) \(allowedAppCount == 1 ? "app" : "apps") stay open")
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private var summaryLine: String {
         guard vm.config.enabled else { return "Off" }
         var parts = [SleepPresentation.daysSummary(vm.config.schedule),
@@ -222,6 +246,18 @@ struct SleepModeView: View {
             parts.append("\(allowed) \(allowed == 1 ? "app" : "apps") stay open")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var spokenSummaryLine: String {
+        let allowed = vm.savedGroups.first { $0.id == vm.config.allowGroupID }?
+            .selection.applicationTokens.count ?? 0
+        return Self.spokenSummaryLine(
+            enabled: vm.config.enabled,
+            schedule: vm.config.schedule,
+            sleepAssist: vm.config.sleepAssist,
+            nightBreakLevel: vm.config.nightBreakLevel,
+            allowedAppCount: allowed
+        )
     }
 
     private func sectionLabel(_ text: LocalizedStringKey) -> some View {
@@ -325,7 +361,9 @@ struct SleepModeView: View {
                 ForEach(vm.savedGroups) { group in
                     // Only individually picked apps stay reachable; categories and websites don't count.
                     let apps = group.selection.applicationTokens.count
-                    Text("\(group.name) · \(apps) \(apps == 1 ? "app" : "apps")").tag(String?.some(group.id))
+                    Text("\(group.name) · \(apps) \(apps == 1 ? "app" : "apps")")
+                        .accessibilityLabel(SleepPresentation.spokenAllowedGroupPickerLabel(name: group.name, appCount: apps))
+                        .tag(String?.some(group.id))
                 }
             }
         } label: {
@@ -427,6 +465,7 @@ struct SleepModeView: View {
                             .font(FlintFont.text(14, weight: .semibold))
                             .foregroundStyle(FlintBrand.bone)
                             .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel(SleepPresentation.spokenSavedRuleTitle(name: rule.name, tier: rule.breakLevel))
                         Text("\(SleepPresentation.timeSummary(rule.schedule)) · \(timeZoneID)")
                             .font(FlintFont.text(12))
                             .foregroundStyle(FlintBrand.mist)
@@ -592,10 +631,7 @@ final class SleepModeViewModel: ObservableObject {
             operation: { [weak self] ticket in
                 self?.save(draft, confirmation: ticket) ?? .unavailable
             },
-            cancel: { [controller] in controller.cancel(confirmation: $0) }, onSaved: { [weak self] in
-                guard let message = self?.saveMessage else { return }
-                UIAccessibility.post(notification: .announcement, argument: message)
-            })
+            cancel: { [controller] in controller.cancel(confirmation: $0) })
     }
 
     private func save(_ draft: FlintSleepConfig, confirmation: FlintRuleConfirmation?) -> FlintRuleMutationResult {
@@ -628,9 +664,11 @@ final class SleepModeViewModel: ObservableObject {
         config = saved
         adoptTiersInForce(force: true)
         saveMessage = queued ? "Sleep changes queued. Current protection stays in effect."
-            : "Sleep settings saved. Revision \(saved.revision ?? 0)."
+            : Self.savedConfirmationMessage
         return receipt.result
     }
+
+    static let savedConfirmationMessage = "Sleep settings saved."
 
     private func unconfirmed() -> FlintRuleMutationResult {
         needsReopen = true

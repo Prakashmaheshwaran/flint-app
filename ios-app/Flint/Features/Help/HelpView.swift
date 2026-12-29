@@ -14,10 +14,15 @@ struct HelpView: View {
     @State private var pass = HelpView.initialPassStatus
     @State private var refreshToken = UUID()
     @State private var showHardeningChecklist: Bool
+    @State private var showTroubleshootingChecklist: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(initialShowHardeningChecklist: Bool = false) {
+    init(
+        initialShowHardeningChecklist: Bool = false,
+        initialShowTroubleshootingChecklist: Bool = false
+    ) {
         _showHardeningChecklist = State(initialValue: initialShowHardeningChecklist)
+        _showTroubleshootingChecklist = State(initialValue: initialShowTroubleshootingChecklist)
     }
 
     var body: some View {
@@ -108,6 +113,51 @@ struct HelpView: View {
                             }
                         }
                         .accessibilityIdentifier("help.hardening.list")
+                    }
+                }
+
+                HelpSection(title: "Troubleshooting Screen Time") {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            showTroubleshootingChecklist.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(HelpTroubleshootingChecklist.toggleTitle)
+                                .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .rotationEffect(.degrees(showTroubleshootingChecklist ? 180 : 0))
+                                .accessibilityHidden(true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(showTroubleshootingChecklist ? "Expanded" : "Collapsed")
+                    .accessibilityHint(
+                        showTroubleshootingChecklist
+                            ? "Hides Screen Time troubleshooting steps."
+                            : "Shows common fixes if Screen Time access or blocking isn’t working."
+                    )
+                    .accessibilityIdentifier("help.troubleshooting.toggle")
+
+                    if showTroubleshootingChecklist {
+                        FlintHairline()
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(HelpTroubleshootingChecklist.items) { item in
+                                HelpItem(
+                                    title: LocalizedStringKey(item.title),
+                                    text: LocalizedStringKey(item.detail)
+                                )
+                            }
+                        }
+                        .accessibilityIdentifier("help.troubleshooting.list")
                     }
                 }
 
@@ -212,6 +262,10 @@ struct HelpStatusLine: View {
     private static let nextPassFormat = Date.FormatStyle.dateTime
         .weekday(.abbreviated).month(.abbreviated).day().hour().minute().timeZone()
 
+    static func adjustedNextAccessibilityLabel(for date: Date) -> String {
+        "Next Emergency Pass estimate: \(date.formatted(Self.nextPassFormat)), adjusted after restart or clock change"
+    }
+
     @ViewBuilder private var label: some View {
         switch pass {
         case .loading:
@@ -222,6 +276,7 @@ struct HelpStatusLine: View {
             Text("Next Emergency Pass: \(date, format: Self.nextPassFormat)")
         case .adjustedNext(let date):
             Text("Next Emergency Pass estimate: \(date, format: Self.nextPassFormat) · adjusted after restart or clock change")
+                .accessibilityLabel(Self.adjustedNextAccessibilityLabel(for: date))
         case .recovery(let date):
             Text("Recovery until \(date, format: Self.nextPassFormat)")
         case .unknown:
@@ -308,6 +363,36 @@ enum HelpHardeningChecklist {
             title: "Date & Time lock",
             path: "Settings → Screen Time → Content & Privacy Restrictions → Location Services → System Services → Setting Time Zone",
             detail: "In Settings → Screen Time → Content & Privacy Restrictions → Location Services → System Services → Setting Time Zone, choosing Don’t Allow helps prevent manual clock changes. Travel note: locking Date & Time can freeze automatic time-zone updates while traveling, so you may need to unlock it or expect schedules to stay on your previous time zone."
+        ),
+    ]
+}
+
+/// Deduplicated, plain-language troubleshooting steps for Screen Time permission conflicts,
+/// Always Allowed exceptions, and stalled system sheets.
+enum HelpTroubleshootingChecklist {
+    struct Item: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let detail: String
+    }
+
+    static let toggleTitle = "Troubleshooting Screen Time"
+
+    static let items: [Item] = [
+        Item(
+            id: "another-screen-time-app",
+            title: "Another Screen Time app is active",
+            detail: "iOS limits how many apps can control Screen Time at once. Open Settings → Screen Time → Apps with Screen Time Access, turn off any blocker you no longer use, then try again in Flint."
+        ),
+        Item(
+            id: "always-allowed-list",
+            title: "iOS “Always Allowed” list",
+            detail: "Apps listed in Settings → Screen Time → Always Allowed can stay reachable even when a rule is active. Check that list if an app isn’t being shielded as expected."
+        ),
+        Item(
+            id: "ios-update-or-stalled-prompt",
+            title: "After an iOS update or stalled prompt",
+            detail: "If Apple’s permission sheet stalls or shields stop responding after an iOS update, restart your iPhone and reopen Flint so it can reconnect to Screen Time."
         ),
     ]
 }

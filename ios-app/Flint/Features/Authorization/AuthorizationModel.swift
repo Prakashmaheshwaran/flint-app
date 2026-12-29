@@ -2,6 +2,42 @@ import Foundation
 import FamilyControls
 import FlintCore
 
+/// Plain-language mapping for `FamilyControlsError` and unexpected Screen Time request failures.
+/// Keeps raw SDK domains, enum names, and numeric codes out of user-facing copy and VoiceOver.
+enum AuthorizationErrorCopy {
+    static let fallbackMessage =
+        "Screen Time couldn’t enable access right now. Try again, or check Settings → Screen Time → Apps with Screen Time Access."
+
+    static func message(for error: Error) -> String {
+        guard let fcError = error as? FamilyControlsError else {
+            return fallbackMessage
+        }
+        if #available(iOS 26.4, *), case .unauthorized = fcError {
+            return "Screen Time access isn’t allowed right now. Open Settings → Screen Time → Apps with Screen Time Access and enable Flint."
+        }
+        switch fcError {
+        case .authorizationCanceled:
+            return fallbackMessage
+        case .authorizationConflict:
+            return "Another app already controls Screen Time on this iPhone. Turn off its access in Settings → Screen Time → Apps with Screen Time Access, then try again."
+        case .restricted:
+            return "Screen Time access is restricted on this iPhone, such as by Family Sharing or a device management profile. Check Settings → Screen Time → Content & Privacy Restrictions."
+        case .invalidAccountType:
+            return "Screen Time access couldn’t be enabled for this Apple Account. Flint uses individual Screen Time access on a personal iPhone."
+        case .unavailable:
+            return "Screen Time isn’t available right now. Wait a moment or restart your iPhone, then try again."
+        case .authenticationMethodUnavailable:
+            return "Set a device passcode, Face ID, or Touch ID in Settings before enabling Screen Time access."
+        case .networkError:
+            return "iOS couldn’t verify Screen Time right now. Check your connection and try again."
+        case .invalidArgument:
+            return "Screen Time couldn’t start the permission request. Try again, or restart your iPhone if this keeps happening."
+        default:
+            return fallbackMessage
+        }
+    }
+}
+
 /// Wraps AuthorizationCenter for the individual (adult self-blocker) flow.
 /// Re-check on foreground entry to pick up changes made in Settings. Becoming active alone
 /// must not cancel a request: Apple's permission sheet also causes scene phase changes.
@@ -86,7 +122,7 @@ final class AuthorizationModel: ObservableObject {
                     } catch FamilyControlsError.authorizationCanceled {
                         outcome = .cancelled
                     } catch {
-                        outcome = .failed(error.localizedDescription)
+                        outcome = .failed(AuthorizationErrorCopy.message(for: error))
                     }
                     self?.finish(id, with: outcome)
                 }

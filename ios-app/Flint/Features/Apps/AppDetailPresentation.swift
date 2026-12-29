@@ -20,6 +20,11 @@ struct AppDetailPresentation: Equatable {
         let kind: String
         let tier: String
         let detail: String
+
+        var accessibilitySummary: String {
+            let spokenDetail = detail.replacingOccurrences(of: " · ", with: ", ")
+            return [name, kind, tier, spokenDetail].joined(separator: ", ")
+        }
     }
 
     enum Headline: Equatable {

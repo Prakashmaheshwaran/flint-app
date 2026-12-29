@@ -60,11 +60,12 @@ private struct WelcomeView: View {
                             promises
                             Button("Get started", action: onBegin)
                                 .buttonStyle(EmberButtonStyle())
-                            Text("Open source · built in the open")
+                            Text(OnboardingPresentation.welcomeFooterTitle)
                                 .font(FlintFont.text(12, relativeTo: .caption))
                                 .foregroundStyle(FlintBrand.stone)
                                 .multilineTextAlignment(.center)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityLabel(OnboardingPresentation.welcomeFooterAccessibilityLabel)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -347,6 +348,8 @@ private struct PermissionsView: View {
 
 enum OnboardingPresentation {
     static let permissionsEyebrow = "Permissions"
+    static let welcomeFooterTitle = "Open source · built in the open"
+    static let welcomeFooterAccessibilityLabel = "Open source, built in the open"
 }
 
 private extension View {

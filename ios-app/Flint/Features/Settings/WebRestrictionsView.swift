@@ -1,10 +1,12 @@
 import SwiftUI
+import UIKit
 import FlintCore
 
 /// Drafts changes, gates weakening across active causes, then reconciles an approved save.
 struct WebRestrictionsView: View {
     static let safariOnlyDisclosure = "This filter applies only to Safari. Other browsers are not filtered."
     static let safariCouplingDisclosure = "Blocking an app on iOS can also block its matching website in Safari even when no websites are listed here, and Flint can’t override Apple’s Screen Time coupling."
+    static let savingBannerText = "Saving website rules…"
 
     @State private var restrictions: FlintWebRestrictions
     @State private var savedConfig: FlintWebRestrictions?
@@ -29,20 +31,59 @@ struct WebRestrictionsView: View {
 
     var body: some View {
         Form {
+            if isSaving {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
+                        Text(Self.savingBannerText)
+                            .font(FlintFont.text(13, weight: .medium, relativeTo: .footnote))
+                            .foregroundStyle(FlintBrand.mist)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("webRestrictions.saving")
+                }
+            }
             if readState == .busy {
                 Section {
-                    Text(isReading ? "Loading website rules…" : "Website rules are busy. Try again shortly.")
+                    if isReading {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .accessibilityHidden(true)
+                            Text("Loading website rules…")
+                                .foregroundStyle(FlintBrand.mist)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        Label("Website rules are busy. Try again shortly.", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(FlintBrand.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button("Try again") { Task { await refresh(resetDraft: savedConfig == nil) } }
                         .disabled(isReading)
                 }
             } else if readState == .unavailable {
                 Section {
-                    Text("Saved website rules are unavailable. Existing restrictions are preserved. Rebuild a draft below; saving it must respect every running commitment.")
+                    Label(
+                        "Saved website rules are unavailable. Existing restrictions are preserved. Rebuild a draft below; saving it must respect every running commitment.",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .foregroundStyle(FlintBrand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
                     Button("Try again") { Task { await refresh(resetDraft: false) } }
                 }
             } else if needsChildRecovery {
                 Section {
-                    Text("Some running website rules need recovery. Existing restrictions are preserved; restoring them must respect every running commitment.")
+                    Label(
+                        "Some running website rules need recovery. Existing restrictions are preserved; restoring them must respect every running commitment.",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .foregroundStyle(FlintBrand.danger)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if savedConfig != nil || readState == .unavailable {
@@ -120,11 +161,18 @@ struct WebRestrictionsView: View {
                 }
             }
                 if let message = restrictions.validationMessage {
-                    Section { Text(message).foregroundStyle(FlintBrand.emberText) }
+                    Section {
+                        Label(message, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(FlintBrand.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if let outcome {
+                    let style = Self.statusStyle(for: outcome)
                     Section {
-                        Text(message(for: outcome))
+                        Label(Self.message(for: outcome), systemImage: style.symbol)
+                            .foregroundStyle(style.color)
+                            .fixedSize(horizontal: false, vertical: true)
                         if case let .deletionBlocked(blockers, nextOpportunity, hasOpenEnded) = outcome {
                             Button("Why can’t I remove blocked sites?") {
                                 blockedDeletion = RuleDeletionGuardPresentation(
@@ -173,6 +221,10 @@ struct WebRestrictionsView: View {
             requestID = UUID().uuidString
             outcome = nil
             if savedConfig != nil { attemptSave() }
+        }
+        .onChange(of: outcome) { next in
+            guard let announcement = Self.announcement(for: next) else { return }
+            UIAccessibility.post(notification: .announcement, argument: announcement)
         }
     }
 
@@ -252,7 +304,24 @@ struct WebRestrictionsView: View {
         isReading = false
     }
 
-    private func message(for outcome: FlintWebRestrictionEditor.Outcome) -> String {
+    static func statusStyle(for outcome: FlintWebRestrictionEditor.Outcome) -> (symbol: String, color: Color) {
+        switch outcome {
+        case .saved:
+            return ("checkmark.circle", FlintBrand.bone)
+        case .waiting, .confirmationRequired:
+            return ("clock", FlintBrand.emberText)
+        case .deletionBlocked, .protected, .busy, .unavailable, .invalid:
+            return ("exclamationmark.triangle", FlintBrand.danger)
+        }
+    }
+
+    static func announcement(for outcome: FlintWebRestrictionEditor.Outcome?) -> String? {
+        guard let outcome else { return nil }
+        if case .deletionBlocked = outcome { return nil }
+        return message(for: outcome)
+    }
+
+    static func message(for outcome: FlintWebRestrictionEditor.Outcome) -> String {
         switch outcome {
         case .deletionBlocked:
             return "Blocked websites can’t be removed while protection is active. Your draft was kept; nothing will be removed automatically."
@@ -487,7 +556,12 @@ struct DomainListSection: View {
     }
 
     private func add() {
-        guard let domain = normalizedInput, canAdd else { return }
+        guard let domain = normalizedInput, canAdd else {
+            if let issue = addIssue {
+                UIAccessibility.post(notification: .announcement, argument: issue.message)
+            }
+            return
+        }
         domains.append(domain)
         input = ""
     }

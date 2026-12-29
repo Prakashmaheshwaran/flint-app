@@ -99,7 +99,7 @@ final class AuthorizationModelTests: XCTestCase {
         })
 
         await model.requestAuthorization()
-        XCTAssertEqual(model.lastError, Failure().errorDescription)
+        XCTAssertEqual(model.lastError, AuthorizationErrorCopy.fallbackMessage)
         XCTAssertFalse(model.isRequesting)
         await model.requestAuthorization()
         XCTAssertEqual(calls, 2)
@@ -175,7 +175,7 @@ final class AuthorizationModelTests: XCTestCase {
         provider.complete(.failure(Failure()))
         await first.value
         XCTAssertFalse(model.isRequesting)
-        XCTAssertEqual(model.lastError, Failure().errorDescription)
+        XCTAssertEqual(model.lastError, AuthorizationErrorCopy.fallbackMessage)
     }
 
     func testForegroundRefreshDoesNotCancelAnOpenPermissionSheet() async {

@@ -276,6 +276,26 @@ enum SleepPresentation {
     /// The assist level with the night rule's SAVED tier (ADR-012 PC-82: the tier is saved
     /// independently of the level). An unknown tier is left out rather than guessed.
     static func assistSummary(_ level: FlintSleepAssistLevel, tier: BreakLevel?) -> String {
+        formatAssistSummary(level, tier: tier, separator: " · ")
+    }
+
+    static func spokenAssistSummary(_ level: FlintSleepAssistLevel, tier: BreakLevel?) -> String {
+        formatAssistSummary(level, tier: tier, separator: ", ")
+    }
+
+    static func spokenSavedRuleTitle(name: String, tier: BreakLevel) -> String {
+        "\(name), \(tierName(tier))"
+    }
+
+    static func spokenAllowedGroupPickerLabel(name: String, appCount: Int) -> String {
+        "\(name), \(appCount) \(appCount == 1 ? "app" : "apps")"
+    }
+
+    private static func formatAssistSummary(
+        _ level: FlintSleepAssistLevel,
+        tier: BreakLevel?,
+        separator: String
+    ) -> String {
         let name: String
         switch level {
         case .off: return String(localized: "Sleep Assist off")
@@ -283,7 +303,7 @@ enum SleepPresentation {
         case .fullAssist: name = String(localized: "Full Assist")
         }
         guard let tier else { return name }
-        return String(localized: "\(name) · \(tierName(tier))")
+        return "\(name)\(separator)\(tierName(tier))"
     }
 
     static func tierName(_ tier: BreakLevel) -> String {

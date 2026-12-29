@@ -63,7 +63,8 @@ struct AppDetailView: View {
                                         Text(row.detail).flintSecondary()
                                     }
                                     .fixedSize(horizontal: false, vertical: true)
-                                    .accessibilityElement(children: .combine)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(row.accessibilitySummary)
                                 }
                             }
                         }

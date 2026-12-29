@@ -42,8 +42,8 @@ struct BlockedStatusPresentation: Equatable {
         let noEarlyStopNote: String?
 
         var accessibilitySummary: String {
-            var parts = [name, kindLabel, tierLabel, timingDetail]
-            if let scopeSummary { parts.append(scopeSummary) }
+            var parts = [name, kindLabel, tierLabel, timingDetail.replacingOccurrences(of: " · ", with: ", ")]
+            if let scopeSummary { parts.append(scopeSummary.replacingOccurrences(of: " · ", with: ", ")) }
             if let noEarlyStopNote { parts.append(noEarlyStopNote) }
             return parts.joined(separator: ", ")
         }
@@ -114,6 +114,10 @@ struct BlockedStatusPresentation: Equatable {
         case .clear:
             return "Check active rules, limits and overlaps"
         }
+    }
+
+    var spokenEntrySubtitle: String {
+        entrySubtitle.replacingOccurrences(of: " · ", with: ", ")
     }
 
     static func from(coverage: FlintProtectionStatus.CoverageInputs?, now: Date = Date()) -> Self {

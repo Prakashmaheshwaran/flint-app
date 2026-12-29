@@ -101,7 +101,8 @@ final class FlintSleepRuleArbiterTests: XCTestCase {
                                     groups: { [] }, health: { nil })
         XCTAssertEqual(vm.config, .default)
         vm.applyNow()
-        XCTAssertEqual(vm.saveMessage, "Sleep settings saved. Revision 1.")
+        XCTAssertEqual(vm.saveMessage, SleepModeViewModel.savedConfirmationMessage)
+        XCTAssertEqual(vm.config.revision, 1)
         XCTAssertEqual(vm.config, rules.editorSnapshot()?.config)
         let file = h.directory.appendingPathComponent("flint-sleep-pair.v2")
         let first = try Data(contentsOf: file)
@@ -115,7 +116,8 @@ final class FlintSleepRuleArbiterTests: XCTestCase {
         suite.failure = nil
         vm.flow.checkAgain()
         XCTAssertNil(vm.flow.retry.message)
-        XCTAssertEqual(vm.saveMessage, "Sleep settings saved. Revision 2.")
+        XCTAssertEqual(vm.saveMessage, SleepModeViewModel.savedConfirmationMessage)
+        XCTAssertEqual(vm.config.revision, 2)
         XCTAssertEqual(rules.editorSnapshot()?.rules.count, 0)
         vm.config.schedule.startHour = 21
         XCTAssertNil(vm.saveMessage)
