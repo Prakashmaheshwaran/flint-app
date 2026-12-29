@@ -24,10 +24,11 @@ struct LockedRecoveryState: Equatable, Sendable {
                      nextPass: Date? = nil, recoveryUntil: Date? = nil,
                      timeUncertain: Bool = false, needsApplication: Bool = false,
                      authority: FlintSessionAuthority? = nil, authorityVersion: Int? = nil,
+                     authorityUnavailable: Bool = false,
                      now: Date, clock: FlintClock? = nil) -> Self {
         let resolvedClock = clock ?? .system
         let installing = authority.map { !$0.provesIdle && $0.latest?.phase == .installing } ?? false
-        let recordUnavailable = installing || FlintSessionAuthority.recordIsUnavailable(
+        let recordUnavailable = authorityUnavailable || installing || FlintSessionAuthority.recordIsUnavailable(
             active,
             recordPresent: hasRecord,
             authority: authority,
@@ -64,12 +65,13 @@ struct LockedRecoveryState: Equatable, Sendable {
         let rawSession = store?.loadActiveSession()
         let recordPresent = store?.hasActiveSessionRecord() ?? true
         return make(active: rawSession,
-                    hasRecord: recordPresent || (rawSession == nil && authorityUnavailable),
+                    hasRecord: recordPresent,
                     pass: status?.pass, nextPass: status?.nextAvailableAt,
                     recoveryUntil: status?.recoveryUntil, timeUncertain: status?.timeUncertain ?? false,
                     needsApplication: status?.needsApplication ?? false,
                     authority: ledgerState?.sessionAuthority,
                     authorityVersion: ledgerState?.sessionAuthorityVersion,
+                    authorityUnavailable: authorityUnavailable,
                     now: now, clock: .system)
     }
 

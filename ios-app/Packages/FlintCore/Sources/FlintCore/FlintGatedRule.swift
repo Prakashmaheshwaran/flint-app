@@ -194,6 +194,52 @@ extension FlintGatedRule {
         return nil
     }
 
+    /// Repeating local-zone schedule for recurring rules when no finite or discontinuity carrier
+    /// is active. Returns `nil` for one-shot rules (`absoluteWindow != nil`).
+    var repeatingBaseSchedule: DeviceActivitySchedule? {
+        guard absoluteWindow == nil else { return nil }
+        if let window {
+            return .init(
+                intervalStart: .init(timeZone: zone, hour: window.startHour, minute: window.startMinute),
+                intervalEnd: .init(timeZone: zone, hour: window.endHour, minute: window.endMinute),
+                repeats: true
+            )
+        }
+        return .init(
+            intervalStart: .init(timeZone: zone, hour: 0, minute: 0),
+            intervalEnd: .init(timeZone: zone, hour: 23, minute: 59, second: 59),
+            repeats: true
+        )
+    }
+
+    /// Returns the active occurrence when a recurring schedule is inside a DST fall-back
+    /// repeated-hour end tail (`firstEnd < active.end`) with no wall discontinuity, so the rule
+    /// switches to a finite Gregorian UTC tail carrier until the real `.last` end.
+    /// Uses `max(timeline, clock.now()) >= firstEnd` so benign `<= 5s` positive wall drift
+    /// (within `FlintTimeIntegrity.discontinuityThreshold`) still triggers the UTC tail carrier.
+    func dstFallBackTailWindow(clock: FlintClock) -> FlintRuleWindow? {
+        guard absoluteWindow == nil,
+              !FlintRuleOccurrenceClock.hasDiscontinuity(for: self, clock: clock),
+              let window,
+              let active = occurrence(at: clock.now(), clock: clock),
+              let firstEnd = FlintScheduleWindow.endpoint(
+                  hour: window.endHour,
+                  minute: window.endMinute,
+                  day: active.end,
+                  calendar: ruleCalendar,
+                  repeated: .first
+              ),
+              firstEnd < active.end,
+              max(FlintRuleOccurrenceClock.date(for: self, clock: clock), clock.now()) >= firstEnd else {
+            return nil
+        }
+        return active
+    }
+
+    func isInDSTFallBackTail(clock: FlintClock) -> Bool {
+        dstFallBackTailWindow(clock: clock) != nil
+    }
+
     func registration(clock: FlintClock? = nil) -> FlintActivityRegistration {
         let schedule: DeviceActivitySchedule
         let carrier: FlintRuleWindow?
@@ -223,17 +269,7 @@ extension FlintGatedRule {
                 }
                 return displayed
             }
-        } else if let clock, absoluteWindow == nil, let window,
-                  let active = occurrence(at: clock.now(), clock: clock),
-                  let firstEnd = FlintScheduleWindow.endpoint(
-                      hour: window.endHour,
-                      minute: window.endMinute,
-                      day: active.end,
-                      calendar: ruleCalendar,
-                      repeated: .first
-                  ),
-                  firstEnd < active.end,
-                  FlintRuleOccurrenceClock.date(for: self, clock: clock) >= firstEnd {
+        } else if let clock, let active = dstFallBackTailWindow(clock: clock) {
             // During a DST fall-back repeated-hour end (`firstEnd < active.end`), iOS fires
             // `intervalDidEnd` on the first local end (`prematureEnd`). Switch to a finite
             // Gregorian UTC tail carrier for the active occurrence so background release runs
@@ -255,9 +291,8 @@ extension FlintGatedRule {
             start.calendar = utcGregorian; end.calendar = utcGregorian
             start.timeZone = gmt; end.timeZone = gmt
             schedule = .init(intervalStart: start, intervalEnd: end, repeats: false)
-        } else if let window {
-            schedule = .init(intervalStart: .init(timeZone: zone, hour: window.startHour, minute: window.startMinute),
-                intervalEnd: .init(timeZone: zone, hour: window.endHour, minute: window.endMinute), repeats: true)
+        } else if let repeating = repeatingBaseSchedule {
+            schedule = repeating
         } else {
             schedule = .init(intervalStart: .init(timeZone: zone, hour: 0, minute: 0),
                 intervalEnd: .init(timeZone: zone, hour: 23, minute: 59, second: 59), repeats: true)

@@ -287,7 +287,17 @@ enum FlintRemovalGuardInventory {
                     let zoneShifted = rule.protection?.timeAnchor.map {
                         $0.deviceZoneID != clock.calendar().timeZone.identifier
                     } == true
-                    if pastActivityOK, expected.definition.matchesLiveEvents(events), (wallShifted || zoneShifted) {
+                    // During a DST fall-back repeated-hour tail (`[firstEnd, active.end)`), the
+                    // live repeating local schedule stays valid until owner-layer repair swaps in
+                    // the finite UTC tail carrier; classify it as `.pendingRepair` (`.keep`) rather
+                    // than `.release`, while unmatched or forged schedules still fail closed.
+                    let dstFallBackTailPendingSwap = !expected.schedule.repeats
+                        && actual.repeats
+                        && rule.absoluteWindow == nil
+                        && rule.isInDSTFallBackTail(clock: clock)
+                        && rule.repeatingBaseSchedule.map { FlintActivityDefinition.schedulesMatch(actual, $0) } == true
+                    if pastActivityOK, expected.definition.matchesLiveEvents(events),
+                       (wallShifted || zoneShifted || dstFallBackTailPendingSwap) {
                         pendingRepair.insert(id)
                     } else {
                         failedWakes.insert(id)

@@ -837,5 +837,216 @@ final class FlintHardeningBatch6Part1AntiBypassTests: XCTestCase {
             clock: clock
         )
         XCTAssertEqual(idleState.running, LockedRecoveryState.Running.none)
+
+        // 5. B6P1-P2-1: Corrupt/unreadable ledger (`authorityUnavailable == true`) with a non-nil
+        // expired or live UserDefaults session MUST ALWAYS return `.unreadable` with zero leakage.
+        let unavailableExpired = LockedRecoveryState.make(
+            active: endedSession,
+            hasRecord: true,
+            pass: nil,
+            authority: nil,
+            authorityVersion: nil,
+            authorityUnavailable: true,
+            now: now,
+            clock: clock
+        )
+        XCTAssertEqual(unavailableExpired.running, LockedRecoveryState.Running.unreadable)
+        XCTAssertFalse(unavailableExpired.headline.contains("No active focus session"))
+        XCTAssertFalse(unavailableExpired.headline.contains("Private Deep Work"))
+
+        let unavailableLive = LockedRecoveryState.make(
+            active: activeSession,
+            hasRecord: true,
+            pass: nil,
+            authority: nil,
+            authorityVersion: nil,
+            authorityUnavailable: true,
+            now: now,
+            clock: clock
+        )
+        XCTAssertEqual(unavailableLive.running, LockedRecoveryState.Running.unreadable)
+        XCTAssertFalse(unavailableLive.headline.contains("Hardcore"))
+        XCTAssertFalse(unavailableLive.headline.contains("Private Deep Work"))
+
+        let unavailableAbsent = LockedRecoveryState.make(
+            active: nil,
+            hasRecord: false,
+            pass: nil,
+            authority: nil,
+            authorityVersion: nil,
+            authorityUnavailable: true,
+            now: now,
+            clock: clock
+        )
+        XCTAssertEqual(unavailableAbsent.running, LockedRecoveryState.Running.unreadable)
+    }
+
+    // MARK: - B6P1-P1-1: Removal Guard Preserves `.keep` Across DST Fall-Back Tail Swap
+
+    func testB6P1_P1_1_DSTFallBackTailKeepsAllFiniteGuardBeforeSwapDeniesAfterSwapAndRejectsForgedSchedule() throws {
+        let nightStart = date("2027-11-07T02:00:00Z") // 2027-11-06 22:00 EDT
+        let at0125EDT = date("2027-11-07T05:25:00Z")  // 65m remaining (before firstEnd 01:30 EDT)
+        let at0135EDT = date("2027-11-07T05:35:00Z")  // 55m remaining (inside repeated-hour tail)
+        let sel = try makeSelection("b6p1-p1-1-dst-tail")
+
+        for calID in Self.sixCalendarIDs {
+            let h = try RuleHarness(); defer { h.clean() }
+            let cal = makeCalendar(calID, tzID: "America/New_York")
+            h.now = nightStart.addingTimeInterval(600) // 22:10 EDT
+            h.monotonic = 1_000
+            h.boot = "boot-dst-rg"
+
+            let makeClock: () -> FlintClock = {
+                FlintClock(
+                    now: { h.now },
+                    monotonic: { h.monotonic },
+                    bootSessionID: { h.boot },
+                    calendar: { cal }
+                )
+            }
+
+            let ledger = FlintProtectionLedger(
+                directory: h.directory.appendingPathComponent("ledger-\(calID)"),
+                clock: makeClock(),
+                initializedMarker: { h.defaults.object(forKey: FlintProtectionLedger.initializedMarkerKey) as? Date },
+                setInitializedMarker: { h.defaults.set($0, forKey: FlintProtectionLedger.initializedMarkerKey) },
+                migrate: { state, now in state.importLegacyPass(.absent, at: now) }
+            )
+            _ = try ledger.read().get()
+            let sessionStore = FlintGroupStore(projectionDefaults: h.defaults)
+
+            let finiteConsent = UUID()
+            var rule = FlintScheduleRule(
+                id: "sched-dst-tail-\(calID)",
+                name: "Night Focus",
+                schedule: FlintSchedule(startHour: 22, startMinute: 0, endHour: 1, endMinute: 30),
+                breakLevel: .harder,
+                selection: sel,
+                enabled: true,
+                protection: FlintRuleProtection(timeZoneID: "America/New_York")
+            )
+            rule.protection?.allFiniteGuard = finiteConsent
+            let installed = h.install(rule)
+            let repeatingReg = installed.registration(clock: makeClock())
+            XCTAssertTrue(repeatingReg.schedule.repeats, "Initial registration must be repeating on \(calID)")
+            h.center.held[.init(installed.activityName)] = repeatingReg
+
+            var env = h.environment
+            env.clock = makeClock()
+            env.ledger = { ledger }
+
+            // 1. Baseline 01:25 EDT with live repeating schedule -> .observed, finiteWakeVerified == true -> .deny
+            let dtTo0125 = at0125EDT.timeIntervalSince(h.now)
+            h.advance(dtTo0125)
+            env.clock = makeClock()
+            let baselineOwners = try XCTUnwrap(FlintRemovalGuardInventory.load(
+                environment: env,
+                store: sessionStore,
+                clock: env.clock
+            ))
+            XCTAssertEqual(baselineOwners.count, 1, "\(calID)")
+            XCTAssertEqual(baselineOwners.first?.registration, .observed, "\(calID)")
+            XCTAssertEqual(baselineOwners.first?.finiteWakeVerified, true, "\(calID)")
+            XCTAssertEqual(FlintRemovalGuard.decide(owners: baselineOwners, clock: env.clock), .deny, "\(calID)")
+
+            // 2. Pre-swap at 01:35 EDT with live repeating schedule -> .pendingRepair -> .keep (NEVER .release!)
+            h.advance(at0135EDT.timeIntervalSince(h.now))
+            env.clock = makeClock()
+            XCTAssertTrue(installed.isInDSTFallBackTail(clock: env.clock), "\(calID)")
+            let preSwapOwners = try XCTUnwrap(FlintRemovalGuardInventory.load(
+                environment: env,
+                store: sessionStore,
+                clock: env.clock
+            ))
+            XCTAssertEqual(preSwapOwners.count, 1, "\(calID)")
+            XCTAssertEqual(preSwapOwners.first?.registration, .pendingRepair, "Pre-swap repeating schedule must be .pendingRepair on \(calID)")
+            XCTAssertEqual(FlintRemovalGuard.decide(owners: preSwapOwners, clock: env.clock), .keep, "Pre-swap tail must .keep (never .release) on \(calID)")
+
+            // 3. Forged/unmatched repeating schedule at 01:35 EDT (wrong end hour 00:30) -> failedWakes -> .release
+            let forgedSchedule = DeviceActivitySchedule(
+                intervalStart: DateComponents(timeZone: TimeZone(identifier: "America/New_York"), hour: 22, minute: 0),
+                intervalEnd: DateComponents(timeZone: TimeZone(identifier: "America/New_York"), hour: 0, minute: 30),
+                repeats: true
+            )
+            h.center.held[.init(installed.activityName)] = FlintActivityRegistration(
+                name: installed.activityName,
+                schedule: forgedSchedule
+            )
+            let forgedOwners = try XCTUnwrap(FlintRemovalGuardInventory.load(
+                environment: env,
+                store: sessionStore,
+                clock: env.clock
+            ))
+            XCTAssertEqual(forgedOwners.first?.registration, .observed, "\(calID)")
+            XCTAssertEqual(forgedOwners.first?.finiteWakeVerified, false, "Forged schedule must fail wake verification on \(calID)")
+            XCTAssertEqual(FlintRemovalGuard.decide(owners: forgedOwners, clock: env.clock), .release, "Forged schedule must not retain guard on \(calID)")
+
+            // 4. Post-swap UTC tail carrier installed (with simulated OS readback) -> .observed, finiteWakeVerified == true -> .deny
+            let utcTailReg = installed.registration(clock: env.clock)
+            XCTAssertFalse(utcTailReg.schedule.repeats, "Expected finite UTC tail carrier at 01:35 EDT on \(calID)")
+            h.center.held[.init(installed.activityName)] = FlintActivityRegistration(
+                name: installed.activityName,
+                schedule: simulateOSReadback(utcTailReg.schedule, addEra: true, stripCalendar: true)
+            )
+            let postSwapOwners = try XCTUnwrap(FlintRemovalGuardInventory.load(
+                environment: env,
+                store: sessionStore,
+                clock: env.clock
+            ))
+            XCTAssertEqual(postSwapOwners.first?.registration, .observed, "\(calID)")
+            XCTAssertEqual(postSwapOwners.first?.finiteWakeVerified, true, "\(calID)")
+            XCTAssertEqual(FlintRemovalGuard.decide(owners: postSwapOwners, clock: env.clock), .deny, "Post-swap UTC tail carrier must .deny on \(calID)")
+        }
+    }
+
+    // MARK: - B6P1-P3-1: Benign `<= 5s` Positive Wall Drift at `firstEnd` Switches to UTC Tail Carrier
+
+    func testB6P1_P3_1_BenignPositiveWallDriftAtFirstEndSwitchesToUTCTailCarrierAcrossSixCalendars() throws {
+        let nightStart = date("2027-11-07T02:00:00Z") // 2027-11-06 22:00 EDT
+        let observeAt = nightStart.addingTimeInterval(600) // 22:10 EDT (02:10Z)
+        let firstEnd = date("2027-11-07T05:30:00Z")   // 01:30:00 EDT
+        let nightEnd = date("2027-11-07T06:30:00Z")   // 01:30:00 EST
+        let gmt = TimeZone(secondsFromGMT: 0)!
+        let sel = try makeSelection("b6p1-p3-1-drift")
+
+        for calID in Self.sixCalendarIDs {
+            let cal = makeCalendar(calID, tzID: "America/New_York")
+            var rule = FlintScheduleRule(
+                id: "sched-drift-\(calID)",
+                name: "Night Drift",
+                schedule: FlintSchedule(startHour: 22, startMinute: 0, endHour: 1, endMinute: 30),
+                breakLevel: .hardcore,
+                selection: sel,
+                enabled: true,
+                protection: FlintRuleProtection(timeZoneID: "America/New_York")
+            )
+            let initClock = FlintClock(
+                now: { observeAt },
+                monotonic: { 1_000 },
+                bootSessionID: { "boot-drift" },
+                calendar: { cal }
+            )
+            FlintRuleOccurrenceClock.observe(&rule, clock: initClock)
+            let observedOcc = rule.templateOccurrence(at: observeAt)
+            rule.protection?.occurrence = observedOcc
+
+            // Wall is 01:30:00 EDT (05:30:00Z), monotonic elapsed puts timeline at 05:29:57Z (+3s benign wall drift <= 5s).
+            let monotonicElapsed = firstEnd.timeIntervalSince(observeAt) - 3
+            let driftedClock = FlintClock(
+                now: { firstEnd },
+                monotonic: { 1_000 + monotonicElapsed },
+                bootSessionID: { "boot-drift" },
+                calendar: { cal }
+            )
+            XCTAssertFalse(FlintRuleOccurrenceClock.hasDiscontinuity(for: rule, clock: driftedClock), "+3s drift must remain below discontinuity threshold on \(calID)")
+            XCTAssertTrue(rule.isInDSTFallBackTail(clock: driftedClock), "+3s drift at 01:30:00 EDT must enter DST fall-back tail on \(calID)")
+
+            let reg = rule.registration(clock: driftedClock)
+            XCTAssertFalse(reg.schedule.repeats, "+3s drift at firstEnd must emit finite UTC tail carrier on \(calID)")
+            XCTAssertEqual(reg.schedule.intervalStart.timeZone, gmt, "\(calID)")
+            XCTAssertEqual(reg.schedule.intervalEnd.timeZone, gmt, "\(calID)")
+            let next = try XCTUnwrap(reg.schedule.nextInterval, "\(calID)")
+            XCTAssertEqual(next.end.timeIntervalSince1970, nightEnd.timeIntervalSince1970, accuracy: 0.001, "\(calID)")
+        }
     }
 }
