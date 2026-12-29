@@ -375,7 +375,20 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
             let skipped = try XCTUnwrap(h.load(FlintScheduleRule.self).first(where: { $0.id == installed.id }))
             XCTAssertNil(skipped.occurrence(at: h.now, clock: h.clock))
 
-            let cancelResult = controller.cancelSkippedOccurrence(skipped.id, revision: skipped.revision, origin: .interactive)
+            let initialCancel = controller.cancelSkippedOccurrence(skipped.id, revision: skipped.revision, origin: .interactive)
+            guard case let .confirmationRequired(ticket, raisesTier) = initialCancel else {
+                return XCTFail("Expected immediate-Hardcore confirmation on mid-window Hardcore cancel-skip, got \(initialCancel)")
+            }
+            XCTAssertFalse(raisesTier)
+            XCTAssertEqual(ticket.preview.first?.immediateHardcoreActivation, true)
+            XCTAssertTrue(h.appliedSchedules.isEmpty, "Unconfirmed cancel-skip must not shield before confirmation")
+
+            let cancelResult = controller.cancelSkippedOccurrence(
+                skipped.id,
+                revision: skipped.revision,
+                confirmation: ticket,
+                origin: .interactive
+            )
             XCTAssertEqual(cancelResult, .applied)
             XCTAssertEqual(h.appliedSchedules.map(\.id), [installed.id], "Mid-window cancel must immediately apply shield")
 
@@ -402,7 +415,22 @@ final class FlintOneTimeScheduleSkipTests: XCTestCase {
             suspendedEnv.recoveryGate = { .suspended(until: h.now.addingTimeInterval(3_600)) }
             let suspendedController = FlintSchedulesController(environment: suspendedEnv)
 
-            XCTAssertEqual(suspendedController.cancelSkippedOccurrence(skipped.id, revision: skipped.revision, origin: .interactive), .applied)
+            let initialCancel = suspendedController.cancelSkippedOccurrence(skipped.id, revision: skipped.revision, origin: .interactive)
+            guard case let .confirmationRequired(ticket, raisesTier) = initialCancel else {
+                return XCTFail("Expected immediate-Hardcore confirmation on mid-window Hardcore cancel-skip, got \(initialCancel)")
+            }
+            XCTAssertFalse(raisesTier)
+            XCTAssertEqual(ticket.preview.first?.immediateHardcoreActivation, true)
+
+            XCTAssertEqual(
+                suspendedController.cancelSkippedOccurrence(
+                    skipped.id,
+                    revision: skipped.revision,
+                    confirmation: ticket,
+                    origin: .interactive
+                ),
+                .applied
+            )
             XCTAssertTrue(h.appliedSchedules.isEmpty, "Recovery gate must prevent shielding during Emergency Pass recovery")
             let restored = try XCTUnwrap(h.load(FlintScheduleRule.self).first(where: { $0.id == installed.id }))
             XCTAssertNil(restored.skippedOccurrence)
