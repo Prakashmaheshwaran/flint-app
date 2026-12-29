@@ -54,7 +54,7 @@ struct EmergencyPassSheet: View {
     let onApplied: () -> Void
     var redacted = false
     @State private var status: FlintEmergencyPassStatus?
-    @State private var preview: FlintPassPreview?
+    @State private var passPreview: FlintPassPreview?
     @State private var scope: FlintPassScope?
     @State private var resumingScope: FlintPassScope?
     @State private var error: String?
@@ -123,14 +123,14 @@ struct EmergencyPassSheet: View {
                         }
                         if status?.pass.isRecovering == true {
                             recovery
-                        } else if let preview {
-                            confirmation(preview)
+                        } else if let passPreview {
+                            confirmation(passPreview)
                         } else if let error {
                             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                                 Text(error).flintSecondary(14).fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        if let error, preview != nil || status?.pass.isRecovering == true {
+                        if let error, passPreview != nil || status?.pass.isRecovering == true {
                             Text(error).font(FlintFont.text(14)).foregroundStyle(FlintBrand.danger)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -404,9 +404,9 @@ struct EmergencyPassSheet: View {
             scope = try? update.1.get()
             resumingScope = try? update.2.get()
             switch update.3 {
-            case let .success(value): preview = value; error = nil
+            case let .success(value): passPreview = value; error = nil
             case let .failure(failure):
-                preview = nil
+                passPreview = nil
                 if status?.pass.isRecovering != true { error = failure.localizedDescription }
             }
         }
