@@ -197,10 +197,15 @@ final class FlintHardeningBatch3DA11yTests: XCTestCase {
 
     // MARK: - A11Y-M3: FlintDotPill & FlintTabIcon non-text contrast
 
-    func testA11YM3FlintDotPillAndTabIconUseEmberTextWithLightModeContrast() {
-        XCTAssertEqual(FlintDotPill.defaultDotColor, FlintBrand.emberText)
-        XCTAssertEqual(FlintDotPill(text: "Protected").dot, FlintBrand.emberText)
-        XCTAssertEqual(FlintTabIcon.selectedAccentColor, FlintBrand.emberText)
+    func testA11YM3FlintDotPillAndTabIconUseEmberTextWithLightModeContrast() throws {
+        let pillDot = try XCTUnwrap(FlintDotPill(text: "Protected").dot)
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let expected = UIColor(FlintBrand.emberText).resolvedColor(with: traits)
+            XCTAssertEqual(UIColor(FlintDotPill.defaultDotColor).resolvedColor(with: traits), expected)
+            XCTAssertEqual(UIColor(pillDot).resolvedColor(with: traits), expected)
+            XCTAssertEqual(UIColor(FlintTabIcon.selectedAccentColor).resolvedColor(with: traits), expected)
+        }
 
         let light = UITraitCollection(userInterfaceStyle: .light)
         let accent = UIColor(FlintBrand.emberText).resolvedColor(with: light)
