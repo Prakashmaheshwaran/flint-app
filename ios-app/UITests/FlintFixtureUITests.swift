@@ -828,15 +828,20 @@ final class FlintFixtureUITests: XCTestCase {
             XCTAssertTrue(row.label.contains("Default"), "Initial row value should be Default (\(appearance))")
             try tap(row)
 
-            let field = app.textViews["settings.shieldReminderNote.field"].exists
-                ? app.textViews["settings.shieldReminderNote.field"]
-                : app.textFields["settings.shieldReminderNote.field"]
+            let field = app.descendants(matching: .any)["settings.shieldReminderNote.field"].firstMatch
             XCTAssertTrue(field.waitForExistence(timeout: 5))
             XCTAssertGreaterThanOrEqual(field.frame.height, 44)
             try tap(field)
             field.typeText("Put the phone down and breathe.")
 
-            let preview = app.otherElements["settings.shieldReminderNote.preview"]
+            let keyboard = app.keyboards.firstMatch
+            let keyboardDone = app.toolbars.buttons["Done"].firstMatch
+            if keyboard.exists && keyboardDone.exists {
+                try tap(keyboardDone)
+                _ = keyboard.waitForNonExistence(timeout: 3)
+            }
+
+            let preview = app.descendants(matching: .any)["settings.shieldReminderNote.preview"].firstMatch
             XCTAssertTrue(preview.waitForExistence(timeout: 5))
             XCTAssertTrue(preview.label.contains("Put the phone down and breathe."))
 
@@ -906,9 +911,10 @@ final class FlintFixtureUITests: XCTestCase {
                 ]
             )
             try tap(app.buttons["You"])
-            try revealAboveTabBar(row)
-            XCTAssertTrue(row.label.contains("Unavailable"))
-            try tap(row)
+            let unavailableRow = app.buttons["settings.shieldReminderNote.row"]
+            try revealAboveTabBar(unavailableRow)
+            XCTAssertTrue(unavailableRow.label.contains("Unavailable"))
+            try tap(unavailableRow)
 
             let feedback = app.staticTexts["settings.shieldReminderNote.feedback"]
             try reveal(feedback)

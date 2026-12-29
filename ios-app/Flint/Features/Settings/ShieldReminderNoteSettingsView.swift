@@ -299,6 +299,7 @@ struct ShieldReminderNoteSettingsView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 32)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(FlintGroundBackground(fadeHeight: 160, glow: 0.08))
             .flintTabBarInset()
         }
