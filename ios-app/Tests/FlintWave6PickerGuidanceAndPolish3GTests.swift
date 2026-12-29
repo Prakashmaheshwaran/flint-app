@@ -383,17 +383,50 @@ final class FlintWave6PickerGuidanceAndPolish3GTests: XCTestCase {
             "12h 45m · in progress at update"
         )
 
-        // Stale + in-progress keeps "12h 45m · as of update" verbatim because historyNote is "Open Flint to refresh".
+        // Same-day stale + in-progress keeps "12h 45m · as of update" verbatim because historyNote is "Open Flint to refresh".
+        let sameDayCheckedAt = nyDate(year: 2026, month: 10, day: 31, hour: 12, minute: 0)
+        let sameDayEnd = sameDayCheckedAt.addingTimeInterval(7_200)
+        let sameDayInput = FlintGlanceInput(
+            protection: .enforcing,
+            checkedAt: sameDayCheckedAt,
+            validUntil: sameDayCheckedAt.addingTimeInterval(1_800),
+            session: FlintGlanceInput.Session(
+                id: "sess-w63-n2-sameday",
+                cause: .manual,
+                tier: "Hardcore",
+                isArmed: true,
+                startedAt: sameDayCheckedAt.addingTimeInterval(-600),
+                endsAt: sameDayEnd,
+                name: "Deep Work"
+            ),
+            protectionEndsAt: sameDayEnd,
+            next: nil,
+            history: .init(availability: .value, seconds: 12 * 3600 + 45 * 60, inProgress: true, readAt: sameDayCheckedAt)
+        )
         let staleInProgress = FlintGlancePresentation(
-            inProgressInput,
-            at: checkedAt.addingTimeInterval(3600),
+            sameDayInput,
+            at: sameDayCheckedAt.addingTimeInterval(3_600),
             calendar: nyCalendar,
             locale: enUS
         )
+        XCTAssertEqual(staleInProgress.status, .stale)
         XCTAssertEqual(staleInProgress.historyNote, "Open Flint to refresh")
         XCTAssertEqual(
             FlintGlanceWidgetView.mediumHistoryDisplayValue(for: staleInProgress),
             "12h 45m · as of update"
+        )
+
+        // Crossing midnight from 23:30 to 00:30 rolls over to the next calendar day -> "Unavailable".
+        let nextDayRollover = FlintGlancePresentation(
+            inProgressInput,
+            at: checkedAt.addingTimeInterval(3_600),
+            calendar: nyCalendar,
+            locale: enUS
+        )
+        XCTAssertEqual(nextDayRollover.historyNote, "Open Flint to refresh")
+        XCTAssertEqual(
+            FlintGlanceWidgetView.mediumHistoryDisplayValue(for: nextDayRollover),
+            "Unavailable"
         )
 
         // Completed, empty, and unavailable values pass through unchanged.
