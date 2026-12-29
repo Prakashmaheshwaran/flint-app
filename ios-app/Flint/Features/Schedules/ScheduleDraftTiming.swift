@@ -65,12 +65,17 @@ struct ScheduleWeekdays: View {
     private let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
     private let presets = [ScheduleDraftDays.everyDay, ScheduleDraftDays.weekdays, ScheduleDraftDays.weekends]
 
+    static func headerAccessibilityLabel(days: Set<Int>) -> String {
+        days.isEmpty ? "Repeat on" : "Repeats, \(ScheduleDraftDays.summary(days))"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(days.isEmpty ? "Repeat on" : "Repeats · \(ScheduleDraftDays.summary(days))")
                 .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                 .foregroundStyle(FlintBrand.bone)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(Self.headerAccessibilityLabel(days: days))
                 .accessibilityAddTraits(.isHeader)
             if typeSize.isAccessibilitySize {
                 VStack(spacing: 6) {

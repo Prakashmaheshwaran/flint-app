@@ -152,20 +152,39 @@ struct OpenLimitsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .flintProtectionReconciled)) { _ in vm.refresh() }
     }
 
+    static func subtitleText(breakLevel: BreakLevel, timeZoneID: String) -> String {
+        let city = FlintTimeZoneFormatting.displayCityName(timeZoneID)
+        let reset = city.isEmpty ? "Resets daily" : "Resets daily (\(city))"
+        return "\(breakLevel.rawValue.capitalized) · \(reset)"
+    }
+
+    static func subtitleAccessibilityLabel(
+        breakLevel: BreakLevel,
+        timeZoneID: String,
+        locale: Locale = .current
+    ) -> String {
+        let spokenZone = FlintTimeZoneFormatting.spokenName(timeZoneID, locale: locale)
+        let reset = spokenZone.isEmpty ? "resets daily" : "resets daily in \(spokenZone)"
+        return "\(breakLevel.rawValue.capitalized), \(reset)"
+    }
+
     static func rowAccessibilityLabel(
         name: String,
         opensAllowed: Int,
         breakLevel: BreakLevel,
         timeZoneID: String,
         requiresTierReview: Bool,
-        statusCaption: String?
+        statusCaption: String?,
+        locale: Locale = .current
     ) -> String {
         let unit = opensAllowed == 1 ? "open" : "opens"
+        let spokenZone = FlintTimeZoneFormatting.spokenName(timeZoneID, locale: locale)
+        let reset = spokenZone.isEmpty ? "Resets daily" : "Resets daily in \(spokenZone)"
         var parts = [
             name,
             "\(opensAllowed) \(unit) per day",
             breakLevel.rawValue.capitalized,
-            "Resets daily (\(timeZoneID))",
+            reset,
         ]
         if requiresTierReview {
             parts.append("Review migrated tier")
@@ -195,10 +214,11 @@ struct OpenLimitsView: View {
         let editButton = Button { editing = rule } label: {
             VStack(alignment: .leading, spacing: 6) {
                 DailyLimitHeading(name: displayName, budget: creditLabel, enabled: rule.enabled)
-                Text("\(rule.breakLevel.rawValue.capitalized) · Resets daily (\(timeZoneID))")
+                Text(Self.subtitleText(breakLevel: rule.breakLevel, timeZoneID: timeZoneID))
                     .font(FlintFont.text(12, relativeTo: .caption))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Self.subtitleAccessibilityLabel(breakLevel: rule.breakLevel, timeZoneID: timeZoneID))
                 if rule.protection?.requiresTierReview == true {
                     Text("Review migrated tier")
                         .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))

@@ -2,6 +2,11 @@ import SwiftUI
 import DeviceActivity
 import FlintCore
 
+enum StatsReportHelpPresentation {
+    static let title = "Screen Time reports"
+    static let dismissButtonTitle = "Done"
+}
+
 /// App-owned focus history and Screen Time are separate sections. Usage numbers stay in
 /// DeviceActivityReport; only the extension can decide whether returned usage is empty.
 struct StatsView: View {
@@ -196,25 +201,36 @@ struct StatsView: View {
     }
 
     private var reportHelp: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("Screen Time reports").flintTitle(28).accessibilityAddTraits(.isHeader)
-                Text("If no report appears, try reloading or choosing another range. You can also check Flint’s Screen Time access in Settings and return here.")
-                    .flintSecondary(15)
-                Text("Screen Time supplies the report. A blank report doesn’t mean you had no activity.")
-                    .flintSecondary(15)
-                Button("Reload report") {
-                    refresh()
-                    showReportHelp = false
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(StatsReportHelpPresentation.title).flintTitle(28).accessibilityAddTraits(.isHeader)
+                    Text("If no report appears, try reloading or choosing another range. You can also check Flint’s Screen Time access in Settings and return here.")
+                        .flintSecondary(15)
+                    Text("Screen Time supplies the report. A blank report doesn’t mean you had no activity.")
+                        .flintSecondary(15)
+                    Button("Reload report") {
+                        refresh()
+                        showReportHelp = false
+                    }
+                    .buttonStyle(EmberButtonStyle())
+                    Button(StatsReportHelpPresentation.dismissButtonTitle) { showReportHelp = false }
+                        .buttonStyle(BoneButtonStyle())
                 }
-                .buttonStyle(EmberButtonStyle())
-                Button("Done") { showReportHelp = false }
-                    .buttonStyle(BoneButtonStyle())
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(24)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(24)
+            .background(FlintBrand.ground)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(StatsReportHelpPresentation.dismissButtonTitle) {
+                        showReportHelp = false
+                    }
+                }
+            }
         }
-        .background(FlintBrand.ground)
+        .accessibilityAction(.escape) { showReportHelp = false }
     }
 }
 

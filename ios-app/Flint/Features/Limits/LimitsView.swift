@@ -197,6 +197,10 @@ struct LimitsView: View {
         }
     }
 
+    static func subtitleAccessibilityLabel(breakLevel: BreakLevel) -> String {
+        "Resets daily, \(breakLevel.rawValue.capitalized)"
+    }
+
     static func rowAccessibilityLabel(
         name: String,
         thresholdMinutes: Int,
@@ -242,6 +246,7 @@ struct LimitsView: View {
                     .font(FlintFont.text(13, relativeTo: .subheadline))
                     .foregroundStyle(FlintBrand.mist)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Self.subtitleAccessibilityLabel(breakLevel: limit.breakLevel))
                 if limit.protection?.requiresTierReview == true {
                     Text("Review migrated tier")
                         .font(FlintFont.text(12, weight: .medium, relativeTo: .caption))

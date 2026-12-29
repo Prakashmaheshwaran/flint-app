@@ -4,6 +4,11 @@ import ManagedSettings
 import FlintCore
 import UIKit
 
+enum InstagramPresetScheduleHeader {
+    static let title = "Every day · local time"
+    static let accessibilityLabel = "Every day, local time"
+}
+
 enum InstagramPresetActionHints {
     static func chooseAppHint(permitsSetup: Bool, interactionDisabled: Bool) -> String {
         if !permitsSetup { return "Allow Screen Time access above first." }
@@ -107,11 +112,14 @@ struct InstagramPresetView: View {
                     noticeText(notice)
                 }
             }
-            Section("Every day · local time") {
+            Section {
                 Text("Use adds up across opens. After 5 minutes, the app rests for 25 minutes. A fresh 5 minutes follows each rest, repeatedly.")
                 Text("Blocked from 22:30 to 11:00. The later end wins when blocks overlap. Other Flint rules still apply.")
                 Text("Screen Time can deliver events late or miss them. Timing is approximate. Partial use resets during the night and may be lost if iOS monitoring needs repair. Reopen Flint after a restart or clock change.")
                 Text("If iOS can’t schedule the end of a cooldown, Flint temporarily lifts it. Flint may restore it until the original end time. Tap Check again to retry. The night block stays separate.")
+            } header: {
+                Text(InstagramPresetScheduleHeader.title)
+                    .accessibilityLabel(InstagramPresetScheduleHeader.accessibilityLabel)
             }
             Section("Hardcore") {
                 Text(InstagramPresetCopy.hardcoreSummary)

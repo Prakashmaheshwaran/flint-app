@@ -178,7 +178,8 @@ struct EmergencyPassSheet: View {
             passTile(value: tiles.countValue, label: tiles.countLabel, ember: tiles.isHighlighted)
             passTile(value: tiles.nextPassValue, label: "next pass", ember: false)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tiles.accessibilitySummary)
     }
 
     private func passTile(value: String, label: String, ember: Bool) -> some View {
@@ -194,10 +195,11 @@ struct EmergencyPassSheet: View {
                         .flintSecondary(14)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                ForEach(preview.scope.sessions) {
-                    Text(EmergencyPassDisclosure.session($0, redacted: redacted))
+                ForEach(preview.scope.sessions) { session in
+                    Text(EmergencyPassDisclosure.session(session, redacted: redacted))
                         .flintSecondary(15)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(EmergencyPassDisclosure.spokenSession(session, redacted: redacted))
                 }
 
                 FlintHairline().padding(.vertical, 6)
@@ -241,6 +243,7 @@ struct EmergencyPassSheet: View {
                 Text("Ended: \(ended.map { EmergencyPassDisclosure.session($0, redacted: redacted) }.joined(separator: ", "))")
                     .flintSecondary(14)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Ended: \(ended.map { EmergencyPassDisclosure.spokenSession($0, redacted: redacted) }.joined(separator: ", "))")
             }
             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                 Text("Active commitments suspended now").flintEyebrow()
@@ -286,7 +289,9 @@ struct EmergencyPassSheet: View {
             }
             ForEach(rules) { rule in
                 Text(EmergencyPassDisclosure.rule(rule, redacted: redacted))
-                    .flintSecondary(14).fixedSize(horizontal: false, vertical: true)
+                    .flintSecondary(14)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(EmergencyPassDisclosure.spokenRule(rule, redacted: redacted))
             }
         }
     }
@@ -465,6 +470,11 @@ struct EmergencyPassSheetTiles: Equatable {
             nextPassValue = ready ? "Ready" : "—"
         }
     }
+
+    var accessibilitySummary: String {
+        let spokenNext = nextPassValue == "—" ? "unavailable" : nextPassValue
+        return "\(countValue) \(countLabel). Next pass \(spokenNext)."
+    }
 }
 
 /// Shared by visible rows and accessible/disable confirmations so the PIN route cannot leak
@@ -473,12 +483,39 @@ enum EmergencyPassDisclosure {
     private static let clockShiftTolerance: TimeInterval = 5
 
     static func session(_ session: FlintActiveSession, redacted: Bool, clock: FlintClock = .system) -> String {
-        guard redacted else { return session.name }
-        let end = session.stableLogicalEnd(clock: clock).map { FlintEmergencyPassStatus.dateText($0) } ?? "until ended"
-        return "\(session.breakLevel.rawValue.capitalized) · \(end)"
+        formatSession(session, redacted: redacted, clock: clock, separator: " · ")
+    }
+
+    static func spokenSession(_ session: FlintActiveSession, redacted: Bool, clock: FlintClock = .system) -> String {
+        formatSession(session, redacted: redacted, clock: clock, separator: ", ")
     }
 
     static func rule(_ rule: FlintPassCommitment, redacted: Bool, clock: FlintClock = .system) -> String {
+        let parts = ruleParts(rule, redacted: redacted, clock: clock)
+        return "\(parts.label) · \(parts.detail)"
+    }
+
+    static func spokenRule(_ rule: FlintPassCommitment, redacted: Bool, clock: FlintClock = .system) -> String {
+        let parts = ruleParts(rule, redacted: redacted, clock: clock)
+        return "\(parts.label), \(parts.detail)"
+    }
+
+    private static func formatSession(
+        _ session: FlintActiveSession,
+        redacted: Bool,
+        clock: FlintClock,
+        separator: String
+    ) -> String {
+        guard redacted else { return session.name }
+        let end = session.stableLogicalEnd(clock: clock).map { FlintEmergencyPassStatus.dateText($0) } ?? "until ended"
+        return "\(session.breakLevel.rawValue.capitalized)\(separator)\(end)"
+    }
+
+    private static func ruleParts(
+        _ rule: FlintPassCommitment,
+        redacted: Bool,
+        clock: FlintClock
+    ) -> (label: String, detail: String) {
         let label = redacted ? (rule.tier?.rawValue.capitalized ?? "Protection") : rule.name
         guard let checkpoint = rule.trustedRuleTime,
               checkpoint.wall.timeIntervalSinceReferenceDate.isFinite,
@@ -486,24 +523,24 @@ enum EmergencyPassDisclosure {
               let boot = checkpoint.bootID, !boot.isEmpty,
               rule.naturalStart <= checkpoint.wall, checkpoint.wall < rule.naturalEnd,
               let currentBoot = clock.bootSessionID(), currentBoot == boot else {
-            return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+            return (label, "ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))")
         }
         let nowWall = clock.now()
         let nowMono = clock.monotonic()
         guard nowWall.timeIntervalSinceReferenceDate.isFinite,
               nowMono.isFinite, nowMono >= checkpoint.monotonic else {
-            return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+            return (label, "ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))")
         }
         let ruleNow = checkpoint.wall.addingTimeInterval(nowMono - checkpoint.monotonic)
         let wallSkew = abs(nowWall.timeIntervalSince(ruleNow))
         guard wallSkew > clockShiftTolerance else {
-            return "\(label) · ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))"
+            return (label, "ends \(FlintEmergencyPassStatus.dateText(rule.naturalEnd))")
         }
         let remaining = rule.naturalEnd.timeIntervalSince(ruleNow)
         guard remaining > 0 else {
-            return "\(label) · end time passed (refresh to confirm)"
+            return (label, "end time passed (refresh to confirm)")
         }
         let adjustedEnd = nowWall.addingTimeInterval(remaining)
-        return "\(label) · ends about \(FlintEmergencyPassStatus.dateText(adjustedEnd))"
+        return (label, "ends about \(FlintEmergencyPassStatus.dateText(adjustedEnd))")
     }
 }

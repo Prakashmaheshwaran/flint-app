@@ -584,9 +584,11 @@ struct FlintStatusPill: View {
 
 /// The dot + copy pill: "Protected · 3 rules", "No account", "Hardcore".
 struct FlintDotPill: View {
+    static let defaultDotColor: Color = FlintBrand.emberText
+
     let text: String
     var tint: Color = FlintBrand.bone
-    var dot: Color? = FlintBrand.ember
+    var dot: Color? = FlintDotPill.defaultDotColor
     var icon: String?
     var height: CGFloat = 34
     var allowsWrapping = true
@@ -1137,6 +1139,8 @@ struct FlintTabBar: View {
 
 /// Stroke icons from the reference (24-unit grid, 1.6 stroke). Selected icons carry one ember detail.
 struct FlintTabIcon: View {
+    static let selectedAccentColor: Color = FlintBrand.emberText
+
     let tab: FlintTab
     let selected: Bool
 
@@ -1146,7 +1150,7 @@ struct FlintTabIcon: View {
             ctx.scaleBy(x: k, y: k)
             let stroke = StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
             let ink = GraphicsContext.Shading.foreground
-            let accent: GraphicsContext.Shading = selected ? .color(FlintBrand.ember) : .foreground
+            let accent: GraphicsContext.Shading = selected ? .color(Self.selectedAccentColor) : .foreground
             func line(_ a: (CGFloat, CGFloat), _ b: (CGFloat, CGFloat)) -> Path {
                 var p = Path(); p.move(to: CGPoint(x: a.0, y: a.1)); p.addLine(to: CGPoint(x: b.0, y: b.1)); return p
             }
