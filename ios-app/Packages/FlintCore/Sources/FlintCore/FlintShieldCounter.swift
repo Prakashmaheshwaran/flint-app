@@ -209,8 +209,9 @@ public final class FlintShieldCounterStore {
         return String(format: "%04d-%02d-%02d", year, month, day)
     }
 
-    /// Prunes entries strictly older than `today - (retentionDays - 1)` (90-day rolling window)
-    /// and guarantees at most `retentionDays` keys remain.
+    /// Prunes entries strictly older than `today - (retentionDays - 1)` (90-day rolling window),
+    /// guards against far-future wall-clock jumps wiping local history in one write, drops bogus
+    /// far-future keys once the clock returns, and guarantees at most `retentionDays` keys remain.
     public static func pruned(
         _ countsByDay: [String: Int],
         relativeTo now: Date,
@@ -219,15 +220,34 @@ public final class FlintShieldCounterStore {
         let gregorian = gregorianCalendar(matching: calendar)
         let todayStart = gregorian.startOfDay(for: now)
         let retention = FlintShieldCounterSnapshot.retentionDays
-        guard let cutoffDate = gregorian.date(byAdding: .day, value: -(retention - 1), to: todayStart) else {
+        guard let normalCutoffDate = gregorian.date(byAdding: .day, value: -(retention - 1), to: todayStart),
+              let maxFutureDate = gregorian.date(byAdding: .day, value: 2, to: todayStart) else {
             return [:]
         }
-        let cutoffKey = dayKey(for: cutoffDate, calendar: gregorian)
-        var filtered = countsByDay.filter { key, value in
-            value >= 0 && isValidDayKey(key) && key >= cutoffKey
+        let todayKey = dayKey(for: todayStart, calendar: gregorian)
+        let normalCutoffKey = dayKey(for: normalCutoffDate, calendar: gregorian)
+        let maxFutureKey = dayKey(for: maxFutureDate, calendar: gregorian)
+
+        let validEntries = countsByDay.filter { key, value in
+            value >= 0 && isValidDayKey(key)
+        }
+        // If wall time jumped >= retentionDays ahead of every recorded prior day key, anchor
+        // the pruning cutoff to the latest existing prior key so a brief forward clock jump cannot
+        // permanently wipe up to 90 days of local counts (even across the post-increment prune).
+        let effectiveCutoffKey: String
+        if let maxPriorKey = validEntries.keys.filter({ $0 < todayKey }).max(),
+           maxPriorKey < normalCutoffKey,
+           let maxPriorDate = date(fromDayKey: maxPriorKey, calendar: gregorian),
+           let anchoredCutoff = gregorian.date(byAdding: .day, value: -(retention - 1), to: maxPriorDate) {
+            effectiveCutoffKey = dayKey(for: anchoredCutoff, calendar: gregorian)
+        } else {
+            effectiveCutoffKey = normalCutoffKey
+        }
+
+        var filtered = validEntries.filter { key, _ in
+            key >= effectiveCutoffKey && key <= maxFutureKey
         }
         if filtered.count > retention {
-            let todayKey = dayKey(for: todayStart, calendar: gregorian)
             let pastOrToday = filtered.keys.filter { $0 <= todayKey }.sorted().suffix(retention)
             var kept = Set(pastOrToday)
             if kept.count < retention {
@@ -272,6 +292,28 @@ public final class FlintShieldCounterStore {
         gregorian.timeZone = calendar.timeZone
         gregorian.locale = Locale(identifier: "en_US_POSIX")
         return gregorian
+    }
+
+    private static func date(fromDayKey key: String, calendar: Calendar) -> Date? {
+        let bytes = Array(key.utf8)
+        guard bytes.count == 10, bytes[4] == 45, bytes[7] == 45 else { return nil }
+        func digit(_ index: Int) -> Int? {
+            let b = bytes[index]
+            guard b >= 48 && b <= 57 else { return nil }
+            return Int(b - 48)
+        }
+        guard let y0 = digit(0), let y1 = digit(1), let y2 = digit(2), let y3 = digit(3),
+              let m0 = digit(5), let m1 = digit(6),
+              let d0 = digit(8), let d1 = digit(9) else {
+            return nil
+        }
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = calendar.timeZone
+        comps.year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        comps.month = m0 * 10 + m1
+        comps.day = d0 * 10 + d1
+        return calendar.date(from: comps)
     }
 
     static func isValidDayKey(_ key: String) -> Bool {

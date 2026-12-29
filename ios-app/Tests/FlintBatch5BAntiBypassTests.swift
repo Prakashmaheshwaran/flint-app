@@ -59,7 +59,8 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         }.get()
         let shortcutReq = FlintSessionRequest(durationMinutes: 90, breakLevel: .harder, name: "Focus")
         let s3 = try FlintShortcutsRunner.start(
-            shortcutReq, confirmed: true, controller: h.controller, selectionResolver: { _ in appAB }
+            shortcutReq, confirmed: true, replacing: true, controller: h.controller,
+            selectionResolver: { _ in appAB }, pinStorageState: { .notSet }
         )
         XCTAssertNotEqual(s3.id, s2.id)
         XCTAssertEqual(try h.ledger().peek().get().harder[s3.id]?.committedCount, 2,
@@ -293,22 +294,23 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         h.controller.finishIfExpired()
         XCTAssertNil(h.store.active)
 
-        // SC-P1-02: Active Easy "Focus" session replaced by Easy 30-min Shortcut -> prompts once
-        // with (b) copy naming "Focus"; declining preserves original; confirming passes (false, true).
+        // SC-P1-02: Active Easy "Focus" session replaced by Easy 30-min Shortcut (explicit replacing: true) -> prompts once
+        // with (b) copy; declining preserves original; confirming passes (false, true).
         let runningEasy = try h.controller.startBlockNow(
             selection: appA, duration: 20 * 60, breakLevel: .easy, name: "Focus",
             origin: .appUI, confirmed: true
         )
         let easy30Req = FlintSessionRequest(durationMinutes: 30, breakLevel: .easy, name: "Focus")
         let prepEasyDecline = try FlintShortcutsRunner.prepare(
-            easy30Req, requestID: "sc-p1-02-decline", controller: h.controller, selectionResolver: { _ in appA }
+            easy30Req, requestID: "sc-p1-02-decline", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         promptCount = 0
         do {
             _ = try await FlintShortcutsRunner.runConfirmingIfNeeded(
                 minutes: 30, replaying: prepEasyDecline.replaying,
                 confirm: { _ in promptCount += 1; throw UserCancelled.declined },
-                start: { try FlintShortcutsRunner.start(prepEasyDecline, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+                start: { try FlintShortcutsRunner.start(prepEasyDecline, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
             )
             XCTFail("declining Easy replacement must abort")
         } catch is UserCancelled {}
@@ -316,7 +318,8 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         XCTAssertEqual(h.store.active?.id, runningEasy.id)
 
         let prepEasyAccept = try FlintShortcutsRunner.prepare(
-            easy30Req, requestID: "sc-p1-02-accept", controller: h.controller, selectionResolver: { _ in appA }
+            easy30Req, requestID: "sc-p1-02-accept", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         seenFlags.removeAll()
         promptCount = 0
@@ -325,7 +328,7 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
             confirm: { _ in promptCount += 1 },
             start: { confirmed, replacementConfirmed in
                 seenFlags.append((confirmed, replacementConfirmed))
-                return try FlintShortcutsRunner.start(prepEasyAccept, confirmed: confirmed, replacementConfirmed: replacementConfirmed, controller: h.controller)
+                return try FlintShortcutsRunner.start(prepEasyAccept, confirmed: confirmed, replacementConfirmed: replacementConfirmed, controller: h.controller, pinStorageState: { .notSet })
             }
         )
         XCTAssertEqual(promptCount, 1, "SC-P1-02: Easy replacement prompts once")
@@ -358,14 +361,15 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         // combined (c) copy. Declining preserves Easy session; confirming replaces with Hardcore.
         let hc30Req = FlintSessionRequest(durationMinutes: 30, breakLevel: .hardcore, name: "Focus")
         let prepCombinedDecline = try FlintShortcutsRunner.prepare(
-            hc30Req, requestID: "sc-p1-03-decline", controller: h.controller, selectionResolver: { _ in appA }
+            hc30Req, requestID: "sc-p1-03-decline", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         promptCount = 0
         do {
             _ = try await FlintShortcutsRunner.runConfirmingIfNeeded(
                 minutes: 30, replaying: prepCombinedDecline.replaying,
                 confirm: { _ in promptCount += 1; throw UserCancelled.declined },
-                start: { try FlintShortcutsRunner.start(prepCombinedDecline, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+                start: { try FlintShortcutsRunner.start(prepCombinedDecline, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
             )
             XCTFail("declining combined Hardcore+replacement dialog must abort")
         } catch is UserCancelled {}
@@ -374,7 +378,8 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
 
         let hc60Req = FlintSessionRequest(durationMinutes: 60, breakLevel: .hardcore, name: "Focus")
         let prepCombinedAccept = try FlintShortcutsRunner.prepare(
-            hc60Req, requestID: "sc-p1-03-accept", controller: h.controller, selectionResolver: { _ in appA }
+            hc60Req, requestID: "sc-p1-03-accept", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         seenFlags.removeAll()
         promptCount = 0
@@ -383,7 +388,7 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
             confirm: { _ in promptCount += 1 },
             start: { confirmed, replacementConfirmed in
                 seenFlags.append((confirmed, replacementConfirmed))
-                return try FlintShortcutsRunner.start(prepCombinedAccept, confirmed: confirmed, replacementConfirmed: replacementConfirmed, controller: h.controller)
+                return try FlintShortcutsRunner.start(prepCombinedAccept, confirmed: confirmed, replacementConfirmed: replacementConfirmed, controller: h.controller, pinStorageState: { .notSet })
             }
         )
         XCTAssertEqual(promptCount, 1, "SC-P1-03: combined dialog prompts exactly once")
@@ -393,14 +398,15 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
 
         // Replaying the accepted Hardcore Shortcut asks ZERO dialogs and returns the running session.
         let prepReplay = try FlintShortcutsRunner.prepare(
-            hc60Req, requestID: "sc-p1-03-accept", controller: h.controller, selectionResolver: { _ in appA }
+            hc60Req, requestID: "sc-p1-03-accept", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         XCTAssertTrue(prepReplay.replaying)
         promptCount = 0
         let replayed = try await FlintShortcutsRunner.runConfirmingIfNeeded(
             minutes: 60, replaying: prepReplay.replaying,
             confirm: { _ in promptCount += 1 },
-            start: { try FlintShortcutsRunner.start(prepReplay, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+            start: { try FlintShortcutsRunner.start(prepReplay, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
         )
         XCTAssertEqual(promptCount, 0, "replaying accepted start must not prompt again")
         XCTAssertEqual(replayed.id, replacedHardcore.id)
@@ -409,14 +415,15 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         // with replacementDenied and ZERO confirmation prompts.
         let weakerHCReq = FlintSessionRequest(durationMinutes: 30, breakLevel: .hardcore, name: "Focus")
         let prepWeakerHC = try FlintShortcutsRunner.prepare(
-            weakerHCReq, requestID: "sc-p1-04-hc", controller: h.controller, selectionResolver: { _ in appA }
+            weakerHCReq, requestID: "sc-p1-04-hc", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         promptCount = 0
         do {
             _ = try await FlintShortcutsRunner.runConfirmingIfNeeded(
                 minutes: 30, replaying: prepWeakerHC.replaying,
                 confirm: { _ in promptCount += 1 },
-                start: { try FlintShortcutsRunner.start(prepWeakerHC, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+                start: { try FlintShortcutsRunner.start(prepWeakerHC, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
             )
             XCTFail("expected replacementDenied")
         } catch FlintSessionError.replacementDenied {
@@ -433,14 +440,15 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
             origin: .appUI, confirmed: true
         )
         let prepWeakerOverHarder1 = try FlintShortcutsRunner.prepare(
-            weakerHCReq, requestID: "sc-p1-04-harder-wait", controller: h.controller, selectionResolver: { _ in appB }
+            weakerHCReq, requestID: "sc-p1-04-harder-wait", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appB }, pinStorageState: { .notSet }
         )
         promptCount = 0
         do {
             _ = try await FlintShortcutsRunner.runConfirmingIfNeeded(
                 minutes: 30, replaying: prepWeakerOverHarder1.replaying,
                 confirm: { _ in promptCount += 1 },
-                start: { try FlintShortcutsRunner.start(prepWeakerOverHarder1, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+                start: { try FlintShortcutsRunner.start(prepWeakerOverHarder1, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
             )
             XCTFail("expected replacementWaiting")
         } catch let FlintSessionError.replacementWaiting(remaining) {
@@ -452,14 +460,15 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         // After the 60s Harder wait matures, background Shortcut must fail with confirmInFlint and 0 prompts.
         h.advance(60)
         let prepWeakerOverHarder2 = try FlintShortcutsRunner.prepare(
-            weakerHCReq, requestID: "sc-p1-04-harder-ready", controller: h.controller, selectionResolver: { _ in appB }
+            weakerHCReq, requestID: "sc-p1-04-harder-ready", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appB }, pinStorageState: { .notSet }
         )
         promptCount = 0
         do {
             _ = try await FlintShortcutsRunner.runConfirmingIfNeeded(
                 minutes: 30, replaying: prepWeakerOverHarder2.replaying,
                 confirm: { _ in promptCount += 1 },
-                start: { try FlintShortcutsRunner.start(prepWeakerOverHarder2, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+                start: { try FlintShortcutsRunner.start(prepWeakerOverHarder2, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
             )
             XCTFail("expected confirmInFlint")
         } catch FlintSessionError.confirmInFlint {
@@ -473,7 +482,8 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
         h.controller.finishIfExpired()
         XCTAssertNil(h.store.active)
         let prepRace = try FlintShortcutsRunner.prepare(
-            hc25Req, requestID: "sc-p1-05-race", controller: h.controller, selectionResolver: { _ in appA }
+            hc25Req, requestID: "sc-p1-05-race", replacing: true,
+            controller: h.controller, selectionResolver: { _ in appA }, pinStorageState: { .notSet }
         )
         var interveningEasy: FlintActiveSession?
         promptCount = 0
@@ -488,7 +498,7 @@ final class FlintBatch5BAntiBypassTests: XCTestCase {
                         origin: .appUI, confirmed: true
                     )
                 },
-                start: { try FlintShortcutsRunner.start(prepRace, confirmed: $0, replacementConfirmed: $1, controller: h.controller) }
+                start: { try FlintShortcutsRunner.start(prepRace, confirmed: $0, replacementConfirmed: $1, controller: h.controller, pinStorageState: { .notSet }) }
             )
             XCTFail("expected staleStartRevision when a session starts between prepare and commit")
         } catch FlintSessionError.staleStartRevision {

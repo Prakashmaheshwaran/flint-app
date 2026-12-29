@@ -22,6 +22,7 @@ final class FocusHistoryModel: ObservableObject {
     private let clock: () -> Date
     private let sessionClock: FlintClock
     private let calendar: Calendar
+    var configuredCalendar: Calendar { calendar }
     private let activeSession: () -> FlintActiveSession?
     /// Projects break/pass intents committed by any process (host or extension) before reading.
     private let project: ((FlintHistoryStore, FlintHistorySnapshot) -> Void)?
@@ -30,7 +31,7 @@ final class FocusHistoryModel: ObservableObject {
          shieldCounter: FlintShieldCounterStore = .shared,
          clock: @escaping () -> Date = Date.init,
          sessionClock: FlintClock = .system,
-         calendar: Calendar = .current,
+         calendar: Calendar = .autoupdatingCurrent,
          activeSession: @escaping () -> FlintActiveSession? = { FlintGroupStore()?.loadActiveSession() },
          isPreview: Bool = false, presentsCompletions: Bool = true,
          acknowledgementKey: String = "flint.history.lastAcknowledgedCompletion",

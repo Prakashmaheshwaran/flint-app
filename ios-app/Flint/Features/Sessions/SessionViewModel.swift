@@ -917,8 +917,9 @@ final class SessionViewModel: ObservableObject {
     }
 
     /// Set when a Hardcore start needs the user's explicit confirmation of its rights (ADR-012
-    /// §2); the sheet asks, then calls `start(confirmed: true)`.
+    /// §2); the sheet asks, then calls `confirmPendingStart()` (or `start(confirmed: true)`).
     @Published var confirmingHardcore = false
+    @Published var pendingStartConfirmation: FlintSessionConfirmationReason?
 
     /// One id per start attempt, so a double tap or the confirm-then-start path returns the
     /// session it already started instead of minting another deadline (PC-03).
@@ -949,7 +950,28 @@ final class SessionViewModel: ObservableObject {
         pomodoroPlan.map(\.totalMinutes) ?? durationMinutes
     }
 
-    func start(confirmed: Bool = false) {
+    func confirmPendingStart() {
+        let reason = pendingStartConfirmation
+        pendingStartConfirmation = nil
+        confirmingHardcore = false
+        switch reason {
+        case .hardcoreStart:
+            start(confirmed: true, replacementConfirmed: false)
+        case .replaceRunning, .replaceAfterHarderWait:
+            start(confirmed: false, replacementConfirmed: true)
+        case .hardcoreReplacing, .hardcoreReplacingAfterHarderWait:
+            start(confirmed: true, replacementConfirmed: true)
+        case nil:
+            start(confirmed: true)
+        }
+    }
+
+    func cancelPendingStartConfirmation() {
+        pendingStartConfirmation = nil
+        confirmingHardcore = false
+    }
+
+    func start(confirmed: Bool = false, replacementConfirmed: Bool? = nil) {
         defer { NotificationCenter.default.post(name: .flintProtectionConfigurationChanged, object: nil) }
         errorText = nil
         needsProtectionResume = false
@@ -959,7 +981,8 @@ final class SessionViewModel: ObservableObject {
                 errorText = "These Pomodoro settings aren't valid. Focus is 5–120 minutes, rest 1–60, and 2–8 rounds."
                 return
             }
-            if startAttempt == nil || !confirmed {
+            let hasAnyConfirmation = confirmed || replacementConfirmed == true
+            if startAttempt == nil || !hasAnyConfirmation {
                 // A chain is a Pomodoro cause (policy kind and history source), whatever selection
                 // it blocks. A preset is a block-list selection; an allow list is never one.
                 let source: FlintSessionSource = plan != nil ? .pomodoro
@@ -985,6 +1008,7 @@ final class SessionViewModel: ObservableObject {
                 requestID: attempt.token.operationID,
                 expectedRevision: attempt.token.expectedRevision,
                 confirmed: confirmed,
+                replacementConfirmed: replacementConfirmed,
                 pomodoro: attempt.pomodoro,
                 allowList: attempt.allowList,
                 typingChallenge: attempt.typingChallenge
@@ -992,8 +1016,11 @@ final class SessionViewModel: ObservableObject {
             if let plan = attempt.pomodoro { savePomodoroCadence(plan) }
             startRequestID = UUID().uuidString
             startAttempt = nil
+            pendingStartConfirmation = nil
+            confirmingHardcore = false
             startTicking()
-        } catch FlintSessionError.needsConfirmation(_) {
+        } catch let FlintSessionError.needsConfirmation(reason) {
+            pendingStartConfirmation = reason
             confirmingHardcore = true
         } catch let error as FlintSessionError where error == .staleStartRevision || error == .conflictingStartRequest {
             startAttempt = nil

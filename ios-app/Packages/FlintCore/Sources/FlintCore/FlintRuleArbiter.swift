@@ -196,6 +196,20 @@ final class FlintRuleArbiter {
                             }
                         }
                     }
+                    if Rule.domain == .schedules, let activeSkip = old.validSkippedWindow {
+                        let timeline = FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock)
+                        if activeSkip.end > timeline {
+                            if mutation.action == .turnOff || (old.enabled && mutation.proposed?.enabled == false) {
+                                return .invalid("Cancel the skipped occurrence before turning off this schedule.")
+                            }
+                            if let proposed = mutation.proposed,
+                               proposed.window != old.window
+                                || proposed.protection?.timeZoneID != old.protection?.timeZoneID
+                                || proposed.absoluteWindow != old.absoluteWindow {
+                                return .invalid("Cancel the skipped occurrence before changing this schedule’s times.")
+                            }
+                        }
+                    }
                 } else if mutation.action == .delete || (mutation.expectedRevision > 1 && !mutation.creating) {
                     return .staleRevision
                 }
@@ -265,16 +279,25 @@ final class FlintRuleArbiter {
                     } ?? false)
                 causes.append(cause)
                 let displayed = mutation.proposed ?? source
+                let timeline = old.map { FlintRuleOccurrenceClock.date(for: $0, clock: self.env.clock) } ?? now
+                let materializedImmediate: FlintRuleWindow? = (old?.enabled == true
+                    && mutation.proposed?.enabled == true
+                    && occurrence == nil
+                    && mutation.proposed?.breakLevel == .hardcore)
+                    ? mutation.proposed?.templateOccurrence(at: timeline)
+                    : nil
+                let immediateHardcoreStart = materializedImmediate != nil
                 previews.append(.init(id: displayed.id, name: displayed.name, action: mutation.action,
                     tier: displayed.breakLevel, applicationCount: displayed.selection.applicationTokens.count,
                     categoryCount: displayed.selection.categoryTokens.count,
                     webDomainCount: displayed.selection.webDomainTokens.count, allowList: displayed.allowList,
                     budget: displayed.budget, isTimeLimit: displayed.kind == .timeLimit,
                     timeZoneID: displayed.zone.identifier,
-                    window: (displayed.previewWindow(at: now, clock: self.env.clock) ?? occurrence).map {
+                    window: (materializedImmediate ?? displayed.previewWindow(at: now, clock: self.env.clock) ?? occurrence).map {
                         FlintRuleOccurrenceClock.display($0, for: source, clock: self.env.clock)
-                    }))
-                let decision: FlintProtectionDecision
+                    },
+                    immediateHardcoreActivation: immediateHardcoreStart))
+                var decision: FlintProtectionDecision
                 var requiresEditDelay = false
                 if mutation.action == .delete {
                     decision = FlintProtectionPolicy.decide(.delete, for: cause)
@@ -298,6 +321,11 @@ final class FlintRuleArbiter {
                         decision = .allow(confirm: false)
                     } else {
                         decision = FlintProtectionPolicy.decide(action, for: cause)
+                    }
+                    if immediateHardcoreStart, case .allow(confirm: false) = decision {
+                        // Moving or rebasing an idle Hardcore rule directly into an active window
+                        // starts an inescapable Hardcore commitment immediately and must be confirmed.
+                        decision = .allow(confirm: true)
                     }
                     if occurrence == nil && impact == .weaken && !(!old.enabled && proposed.enabled) {
                         requiresEditDelay = true
@@ -1670,6 +1698,13 @@ final class FlintRuleArbiter {
         metadata.queuedChange = nil
         metadata.pendingEditDelay = nil
         metadata.legacyRightsUntil = next.enabled && old?.enabled == true ? old?.protection?.legacyRightsUntil : nil
+        if var schedule = next as? FlintScheduleRule, let storedSkip = schedule.skippedOccurrence {
+            schedule.protection = metadata
+            if !schedule.enabled || schedule.validSkippedWindow != storedSkip || storedSkip.end <= timeline {
+                schedule.skippedOccurrence = nil
+                next = schedule as! Rule
+            }
+        }
         if let window = old?.occurrence(at: now, clock: env.clock), next.enabled {
             if impact == .weaken {
                 metadata.occurrence = next.templateOccurrence(at: timeline).map { .init(start: window.start, end: $0.end) }

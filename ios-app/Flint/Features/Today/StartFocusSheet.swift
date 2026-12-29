@@ -13,6 +13,64 @@ enum StartFocusDurationEntry {
     }
 }
 
+/// Pure confirmation dialog copy for `StartFocusSheet`, covering Hardcore starts, running-session
+/// replacements, and matured Harder replacement waits (`B-P2-3`).
+enum StartFocusConfirmationCopy {
+    static func title(for reason: FlintSessionConfirmationReason?, breakLevel: BreakLevel) -> String {
+        switch reason {
+        case .hardcoreReplacing, .hardcoreReplacingAfterHarderWait:
+            return "Replace with a Hardcore block?"
+        case .replaceRunning, .replaceAfterHarderWait:
+            return "Replace the running session?"
+        case .hardcoreStart:
+            return "Start a Hardcore block?"
+        case nil:
+            return breakLevel == .hardcore ? "Start a Hardcore block?" : "Replace the running session?"
+        }
+    }
+
+    static func confirmButtonTitle(for reason: FlintSessionConfirmationReason?, breakLevel: BreakLevel) -> String {
+        switch reason {
+        case .hardcoreReplacing, .hardcoreReplacingAfterHarderWait:
+            return "Replace with Hardcore"
+        case .replaceRunning, .replaceAfterHarderWait:
+            return "Replace"
+        case .hardcoreStart:
+            return "Start Hardcore"
+        case nil:
+            return breakLevel == .hardcore ? "Start Hardcore" : "Replace"
+        }
+    }
+
+    static func message(
+        for reason: FlintSessionConfirmationReason?,
+        breakLevel: BreakLevel,
+        committedMinutes: Int,
+        pomodoroPlan: FlintPomodoroPlan?
+    ) -> String {
+        switch reason {
+        case .replaceAfterHarderWait:
+            if committedMinutes <= 0 {
+                return "Your Harder wait is finished. Replace the running session with this open-ended block?"
+            }
+            return "Your Harder wait is finished. Replace the running session with this \(committedMinutes)-minute block?"
+        case .hardcoreReplacingAfterHarderWait:
+            return "Your Harder wait is finished. Replace the running session with a \(committedMinutes)-minute Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass."
+        default:
+            if breakLevel == .hardcore {
+                if let plan = pomodoroPlan {
+                    return "This is one commitment: \(plan.rounds) rounds of \(plan.focusMinutes) minutes with planned \(plan.restMinutes)-minute rests — \(plan.totalMinutes) minutes. You can't end it early or skip a rest. It ends on its own, or with your Emergency Pass."
+                }
+                return "You can't end it early. It ends after \(committedMinutes) minutes, or with your Emergency Pass."
+            }
+            if let plan = pomodoroPlan {
+                return "The session that's running now ends and this \(plan.totalMinutes)-minute Pomodoro chain takes its place. Its planned rests are part of the commitment."
+            }
+            return "The session that's running now ends and this one takes its place."
+        }
+    }
+}
+
 /// The Start focus sheet: selection -> duration presets/custom (or Pomodoro) -> strictness and
 /// release terms -> pinned Start focus action.
 struct StartFocusSheet: View {
@@ -163,26 +221,27 @@ struct StartFocusSheet: View {
             guard let message, !message.isEmpty else { return }
             UIAccessibility.post(notification: .announcement, argument: message)
         }
-        .confirmationDialog(vm.breakLevel == .hardcore ? "Start a Hardcore block?" : "Replace the running session?",
-                            isPresented: $vm.confirmingHardcore,
-                            titleVisibility: .visible) {
-            Button(vm.breakLevel == .hardcore ? "Start Hardcore" : "Replace") {
-                vm.start(confirmed: true)
+        .confirmationDialog(
+            StartFocusConfirmationCopy.title(for: vm.pendingStartConfirmation, breakLevel: vm.breakLevel),
+            isPresented: $vm.confirmingHardcore,
+            titleVisibility: .visible
+        ) {
+            Button(StartFocusConfirmationCopy.confirmButtonTitle(for: vm.pendingStartConfirmation, breakLevel: vm.breakLevel)) {
+                vm.confirmPendingStart()
                 if vm.active != nil { onClose() }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if vm.breakLevel == .hardcore {
-                if let plan = vm.pomodoroPlan {
-                    Text("This is one commitment: \(plan.rounds) rounds of \(plan.focusMinutes) minutes with planned \(plan.restMinutes)-minute rests — \(plan.totalMinutes) minutes. You can't end it early or skip a rest. It ends on its own, or with your Emergency Pass.")
-                } else {
-                    Text("You can't end it early. It ends after \(vm.committedMinutes) minutes, or with your Emergency Pass.")
-                }
-            } else if let plan = vm.pomodoroPlan {
-                Text("The session that's running now ends and this \(plan.totalMinutes)-minute Pomodoro chain takes its place. Its planned rests are part of the commitment.")
-            } else {
-                Text("The session that's running now ends and this one takes its place.")
+            Button("Cancel", role: .cancel) {
+                vm.cancelPendingStartConfirmation()
             }
+        } message: {
+            Text(
+                StartFocusConfirmationCopy.message(
+                    for: vm.pendingStartConfirmation,
+                    breakLevel: vm.breakLevel,
+                    committedMinutes: vm.committedMinutes,
+                    pomodoroPlan: vm.pomodoroPlan
+                )
+            )
         }
         .alert(vm.allowListMode ? "Save kept apps as group" : "Save as group", isPresented: $showSaveGroup) {
             TextField("Name", text: $groupName)

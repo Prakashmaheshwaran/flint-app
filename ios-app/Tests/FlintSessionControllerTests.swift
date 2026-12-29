@@ -397,17 +397,19 @@ final class FlintSessionControllerTests: XCTestCase {
     func testShortcutRetryUsesDurableTokenAcrossRecreatedHostAndExplicitTerminalReplayR25() throws {
         let request = FlintSessionRequest(durationMinutes: 30, breakLevel: .easy, name: "Shortcut")
         let first = try FlintShortcutsRunner.start(request, confirmed: true, controller: controller(),
-            selectionResolver: { _ in self.selectionA })
+            selectionResolver: { _ in self.selectionA }, pinStorageState: { .notSet })
         clock.advance(10)
         let retry = try FlintShortcutsRunner.start(request, confirmed: true, controller: controller(),
-            selectionResolver: { _ in self.selectionA })
+            selectionResolver: { _ in self.selectionA }, pinStorageState: { .notSet })
         XCTAssertEqual(first.id, retry.id)
-        let explicit = try FlintShortcutsRunner.prepare(request, requestID: "shortcut-explicit", controller: controller(),
-            selectionResolver: { _ in self.selectionA })
-        let replacement = try FlintShortcutsRunner.start(explicit, confirmed: true, controller: controller())
+        let explicit = try FlintShortcutsRunner.prepare(request, requestID: "shortcut-explicit", replacing: true, controller: controller(),
+            selectionResolver: { _ in self.selectionA }, pinStorageState: { .notSet })
+        let replacement = try FlintShortcutsRunner.start(explicit, confirmed: true, controller: controller(),
+            pinStorageState: { .notSet })
         controller().stop()
         XCTAssertThrowsError(try FlintShortcutsRunner.start(request, confirmed: true, requestID: "shortcut-explicit",
-            controller: controller(), selectionResolver: { _ in self.selectionA })) {
+            replacing: true, controller: controller(), selectionResolver: { _ in self.selectionA },
+            pinStorageState: { .notSet })) {
             XCTAssertEqual($0 as? FlintSessionError, .startAlreadyEnded(sessionID: replacement.id, outcome: .stopped))
         }
         XCTAssertEqual(registrar.started.count, 2)

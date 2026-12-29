@@ -46,6 +46,42 @@ struct RetryFeedback: Equatable {
     }
 }
 
+/// Pure visual and VoiceOver copy for immediate Hardcore activation confirmations in `RuleMutationSheet`.
+enum RuleImmediateHardcorePresentation {
+    static let headline = "Start this Hardcore schedule now?"
+    static let confirmButtonTitle = "Save and start Hardcore"
+
+    static func bodyText(
+        end: Date,
+        relativeTo now: Date,
+        timeZone: TimeZone,
+        locale: Locale = .current
+    ) -> String {
+        let endText = FlintEndTimeFormatting.atDisplay(end, relativeTo: now, timeZone: timeZone, locale: locale)
+        return "Saving these hours will start blocking right away and stay locked \(endText). You can’t end a Hardcore schedule early. An available Emergency Pass is a separate recovery option."
+    }
+
+    static func spokenBodyText(
+        end: Date,
+        relativeTo now: Date,
+        timeZone: TimeZone,
+        locale: Locale = .current
+    ) -> String {
+        let endText = FlintEndTimeFormatting.atSpoken(end, relativeTo: now, timeZone: timeZone, locale: locale)
+        return "Saving these hours will start blocking right away and stay locked \(endText). You can’t end a Hardcore schedule early. An available Emergency Pass is a separate recovery option."
+    }
+
+    static func confirmedAnnouncement(
+        end: Date,
+        relativeTo now: Date,
+        timeZone: TimeZone,
+        locale: Locale = .current
+    ) -> String {
+        let endText = FlintEndTimeFormatting.atSpoken(end, relativeTo: now, timeZone: timeZone, locale: locale)
+        return "Saved. Hardcore schedule started and ends \(endText)."
+    }
+}
+
 /// All rule editors render the arbiter's result. Display time never authorizes a mutation;
 /// even a matured wait returns to the persisted gate for a final explicit confirmation.
 @MainActor
@@ -130,6 +166,8 @@ final class RuleMutationFlow: ObservableObject {
              let .editDelayRequired(ticket, _, _),
              let .nextOccurrenceRequired(ticket, _), let .authorizedButNotSaved(ticket, _),
              let .waiting(ticket, _, _): self.ticket = ticket
+        case let .invalid(reason):
+            UIAccessibility.post(notification: .announcement, argument: reason)
         default: break
         }
         if result.didSave {
@@ -295,14 +333,60 @@ private struct RuleMutationSheet: View {
         case .deletionBlocked:
             EmptyView()
         case let .confirmationRequired(ticket, raisesTier):
-            preview(ticket)
-            Text(raisesTier
-                 ? "Confirm the new tier. Harder requires a wait before weakening an active rule. Hardcore keeps its protection until the occurrence ends; an available Emergency Pass is a separate recovery option."
-                 : "Confirm this change to the named rule. Its saved revision will be checked again before anything changes.")
-            if !raisesTier, ticket.preview.contains(where: { $0.action == .edit && $0.tier == .hardcore }) {
-                Text("Hardcore keeps its protection until the occurrence ends. An available Emergency Pass is a separate recovery option.")
+            if !raisesTier,
+               let immediateRule = ticket.preview.first(where: { $0.immediateHardcoreActivation && $0.window != nil }),
+               let immediateWindow = immediateRule.window {
+                let targetZone = TimeZone(identifier: immediateRule.timeZoneID) ?? .current
+                let referenceDate = flow.checkedAt
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(RuleImmediateHardcorePresentation.headline)
+                        .flintTitle(24)
+                        .foregroundStyle(FlintBrand.bone)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(
+                        RuleImmediateHardcorePresentation.bodyText(
+                            end: immediateWindow.end,
+                            relativeTo: referenceDate,
+                            timeZone: targetZone
+                        )
+                    )
+                    .flintSecondary(15)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(
+                        RuleImmediateHardcorePresentation.spokenBodyText(
+                            end: immediateWindow.end,
+                            relativeTo: referenceDate,
+                            timeZone: targetZone
+                        )
+                    )
+                    preview(ticket)
+                    Button(RuleImmediateHardcorePresentation.confirmButtonTitle) {
+                        flow.confirm(ticket)
+                        if flow.result.didSave {
+                            UIAccessibility.post(
+                                notification: .announcement,
+                                argument: RuleImmediateHardcorePresentation.confirmedAnnouncement(
+                                    end: immediateWindow.end,
+                                    relativeTo: referenceDate,
+                                    timeZone: targetZone
+                                )
+                            )
+                        }
+                    }
+                    .buttonStyle(BoneButtonStyle())
+                    .frame(minHeight: 44)
+                }
+            } else {
+                preview(ticket)
+                Text(raisesTier
+                     ? "Confirm the new tier. Harder requires a wait before weakening an active rule. Hardcore keeps its protection until the occurrence ends; an available Emergency Pass is a separate recovery option."
+                     : "Confirm this change to the named rule. Its saved revision will be checked again before anything changes.")
+                if !raisesTier, ticket.preview.contains(where: { $0.action == .edit && $0.tier == .hardcore }) {
+                    Text("Hardcore keeps its protection until the occurrence ends. An available Emergency Pass is a separate recovery option.")
+                }
+                Button(raisesTier ? "Confirm tier and save" : "Confirm change") { flow.confirm(ticket) }.buttonStyle(.borderedProminent)
             }
-            Button(raisesTier ? "Confirm tier and save" : "Confirm change") { flow.confirm(ticket) }.buttonStyle(.borderedProminent)
         case let .waiting(ticket, remaining, required):
             preview(ticket)
             Text("Available in \(Int(required / 60)) \(required == 60 ? "minute" : "minutes")")
@@ -382,7 +466,10 @@ private struct RuleMutationSheet: View {
             Text(passStatus)
         case .staleRevision:
             Text("This rule changed while you were editing. Go back and reopen its latest version before confirming.")
-        case let .invalid(reason): Text(reason)
+        case let .invalid(reason):
+            Text(reason)
+                .foregroundStyle(FlintBrand.danger)
+                .fixedSize(horizontal: false, vertical: true)
         case .unavailable:
             if flow.canRetrySave {
                 Text("Sleep changes couldn’t be saved. Your draft and existing protection were kept.")

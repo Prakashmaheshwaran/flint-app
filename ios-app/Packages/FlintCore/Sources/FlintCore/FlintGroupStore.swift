@@ -191,6 +191,7 @@ public final class FlintGroupStore {
         return defaults.object(forKey: Key.pinRecord) == nil
             && defaults.object(forKey: Key.pinHash) == nil
             && defaults.object(forKey: Key.pinSalt) == nil
+            && defaults.object(forKey: Key.pinLockout) == nil
     }
 
     public func pinLockoutStorageState() -> FlintPINLockoutStorageState {
@@ -406,7 +407,13 @@ public final class FlintGroupStore {
 
     // MARK: Scheduled rules
 
-    public static var scheduleStorageReady: Bool { FlintSleepPair.ready(.flintGroup) }
+    public static var scheduleStorageReady: Bool {
+        scheduleStorageReady(in: .flintGroup)
+    }
+
+    static func scheduleStorageReady(in defaults: UserDefaults?, timeout: TimeInterval = 0.1) -> Bool {
+        FlintSleepPair.ready(defaults, timeout: timeout)
+    }
 
     @discardableResult
     public func saveRules(_ rules: [FlintScheduleRule]) -> Bool {

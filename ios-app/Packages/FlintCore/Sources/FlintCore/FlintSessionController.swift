@@ -10,6 +10,15 @@ public enum FlintSessionConfirmationReason: Equatable, Sendable {
     case hardcoreStart
     case replaceRunning(runningName: String?)
     case hardcoreReplacing(runningName: String?)
+    case replaceAfterHarderWait(runningName: String?)
+    case hardcoreReplacingAfterHarderWait(runningName: String?)
+}
+
+/// Non-mutating snapshot of whether an unexpired session is currently active.
+public enum FlintSessionActiveState: Equatable, Sendable {
+    case idle
+    case running
+    case unavailable
 }
 
 public enum FlintSessionError: Error, LocalizedError, Equatable {
@@ -74,7 +83,10 @@ public enum FlintSessionError: Error, LocalizedError, Equatable {
             return "The running Hardcore session can't be replaced by a weaker one\(Self.untilText(until)). "
                 + "It ends on its own, or you can use the Emergency Pass in Flint."
         case let .replacementWaiting(remaining):
-            return "The running session is Harder: wait \(Self.minutesText(remaining)), then ask again to replace it."
+            if remaining <= 0 || !remaining.isFinite {
+                return "Wait finished. Ask again in Flint to replace the running session."
+            }
+            return "The running session is Harder. Wait \(Self.minutesText(remaining)), then ask again to replace it."
         case .protectionStateUnavailable:
             return "Flint couldn't read its protection state, so nothing was changed. Open Flint to check."
         case .resumeProtectionFirst:
@@ -574,6 +586,17 @@ public final class FlintSessionController {
         return session
     }
 
+    /// Non-mutating check of whether an unexpired session is currently running.
+    /// Fails closed to `.unavailable` if storage or protection state cannot be read.
+    public func activeSessionState() -> FlintSessionActiveState {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        guard let store = env.store() else { return .unavailable }
+        let resolved = persistence.resolve(in: store)
+        guard resolved.available else { return .unavailable }
+        guard let session = resolved.session else { return .idle }
+        return isOver(session) ? .idle : .running
+    }
+
     public var sessionRevision: UInt64? {
         withTransition { env.store().flatMap { persistence.authority(in: $0)?.revision } } ?? nil
     }
@@ -1045,6 +1068,7 @@ public final class FlintSessionController {
         let finite = endsAt == nil ? nil : FlintRemovalGuardSettings.captureFinite(defaults: env.healthDefaults())
         let removalGuard = breakLevel == .hardcore && env.captureRemovalGuard()
         var needsReplacementConfirmation = false
+        var replacementAfterHarderWait = false
         var replacingRunningName: String? = nil
         if let running = current, !isOver(running) {
             guard replacing else {
@@ -1112,16 +1136,30 @@ public final class FlintSessionController {
                 case .proceed: break
                 case let .waiting(remaining): throw FlintSessionError.replacementWaiting(remaining: remaining)
                 case .ready:
-                    throw origin == .appUI ? FlintSessionError.replacementWaiting(remaining: 0) : FlintSessionError.confirmInFlint
+                    if origin == .appUI {
+                        needsReplacementConfirmation = true
+                        replacementAfterHarderWait = true
+                        replacingRunningName = running.name
+                    } else {
+                        throw FlintSessionError.confirmInFlint
+                    }
                 case .unavailable: throw FlintSessionError.protectionStateUnavailable
                 }
             }
         }
         if needsHardcoreConfirmation && needsReplacementConfirmation {
-            throw FlintSessionError.needsConfirmation(.hardcoreReplacing(runningName: replacingRunningName))
+            throw FlintSessionError.needsConfirmation(
+                replacementAfterHarderWait
+                    ? .hardcoreReplacingAfterHarderWait(runningName: replacingRunningName)
+                    : .hardcoreReplacing(runningName: replacingRunningName)
+            )
         }
         if needsReplacementConfirmation {
-            throw FlintSessionError.needsConfirmation(.replaceRunning(runningName: replacingRunningName))
+            throw FlintSessionError.needsConfirmation(
+                replacementAfterHarderWait
+                    ? .replaceAfterHarderWait(runningName: replacingRunningName)
+                    : .replaceRunning(runningName: replacingRunningName)
+            )
         }
         if needsHardcoreConfirmation {
             throw FlintSessionError.needsConfirmation(.hardcoreStart)
@@ -2480,8 +2518,44 @@ public final class FlintSessionController {
             try authority.rearm(repaired, selection: selection)
             state.sessionAuthority = authority
         }) else { env.registrar.stopMonitoring([name]); return .failed }
+        func rollbackAfterCommit(reason: String) -> RearmOutcome {
+            let restoredInLedger: Bool
+            if case .success = ledger.transaction({ state in
+                guard var authority = state.sessionAuthority else {
+                    throw FlintSessionAuthorityError.generationMismatch
+                }
+                let restoreSelection = selection ?? authority.latest?.previousApplication?.selection
+                try authority.restorePrevious(
+                    session,
+                    selection: restoreSelection,
+                    retainingAppliedResources: false,
+                    at: now
+                )
+                state.sessionAuthority = authority
+            }) {
+                restoredInLedger = true
+            } else {
+                restoredInLedger = false
+            }
+            if restoredInLedger && name != session.monitorName {
+                env.registrar.stopMonitoring([name])
+            }
+            store.saveActiveSession(session)
+            if restoredInLedger && store.loadActiveSession() == session {
+                _ = persistence.markApplied(session)
+            }
+            FlintSessionHealth.update(in: env.healthDefaults()) {
+                $0.lastArmFailure = .init(sessionName: session.name, reason: reason, at: now)
+            }
+            return .failed
+        }
         store.saveActiveSession(repaired)
-        guard store.loadActiveSession() == repaired, persistence.markApplied(repaired) else { return .failed }
+        guard store.loadActiveSession() == repaired else {
+            return rollbackAfterCommit(reason: "rearm_projection_readback_failed")
+        }
+        guard persistence.markApplied(repaired) else {
+            return rollbackAfterCommit(reason: "rearm_mark_applied_failed")
+        }
         if session.monitorName != name { env.registrar.stopMonitoring([session.monitorName]) }
         // The running session is armed again: an earlier refusal is no longer current.
         // (Callers publish: the monitor callback, the reconcile, the start that repaired it.)

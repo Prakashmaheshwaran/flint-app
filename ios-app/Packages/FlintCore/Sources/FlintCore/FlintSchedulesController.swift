@@ -142,7 +142,8 @@ public final class FlintSchedulesController {
     public func rebaseIdleTimeZone(
         ruleIDs: [String],
         to targetTimeZone: TimeZone = .current,
-        origin: FlintRuleMutationOrigin = .interactive
+        origin: FlintRuleMutationOrigin = .interactive,
+        confirmImmediateHardcore: Bool = false
     ) -> FlintTimeZoneRebaseOutcome {
         guard origin == .interactive else { return .interactiveOriginRequired }
         let targetID = targetTimeZone.identifier
@@ -261,6 +262,47 @@ public final class FlintSchedulesController {
                 default:
                     return .unavailable
                 }
+            case let .confirmationRequired(ticket, _):
+                if confirmImmediateHardcore {
+                    let confirmed = arbiter.mutate(
+                        mutations,
+                        confirmation: ticket,
+                        context: "travelTimeZone.rebase",
+                        origin: origin
+                    )
+                    switch confirmed {
+                    case .applied:
+                        return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
+                    case let .queued(until):
+                        return .queued(
+                            queuedIDs: eligibleIDs,
+                            skipped: skipped,
+                            targetTimeZoneID: targetID,
+                            delaySeconds: editDelayRead.requiredDelaySeconds ?? 0,
+                            until: until
+                        )
+                    case let .invalid(message):
+                        return .failed(message: message, skipped: skipped)
+                    default:
+                        return .unavailable
+                    }
+                }
+                let immediateHardcore = ticket.preview.compactMap { item -> FlintTimeZoneImmediateActivation? in
+                    guard item.tier == .hardcore, let window = item.window else { return nil }
+                    return FlintTimeZoneImmediateActivation(
+                        ruleID: item.id,
+                        name: item.name,
+                        endsAt: window.end,
+                        timeZoneID: item.timeZoneID
+                    )
+                }
+                guard !immediateHardcore.isEmpty else { return .unavailable }
+                return .confirmationRequired(
+                    ruleIDs: eligibleIDs,
+                    immediateHardcoreRules: immediateHardcore,
+                    skipped: skipped,
+                    targetTimeZoneID: targetID
+                )
             case let .invalid(message):
                 return .failed(message: message, skipped: skipped)
             default:

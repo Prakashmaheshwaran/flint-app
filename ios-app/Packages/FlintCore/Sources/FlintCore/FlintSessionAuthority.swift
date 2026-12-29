@@ -468,22 +468,34 @@ public struct FlintSessionAuthority: Codable, Equatable, Sendable {
     }
 
     public mutating func rearm(_ session: FlintActiveSession, selection: Data? = nil) throws {
-        guard latest?.session.id == session.id, !provesIdle else { throw FlintSessionAuthorityError.generationMismatch }
-        let oldSession = latest?.session
-        let oldApplication = latest.map { PreviousApplication(selection: selection, source: $0.source,
-            emitsStart: $0.emitsStart, startEventEmitted: $0.startEventEmitted) }
-        let oldMonitor = oldSession?.monitorName
+        guard revision < UInt64.max - 2,
+              let current = latest,
+              current.session.id == session.id,
+              !provesIdle,
+              current.phase == .applied else {
+            throw FlintSessionAuthorityError.generationMismatch
+        }
+        let preservedSelection = selection ?? current.selection ?? current.previousApplication?.selection
+        let oldSession = current.session
+        let oldApplication = PreviousApplication(
+            selection: preservedSelection,
+            source: current.source,
+            emitsStart: current.emitsStart,
+            startEventEmitted: current.startEventEmitted
+        )
+        let oldMonitor = oldSession.monitorName
         revision += 1
         latest?.revision = revision
         latest?.session = session
         latest?.acceptedEnd = session.endsAt
         latest?.phase = .installing
-        latest?.selection = selection
+        latest?.selection = preservedSelection
         latest?.previousMonitorName = oldMonitor
         latest?.emitsStart = false
         latest?.emitsExtension = false
         latest?.previousSession = oldSession
         latest?.previousApplication = oldApplication
+        latest?.restoresAppliedSession = nil
     }
 
     /// Monotonically extend the active timed, non-Pomodoro session's end time (`INV-E1`, `INV-E2`,

@@ -660,12 +660,12 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         }
     }
 
-    /// SHRT-U02: `StopSessionIntent` requires local device authentication; all three start
-    /// intents declare `.alwaysAllowed`.
+    /// SHRT-U02: `StopSessionIntent`, `StartSessionIntent`, and `StartPomodoroIntent` require
+    /// local device authentication (`B-P1-1`); `StartDelayedBlockIntent` remains `.alwaysAllowed`.
     func testIntentAuthenticationPoliciesSHRTU02() {
         XCTAssertEqual(StopSessionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
-        XCTAssertEqual(StartSessionIntent.authenticationPolicy, .alwaysAllowed)
-        XCTAssertEqual(StartPomodoroIntent.authenticationPolicy, .alwaysAllowed)
+        XCTAssertEqual(StartSessionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
+        XCTAssertEqual(StartPomodoroIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
         XCTAssertEqual(StartDelayedBlockIntent.authenticationPolicy, .alwaysAllowed)
     }
 
@@ -996,18 +996,19 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             )
             XCTFail("Expected .sessionAlreadyRunning")
         } catch let error as FlintShortcutsError {
-            XCTAssertEqual(error, .sessionAlreadyRunning(until: until))
+            XCTAssertEqual(error, .sessionAlreadyRunning)
             let message = try XCTUnwrap(error.errorDescription)
             XCTAssertFalse(message.contains(secret))
+            XCTAssertFalse(message.contains(FlintShortcutsRunner.clockText(until)))
             XCTAssertEqual(
                 message,
-                "A focus session is already running until \(FlintShortcutsRunner.clockText(until)). Flint runs one session at a time."
+                "A focus session is already running. Open Flint to manage it before starting another one."
             )
         }
 
         XCTAssertEqual(
-            FlintShortcutsError.sessionAlreadyRunning(until: nil).errorDescription,
-            "A focus session is already running. Flint runs one session at a time."
+            FlintShortcutsError.sessionAlreadyRunning.errorDescription,
+            "A focus session is already running. Open Flint to manage it before starting another one."
         )
     }
 
@@ -1153,14 +1154,16 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
 
             let nextReq = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: level, name: "Focus")
             let prepared = try FlintShortcutsRunner.prepare(
-                nextReq, source: .shortcut, controller: h.controller, selectionResolver: { _ in sel }
+                nextReq, source: .shortcut, controller: h.controller, selectionResolver: { _ in sel },
+                pinStorageState: { .notSet }
             )
             // Advance 2s across expiry boundary BEFORE startBlockNow executes.
             h.now = h.now.addingTimeInterval(2)
             h.monotonic += 2
 
             let s2 = try FlintShortcutsRunner.start(
-                prepared, confirmed: level == .hardcore, controller: h.controller
+                prepared, confirmed: level == .hardcore, controller: h.controller,
+                pinStorageState: { .notSet }
             )
             XCTAssertNotEqual(s2.id, s1.id, "3B5-01: successor \(level.rawValue) session must start cleanly across expiry boundary")
             XCTAssertEqual(s2.breakLevel, level)
@@ -1191,7 +1194,8 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             let plan = try XCTUnwrap(FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 2))
             let req = FlintShortcutsRunner.pomodoroRequest(plan, appGroupID: nil, breakLevel: .harder)
             let prepared = try FlintShortcutsRunner.prepare(
-                req, source: .pomodoro, pomodoro: plan, controller: h.controller, selectionResolver: { _ in sel }
+                req, source: .pomodoro, pomodoro: plan, controller: h.controller, selectionResolver: { _ in sel },
+                pinStorageState: { .notSet }
             )
             // Advance past S1 expiry and simulate FlintMonitor completing S1 before startBlockNow.
             h.now = h.now.addingTimeInterval(5)
@@ -1199,7 +1203,10 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             _ = h.controller.reconcile()
             XCTAssertNil(h.store.active)
 
-            let s2 = try FlintShortcutsRunner.start(prepared, confirmed: false, controller: h.controller)
+            let s2 = try FlintShortcutsRunner.start(
+                prepared, confirmed: false, controller: h.controller,
+                pinStorageState: { .notSet }
+            )
             XCTAssertNotEqual(s2.id, s1.id)
             XCTAssertEqual(s2.pomodoro, plan)
             XCTAssertEqual(h.store.active?.id, s2.id)
@@ -1249,10 +1256,11 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             )
             let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: .easy, name: "Focus")
             let prepared = try FlintShortcutsRunner.prepare(
-                req, controller: h.controller, selectionResolver: { _ in sel }
+                req, controller: h.controller, selectionResolver: { _ in sel },
+                pinStorageState: { .notSet }
             )
             XCTAssertEqual(h.controller.requestStop(route: .manualStop, confirmed: true), .stopped)
-            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller)) { error in
+            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller, pinStorageState: { .notSet })) { error in
                 XCTAssertEqual(error as? FlintSessionError, .staleStartRevision)
                 XCTAssertEqual(
                     (error as? LocalizedError)?.errorDescription,
@@ -1272,7 +1280,8 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             )
             let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 30, breakLevel: .easy, name: "Focus")
             let prepared = try FlintShortcutsRunner.prepare(
-                req, controller: h.controller, selectionResolver: { _ in sel }
+                req, controller: h.controller, selectionResolver: { _ in sel },
+                pinStorageState: { .notSet }
             )
             // Competing session replaces S1 and later finishes naturally (different generationRevision!).
             _ = try h.controller.startBlockNow(
@@ -1283,7 +1292,7 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             h.monotonic += 11 * 60
             _ = h.controller.reconcile()
 
-            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller)) { error in
+            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller, pinStorageState: { .notSet })) { error in
                 XCTAssertEqual(error as? FlintSessionError, .staleStartRevision)
             }
         }
@@ -1305,12 +1314,15 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
             h.monotonic += 10
             let req = FlintSessionRequest(appGroupID: nil, durationMinutes: 15, breakLevel: .easy, name: "Focus")
             let prepared = try FlintShortcutsRunner.prepare(
-                req, controller: h.controller, selectionResolver: { _ in sel }
+                req, controller: h.controller, selectionResolver: { _ in sel },
+                pinStorageState: { .notSet }
             )
-            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller)) { error in
-                guard case .replacementDenied = error as? FlintSessionError else {
-                    return XCTFail("Same-boot wall jump must not auto-complete active Hardcore session, got \(error)")
-                }
+            XCTAssertThrowsError(try FlintShortcutsRunner.start(prepared, controller: h.controller, pinStorageState: { .notSet })) { error in
+                XCTAssertEqual(
+                    error as? FlintShortcutsError,
+                    .sessionAlreadyRunning,
+                    "Same-boot wall jump must not auto-complete active Hardcore session, got \(error)"
+                )
             }
             XCTAssertEqual(h.store.active?.id, s1.id)
         }
@@ -1367,8 +1379,8 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         XCTAssertEqual(h.store.active?.id, running.id)
 
         // Verify FocusFilterController maps capacityUnavailable to FlintShortcutsError.sessionAlreadyRunning
-        // so Lock Screen / Siri speech never speaks "Deep Work".
-        let mapped = FlintShortcutsError.sessionAlreadyRunning(until: running.endsAt).errorDescription ?? ""
+        // so Lock Screen / Siri speech never speaks "Deep Work" or end times.
+        let mapped = FlintShortcutsError.sessionAlreadyRunning.errorDescription ?? ""
         XCTAssertFalse(mapped.contains("Deep Work"))
         XCTAssertTrue(mapped.hasPrefix("A focus session is already running"))
     }

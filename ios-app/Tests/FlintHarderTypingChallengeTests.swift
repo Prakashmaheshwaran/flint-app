@@ -725,14 +725,17 @@ final class FlintHarderTypingChallengeTests: XCTestCase {
         FlintTypingChallengePreference.setEnabled(false)
         let preparedReplacement = try FlintShortcutsRunner.prepare(
             FlintSessionRequest(appGroupID: nil, durationMinutes: 40, breakLevel: .harder, name: "Focus"),
+            replacing: true,
             controller: controller,
-            selectionResolver: { _ in selection }
+            selectionResolver: { _ in selection },
+            pinStorageState: { .notSet }
         )
         let shortcutReplacement = try FlintShortcutsRunner.start(
             preparedReplacement,
             confirmed: true,
             replacementConfirmed: true,
-            controller: controller
+            controller: controller,
+            pinStorageState: { .notSet }
         )
         XCTAssertNotEqual(shortcutReplacement.id, shortcutOn.id)
         XCTAssertEqual(shortcutReplacement.typingChallenge, true)

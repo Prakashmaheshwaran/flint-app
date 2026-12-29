@@ -12,7 +12,7 @@ struct StartPomodoroIntent: AppIntent {
     static var title: LocalizedStringResource = "Start Pomodoro"
     static var description = IntentDescription("Start a Pomodoro over your blocked apps. Set 2–8 rounds for a chain of focus rounds with planned rests between them, all one commitment; leave Rounds empty for a single focus round.")
     static var openAppWhenRun = false
-    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @Parameter(title: "Focus minutes", description: "1–1439 for a single round, or 5–120 in steps of 5 for a multi-round chain.", default: 25)
     var focusMinutes: Int
@@ -122,7 +122,8 @@ struct StartPomodoroIntent: AppIntent {
         requestID: String?,
         saved: FlintPomodoroConfig = FlintPomodoroConfig.load(),
         controller: FlintSessionController = FlintSessionController(),
-        selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil
+        selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil,
+        pinStorageState: () -> FlintPINStorageState = { FlintGroupStore()?.pinStorageState() ?? .unavailable }
     ) throws -> (ValidatedInput, FlintShortcutsRunner.PreparedStart) {
         let validated = try validateInput(
             focusMinutes: focusMinutes,
@@ -138,13 +139,15 @@ struct StartPomodoroIntent: AppIntent {
             let prepared = try FlintShortcutsRunner.prepare(
                 FlintShortcutsRunner.pomodoroRequest(plan, appGroupID: appGroupID, breakLevel: level),
                 source: .pomodoro, requestID: requestID, pomodoro: plan,
-                controller: controller, selectionResolver: selectionResolver)
+                controller: controller, selectionResolver: selectionResolver,
+                pinStorageState: pinStorageState)
             return (validated, prepared)
         case let .singleRound(config):
             let request = FlintShortcutsRunner.pomodoroRoundRequest(config, appGroupID: appGroupID, breakLevel: level)
             let prepared = try FlintShortcutsRunner.prepare(
                 request, source: .pomodoro, requestID: requestID,
-                controller: controller, selectionResolver: selectionResolver)
+                controller: controller, selectionResolver: selectionResolver,
+                pinStorageState: pinStorageState)
             return (validated, prepared)
         }
     }

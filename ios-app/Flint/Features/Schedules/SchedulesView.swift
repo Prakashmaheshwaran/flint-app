@@ -111,12 +111,17 @@ final class SchedulesViewModel: RuleReadSource {
         _ = controller.commitPendingEditDelays()
         refresh()
     }
-    func rebaseIdleTimeZone(ruleIDs: [String], to targetTimeZone: TimeZone = .current) -> FlintTimeZoneRebaseOutcome {
+    func rebaseIdleTimeZone(
+        ruleIDs: [String],
+        to targetTimeZone: TimeZone = .current,
+        confirmImmediateHardcore: Bool = false
+    ) -> FlintTimeZoneRebaseOutcome {
         guard !readFailed else { return .unavailable }
         let outcome = controller.rebaseIdleTimeZone(
             ruleIDs: ruleIDs,
             to: targetTimeZone,
-            origin: .interactive
+            origin: .interactive,
+            confirmImmediateHardcore: confirmImmediateHardcore
         )
         refresh()
         return outcome
@@ -261,8 +266,12 @@ struct RulesView: View {
                     TravelTimeZoneSheet(
                         mismatch: mismatch,
                         editDelayState: editDelayState,
-                        onRebase: { ids, target in
-                            let outcome = vm.rebaseIdleTimeZone(ruleIDs: ids, to: target)
+                        onRebase: { ids, target, confirmImmediateHardcore in
+                            let outcome = vm.rebaseIdleTimeZone(
+                                ruleIDs: ids,
+                                to: target,
+                                confirmImmediateHardcore: confirmImmediateHardcore
+                            )
                             refresh()
                             return outcome
                         }
@@ -2102,41 +2111,49 @@ struct ScheduleEditor: View {
             }
         case let .skipped(skippedWindow, resumes):
             if let onCancelSkip {
-                ScheduleSkipBanner(
-                    status: ScheduleSkipPresentation.cardStatus(
-                        skipped: skippedWindow,
-                        resumes: resumes,
-                        now: now,
-                        timeZone: zone
-                    ),
-                    spokenStatus: ScheduleSkipPresentation.spokenStatus(
-                        skipped: skippedWindow,
-                        resumes: resumes,
-                        now: now,
-                        timeZone: zone
-                    ),
-                    buttonIdentifier: "schedule.editor.cancelSkip"
-                ) {
-                    let displayName = rule.name
-                    flow.run(
-                        scope: displayName,
-                        operation: onCancelSkip,
-                        cancel: { ticket in
-                            if let existingID {
-                                FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket)
+                VStack(alignment: .leading, spacing: 6) {
+                    ScheduleSkipBanner(
+                        status: ScheduleSkipPresentation.cardStatus(
+                            skipped: skippedWindow,
+                            resumes: resumes,
+                            now: now,
+                            timeZone: zone
+                        ),
+                        spokenStatus: ScheduleSkipPresentation.spokenStatus(
+                            skipped: skippedWindow,
+                            resumes: resumes,
+                            now: now,
+                            timeZone: zone
+                        ),
+                        buttonIdentifier: "schedule.editor.cancelSkip"
+                    ) {
+                        let displayName = rule.name
+                        flow.run(
+                            scope: displayName,
+                            operation: onCancelSkip,
+                            cancel: { ticket in
+                                if let existingID {
+                                    FlintSchedulesController().cancelPendingChange(existingID, confirmation: ticket)
+                                }
+                            },
+                            onSaved: {
+                                UIAccessibility.post(
+                                    notification: .announcement,
+                                    argument: ScheduleSkipPresentation.skipCancelledAnnouncement(ruleName: displayName)
+                                )
+                                dismiss()
                             }
-                        },
-                        onSaved: {
-                            UIAccessibility.post(
-                                notification: .announcement,
-                                argument: ScheduleSkipPresentation.skipCancelledAnnouncement(ruleName: displayName)
-                            )
-                            dismiss()
+                        )
+                        if case let .invalid(reason) = flow.result {
+                            UIAccessibility.post(notification: .announcement, argument: reason)
                         }
-                    )
-                    if case let .invalid(reason) = flow.result {
-                        UIAccessibility.post(notification: .announcement, argument: reason)
                     }
+
+                    Text("Cancel this skip above if you want to edit the schedule’s times or turn it off.")
+                        .flintSecondary(12)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 4)
+                        .accessibilityIdentifier("schedule.editor.skipEditHint")
                 }
             }
         case .active:

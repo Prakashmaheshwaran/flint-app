@@ -58,6 +58,7 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
     case invalidDuration(breakLevel: BreakLevel)
     case noActiveSession
     case appLockRequired
+    case appLockRequiredToStart
     case hardcoreLocked(until: Date?)
     /// Harder: a wait started (or is still running) before the session can be ended.
     case waitRunning(remaining: TimeInterval)
@@ -66,8 +67,8 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
     case stateUnavailable
     /// A Pomodoro chain or single-round input outside valid bounds.
     case invalidPomodoroPlan
-    /// Lock-screen-safe capacity refusal (never speaks custom running session names).
-    case sessionAlreadyRunning(until: Date?)
+    /// Lock-screen-safe capacity refusal (never speaks active tier, end time, or custom names).
+    case sessionAlreadyRunning
 
     var errorDescription: String? {
         switch self {
@@ -84,6 +85,8 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
             return "No focus session is running right now."
         case .appLockRequired:
             return "Flint is locked with a PIN. Open Flint to unlock and end this session."
+        case .appLockRequiredToStart:
+            return "Flint is locked with a PIN. Open Flint and unlock it to change your running session."
         case let .hardcoreLocked(until):
             if let until {
                 return "This is a Hardcore session and can’t be stopped early. It ends at \(FlintShortcutsRunner.clockText(until)), or use the Emergency Pass in Flint."
@@ -98,11 +101,8 @@ enum FlintShortcutsError: Error, LocalizedError, Equatable {
             return "Flint couldn’t read its protection state, so nothing was changed. Open Flint to check."
         case .invalidPomodoroPlan:
             return "That Pomodoro plan isn’t valid. Use 1–8 rounds, 5–120 focus minutes in steps of 5 for chains (1–1439 for 1 round), and 1–60 rest minutes (with both long-rest fields set or empty)."
-        case let .sessionAlreadyRunning(until):
-            if let until {
-                return "A focus session is already running until \(FlintShortcutsRunner.clockText(until)). Flint runs one session at a time."
-            }
-            return "A focus session is already running. Flint runs one session at a time."
+        case .sessionAlreadyRunning:
+            return "A focus session is already running. Open Flint to manage it before starting another one."
         }
     }
 }
@@ -124,8 +124,34 @@ enum FlintShortcutsRunner {
         let source: FlintSessionSource
         let token: FlintSessionStartToken
         let replaying: Bool
+        /// Whether this prepared start is permitted to replace a running session.
+        /// Shortcuts default to start-only (`false`) so they never weaken or bypass PIN-locked sessions.
+        let replacing: Bool
         /// The frozen Pomodoro plan, when this start is a whole chain (F01).
         var pomodoro: FlintPomodoroPlan? = nil
+    }
+
+    private static func guardActiveSessionPIN(
+        controller: FlintSessionController,
+        replaying: Bool,
+        pinStorageState: () -> FlintPINStorageState
+    ) throws {
+        guard !replaying else { return }
+        switch controller.activeSessionState() {
+        case .idle:
+            return
+        case .unavailable:
+            throw FlintShortcutsError.stateUnavailable
+        case .running:
+            switch pinStorageState() {
+            case .unavailable:
+                throw FlintShortcutsError.stateUnavailable
+            case .set:
+                throw FlintShortcutsError.appLockRequiredToStart
+            case .notSet:
+                return
+            }
+        }
     }
 
     /// Validates duration inputs before any arithmetic, token creation, or controller side effect.
@@ -156,12 +182,17 @@ enum FlintShortcutsRunner {
     }
 
     /// Start a block from a portable `FlintSessionRequest`. Validates duration and resolves selection
-    /// before preparing any start token.
+    /// before preparing any start token. Defaults to start-only (`replacing: false`) and fails closed
+    /// when a session is running behind App Lock PIN or unreadable PIN storage.
     static func prepare(_ request: FlintSessionRequest, source: FlintSessionSource = .shortcut,
                         requestID: String? = nil, pomodoro: FlintPomodoroPlan? = nil,
+                        replacing: Bool = false,
                         controller: FlintSessionController = FlintSessionController(),
-                        selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil) throws -> PreparedStart {
+                        selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil,
+                        pinStorageState: () -> FlintPINStorageState = { FlintGroupStore()?.pinStorageState() ?? .unavailable }) throws -> PreparedStart {
         try validateSessionRequest(request, source: source)
+        let isReplayingExisting = requestID.flatMap { $0.isEmpty ? nil : controller.acceptedStartResult($0) } != nil
+        try guardActiveSessionPIN(controller: controller, replaying: isReplayingExisting, pinStorageState: pinStorageState)
         let selection: FamilyActivitySelection
         if let selectionResolver {
             guard let resolved = selectionResolver(request) else {
@@ -178,10 +209,11 @@ enum FlintShortcutsRunner {
         }
         let token = try controller.prepareStartToken(selection: selection, duration: request.duration,
             breakLevel: request.breakLevel, name: request.name, source: source, origin: .shortcut,
+            replacing: replacing,
             route: source == .pomodoro ? "shortcut.pomodoro" : "shortcut.session", operationID: requestID,
             pomodoro: pomodoro)
         return PreparedStart(request: request, selection: selection, source: source, token: token,
-            replaying: controller.acceptedStartResult(token.operationID) != nil, pomodoro: pomodoro)
+            replaying: controller.acceptedStartResult(token.operationID) != nil, replacing: replacing, pomodoro: pomodoro)
     }
 
     static let easyStopConfirmationText = "End your running focus session now? Your apps will unblock unless another rule covers them."
@@ -199,12 +231,12 @@ enum FlintShortcutsRunner {
         switch reason {
         case .hardcoreStart:
             return "Start a \(duration) Hardcore block? You can’t end it early. It ends on its own, or with your Emergency Pass in Flint."
-        case .replaceRunning:
+        case .replaceRunning, .replaceAfterHarderWait:
             if minutes == 0 {
                 return "Replace your running session with an open-ended block?"
             }
             return "Replace your running session with this \(duration) block?"
-        case .hardcoreReplacing:
+        case .hardcoreReplacing, .hardcoreReplacingAfterHarderWait:
             return "Replace your running session with a \(duration) Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass in Flint."
         }
     }
@@ -221,8 +253,8 @@ enum FlintShortcutsRunner {
         func mapPrivacySafe<T>(_ body: () throws -> T) throws -> T {
             do {
                 return try body()
-            } catch let FlintSessionError.capacityUnavailable(_, until) {
-                throw FlintShortcutsError.sessionAlreadyRunning(until: until)
+            } catch FlintSessionError.capacityUnavailable {
+                throw FlintShortcutsError.sessionAlreadyRunning
             }
         }
         if replaying { return try mapPrivacySafe { try start(true, true) } }
@@ -234,9 +266,9 @@ enum FlintShortcutsRunner {
             switch reason {
             case .hardcoreStart:
                 return try mapPrivacySafe { try start(true, false) }
-            case .replaceRunning:
+            case .replaceRunning, .replaceAfterHarderWait:
                 return try mapPrivacySafe { try start(false, true) }
-            case .hardcoreReplacing:
+            case .hardcoreReplacing, .hardcoreReplacingAfterHarderWait:
                 return try mapPrivacySafe { try start(true, true) }
             }
         }
@@ -245,28 +277,36 @@ enum FlintShortcutsRunner {
     @discardableResult
     static func start(_ prepared: PreparedStart, confirmed: Bool = false,
                       replacementConfirmed: Bool? = nil,
-                      controller: FlintSessionController = FlintSessionController()) throws -> FlintActiveSession {
+                      controller: FlintSessionController = FlintSessionController(),
+                      pinStorageState: () -> FlintPINStorageState = { FlintGroupStore()?.pinStorageState() ?? .unavailable }) throws -> FlintActiveSession {
+        try guardActiveSessionPIN(controller: controller, replaying: prepared.replaying, pinStorageState: pinStorageState)
         do {
             return try controller.startBlockNow(selection: prepared.selection, duration: prepared.request.duration,
                 breakLevel: prepared.request.breakLevel, name: prepared.request.name, source: prepared.source,
                 origin: .shortcut, requestID: prepared.token.operationID,
-                expectedRevision: prepared.token.expectedRevision, confirmed: confirmed,
+                expectedRevision: prepared.token.expectedRevision,
+                replacing: prepared.replacing,
+                confirmed: confirmed,
                 replacementConfirmed: replacementConfirmed,
                 pomodoro: prepared.pomodoro,
                 typingChallenge: prepared.request.breakLevel == .harder && FlintTypingChallengePreference.isEnabled)
-        } catch let FlintSessionError.capacityUnavailable(_, until) {
-            throw FlintShortcutsError.sessionAlreadyRunning(until: until)
+        } catch FlintSessionError.capacityUnavailable {
+            throw FlintShortcutsError.sessionAlreadyRunning
         }
     }
 
     @discardableResult
     static func start(_ request: FlintSessionRequest, source: FlintSessionSource = .shortcut,
                       confirmed: Bool = false, requestID: String? = nil,
+                      replacing: Bool = false,
                       controller: FlintSessionController = FlintSessionController(),
-                      selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil) throws -> FlintActiveSession {
+                      selectionResolver: ((FlintSessionRequest) -> FamilyActivitySelection?)? = nil,
+                      pinStorageState: () -> FlintPINStorageState = { FlintGroupStore()?.pinStorageState() ?? .unavailable }) throws -> FlintActiveSession {
         let prepared = try prepare(request, source: source, requestID: requestID,
-            controller: controller, selectionResolver: selectionResolver)
-        return try start(prepared, confirmed: confirmed, controller: controller)
+            replacing: replacing,
+            controller: controller, selectionResolver: selectionResolver,
+            pinStorageState: pinStorageState)
+        return try start(prepared, confirmed: confirmed, controller: controller, pinStorageState: pinStorageState)
     }
 
     /// Start a whole Pomodoro chain: one parent commitment spanning every round and its planned

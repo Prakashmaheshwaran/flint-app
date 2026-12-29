@@ -378,6 +378,9 @@ struct FlintEmergencyPassEnvironment {
     var prepareAcceptedSession: () -> Void
     /// Display-only scope must never migrate or acquire a policy transition.
     var readScope: (FlintLedgerState, FlintLedgerInstant) throws -> FlintPassScope
+    /// Pre-lock advisory wait for `< endSlack` early recovery carrier callbacks (mirrors
+    /// `FlintOrdinaryBreakService.reconcile`). Injectable so unit tests verify the wait without sleeping.
+    var wait: (TimeInterval) -> Void
 
     init(ledger: @escaping () -> FlintProtectionLedger?, clock: FlintClock,
                 scope: @escaping (FlintLedgerState, FlintLedgerInstant) throws -> FlintPassScope,
@@ -394,7 +397,8 @@ struct FlintEmergencyPassEnvironment {
                 cancelGrants: @escaping (inout FlintLedgerState) -> [String] = { $0.cancelAccessGrantsForPass() },
                 prepareAcceptedSession: @escaping () -> Void = {},
                 prepareScope: @escaping () throws -> Void = {},
-                readScope: ((FlintLedgerState, FlintLedgerInstant) throws -> FlintPassScope)? = nil) {
+                readScope: ((FlintLedgerState, FlintLedgerInstant) throws -> FlintPassScope)? = nil,
+                wait: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
         self.ledger = ledger; self.clock = clock; self.scope = scope
         self.registerCarrier = registerCarrier; self.stopCarrier = stopCarrier
         self.terminate = terminate; self.release = release; self.resume = resume; self.disable = disable
@@ -404,6 +408,7 @@ struct FlintEmergencyPassEnvironment {
         self.prepareAcceptedSession = prepareAcceptedSession
         self.prepareScope = prepareScope
         self.readScope = readScope ?? scope
+        self.wait = wait
     }
 }
 
@@ -446,6 +451,26 @@ public final class FlintEmergencyPassController {
     /// An unreadable ledger never proves a carrier orphan: keep its last-good registration.
     public func handleRecoveryBoundary(activity: String) {
         guard Self.isRecoveryActivity(activity), env.clock.bootSessionID() != nil else { return }
+        // A boundary callback arriving up to `endSlack` early (DeviceActivity resolves whole
+        // seconds) waits out the brief remainder before acquiring `serialized`, so no lock is
+        // held during the wait and a <= 1s early callback resumes cleanly instead of leaving
+        // protection suspended across a padded carrier (+60s..+14m). This peek is advisory:
+        // `drain(ledger)` re-verifies monotonic status under the lock before resuming.
+        if let ledger = env.ledger(),
+           case let .success(state) = ledger.peek(),
+           Self.hasValidRecovery(state),
+           state.emergencyRecovery?.carrierName == activity {
+            let advisoryNow = FlintLedgerInstant(clock: env.clock)
+            if advisoryNow.hasValidBootID,
+               advisoryNow.wall.timeIntervalSinceReferenceDate.isFinite,
+               advisoryNow.monotonic.isFinite,
+               advisoryNow.monotonic >= 0 {
+                let remaining = state.pass.status(at: advisoryNow, hasActiveCommitment: true).recoveryRemaining
+                if remaining.isFinite, remaining > 0, remaining <= FlintTimeIntegrity.endSlack {
+                    env.wait(remaining)
+                }
+            }
+        }
         _ = serialized { () -> Result<Void, FlintEmergencyPassError> in
             guard let ledger = self.env.ledger(), case let .success(state) = ledger.peek(),
                   Self.hasValidRecovery(state) else { return .failure(.unavailable) }

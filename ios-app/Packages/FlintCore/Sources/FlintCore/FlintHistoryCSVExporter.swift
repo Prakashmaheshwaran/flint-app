@@ -227,13 +227,15 @@ public enum FlintHistoryCSVExporter {
 
     private static func needsFormulaNeutralization(_ raw: String) -> Bool {
         guard let first = raw.unicodeScalars.first else { return false }
-        if first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" || first == "\n" {
+        if first == "=" || first == "+" || first == "-" || first == "@" || first == "|"
+            || first == "\t" || first == "\r" || first == "\n" {
             return true
         }
-        // Also guard leading ASCII spaces (and tabs/CR/LF) before a formula trigger character.
-        let trimmed = raw.unicodeScalars.drop { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" }
+        // Also guard leading ASCII or Unicode whitespace before a formula trigger character.
+        let trimmed = raw.unicodeScalars.drop { CharacterSet.whitespacesAndNewlines.contains($0) }
         guard let firstNonSpace = trimmed.first else { return false }
-        return firstNonSpace == "=" || firstNonSpace == "+" || firstNonSpace == "-" || firstNonSpace == "@"
+        return firstNonSpace == "=" || firstNonSpace == "+" || firstNonSpace == "-"
+            || firstNonSpace == "@" || firstNonSpace == "|"
     }
 
     private static func formatRow(_ fields: [String]) -> String {

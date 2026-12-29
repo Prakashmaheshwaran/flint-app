@@ -106,19 +106,25 @@ public struct FlintTimeZoneMismatchRule: Equatable, Identifiable, Sendable {
     public let kind: Kind
     public let savedTimeZoneID: String
     public let disposition: Disposition
+    public let isHardcore: Bool
+    public let immediateTargetEnd: Date?
 
     public init(
         id: String,
         name: String,
         kind: Kind,
         savedTimeZoneID: String,
-        disposition: Disposition
+        disposition: Disposition,
+        isHardcore: Bool = false,
+        immediateTargetEnd: Date? = nil
     ) {
         self.id = id
         self.name = name
         self.kind = kind
         self.savedTimeZoneID = savedTimeZoneID
         self.disposition = disposition
+        self.isHardcore = isHardcore
+        self.immediateTargetEnd = immediateTargetEnd
     }
 }
 
@@ -132,6 +138,8 @@ public struct FlintTravelTimeZoneRuleInput: Equatable, Sendable {
     public let isOneShot: Bool
     public let isActiveNow: Bool
     public let hasPendingChange: Bool
+    public let isHardcore: Bool
+    public let immediateTargetEnd: Date?
 
     public init(
         id: String,
@@ -141,7 +149,9 @@ public struct FlintTravelTimeZoneRuleInput: Equatable, Sendable {
         savedTimeZoneID: String?,
         isOneShot: Bool = false,
         isActiveNow: Bool = false,
-        hasPendingChange: Bool = false
+        hasPendingChange: Bool = false,
+        isHardcore: Bool = false,
+        immediateTargetEnd: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -151,6 +161,8 @@ public struct FlintTravelTimeZoneRuleInput: Equatable, Sendable {
         self.isOneShot = isOneShot
         self.isActiveNow = isActiveNow
         self.hasPendingChange = hasPendingChange
+        self.isHardcore = isHardcore
+        self.immediateTargetEnd = immediateTargetEnd
     }
 }
 
@@ -258,7 +270,9 @@ public enum FlintTravelTimeZoneSummary: Equatable, Sendable {
                     name: input.name,
                     kind: input.kind,
                     savedTimeZoneID: savedID,
-                    disposition: disposition
+                    disposition: disposition,
+                    isHardcore: input.isHardcore,
+                    immediateTargetEnd: disposition == .idleEligible ? input.immediateTargetEnd : nil
                 )
             )
         }
@@ -292,7 +306,23 @@ public struct FlintTimeZoneRebaseSkip: Equatable, Sendable {
     }
 }
 
-/// Outcome of `FlintSchedulesController.rebaseIdleTimeZone(ruleIDs:to:origin:)`.
+/// Details of an idle Hardcore schedule that would immediately start blocking upon rebasing
+/// into `timeZoneID`, used for explicit ADR-012 confirmation before committing.
+public struct FlintTimeZoneImmediateActivation: Equatable, Sendable {
+    public let ruleID: String
+    public let name: String
+    public let endsAt: Date
+    public let timeZoneID: String
+
+    public init(ruleID: String, name: String, endsAt: Date, timeZoneID: String) {
+        self.ruleID = ruleID
+        self.name = name
+        self.endsAt = endsAt
+        self.timeZoneID = timeZoneID
+    }
+}
+
+/// Outcome of `FlintSchedulesController.rebaseIdleTimeZone(ruleIDs:to:origin:confirmImmediateHardcore:)`.
 public enum FlintTimeZoneRebaseOutcome: Equatable, Sendable {
     case updated(updatedIDs: [String], skipped: [FlintTimeZoneRebaseSkip], targetTimeZoneID: String)
     case queued(
@@ -301,6 +331,12 @@ public enum FlintTimeZoneRebaseOutcome: Equatable, Sendable {
         targetTimeZoneID: String,
         delaySeconds: TimeInterval,
         until: Date
+    )
+    case confirmationRequired(
+        ruleIDs: [String],
+        immediateHardcoreRules: [FlintTimeZoneImmediateActivation],
+        skipped: [FlintTimeZoneRebaseSkip],
+        targetTimeZoneID: String
     )
     case noEligibleRules(skipped: [FlintTimeZoneRebaseSkip])
     case interactiveOriginRequired
@@ -318,6 +354,7 @@ public enum FlintTimeZoneRebaseOutcome: Equatable, Sendable {
         switch self {
         case let .updated(_, skipped, _),
              let .queued(_, skipped, _, _, _),
+             let .confirmationRequired(_, _, skipped, _),
              let .noEligibleRules(skipped),
              let .failed(_, skipped):
             return skipped
@@ -374,6 +411,8 @@ public enum FlintTravelTimeZone {
     static func hasPendingSkippedOccurrence(_ rule: FlintScheduleRule, clock: FlintClock) -> Bool {
         guard let skipped = rule.skippedOccurrence else { return false }
         guard skipped.isValid else { return true }
+        // Ignore stale mismatched skips left over from older builds or edited windows.
+        guard rule.validSkippedWindow == skipped else { return false }
         let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: clock)
         return FlintTravelTimeZoneRebasePlanner.hasPendingSkippedOccurrence(
             skippedStart: skipped.start,
@@ -421,6 +460,23 @@ extension FlintTravelTimeZoneSummary {
             let hasPending = rule.protection?.queuedChange != nil
                 || rule.protection?.pendingEditDelay != nil
                 || FlintTravelTimeZone.hasPendingSkippedOccurrence(rule, clock: sample)
+            let immediateTargetEnd: Date?
+            if rule.enabled,
+               rule.oneShot == nil,
+               !isActive,
+               !hasPending,
+               (rule.protection?.timeZoneID ?? currentTimeZone.identifier) != currentTimeZone.identifier {
+                var rebased = rule
+                var protection = rule.protection ?? FlintRuleProtection(timeZoneID: currentTimeZone.identifier)
+                protection.timeZoneID = currentTimeZone.identifier
+                rebased.protection = protection
+                let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: sample)
+                immediateTargetEnd = rebased.templateOccurrence(at: timeline).map {
+                    FlintRuleOccurrenceClock.display($0, for: rebased, clock: sample).end
+                }
+            } else {
+                immediateTargetEnd = nil
+            }
             inputs.append(
                 FlintTravelTimeZoneRuleInput(
                     id: rule.id,
@@ -430,7 +486,9 @@ extension FlintTravelTimeZoneSummary {
                     savedTimeZoneID: rule.protection?.timeZoneID,
                     isOneShot: rule.oneShot != nil,
                     isActiveNow: isActive,
-                    hasPendingChange: hasPending
+                    hasPendingChange: hasPending,
+                    isHardcore: rule.breakLevel == .hardcore,
+                    immediateTargetEnd: immediateTargetEnd
                 )
             )
         }

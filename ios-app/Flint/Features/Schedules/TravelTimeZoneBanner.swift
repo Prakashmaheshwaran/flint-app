@@ -119,14 +119,67 @@ enum FlintTimeZonePresentation {
         "Currently \(displayCityName(rule.savedTimeZoneID)) time"
     }
 
+    static func immediateActivationBadgeText(
+        for rule: FlintTimeZoneMismatchRule,
+        currentTimeZoneID: String,
+        now: Date = Date(),
+        locale: Locale = .current
+    ) -> String? {
+        guard rule.disposition == .idleEligible, let end = rule.immediateTargetEnd else { return nil }
+        let targetZone = TimeZone(identifier: currentTimeZoneID) ?? .current
+        let formatted = FlintEndTimeFormatting.atDisplay(end, relativeTo: now, timeZone: targetZone, locale: locale)
+        if rule.isHardcore {
+            return "Hardcore: starts blocking now, ends \(formatted)"
+        }
+        return "Starts blocking now, ends \(formatted)"
+    }
+
     static func eligibleRuleAccessibilityLabel(
         _ rule: FlintTimeZoneMismatchRule,
+        currentTimeZoneID: String? = nil,
+        now: Date = Date(),
+        editDelayArmed: Bool = false,
         locale: Locale = .current
     ) -> String {
         let name = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
         let spoken = spokenTimeZoneName(rule.savedTimeZoneID, locale: locale)
+        if !editDelayArmed,
+           rule.disposition == .idleEligible,
+           let end = rule.immediateTargetEnd,
+           let targetID = currentTimeZoneID {
+            let targetZone = TimeZone(identifier: targetID) ?? .current
+            let spokenEnd = FlintEndTimeFormatting.atSpoken(end, relativeTo: now, timeZone: targetZone, locale: locale)
+            if rule.isHardcore {
+                return "\(name), currently \(spoken). Updating starts Hardcore blocking right away and ends \(spokenEnd)."
+            }
+            return "\(name), currently \(spoken). Updating starts blocking right away and ends \(spokenEnd)."
+        }
         return "\(name), currently \(spoken)"
     }
+
+    static func immediateHardcoreDialogTitle(count: Int) -> String {
+        count <= 1 ? "Start Hardcore blocking now?" : "Start \(count) Hardcore schedules now?"
+    }
+
+    static func immediateHardcoreDialogMessage(
+        rules: [FlintTimeZoneImmediateActivation],
+        targetTimeZoneID: String,
+        now: Date = Date(),
+        locale: Locale = .current
+    ) -> String {
+        let targetZone = TimeZone(identifier: targetTimeZoneID) ?? .current
+        let targetCity = displayCityName(targetTimeZoneID)
+        if rules.count == 1, let single = rules.first {
+            let name = FlintDisplayText.trimmedName(single.name, fallback: "Schedule")
+            let spokenEnd = FlintEndTimeFormatting.atSpoken(single.endsAt, relativeTo: now, timeZone: targetZone, locale: locale)
+            return "Updating “\(name)” to \(targetCity) time starts blocking right away and stays locked \(spokenEnd). You can’t end a Hardcore schedule early. An available Emergency Pass is a separate recovery option."
+        }
+        let latestEnd = rules.map(\.endsAt).max() ?? now
+        let spokenEnd = FlintEndTimeFormatting.atSpoken(latestEnd, relativeTo: now, timeZone: targetZone, locale: locale)
+        return "Updating \(rules.count) Hardcore schedules to \(targetCity) time starts blocking right away, with the latest ending \(spokenEnd). You can’t end a Hardcore schedule early. An available Emergency Pass is a separate recovery option."
+    }
+
+    static let immediateHardcoreConfirmButtonTitle = "Update and start Hardcore"
 
     static func lockedRuleReason(_ rule: FlintTimeZoneMismatchRule) -> String {
         let savedCity = displayCityName(rule.savedTimeZoneID)
@@ -219,6 +272,14 @@ enum FlintTimeZonePresentation {
             let text = unavailableMessage
             return OutcomeFeedback(message: text, announcement: text, isError: true, shouldDismissSheet: false)
 
+        case let .confirmationRequired(_, immediateHardcoreRules, _, targetTimeZoneID):
+            let message = immediateHardcoreDialogMessage(
+                rules: immediateHardcoreRules,
+                targetTimeZoneID: targetTimeZoneID,
+                locale: locale
+            )
+            return OutcomeFeedback(message: message, announcement: message, isError: false, shouldDismissSheet: false)
+
         case let .failed(message, _):
             return OutcomeFeedback(message: message, announcement: message, isError: true, shouldDismissSheet: false)
 
@@ -304,19 +365,27 @@ struct TravelTimeZoneBanner: View {
 /// recurring schedules while clearly explaining why active windows, pending changes, and today's
 /// daily/open limits remain locked on saved time.
 struct TravelTimeZoneSheet: View {
+    private struct PendingImmediateHardcore {
+        let ruleIDs: [String]
+        let immediateRules: [FlintTimeZoneImmediateActivation]
+        let targetTimeZoneID: String
+        let referenceDate: Date
+    }
+
     let mismatch: FlintTravelTimeZoneSummary.Mismatch
     let editDelayState: FlintEditDelayReadState
-    let onRebase: ([String], TimeZone) -> FlintTimeZoneRebaseOutcome
+    let onRebase: ([String], TimeZone, Bool) -> FlintTimeZoneRebaseOutcome
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
     @State private var selectedIDs: Set<String>
     @State private var feedback: FlintTimeZonePresentation.OutcomeFeedback?
+    @State private var pendingImmediateHardcore: PendingImmediateHardcore?
 
     init(
         mismatch: FlintTravelTimeZoneSummary.Mismatch,
         editDelayState: FlintEditDelayReadState,
-        onRebase: @escaping ([String], TimeZone) -> FlintTimeZoneRebaseOutcome
+        onRebase: @escaping ([String], TimeZone, Bool) -> FlintTimeZoneRebaseOutcome
     ) {
         self.mismatch = mismatch
         self.editDelayState = editDelayState
@@ -382,6 +451,38 @@ struct TravelTimeZoneSheet: View {
         .onChange(of: mismatch.eligibleRules.map(\.id)) { eligibleIDs in
             selectedIDs = selectedIDs.intersection(Set(eligibleIDs))
         }
+        .confirmationDialog(
+            FlintTimeZonePresentation.immediateHardcoreDialogTitle(
+                count: pendingImmediateHardcore?.immediateRules.count ?? 1
+            ),
+            isPresented: Binding(
+                get: { pendingImmediateHardcore != nil },
+                set: { if !$0 { pendingImmediateHardcore = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let pending = pendingImmediateHardcore {
+                Button(FlintTimeZonePresentation.immediateHardcoreConfirmButtonTitle) {
+                    pendingImmediateHardcore = nil
+                    let targetZone = TimeZone(identifier: pending.targetTimeZoneID) ?? .current
+                    performRebase(ids: pending.ruleIDs, targetZone: targetZone, confirmImmediateHardcore: true)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingImmediateHardcore = nil
+            }
+        } message: {
+            if let pending = pendingImmediateHardcore {
+                Text(
+                    FlintTimeZonePresentation.immediateHardcoreDialogMessage(
+                        rules: pending.immediateRules,
+                        targetTimeZoneID: pending.targetTimeZoneID,
+                        now: pending.referenceDate,
+                        locale: locale
+                    )
+                )
+            }
+        }
     }
 
     private var eligibleSection: some View {
@@ -423,6 +524,15 @@ struct TravelTimeZoneSheet: View {
     private func eligibleRow(_ rule: FlintTimeZoneMismatchRule) -> some View {
         let isSelected = selectedIDs.contains(rule.id)
         let displayName = FlintDisplayText.trimmedName(rule.name, fallback: "Schedule")
+        let now = Date()
+        let immediateBadge = editDelayState.isArmedOrUnavailable
+            ? nil
+            : FlintTimeZonePresentation.immediateActivationBadgeText(
+                for: rule,
+                currentTimeZoneID: mismatch.currentTimeZoneID,
+                now: now,
+                locale: locale
+            )
         return Button {
             if isSelected {
                 selectedIDs.remove(rule.id)
@@ -436,7 +546,7 @@ struct TravelTimeZoneSheet: View {
                     .foregroundStyle(isSelected ? FlintBrand.emberText : FlintBrand.mist)
                     .padding(.top, 2)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(displayName)
                         .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                         .foregroundStyle(FlintBrand.bone)
@@ -444,6 +554,23 @@ struct TravelTimeZoneSheet: View {
                     Text(FlintTimeZonePresentation.eligibleRuleSubtitle(rule))
                         .flintSecondary(13)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let immediateBadge {
+                        Text(immediateBadge)
+                            .font(FlintFont.text(12, weight: .semibold, relativeTo: .footnote))
+                            .foregroundStyle(FlintBrand.emberText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(FlintBrand.emberText.opacity(0.12))
+                            )
+                            .accessibilityIdentifier(
+                                rule.isHardcore
+                                    ? "rules.timezone.sheet.immediateHardcoreBadge.\(rule.id)"
+                                    : "rules.timezone.sheet.immediateBadge.\(rule.id)"
+                            )
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -454,7 +581,15 @@ struct TravelTimeZoneSheet: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(FlintTimeZonePresentation.eligibleRuleAccessibilityLabel(rule, locale: locale))
+        .accessibilityLabel(
+            FlintTimeZonePresentation.eligibleRuleAccessibilityLabel(
+                rule,
+                currentTimeZoneID: mismatch.currentTimeZoneID,
+                now: now,
+                editDelayArmed: editDelayState.isArmedOrUnavailable,
+                locale: locale
+            )
+        )
         .accessibilityValue(isSelected ? "Selected" : "Not selected")
     }
 
@@ -508,7 +643,42 @@ struct TravelTimeZoneSheet: View {
         let ids = orderedSelectedIDs
         guard !ids.isEmpty else { return }
         let targetZone = TimeZone(identifier: mismatch.currentTimeZoneID) ?? .current
-        let outcome = onRebase(ids, targetZone)
+        if !editDelayState.isArmedOrUnavailable {
+            let immediateHardcore = mismatch.eligibleRules.compactMap { rule -> FlintTimeZoneImmediateActivation? in
+                guard selectedIDs.contains(rule.id),
+                      rule.isHardcore,
+                      let end = rule.immediateTargetEnd else { return nil }
+                return FlintTimeZoneImmediateActivation(
+                    ruleID: rule.id,
+                    name: rule.name,
+                    endsAt: end,
+                    timeZoneID: mismatch.currentTimeZoneID
+                )
+            }
+            if !immediateHardcore.isEmpty {
+                pendingImmediateHardcore = PendingImmediateHardcore(
+                    ruleIDs: ids,
+                    immediateRules: immediateHardcore,
+                    targetTimeZoneID: mismatch.currentTimeZoneID,
+                    referenceDate: Date()
+                )
+                return
+            }
+        }
+        performRebase(ids: ids, targetZone: targetZone, confirmImmediateHardcore: false)
+    }
+
+    private func performRebase(ids: [String], targetZone: TimeZone, confirmImmediateHardcore: Bool) {
+        let outcome = onRebase(ids, targetZone, confirmImmediateHardcore)
+        if case let .confirmationRequired(confirmedIDs, immediateHardcore, _, targetID) = outcome {
+            pendingImmediateHardcore = PendingImmediateHardcore(
+                ruleIDs: confirmedIDs,
+                immediateRules: immediateHardcore,
+                targetTimeZoneID: targetID,
+                referenceDate: Date()
+            )
+            return
+        }
         let result = FlintTimeZonePresentation.outcomeFeedback(for: outcome, locale: locale)
         UIAccessibility.post(notification: .announcement, argument: result.announcement)
         if result.shouldDismissSheet {

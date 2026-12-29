@@ -253,6 +253,7 @@ public struct FlintRuleChangePreview: Equatable, Sendable, Identifiable {
     public let window: FlintRuleWindow?
     public var deferredUntil: Date? = nil
     public var offersEarlierHarderEdit = false
+    public var immediateHardcoreActivation = false
 }
 
 public enum FlintRuleMutationOrigin: Equatable, Sendable { case interactive, background }

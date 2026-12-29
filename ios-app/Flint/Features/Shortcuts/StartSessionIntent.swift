@@ -14,7 +14,7 @@ struct StartSessionIntent: AppIntent {
 
     /// Background by design: blocking shouldn't yank the user out of whatever they're doing.
     static var openAppWhenRun = false
-    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @Parameter(title: "Minutes", description: "How long to focus (1–1439). 0 means until you stop (Easy only).", default: 25)
     var minutes: Int
