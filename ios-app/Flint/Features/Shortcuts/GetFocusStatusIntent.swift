@@ -24,9 +24,44 @@ struct FlintFocusStatusSnapshot: Equatable, Sendable {
     let endsAt: Date?
     let isOnBreak: Bool
     let isEmergencyRecovery: Bool
+    let observedAt: Date?
+
+    init(
+        isActive: Bool,
+        strictness: SessionBreakLevel?,
+        endsAt: Date?,
+        isOnBreak: Bool,
+        isEmergencyRecovery: Bool,
+        observedAt: Date? = nil
+    ) {
+        self.isActive = isActive
+        self.strictness = strictness
+        self.endsAt = endsAt
+        self.isOnBreak = isOnBreak
+        self.isEmergencyRecovery = isEmergencyRecovery
+        self.observedAt = observedAt
+    }
+
+    static func == (lhs: FlintFocusStatusSnapshot, rhs: FlintFocusStatusSnapshot) -> Bool {
+        lhs.isActive == rhs.isActive
+            && lhs.strictness == rhs.strictness
+            && lhs.endsAt == rhs.endsAt
+            && lhs.isOnBreak == rhs.isOnBreak
+            && lhs.isEmergencyRecovery == rhs.isEmergencyRecovery
+    }
 
     /// Plain-language spoken summary safe for locked screens and Shortcuts/Siri output.
     var spokenDialog: String {
+        spokenDialog()
+    }
+
+    /// Calendar- and DST-aware spoken summary safe for locked screens and Shortcuts/Siri output.
+    func spokenDialog(
+        relativeTo referenceDate: Date? = nil,
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
         if isEmergencyRecovery {
             return "Emergency Pass recovery is active. Protection is paused temporarily."
         }
@@ -47,14 +82,29 @@ struct FlintFocusStatusSnapshot: Equatable, Sendable {
             strictnessName = "Hardcore"
             article = "A"
         }
+        let reference = referenceDate ?? observedAt ?? Date()
         if isOnBreak {
             if let endsAt {
-                return "\(article) \(strictnessName) focus session is on a break. The session runs until \(Self.clockText(endsAt))."
+                let endText = FlintEndTimeFormatting.spoken(
+                    endsAt,
+                    relativeTo: reference,
+                    calendar: calendar,
+                    timeZone: timeZone,
+                    locale: locale
+                )
+                return "\(article) \(strictnessName) focus session is on a break. The session runs until \(endText)."
             }
             return "An Easy focus session is on a break."
         }
         if let endsAt {
-            return "\(article) \(strictnessName) focus session is running until \(Self.clockText(endsAt))."
+            let endText = FlintEndTimeFormatting.spoken(
+                endsAt,
+                relativeTo: reference,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            return "\(article) \(strictnessName) focus session is running until \(endText)."
         }
         return "An Easy focus session is running until you stop it."
     }
@@ -161,7 +211,8 @@ struct FlintFocusStatusSnapshot: Equatable, Sendable {
                 strictness: nil,
                 endsAt: nil,
                 isOnBreak: false,
-                isEmergencyRecovery: true
+                isEmergencyRecovery: true,
+                observedAt: now.wall
             )
         }
 
@@ -175,7 +226,8 @@ struct FlintFocusStatusSnapshot: Equatable, Sendable {
             strictness: strictness,
             endsAt: endsAt,
             isOnBreak: isOnBreak,
-            isEmergencyRecovery: false
+            isEmergencyRecovery: false,
+            observedAt: now.wall
         )
     }
 
@@ -192,10 +244,6 @@ struct FlintFocusStatusSnapshot: Equatable, Sendable {
             || recovery.eventPending
             || !recovery.disabledRules.isEmpty
             || (!isRecovering && recovery.resumePending)
-    }
-
-    private static func clockText(_ date: Date) -> String {
-        date.formatted(date: .omitted, time: .shortened)
     }
 }
 

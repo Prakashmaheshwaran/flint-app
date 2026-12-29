@@ -155,8 +155,9 @@ struct FlintFocusActivityView: View {
                 .font(.caption)
                 .foregroundStyle(FlintBrand.mist)
                 .privacySensitive()
-            Text(state.displayEndDate, style: .time)
+            Text(state.formattedDisplayEnd())
                 .foregroundStyle(FlintBrand.bone)
+                .fixedSize(horizontal: false, vertical: true)
                 .privacySensitive()
         }
     }
@@ -174,23 +175,47 @@ struct FlintFocusActivityView: View {
     }
 
     /// Static VoiceOver summary evaluated at focus time (zero per-second tick spam).
-    static func accessibilitySummary(state: FlintFocusActivityAttributes.ContentState,
-                                     needsCheck: Bool,
-                                     privacyRedacted: Bool) -> String {
+    static func accessibilitySummary(
+        state: FlintFocusActivityAttributes.ContentState,
+        needsCheck: Bool,
+        privacyRedacted: Bool,
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
         if privacyRedacted {
             return "Flint. Open Flint to check."
         }
-        let endTime = state.displayEndDate.formatted(date: .omitted, time: .shortened)
-        let staleTime = state.staleAt.formatted(date: .omitted, time: .shortened)
+        let endTime = FlintEndTimeFormatting.spoken(
+            state.displayEndDate,
+            relativeTo: state.startedAt,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
+        let atEndTime = FlintEndTimeFormatting.atSpoken(
+            state.displayEndDate,
+            relativeTo: state.startedAt,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
+        let staleTime = FlintEndTimeFormatting.spoken(
+            state.staleAt,
+            relativeTo: state.startedAt,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
         switch state.effectiveMode {
         case .ordinaryBreak:
             if needsCheck {
                 return "Flint 5-minute break. Status needs checking. Open Flint to check."
             }
             if state.showsCheckInIndicator {
-                return "Flint 5-minute break, \(state.displayTier). Check in before \(staleTime). Break ends at \(endTime)."
+                return "Flint 5-minute break, \(state.displayTier). Check in before \(staleTime). Break ends \(atEndTime)."
             }
-            return "Flint 5-minute break, \(state.displayTier). Break ends at \(endTime). At zero, open Flint to check."
+            return "Flint 5-minute break, \(state.displayTier). Break ends \(atEndTime). At zero, open Flint to check."
         case .emergencyRecovery:
             if needsCheck {
                 return "Flint Emergency Pass recovery. Status needs checking. Open Flint to check."
@@ -204,17 +229,17 @@ struct FlintFocusActivityView: View {
                 return "Flint Pomodoro planned rest. Status needs checking. Open Flint to check."
             }
             if state.showsCheckInIndicator {
-                return "Flint Pomodoro planned rest, \(state.displayTier). Check in before \(staleTime). Focus resumes at \(endTime)."
+                return "Flint Pomodoro planned rest, \(state.displayTier). Check in before \(staleTime). Focus resumes \(atEndTime)."
             }
-            return "Flint Pomodoro planned rest, \(state.displayTier). Focus resumes at \(endTime). At zero, open Flint to check."
+            return "Flint Pomodoro planned rest, \(state.displayTier). Focus resumes \(atEndTime). At zero, open Flint to check."
         case .focus:
             if needsCheck {
                 return "Flint. Status needs checking. Open Flint to check."
             }
             if state.showsCheckInIndicator {
-                return "Flint \(state.cause), \(state.displayTier). Check in before \(staleTime). Planned end at \(endTime)."
+                return "Flint \(state.cause), \(state.displayTier). Check in before \(staleTime). Planned end \(atEndTime)."
             }
-            return "Flint \(state.cause), \(state.displayTier). Planned end at \(endTime). At zero, open Flint to check."
+            return "Flint \(state.cause), \(state.displayTier). Planned end \(atEndTime). At zero, open Flint to check."
         }
     }
 }

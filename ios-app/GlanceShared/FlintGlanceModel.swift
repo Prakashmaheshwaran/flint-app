@@ -1,4 +1,5 @@
 import Foundation
+import FlintCore
 
 enum FlintGlanceActivityMode: String, Codable, Hashable, Sendable {
     case focus, plannedRest, ordinaryBreak, emergencyRecovery
@@ -99,9 +100,11 @@ struct FlintGlancePresentation: Equatable {
     let countdownEnd: Date?
     let plannedEnd: Date?
     let causeSummary: String?
-    /// "Focus · round 2 of 4" or "Rest · focus resumes 10:25". nil when the phase is unknown or
+    /// "Focus · round 2 of 4" or "Rest · focus resumes 10:25 AM". nil when the phase is unknown or
     /// past its own published boundary — a stale phase is never shown as current (design §8).
     let phaseSummary: String?
+    /// Natural VoiceOver phase summary (`0` literal `"·"`).
+    let spokenPhaseSummary: String?
     let nextStart: Date?
     let nextName: String?
     let historyValue: String
@@ -109,7 +112,7 @@ struct FlintGlancePresentation: Equatable {
     let historyNote: String?
     let checkedAt: Date?
 
-    init(_ input: FlintGlanceInput, at date: Date, calendar: Calendar = .current) {
+    init(_ input: FlintGlanceInput, at date: Date, calendar: Calendar = .current, locale: Locale = .current) {
         checkedAt = input.checkedAt
         // A future check time or an unbounded/malformed validity window is not evidence.
         let valid = input.checkedAt.map { $0 <= date } == true
@@ -124,7 +127,7 @@ struct FlintGlancePresentation: Equatable {
         // A Pomodoro phase is truthful only inside its own published boundary and the snapshot's
         // validity. Past it, no phase is claimed at all (design §8). A planned rest is not
         // enforcing, so it is shown with its own title rather than a false protection claim.
-        let phaseText: String? = {
+        let phaseTexts: (display: String, spoken: String)? = {
             guard valid, !expired, !headlineExpired, !sessionExpired, !nextStarted,
                   ![.unavailable, .suspended, .pass].contains(input.protection),
                   let session = input.session, let phase = session.phase,
@@ -132,11 +135,30 @@ struct FlintGlancePresentation: Equatable {
             switch phase {
             case .focus:
                 let total = session.rounds ?? session.round ?? 0
-                return total > 0 ? "Focus · round \(session.round ?? 1) of \(total)" : "Focus"
+                if total > 0 {
+                    let round = session.round ?? 1
+                    return ("Focus · round \(round) of \(total)", "Focus, round \(round) of \(total)")
+                }
+                return ("Focus", "Focus")
             case .rest:
-                return "Rest · focus resumes \(end.formatted(date: .omitted, time: .shortened))"
+                let displayEndText = FlintEndTimeFormatting.display(
+                    end,
+                    relativeTo: date,
+                    calendar: calendar,
+                    timeZone: calendar.timeZone,
+                    locale: locale
+                )
+                let spokenEndText = FlintEndTimeFormatting.spoken(
+                    end,
+                    relativeTo: date,
+                    calendar: calendar,
+                    timeZone: calendar.timeZone,
+                    locale: locale
+                )
+                return ("Rest · focus resumes \(displayEndText)", "Rest, focus resumes \(spokenEndText)")
             }
         }()
+        let phaseText = phaseTexts?.display
         if input.protection == .unavailable || input.checkedAt == nil || input.validUntil == nil {
             status = .unavailable
         } else if expired {
@@ -172,6 +194,7 @@ struct FlintGlancePresentation: Equatable {
         case .expired: title = "Planned end reached"; detail = "Open Flint to check"
         }
         phaseSummary = phaseText
+        spokenPhaseSummary = phaseTexts?.spoken
         if valid, [.armed, .enforcing, .degraded].contains(status), let cause = input.headline {
             causeSummary = "\(Self.sanitizedName(cause.name)) · \(cause.tier)"
         } else { causeSummary = nil }

@@ -1,5 +1,6 @@
 import ActivityKit
 import Foundation
+import FlintCore
 
 @available(iOS 16.1, *)
 struct FlintFocusActivityAttributes: ActivityAttributes {
@@ -198,23 +199,147 @@ struct FlintFocusActivityAttributes: ActivityAttributes {
             }
         }
 
-        func expandedCenterAccessibilityLabel(stale: Bool, privacyRedacted: Bool) -> String {
+        /// Calendar- and DST-aware visual end time relative to `startedAt`.
+        /// Never emits relative `"Tomorrow"` because suspended Live Activities outlive midnight.
+        func formattedDisplayEnd(
+            calendar: Calendar = .current,
+            timeZone: TimeZone? = nil,
+            locale: Locale = .current
+        ) -> String {
+            FlintEndTimeFormatting.display(
+                displayEndDate,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+        }
+
+        /// Calendar- and DST-aware visual Pomodoro phase end time relative to `startedAt`.
+        func formattedPhaseEnd(
+            calendar: Calendar = .current,
+            timeZone: TimeZone? = nil,
+            locale: Locale = .current
+        ) -> String? {
+            phaseEndsAt.map {
+                FlintEndTimeFormatting.display(
+                    $0,
+                    relativeTo: startedAt,
+                    calendar: calendar,
+                    timeZone: timeZone,
+                    locale: locale
+                )
+            }
+        }
+
+        /// Calendar- and DST-aware visual session end time relative to `startedAt`.
+        func formattedSessionEnd(
+            calendar: Calendar = .current,
+            timeZone: TimeZone? = nil,
+            locale: Locale = .current
+        ) -> String {
+            FlintEndTimeFormatting.display(
+                endsAt,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+        }
+
+        func expandedCenterAccessibilityLabel(
+            stale: Bool,
+            privacyRedacted: Bool,
+            calendar: Calendar = .current,
+            timeZone: TimeZone? = nil,
+            locale: Locale = .current
+        ) -> String {
             if privacyRedacted { return "Flint" }
             if stale { return "Open Flint to check" }
-            let endTime = displayEndDate.formatted(date: .omitted, time: .shortened)
-            let staleTime = staleAt.formatted(date: .omitted, time: .shortened)
+            let endTime = FlintEndTimeFormatting.spoken(
+                displayEndDate,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            let atEndTime = FlintEndTimeFormatting.atSpoken(
+                displayEndDate,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            let staleTime = FlintEndTimeFormatting.spoken(
+                staleAt,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
             if showsCheckInIndicator {
                 return "Check in before \(staleTime)"
             }
             switch effectiveMode {
             case .ordinaryBreak:
-                return "Break time left, ends at \(endTime)"
+                return "Break time left, ends \(atEndTime)"
             case .emergencyRecovery:
                 return "Recovery left, resumes around \(endTime)"
             case .plannedRest:
-                return "Planned rest left, focus resumes at \(endTime)"
+                return "Planned rest left, focus resumes \(atEndTime)"
             case .focus:
-                return "Planned time left, ends at \(endTime)"
+                return "Planned time left, ends \(atEndTime)"
+            }
+        }
+
+        func expandedBottomAccessibilityLabel(
+            stale: Bool,
+            privacyRedacted: Bool,
+            calendar: Calendar = .current,
+            timeZone: TimeZone? = nil,
+            locale: Locale = .current
+        ) -> String {
+            if privacyRedacted || stale { return "Open Flint" }
+            let atDisplayEnd = FlintEndTimeFormatting.atSpoken(
+                displayEndDate,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            let spokenDisplayEnd = FlintEndTimeFormatting.spoken(
+                displayEndDate,
+                relativeTo: startedAt,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            switch effectiveMode {
+            case .ordinaryBreak:
+                return "Break ends \(atDisplayEnd). Open Flint."
+            case .emergencyRecovery:
+                return "Resumes around \(spokenDisplayEnd). Open Flint."
+            case .plannedRest:
+                if let phaseEndsAt {
+                    let atPhaseEnd = FlintEndTimeFormatting.atSpoken(
+                        phaseEndsAt,
+                        relativeTo: startedAt,
+                        calendar: calendar,
+                        timeZone: timeZone,
+                        locale: locale
+                    )
+                    return "Planned rest, focus resumes \(atPhaseEnd). Open Flint."
+                }
+                return "Pomodoro planned rest. Open Flint."
+            case .focus:
+                let atSessionEnd = FlintEndTimeFormatting.atSpoken(
+                    endsAt,
+                    relativeTo: startedAt,
+                    calendar: calendar,
+                    timeZone: timeZone,
+                    locale: locale
+                )
+                return "Planned end \(atSessionEnd). Open Flint."
             }
         }
     }

@@ -150,12 +150,53 @@ struct QueuedRuleChangeView: View {
     var ruleName: String = "Rule"
     var onCommitDelete: (() -> Void)? = nil
     let cancel: () -> Bool
+
+    static func displaySummary(
+        for queued: FlintQueuedRuleChange,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let endText = FlintEndTimeFormatting.display(
+            queued.window.end,
+            relativeTo: referenceDate,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
+        return "\(queued.summary) · after \(endText)"
+    }
+
+    static func spokenSummary(
+        for queued: FlintQueuedRuleChange,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let spokenAction = queued.summary
+            .replacingOccurrences(of: " · ", with: ", ")
+            .replacingOccurrences(of: "·", with: ", ")
+        let endText = FlintEndTimeFormatting.spoken(
+            queued.window.end,
+            relativeTo: referenceDate,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
+        return "\(spokenAction), after \(endText)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let queued = protection.queuedChange {
+                let referenceDate = Date()
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(queued.summary) · after \(queued.window.end.formatted(date: .abbreviated, time: .shortened))")
+                    Text(Self.displaySummary(for: queued, referenceDate: referenceDate))
                         .font(.caption).foregroundStyle(FlintBrand.emberText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(Self.spokenSummary(for: queued, referenceDate: referenceDate))
                     if let reason = queued.failureReason { Text(reason).font(.caption) }
                     Button("Cancel queued change") { _ = cancel() }.font(.caption).frame(minHeight: 44)
                 }

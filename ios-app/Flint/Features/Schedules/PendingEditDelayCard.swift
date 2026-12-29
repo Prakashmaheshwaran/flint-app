@@ -36,11 +36,35 @@ struct PendingEditDelayCard: View {
         }
     }
 
+    static func overlapText(
+        activeOccurrenceEnd: Date?,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        guard let end = activeOccurrenceEnd else {
+            return "Waiting for active block to end."
+        }
+        let formatted = FlintEndTimeFormatting.atDisplay(
+            end,
+            relativeTo: referenceDate,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
+        return "Waiting for active block to end \(formatted)."
+    }
+
     static func accessibilitySummary(
         ruleName: String,
         pending: FlintPendingEditDelay,
         remainingSeconds: TimeInterval,
-        activeOccurrenceEnd: Date? = nil
+        activeOccurrenceEnd: Date? = nil,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
     ) -> String {
         var parts = ["Edit Delay active."]
         switch pending.status {
@@ -50,7 +74,14 @@ struct PendingEditDelayCard: View {
             parts.append("Deletion is paused while another active block is running.")
         case .deferredToActiveOccurrence:
             if let end = activeOccurrenceEnd {
-                parts.append("Waiting for active block to end at \(FlintDisplayText.clockTime(end)).")
+                let spokenEnd = FlintEndTimeFormatting.atSpoken(
+                    end,
+                    relativeTo: referenceDate,
+                    calendar: calendar,
+                    timeZone: timeZone,
+                    locale: locale
+                )
+                parts.append("Waiting for active block to end \(spokenEnd).")
             } else {
                 parts.append("Waiting for active block to end.")
             }
@@ -73,7 +104,8 @@ struct PendingEditDelayCard: View {
             ruleName: ruleName,
             pending: pending,
             remainingSeconds: remainingSeconds,
-            activeOccurrenceEnd: activeOccurrenceEnd
+            activeOccurrenceEnd: activeOccurrenceEnd,
+            referenceDate: now
         )
     }
 
@@ -92,10 +124,7 @@ struct PendingEditDelayCard: View {
                     .accessibilityIdentifier("editDelay.pending.headline")
 
                 if pending.status == .deferredToActiveOccurrence {
-                    let overlapText = activeOccurrenceEnd.map {
-                        "Waiting for active block to end at \(FlintDisplayText.clockTime($0))."
-                    } ?? "Waiting for active block to end."
-                    Text(overlapText)
+                    Text(Self.overlapText(activeOccurrenceEnd: activeOccurrenceEnd, referenceDate: now))
                         .flintSecondary(12)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("editDelay.pending.overlap")

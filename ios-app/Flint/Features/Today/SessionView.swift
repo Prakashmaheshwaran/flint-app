@@ -318,6 +318,7 @@ struct SessionView: View {
                     .flintSecondary(14)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(spokenEndsLine(active))
             }
             .padding(.top, 16)
         } else {
@@ -348,14 +349,17 @@ struct SessionView: View {
             }
             .accessibilityIdentifier("session.protection.warning")
         case let .suspendedRecovery(until):
+            let now = vm.sessionClock.now()
+            let calendar = vm.sessionClock.calendar()
             FlintCard(radius: 20, padding: EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)) {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Protection paused for recovery", systemImage: "shield.slash")
                         .font(FlintFont.text(15, weight: .semibold, relativeTo: .headline))
                         .foregroundStyle(FlintBrand.emberText)
-                    Text("Emergency Pass suspended blocking until \(FlintDisplayText.clockTime(until)).")
+                    Text("Emergency Pass suspended blocking until \(FlintEndTimeFormatting.display(until, relativeTo: now, calendar: calendar)).")
                         .flintSecondary(13)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("Emergency Pass suspended blocking until \(FlintEndTimeFormatting.spoken(until, relativeTo: now, calendar: calendar)).")
                 }
             }
             .accessibilityIdentifier("session.protection.warning")
@@ -662,6 +666,7 @@ struct SessionView: View {
                 .font(FlintFont.text(13, relativeTo: .subheadline))
                 .foregroundStyle(FlintBrand.mist)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(spokenLevelDetail(active))
         }
     }
 
@@ -680,16 +685,68 @@ struct SessionView: View {
         .accessibilityLabel("Emergency Pass, \(passStatus?.label ?? "protection state unavailable")")
     }
 
-    private func endsLine(_ active: FlintActiveSession) -> String {
+    static func resolvedEndDate(for active: FlintActiveSession, clock: FlintClock) -> Date? {
+        active.stableLogicalEnd(clock: clock) ?? active.endsAt
+    }
+
+    static func endsLine(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let resolvedCalendar = calendar ?? clock.calendar()
         var parts: [String] = []
-        if let endsAt = active.endsAt {
-            parts.append("ends at \(endsAt.formatted(date: .omitted, time: .shortened))")
+        if let endsAt = resolvedEndDate(for: active, clock: clock) {
+            let formatted = FlintEndTimeFormatting.atDisplay(
+                endsAt,
+                relativeTo: clock.now(),
+                calendar: resolvedCalendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            parts.append("ends \(formatted)")
         }
         if let planned = active.plannedDuration {
             let minutes = Int((planned / 60).rounded())
             parts.append("\(minutes) min session")
         }
         return parts.joined(separator: " · ")
+    }
+
+    static func spokenEndsLine(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let resolvedCalendar = calendar ?? clock.calendar()
+        var parts: [String] = []
+        if let endsAt = resolvedEndDate(for: active, clock: clock) {
+            let formatted = FlintEndTimeFormatting.atSpoken(
+                endsAt,
+                relativeTo: clock.now(),
+                calendar: resolvedCalendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            parts.append("Ends \(formatted)")
+        }
+        if let planned = active.plannedDuration {
+            let minutes = Int((planned / 60).rounded())
+            parts.append("\(minutes)-minute session")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func endsLine(_ active: FlintActiveSession) -> String {
+        Self.endsLine(for: active, clock: vm.sessionClock)
+    }
+
+    private func spokenEndsLine(_ active: FlintActiveSession) -> String {
+        Self.spokenEndsLine(for: active, clock: vm.sessionClock)
     }
 
     private func beginTypingChallengeIfReady() {
@@ -715,7 +772,13 @@ struct SessionView: View {
         vm.confirmStop()
     }
 
-    private func levelDetail(_ active: FlintActiveSession) -> String {
+    static func levelDetail(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
         switch active.breakLevel {
         case .easy: return "You can stop whenever you like."
         case .harder:
@@ -723,11 +786,59 @@ struct SessionView: View {
                 ? "Each early stop waits a few minutes, then asks for a short phrase."
                 : "Each early stop waits a few minutes first."
         case .hardcore:
-            if let endsAt = active.endsAt {
-                return "Hardcore runs until \(FlintDisplayText.clockTime(endsAt)) unless you use Emergency Pass."
+            if let endsAt = resolvedEndDate(for: active, clock: clock) {
+                let resolvedCalendar = calendar ?? clock.calendar()
+                let formatted = FlintEndTimeFormatting.display(
+                    endsAt,
+                    relativeTo: clock.now(),
+                    calendar: resolvedCalendar,
+                    timeZone: timeZone,
+                    locale: locale
+                )
+                return "Hardcore runs until \(formatted) unless you use Emergency Pass."
             }
             return "Hardcore runs until the set end unless you use Emergency Pass."
         }
+    }
+
+    static func spokenLevelDetail(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        switch active.breakLevel {
+        case .easy, .harder:
+            return levelDetail(
+                for: active,
+                clock: clock,
+                calendar: calendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+        case .hardcore:
+            if let endsAt = resolvedEndDate(for: active, clock: clock) {
+                let resolvedCalendar = calendar ?? clock.calendar()
+                let formatted = FlintEndTimeFormatting.spoken(
+                    endsAt,
+                    relativeTo: clock.now(),
+                    calendar: resolvedCalendar,
+                    timeZone: timeZone,
+                    locale: locale
+                )
+                return "Hardcore runs until \(formatted) unless you use Emergency Pass."
+            }
+            return "Hardcore runs until the set end unless you use Emergency Pass."
+        }
+    }
+
+    private func levelDetail(_ active: FlintActiveSession) -> String {
+        Self.levelDetail(for: active, clock: vm.sessionClock)
+    }
+
+    private func spokenLevelDetail(_ active: FlintActiveSession) -> String {
+        Self.spokenLevelDetail(for: active, clock: vm.sessionClock)
     }
 
     private var showsActiveBreakStatus: Bool {

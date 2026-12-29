@@ -170,7 +170,9 @@ private struct DynamicIslandExpandedBottomView: View {
                 .accessibilityLabel("Open Flint")
         } else {
             bottomContent
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(state.expandedBottomAccessibilityLabel(stale: stale,
+                                                                           privacyRedacted: isPrivacyRedacted))
         }
     }
 
@@ -182,22 +184,22 @@ private struct DynamicIslandExpandedBottomView: View {
             } else if state.isOrdinaryBreak {
                 HStack(spacing: 3) {
                     Text("Break ends").privacySensitive()
-                    Text(state.displayEndDate, style: .time).privacySensitive()
+                    Text(state.formattedDisplayEnd()).privacySensitive()
                     Text("· Open Flint")
                 }
                 .foregroundStyle(FlintBrand.mist)
             } else if state.isEmergencyRecovery {
                 HStack(spacing: 3) {
                     Text("Resumes").privacySensitive()
-                    Text(state.displayEndDate, style: .time).privacySensitive()
+                    Text(state.formattedDisplayEnd()).privacySensitive()
                     Text("· Open Flint")
                 }
                 .foregroundStyle(FlintBrand.mist)
             } else if state.isPlannedRest {
-                if let phaseEndsAt = state.phaseEndsAt {
+                if let formattedPhaseEnd = state.formattedPhaseEnd() {
                     HStack(spacing: 3) {
                         Text("Rest · focus resumes").privacySensitive()
-                        Text(phaseEndsAt, style: .time).privacySensitive()
+                        Text(formattedPhaseEnd).privacySensitive()
                         Text("· Open Flint")
                     }
                     .foregroundStyle(FlintBrand.mist)
@@ -211,7 +213,7 @@ private struct DynamicIslandExpandedBottomView: View {
             } else {
                 HStack(spacing: 3) {
                     Text("Planned end").privacySensitive()
-                    Text(state.endsAt, style: .time).privacySensitive()
+                    Text(state.formattedSessionEnd()).privacySensitive()
                     Text("· Open Flint")
                 }
                 .foregroundStyle(FlintBrand.mist)

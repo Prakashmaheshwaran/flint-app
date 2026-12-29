@@ -450,9 +450,19 @@ struct TodayView: View {
         until: Date,
         activeSessionName: String? = nil,
         currentScheduleName: String? = nil,
-        activeCooldownName: String? = nil
+        activeCooldownName: String? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
     ) -> String {
-        let untilText = FlintDisplayText.clockTime(until)
+        let untilText = FlintEndTimeFormatting.display(
+            until,
+            relativeTo: now,
+            calendar: calendar,
+            timeZone: timeZone,
+            locale: locale
+        )
         if let activeSessionName {
             let name = FlintDisplayText.trimmedName(activeSessionName, fallback: "Focus session")
             return "Emergency Pass is active until \(untilText). \(name) is paused during recovery."
@@ -469,7 +479,8 @@ struct TodayView: View {
     }
 
     private func recoveryNowCard(until: Date) -> some View {
-        let untilText = FlintDisplayText.clockTime(until)
+        let untilText = FlintEndTimeFormatting.display(until, relativeTo: now)
+        let spokenUntilText = FlintEndTimeFormatting.spoken(until, relativeTo: now)
         let pausedSource = Self.recoverySummary(
             until: until,
             activeSessionName: vm.active?.name,
@@ -477,7 +488,8 @@ struct TodayView: View {
             activeCooldownName: FlintUsageCooldownSummary.recoveryCooldownName(
                 rules: cooldownRules,
                 statuses: cooldownStatuses
-            )
+            ),
+            now: now
         )
         return FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
             liveCardHeader(
@@ -485,7 +497,7 @@ struct TodayView: View {
                 title: "Protection paused for recovery",
                 subtitle: pausedSource,
                 pill: "Until \(untilText)",
-                spokenPill: "Paused for recovery until \(untilText)",
+                spokenPill: "Paused for recovery until \(spokenUntilText)",
                 pillStyle: .quiet,
                 iconActive: false
             )
@@ -629,13 +641,21 @@ struct TodayView: View {
     private func activeSessionCard(_ active: FlintActiveSession) -> some View {
         let displayName = FlintDisplayText.trimmedName(active.name, fallback: "Focus session")
         if !liveGate.isEnforcing {
-            let endSuffix = active.endsAt.map { "until \(FlintDisplayText.clockTime($0)) · " } ?? ""
             return AnyView(
                 FlintCard(radius: 20, padding: EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16)) {
                     liveCardHeader(
                         symbol: "exclamationmark.triangle",
                         title: displayName,
-                        subtitle: "Session \(endSuffix)\((liveGate.statusSentence ?? "Paused").lowercased())",
+                        subtitle: Self.pausedSessionSubtitle(
+                            for: active,
+                            clock: vm.sessionClock,
+                            statusSentence: liveGate.statusSentence
+                        ),
+                        spokenSubtitle: Self.spokenPausedSessionSubtitle(
+                            for: active,
+                            clock: vm.sessionClock,
+                            statusSentence: liveGate.statusSentence
+                        ),
                         pill: liveGate.pausePillText ?? "Paused",
                         spokenPill: liveGate.statusSentence ?? "Paused",
                         pillStyle: .quiet,
@@ -652,6 +672,11 @@ struct TodayView: View {
                 symbol: "lock.fill",
                 title: displayName,
                 subtitle: sessionLine(active),
+                spokenSubtitle: Self.spokenSessionLine(
+                    for: active,
+                    clock: vm.sessionClock,
+                    restingCount: sessionRestingCount
+                ),
                 pill: pill,
                 spokenPill: active.endsAt.map { _ in "\(SessionView.spoken(vm.remaining)) left" }
             )
@@ -808,6 +833,7 @@ struct TodayView: View {
         symbol: String,
         title: String,
         subtitle: String,
+        spokenSubtitle: String? = nil,
         pill: String?,
         spokenPill: String?,
         pillStyle: FlintStatusPill.Style = .emberStrong,
@@ -823,6 +849,7 @@ struct TodayView: View {
                 Text(subtitle)
                     .flintSecondary(13)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(spokenSubtitle ?? subtitle)
             }
         }
         return ViewThatFits(in: .horizontal) {
@@ -870,7 +897,7 @@ struct TodayView: View {
                     )
                 }
                 ForEach(extraEnforcingCooldowns) { item in
-                    let until = item.cooldownEnd.map(FlintDisplayText.clockTime) ?? ""
+                    let until = item.cooldownEnd.map { FlintEndTimeFormatting.display($0, relativeTo: now) } ?? ""
                     secondarySourceRow(
                         icon: "timer",
                         text: "\(FlintDisplayText.trimmedName(item.name, fallback: "Cooldown")) · cooling until \(until)"
@@ -1442,16 +1469,106 @@ struct TodayView: View {
         )
     }
 
-    private func sessionLine(_ active: FlintActiveSession) -> String {
+    static func pausedSessionSubtitle(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        statusSentence: String?,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let resolvedCalendar = calendar ?? clock.calendar()
+        let endSuffix = (active.stableLogicalEnd(clock: clock) ?? active.endsAt).map {
+            let formatted = FlintEndTimeFormatting.display(
+                $0,
+                relativeTo: clock.now(),
+                calendar: resolvedCalendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            return "until \(formatted) · "
+        } ?? ""
+        return "Session \(endSuffix)\((statusSentence ?? "Paused").lowercased())"
+    }
+
+    static func spokenPausedSessionSubtitle(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        statusSentence: String?,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let resolvedCalendar = calendar ?? clock.calendar()
+        let endSuffix = (active.stableLogicalEnd(clock: clock) ?? active.endsAt).map {
+            let formatted = FlintEndTimeFormatting.spoken(
+                $0,
+                relativeTo: clock.now(),
+                calendar: resolvedCalendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            return "until \(formatted), "
+        } ?? ""
+        return "Session \(endSuffix)\((statusSentence ?? "Paused").lowercased())"
+    }
+
+    static func sessionLine(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        restingCount: Int,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let resolvedCalendar = calendar ?? clock.calendar()
         var parts = [levelName(active.breakLevel)]
         if active.isAllowList { parts.append("Allow List") }
-        if let endsAt = active.endsAt {
-            parts.append("Until \(FlintDisplayText.clockTime(endsAt))")
+        if let endsAt = active.stableLogicalEnd(clock: clock) ?? active.endsAt {
+            let formatted = FlintEndTimeFormatting.display(
+                endsAt,
+                relativeTo: clock.now(),
+                calendar: resolvedCalendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            parts.append("Until \(formatted)")
         }
-        if !active.isAllowList, sessionRestingCount > 0 {
-            parts.append(FlintDisplayText.itemCount(sessionRestingCount))
+        if !active.isAllowList, restingCount > 0 {
+            parts.append(FlintDisplayText.itemCount(restingCount))
         }
         return parts.joined(separator: " · ")
+    }
+
+    static func spokenSessionLine(
+        for active: FlintActiveSession,
+        clock: FlintClock,
+        restingCount: Int,
+        calendar: Calendar? = nil,
+        timeZone: TimeZone? = nil,
+        locale: Locale = .current
+    ) -> String {
+        let resolvedCalendar = calendar ?? clock.calendar()
+        var parts = [levelName(active.breakLevel)]
+        if active.isAllowList { parts.append("Allow List") }
+        if let endsAt = active.stableLogicalEnd(clock: clock) ?? active.endsAt {
+            let formatted = FlintEndTimeFormatting.spoken(
+                endsAt,
+                relativeTo: clock.now(),
+                calendar: resolvedCalendar,
+                timeZone: timeZone,
+                locale: locale
+            )
+            parts.append("Until \(formatted)")
+        }
+        if !active.isAllowList, restingCount > 0 {
+            parts.append(FlintDisplayText.itemCount(restingCount))
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func sessionLine(_ active: FlintActiveSession) -> String {
+        Self.sessionLine(for: active, clock: vm.sessionClock, restingCount: sessionRestingCount)
     }
 
     private func activeScheduleDetail(_ rule: FlintScheduleRule, totalCount: Int) -> String {
@@ -1461,20 +1578,20 @@ struct TodayView: View {
         } else if totalCount > 0 {
             parts.append(FlintDisplayText.itemCount(totalCount))
         }
-        parts.append(levelName(rule.breakLevel))
+        parts.append(Self.levelName(rule.breakLevel))
         return parts.joined(separator: " · ")
     }
 
     private func scheduleEndText(_ rule: FlintScheduleRule) -> String {
         guard let end = timeline[rule]?.current?.end else { return "end time unavailable" }
-        return FlintDisplayText.clockTime(end)
+        return FlintEndTimeFormatting.display(end, relativeTo: now)
     }
 
     private func ruleLine(_ rule: FlintScheduleRule) -> String {
-        var parts = [levelName(rule.breakLevel)]
+        var parts = [Self.levelName(rule.breakLevel)]
         if rule.isOneShot { parts.append("One time") }
         if let window = timeline[rule]?.next {
-            parts.append("Until \(FlintDisplayText.clockTime(window.end))")
+            parts.append("Until \(FlintEndTimeFormatting.display(window.end, relativeTo: now))")
         }
         let count = Self.selectionTotal(rule.selection.scheduleSelection(allowList: rule.allowListMode))
         if rule.allowListMode {
@@ -1485,7 +1602,7 @@ struct TodayView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func levelName(_ level: BreakLevel) -> String {
+    private static func levelName(_ level: BreakLevel) -> String {
         switch level {
         case .easy: "Easy"
         case .harder: "Harder"
