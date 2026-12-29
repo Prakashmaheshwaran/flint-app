@@ -660,13 +660,13 @@ final class FlintShortcutsAndFocusAuditTests: XCTestCase {
         }
     }
 
-    /// SHRT-U02: `StopSessionIntent`, `StartSessionIntent`, and `StartPomodoroIntent` require
-    /// local device authentication (`B-P1-1`); `StartDelayedBlockIntent` remains `.alwaysAllowed`.
+    /// SHRT-U02: `StopSessionIntent`, `StartSessionIntent`, `StartPomodoroIntent`, and
+    /// `StartDelayedBlockIntent` all require local device authentication (`B-P1-1`, `B6-P3-4`).
     func testIntentAuthenticationPoliciesSHRTU02() {
         XCTAssertEqual(StopSessionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
         XCTAssertEqual(StartSessionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
         XCTAssertEqual(StartPomodoroIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
-        XCTAssertEqual(StartDelayedBlockIntent.authenticationPolicy, .alwaysAllowed)
+        XCTAssertEqual(StartDelayedBlockIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
     }
 
     /// SHRT-U03 & SHRT-U04: When App Lock PIN storage is `.set` or `.unavailable`, stopping via
