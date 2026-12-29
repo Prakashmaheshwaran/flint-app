@@ -125,6 +125,7 @@ struct EmberButtonStyle: ButtonStyle {
             .tracking(0.1)
             .foregroundStyle(FlintBrand.onEmber)
             .multilineTextAlignment(.center)
+            .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -139,6 +140,7 @@ struct EmberButtonStyle: ButtonStyle {
                 }
             }
             .contentShape(shape)
+            .fixedSize(horizontal: false, vertical: true)
             .shadow(color: FlintBrand.ember.opacity(isEnabled ? 0.28 : 0), radius: 15, y: 10)
             .opacity(isEnabled ? 1 : 0.45)
             .modifier(PressScale(pressed: configuration.isPressed))
@@ -156,12 +158,14 @@ struct BoneButtonStyle: ButtonStyle {
             .font(FlintFont.text(height < 50 ? 14 : 16, weight: .bold, relativeTo: .headline))
             .foregroundStyle(FlintBrand.onBone)
             .multilineTextAlignment(.center)
+            .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .frame(maxWidth: height < 50 ? nil : .infinity, minHeight: height)
             .background(shape.fill(FlintBrand.bone))
             .contentShape(shape)
+            .fixedSize(horizontal: false, vertical: true)
             .opacity(isEnabled ? 1 : 0.45)
             .modifier(PressScale(pressed: configuration.isPressed))
     }
@@ -229,11 +233,13 @@ struct QuietButtonStyle: ButtonStyle {
             .font(FlintFont.text(15, weight: .semibold))
             .foregroundStyle(isEnabled ? color : FlintBrand.faint)
             .multilineTextAlignment(.center)
+            .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 48)
             .contentShape(Rectangle())
+            .fixedSize(horizontal: false, vertical: true)
             .opacity(configuration.isPressed ? 0.6 : 1)
     }
 }
@@ -270,6 +276,7 @@ struct GhostButtonStyle: ButtonStyle {
             .font(FlintFont.text(13, weight: .semibold))
             .foregroundStyle(isEnabled ? tint : FlintBrand.faint)
             .multilineTextAlignment(.center)
+            .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, Self.horizontalPadding(accessibilitySize: ax))
             .padding(.vertical, Self.verticalPadding(accessibilitySize: ax))
@@ -278,6 +285,7 @@ struct GhostButtonStyle: ButtonStyle {
             .overlay(shape.strokeBorder(isEnabled ? FlintBrand.controlBorder : FlintBrand.border,
                                         lineWidth: Self.borderWidth(accessibilitySize: ax)))
             .contentShape(shape)
+            .fixedSize(horizontal: false, vertical: true)
             .modifier(PressScale(pressed: configuration.isPressed && isEnabled))
     }
 }
@@ -326,6 +334,7 @@ struct ChipButtonStyle: ButtonStyle {
             .monospacedDigit()
             .foregroundStyle(selected ? FlintBrand.onBone : FlintBrand.bone)
             .multilineTextAlignment(.center)
+            .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 14)
             .padding(.vertical, ax ? 10 : 6)
@@ -333,6 +342,7 @@ struct ChipButtonStyle: ButtonStyle {
             .background(shape.fill(selected ? FlintBrand.bone : FlintBrand.bone(0.05)))
             .overlay(shape.strokeBorder(selected ? FlintBrand.bone : FlintBrand.bone(0.12)))
             .contentShape(shape)
+            .fixedSize(horizontal: false, vertical: true)
             .modifier(PressScale(pressed: configuration.isPressed))
     }
 }

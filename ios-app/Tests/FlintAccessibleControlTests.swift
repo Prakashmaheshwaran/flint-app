@@ -44,6 +44,94 @@ final class FlintAccessibleControlTests: XCTestCase {
         }
     }
 
+    func testSharedButtonStylesExpandContainerHeightForMultiLineAX5Labels() throws {
+        // Width matches a 375pt viewport inside a FlintCard (16pt outer + 16pt card padding each side).
+        let cardWidth: CGFloat = 311
+        let styles: [(String, AnyView, AnyView, CGFloat)] = [
+            (
+                "EmberButtonStyle",
+                AnyView(Button("OK") {}.buttonStyle(EmberButtonStyle())),
+                AnyView(Button("Save and start Hardcore") {}.buttonStyle(EmberButtonStyle())),
+                56
+            ),
+            (
+                "BoneButtonStyle",
+                AnyView(Button("OK") {}.buttonStyle(BoneButtonStyle())),
+                AnyView(Button("Save and start Hardcore") {}.buttonStyle(BoneButtonStyle())),
+                56
+            ),
+            (
+                "QuietButtonStyle",
+                AnyView(Button("OK") {}.buttonStyle(QuietButtonStyle())),
+                AnyView(Button("Review & update idle rules") {}.buttonStyle(QuietButtonStyle())),
+                48
+            ),
+            (
+                "GhostButtonStyle",
+                AnyView(Button("OK") {}.buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))),
+                AnyView(
+                    Button(action: {}) {
+                        Text("Review & update idle rules")
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(GhostButtonStyle(tint: FlintBrand.emberText, height: 44))
+                ),
+                44
+            ),
+            (
+                "ChipButtonStyle",
+                AnyView(Button("OK") {}.buttonStyle(ChipButtonStyle(selected: false, height: 44, stretch: true))),
+                AnyView(Button("Review & update idle rules") {}.buttonStyle(ChipButtonStyle(selected: true, height: 44, stretch: true))),
+                44
+            ),
+        ]
+
+        for (name, shortButton, longButton, minHeight) in styles {
+            let longDefault = measure(longButton, width: cardWidth, size: .large)
+            let shortAX5 = measure(shortButton, width: cardWidth, size: .accessibility5)
+            let longAX5 = measure(longButton, width: cardWidth, size: .accessibility5)
+
+            XCTAssertGreaterThanOrEqual(longDefault.height, minHeight, "\(name) default minHeight")
+            XCTAssertGreaterThanOrEqual(shortAX5.height, minHeight, "\(name) short AX5 minHeight")
+            XCTAssertGreaterThan(
+                longAX5.height,
+                shortAX5.height,
+                "\(name) container must expand vertically for wrapped AX5 lines instead of collapsing to 1 line"
+            )
+            XCTAssertGreaterThan(longAX5.height, longDefault.height, "\(name) AX5 height must exceed default")
+            XCTAssertLessThanOrEqual(longAX5.width, cardWidth + 0.5, "\(name) AX5 width must stay within \(cardWidth)pt")
+        }
+
+        // Verify source guard: every shared pill button style sets .lineLimit(nil) and applies
+        // outer .fixedSize(horizontal: false, vertical: true) after .contentShape(...).
+        let flintUIURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Flint/DesignSystem/FlintUI.swift")
+        let source = try String(contentsOf: flintUIURL, encoding: .utf8)
+        for styleName in [
+            "struct EmberButtonStyle: ButtonStyle",
+            "struct BoneButtonStyle: ButtonStyle",
+            "struct QuietButtonStyle: ButtonStyle",
+            "struct GhostButtonStyle: ButtonStyle",
+            "struct ChipButtonStyle: ButtonStyle",
+        ] {
+            let afterHeader = try XCTUnwrap(source.components(separatedBy: styleName).dropFirst().first, styleName)
+            let bodyBlock = afterHeader.components(separatedBy: "\nstruct ").first ?? afterHeader
+            XCTAssertTrue(bodyBlock.contains(".lineLimit(nil)"), "\(styleName) must set .lineLimit(nil)")
+            let afterContentShape = try XCTUnwrap(
+                bodyBlock.components(separatedBy: ".contentShape(").dropFirst().first,
+                "\(styleName) must define .contentShape"
+            )
+            XCTAssertTrue(
+                afterContentShape.contains(".fixedSize(horizontal: false, vertical: true)"),
+                "\(styleName) must apply outer .fixedSize(horizontal: false, vertical: true) after .contentShape"
+            )
+        }
+    }
+
     func testRuleNumberEntryCopyExplainsStepsUnitsAndLockedState() {
         let steppedMinutes = RuleNumberDraft(original: 30, range: 5...480, step: 5)
         XCTAssertEqual(
