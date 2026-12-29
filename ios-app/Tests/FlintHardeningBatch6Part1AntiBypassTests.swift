@@ -926,7 +926,10 @@ final class FlintHardeningBatch6Part1AntiBypassTests: XCTestCase {
                 protection: FlintRuleProtection(timeZoneID: "America/New_York")
             )
             rule.protection?.allFiniteGuard = finiteConsent
-            let installed = h.install(rule)
+            var installed = h.install(rule)
+            FlintRuleOccurrenceClock.observe(&installed, clock: makeClock())
+            XCTAssertTrue(FlintDesiredRules.save([installed], key: .schedules, to: h.defaults), "\(calID)")
+            XCTAssertEqual(installed.protection?.timeAnchor?.deviceZoneID, "America/New_York", "\(calID)")
             let repeatingReg = installed.registration(clock: makeClock())
             XCTAssertTrue(repeatingReg.schedule.repeats, "Initial registration must be repeating on \(calID)")
             h.center.held[.init(installed.activityName)] = repeatingReg
