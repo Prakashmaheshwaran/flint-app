@@ -272,7 +272,7 @@ enum FlintTimeZonePresentation {
             let text = unavailableMessage
             return OutcomeFeedback(message: text, announcement: text, isError: true, shouldDismissSheet: false)
 
-        case let .confirmationRequired(_, immediateHardcoreRules, _, targetTimeZoneID):
+        case let .confirmationRequired(_, immediateHardcoreRules, _, _, targetTimeZoneID):
             let message = immediateHardcoreDialogMessage(
                 rules: immediateHardcoreRules,
                 targetTimeZoneID: targetTimeZoneID,
@@ -368,13 +368,14 @@ struct TravelTimeZoneSheet: View {
     private struct PendingImmediateHardcore {
         let ruleIDs: [String]
         let immediateRules: [FlintTimeZoneImmediateActivation]
+        let confirmation: FlintRuleConfirmation
         let targetTimeZoneID: String
         let referenceDate: Date
     }
 
     let mismatch: FlintTravelTimeZoneSummary.Mismatch
     let editDelayState: FlintEditDelayReadState
-    let onRebase: ([String], TimeZone, Bool) -> FlintTimeZoneRebaseOutcome
+    let onRebase: ([String], TimeZone, FlintRuleConfirmation?) -> FlintTimeZoneRebaseOutcome
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
@@ -385,7 +386,7 @@ struct TravelTimeZoneSheet: View {
     init(
         mismatch: FlintTravelTimeZoneSummary.Mismatch,
         editDelayState: FlintEditDelayReadState,
-        onRebase: @escaping ([String], TimeZone, Bool) -> FlintTimeZoneRebaseOutcome
+        onRebase: @escaping ([String], TimeZone, FlintRuleConfirmation?) -> FlintTimeZoneRebaseOutcome
     ) {
         self.mismatch = mismatch
         self.editDelayState = editDelayState
@@ -465,7 +466,12 @@ struct TravelTimeZoneSheet: View {
                 Button(FlintTimeZonePresentation.immediateHardcoreConfirmButtonTitle) {
                     pendingImmediateHardcore = nil
                     let targetZone = TimeZone(identifier: pending.targetTimeZoneID) ?? .current
-                    performRebase(ids: pending.ruleIDs, targetZone: targetZone, confirmImmediateHardcore: true)
+                    performRebase(
+                        ids: pending.ruleIDs,
+                        targetZone: targetZone,
+                        confirmation: pending.confirmation,
+                        deferDialogRepresentation: true
+                    )
                 }
             }
             Button("Cancel", role: .cancel) {
@@ -643,40 +649,31 @@ struct TravelTimeZoneSheet: View {
         let ids = orderedSelectedIDs
         guard !ids.isEmpty else { return }
         let targetZone = TimeZone(identifier: mismatch.currentTimeZoneID) ?? .current
-        if !editDelayState.isArmedOrUnavailable {
-            let immediateHardcore = mismatch.eligibleRules.compactMap { rule -> FlintTimeZoneImmediateActivation? in
-                guard selectedIDs.contains(rule.id),
-                      rule.isHardcore,
-                      let end = rule.immediateTargetEnd else { return nil }
-                return FlintTimeZoneImmediateActivation(
-                    ruleID: rule.id,
-                    name: rule.name,
-                    endsAt: end,
-                    timeZoneID: mismatch.currentTimeZoneID
-                )
-            }
-            if !immediateHardcore.isEmpty {
-                pendingImmediateHardcore = PendingImmediateHardcore(
-                    ruleIDs: ids,
-                    immediateRules: immediateHardcore,
-                    targetTimeZoneID: mismatch.currentTimeZoneID,
-                    referenceDate: Date()
-                )
-                return
-            }
-        }
-        performRebase(ids: ids, targetZone: targetZone, confirmImmediateHardcore: false)
+        performRebase(ids: ids, targetZone: targetZone, confirmation: nil)
     }
 
-    private func performRebase(ids: [String], targetZone: TimeZone, confirmImmediateHardcore: Bool) {
-        let outcome = onRebase(ids, targetZone, confirmImmediateHardcore)
-        if case let .confirmationRequired(confirmedIDs, immediateHardcore, _, targetID) = outcome {
-            pendingImmediateHardcore = PendingImmediateHardcore(
+    private func performRebase(
+        ids: [String],
+        targetZone: TimeZone,
+        confirmation: FlintRuleConfirmation?,
+        deferDialogRepresentation: Bool = false
+    ) {
+        let outcome = onRebase(ids, targetZone, confirmation)
+        if case let .confirmationRequired(confirmedIDs, immediateHardcore, freshConfirmation, _, targetID) = outcome {
+            let nextPending = PendingImmediateHardcore(
                 ruleIDs: confirmedIDs,
                 immediateRules: immediateHardcore,
+                confirmation: freshConfirmation,
                 targetTimeZoneID: targetID,
                 referenceDate: Date()
             )
+            if deferDialogRepresentation {
+                DispatchQueue.main.async {
+                    pendingImmediateHardcore = nextPending
+                }
+            } else {
+                pendingImmediateHardcore = nextPending
+            }
             return
         }
         let result = FlintTimeZonePresentation.outcomeFeedback(for: outcome, locale: locale)

@@ -130,11 +130,11 @@ struct ScheduleWeekView: View {
                 TravelTimeZoneSheet(
                     mismatch: mismatch,
                     editDelayState: editDelayState,
-                    onRebase: { ids, target, confirmImmediateHardcore in
+                    onRebase: { ids, target, confirmation in
                         let outcome = vm.rebaseIdleTimeZone(
                             ruleIDs: ids,
                             to: target,
-                            confirmImmediateHardcore: confirmImmediateHardcore
+                            confirmation: confirmation
                         )
                         refresh()
                         refreshLimits()

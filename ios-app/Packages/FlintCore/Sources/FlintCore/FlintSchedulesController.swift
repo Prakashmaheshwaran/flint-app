@@ -143,7 +143,7 @@ public final class FlintSchedulesController {
         ruleIDs: [String],
         to targetTimeZone: TimeZone = .current,
         origin: FlintRuleMutationOrigin = .interactive,
-        confirmImmediateHardcore: Bool = false
+        confirmation: FlintRuleConfirmation? = nil
     ) -> FlintTimeZoneRebaseOutcome {
         guard origin == .interactive else { return .interactiveOriginRequired }
         let targetID = targetTimeZone.identifier
@@ -219,76 +219,11 @@ public final class FlintSchedulesController {
                 return .noEligibleRules(skipped: skipped)
             }
 
-            let firstResult = arbiter.mutate(
-                mutations,
-                confirmation: nil,
-                context: "travelTimeZone.rebase",
-                origin: origin
-            )
-            switch firstResult {
-            case .applied:
-                return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
-            case let .queued(until):
-                return .queued(
-                    queuedIDs: eligibleIDs,
-                    skipped: skipped,
-                    targetTimeZoneID: targetID,
-                    delaySeconds: editDelayRead.requiredDelaySeconds ?? 0,
-                    until: until
-                )
-            case let .editDelayRequired(ticket, duration, _):
-                // Explicit interactive confirmation from the Travel Time-Zone review sheet routes
-                // through the arbiter's Voluntary Edit Delay queue while keeping the old zone active
-                // until the monotonic countdown matures.
-                let confirmed = arbiter.mutate(
-                    mutations,
-                    confirmation: ticket,
-                    context: "travelTimeZone.rebase",
-                    origin: origin
-                )
-                switch confirmed {
-                case let .queued(until):
-                    return .queued(
-                        queuedIDs: eligibleIDs,
-                        skipped: skipped,
-                        targetTimeZoneID: targetID,
-                        delaySeconds: duration,
-                        until: until
-                    )
-                case .applied:
-                    return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
-                case let .invalid(message):
-                    return .failed(message: message, skipped: skipped)
-                default:
-                    return .unavailable
-                }
-            case let .confirmationRequired(ticket, _):
-                if confirmImmediateHardcore {
-                    let confirmed = arbiter.mutate(
-                        mutations,
-                        confirmation: ticket,
-                        context: "travelTimeZone.rebase",
-                        origin: origin
-                    )
-                    switch confirmed {
-                    case .applied:
-                        return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
-                    case let .queued(until):
-                        return .queued(
-                            queuedIDs: eligibleIDs,
-                            skipped: skipped,
-                            targetTimeZoneID: targetID,
-                            delaySeconds: editDelayRead.requiredDelaySeconds ?? 0,
-                            until: until
-                        )
-                    case let .invalid(message):
-                        return .failed(message: message, skipped: skipped)
-                    default:
-                        return .unavailable
-                    }
-                }
+            func confirmationOutcome(for ticket: FlintRuleConfirmation) -> FlintTimeZoneRebaseOutcome {
                 let immediateHardcore = ticket.preview.compactMap { item -> FlintTimeZoneImmediateActivation? in
-                    guard item.tier == .hardcore, let window = item.window else { return nil }
+                    guard item.tier == .hardcore,
+                          item.immediateHardcoreActivation,
+                          let window = item.window else { return nil }
                     return FlintTimeZoneImmediateActivation(
                         ruleID: item.id,
                         name: item.name,
@@ -300,14 +235,81 @@ public final class FlintSchedulesController {
                 return .confirmationRequired(
                     ruleIDs: eligibleIDs,
                     immediateHardcoreRules: immediateHardcore,
+                    confirmation: ticket,
                     skipped: skipped,
                     targetTimeZoneID: targetID
                 )
-            case let .invalid(message):
-                return .failed(message: message, skipped: skipped)
-            default:
-                return .unavailable
             }
+
+            func resolveRebaseResult(
+                _ result: FlintRuleMutationResult,
+                allowStaleReevaluation: Bool
+            ) -> FlintTimeZoneRebaseOutcome {
+                switch result {
+                case .applied:
+                    return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
+                case let .queued(until):
+                    return .queued(
+                        queuedIDs: eligibleIDs,
+                        skipped: skipped,
+                        targetTimeZoneID: targetID,
+                        delaySeconds: editDelayRead.requiredDelaySeconds ?? 0,
+                        until: until
+                    )
+                case let .editDelayRequired(ticket, duration, _):
+                    // Explicit interactive confirmation from the Travel Time-Zone review sheet routes
+                    // through the arbiter's Voluntary Edit Delay queue while keeping the old zone active
+                    // until the monotonic countdown matures.
+                    let confirmed = arbiter.mutate(
+                        mutations,
+                        confirmation: ticket,
+                        context: "travelTimeZone.rebase",
+                        origin: origin
+                    )
+                    switch confirmed {
+                    case let .queued(until):
+                        return .queued(
+                            queuedIDs: eligibleIDs,
+                            skipped: skipped,
+                            targetTimeZoneID: targetID,
+                            delaySeconds: duration,
+                            until: until
+                        )
+                    case .applied:
+                        return .updated(updatedIDs: eligibleIDs, skipped: skipped, targetTimeZoneID: targetID)
+                    case let .invalid(message):
+                        return .failed(message: message, skipped: skipped)
+                    default:
+                        return .unavailable
+                    }
+                case let .confirmationRequired(ticket, _):
+                    return confirmationOutcome(for: ticket)
+                case .staleRevision where allowStaleReevaluation:
+                    // The confirmation ticket no longer matches live state (for example, another
+                    // Hardcore schedule entered its active window, a deadline shifted, or a rule
+                    // changed while the dialog was open). Re-evaluate live state without a ticket
+                    // so the user explicitly confirms the exact live Hardcore set.
+                    let refreshed = arbiter.mutate(
+                        mutations,
+                        confirmation: nil,
+                        context: "travelTimeZone.rebase",
+                        origin: origin
+                    )
+                    return resolveRebaseResult(refreshed, allowStaleReevaluation: false)
+                case let .invalid(message):
+                    return .failed(message: message, skipped: skipped)
+                default:
+                    return .unavailable
+                }
+            }
+
+            let result = arbiter.mutate(
+                mutations,
+                confirmation: confirmation,
+                context: "travelTimeZone.rebase",
+                origin: origin
+            )
+            return resolveRebaseResult(result, allowStaleReevaluation: confirmation != nil)
         } ?? .unavailable
     }
 

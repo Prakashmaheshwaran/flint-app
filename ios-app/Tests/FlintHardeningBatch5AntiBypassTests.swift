@@ -398,15 +398,15 @@ final class FlintHardeningBatch5AntiBypassTests: XCTestCase {
         XCTAssertFalse(rowVO.contains("·"))
         XCTAssertFalse(rowVO.contains("→"))
 
-        // 3. rebaseIdleTimeZone without confirmImmediateHardcore returns .confirmationRequired (never .unavailable, never silent commit).
+        // 3. rebaseIdleTimeZone without confirmation returns .confirmationRequired with a live ticket (never .unavailable, never silent commit).
         let schedulesController = FlintSchedulesController(environment: h.environment)
         let unconfirmed = schedulesController.rebaseIdleTimeZone(
             ruleIDs: ["hc-work"],
             to: london,
             origin: .interactive,
-            confirmImmediateHardcore: false
+            confirmation: nil
         )
-        guard case let .confirmationRequired(ruleIDs, immediateRules, skipped, targetID) = unconfirmed else {
+        guard case let .confirmationRequired(ruleIDs, immediateRules, confirmationTicket, skipped, targetID) = unconfirmed else {
             return XCTFail("Expected .confirmationRequired from rebaseIdleTimeZone, got \(unconfirmed)")
         }
         XCTAssertEqual(ruleIDs, ["hc-work"])
@@ -444,17 +444,171 @@ final class FlintHardeningBatch5AntiBypassTests: XCTestCase {
         let overnightSpoken = RuleImmediateHardcorePresentation.spokenBodyText(end: overnightEnd, relativeTo: overnightRef, timeZone: utc, locale: english)
         XCTAssertTrue(overnightSpoken.contains("Tuesday"), "Overnight spoken copy must include full weekday: \(overnightSpoken)")
 
-        // 4. Explicit confirmImmediateHardcore: true commits cleanly and activates in London time.
+        // 4. Explicit confirmation with the live ticket commits cleanly and activates in London time.
         let confirmed = schedulesController.rebaseIdleTimeZone(
             ruleIDs: ["hc-work"],
             to: london,
             origin: .interactive,
-            confirmImmediateHardcore: true
+            confirmation: confirmationTicket
         )
         XCTAssertEqual(confirmed, .updated(updatedIDs: ["hc-work"], skipped: [], targetTimeZoneID: london.identifier))
         let rebased = try XCTUnwrap(h.load(FlintScheduleRule.self).first)
         XCTAssertEqual(rebased.protection?.timeZoneID, london.identifier)
         XCTAssertNotNil(rebased.occurrence(at: h.now, clock: h.clock))
+    }
+
+    func testB5_R1_TravelRebaseRejectsStaleTicketWhenSecondHardcoreEntersWindow() throws {
+        let h = try RuleHarness()
+        defer { h.clean() }
+        // Monday 2026-10-26 13:59:55Z (06:59:55 PDT in America/Los_Angeles, 13:59:55 GMT in Europe/London)
+        let formatter = ISO8601DateFormatter()
+        h.now = try XCTUnwrap(formatter.date(from: "2026-10-26T13:59:55Z"))
+        let losAngeles = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let london = try XCTUnwrap(TimeZone(identifier: "Europe/London"))
+
+        let hcA = FlintScheduleRule(
+            id: "hc-a",
+            name: "Morning Hardcore",
+            schedule: FlintSchedule(daysOfWeek: [2, 3, 4, 5, 6], startHour: 9, startMinute: 0, endHour: 17, endMinute: 0),
+            breakLevel: .hardcore,
+            allowListMode: true,
+            enabled: true,
+            protection: FlintRuleProtection(timeZoneID: losAngeles.identifier)
+        )
+        let hcB = FlintScheduleRule(
+            id: "hc-b",
+            name: "Afternoon Hardcore",
+            schedule: FlintSchedule(daysOfWeek: [2, 3, 4, 5, 6], startHour: 14, startMinute: 0, endHour: 22, endMinute: 0),
+            breakLevel: .hardcore,
+            allowListMode: true,
+            enabled: true,
+            protection: FlintRuleProtection(timeZoneID: losAngeles.identifier)
+        )
+        _ = installSchedules([hcA, hcB], in: h)
+
+        let controller = FlintSchedulesController(environment: h.environment)
+
+        // Step 1 at 13:59:55Z: hc-a is immediately active in London (ends 17:00Z); hc-b is idle (starts 14:00Z).
+        let previewOutcome = controller.rebaseIdleTimeZone(
+            ruleIDs: ["hc-a", "hc-b"],
+            to: london,
+            origin: .interactive,
+            confirmation: nil
+        )
+        guard case let .confirmationRequired(previewIDs, previewImmediate, staleTicket, previewSkipped, previewTarget) = previewOutcome else {
+            return XCTFail("Expected .confirmationRequired at 13:59:55Z, got \(previewOutcome)")
+        }
+        XCTAssertEqual(previewIDs, ["hc-a", "hc-b"])
+        XCTAssertTrue(previewSkipped.isEmpty)
+        XCTAssertEqual(previewTarget, london.identifier)
+        XCTAssertEqual(previewImmediate.map(\.ruleID), ["hc-a"])
+
+        // Step 2: clock advances 10 seconds to 14:00:05Z while the user reads the dialog (hc-b is now active in London too).
+        h.now = try XCTUnwrap(formatter.date(from: "2026-10-26T14:00:05Z"))
+        h.monotonic += 10
+
+        // Confirming with the stale 13:59:55Z ticket must NOT silently lock hc-b; it must return a fresh .confirmationRequired naming BOTH hc-a and hc-b.
+        let staleConfirm = controller.rebaseIdleTimeZone(
+            ruleIDs: ["hc-a", "hc-b"],
+            to: london,
+            origin: .interactive,
+            confirmation: staleTicket
+        )
+        guard case let .confirmationRequired(freshIDs, freshImmediate, freshTicket, freshSkipped, freshTarget) = staleConfirm else {
+            return XCTFail("Expected fresh .confirmationRequired after hc-b entered active window, got \(staleConfirm)")
+        }
+        XCTAssertEqual(freshIDs, ["hc-a", "hc-b"])
+        XCTAssertTrue(freshSkipped.isEmpty)
+        XCTAssertEqual(freshTarget, london.identifier)
+        XCTAssertEqual(Set(freshImmediate.map(\.ruleID)), Set(["hc-a", "hc-b"]))
+        XCTAssertNotEqual(freshTicket.fingerprint, staleTicket.fingerprint)
+
+        // Verify neither rule was silently rebased or locked.
+        let stillSaved = Dictionary(uniqueKeysWithValues: h.load(FlintScheduleRule.self).map { ($0.id, $0) })
+        XCTAssertEqual(stillSaved["hc-a"]?.protection?.timeZoneID, losAngeles.identifier)
+        XCTAssertEqual(stillSaved["hc-b"]?.protection?.timeZoneID, losAngeles.identifier)
+        XCTAssertNil(stillSaved["hc-b"]?.occurrence(at: h.now, clock: h.clock))
+
+        // Step 3: explicitly confirming the fresh live ticket succeeds and commits both rules.
+        let liveConfirm = controller.rebaseIdleTimeZone(
+            ruleIDs: ["hc-a", "hc-b"],
+            to: london,
+            origin: .interactive,
+            confirmation: freshTicket
+        )
+        XCTAssertEqual(liveConfirm, .updated(updatedIDs: ["hc-a", "hc-b"], skipped: [], targetTimeZoneID: london.identifier))
+        let rebased = Dictionary(uniqueKeysWithValues: h.load(FlintScheduleRule.self).map { ($0.id, $0) })
+        XCTAssertEqual(rebased["hc-a"]?.protection?.timeZoneID, london.identifier)
+        XCTAssertEqual(rebased["hc-b"]?.protection?.timeZoneID, london.identifier)
+        XCTAssertNotNil(rebased["hc-a"]?.occurrence(at: h.now, clock: h.clock))
+        XCTAssertNotNil(rebased["hc-b"]?.occurrence(at: h.now, clock: h.clock))
+    }
+
+    func testB5_R2_TravelRebaseMixedBatchExcludesIdleHardcoreFromImmediateList() throws {
+        let h = try RuleHarness()
+        defer { h.clean() }
+        // Monday 2026-10-26 13:59:55Z: hc-a active 09:00-17:00 London, hc-b idle 14:00-22:00 London.
+        let formatter = ISO8601DateFormatter()
+        h.now = try XCTUnwrap(formatter.date(from: "2026-10-26T13:59:55Z"))
+        let expectedEndA = try XCTUnwrap(formatter.date(from: "2026-10-26T17:00:00Z"))
+        let futureEndB = try XCTUnwrap(formatter.date(from: "2026-10-26T22:00:00Z"))
+        let losAngeles = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let london = try XCTUnwrap(TimeZone(identifier: "Europe/London"))
+        let english = Locale(identifier: "en_US_POSIX")
+
+        _ = installSchedules([
+            FlintScheduleRule(
+                id: "hc-a",
+                name: "Morning Hardcore",
+                schedule: FlintSchedule(daysOfWeek: [2, 3, 4, 5, 6], startHour: 9, startMinute: 0, endHour: 17, endMinute: 0),
+                breakLevel: .hardcore,
+                allowListMode: true,
+                enabled: true,
+                protection: FlintRuleProtection(timeZoneID: losAngeles.identifier)
+            ),
+            FlintScheduleRule(
+                id: "hc-b",
+                name: "Afternoon Hardcore",
+                schedule: FlintSchedule(daysOfWeek: [2, 3, 4, 5, 6], startHour: 14, startMinute: 0, endHour: 22, endMinute: 0),
+                breakLevel: .hardcore,
+                allowListMode: true,
+                enabled: true,
+                protection: FlintRuleProtection(timeZoneID: losAngeles.identifier)
+            ),
+        ], in: h)
+
+        let controller = FlintSchedulesController(environment: h.environment)
+        let outcome = controller.rebaseIdleTimeZone(
+            ruleIDs: ["hc-a", "hc-b"],
+            to: london,
+            origin: .interactive,
+            confirmation: nil
+        )
+        guard case let .confirmationRequired(ruleIDs, immediateRules, _, skipped, targetID) = outcome else {
+            return XCTFail("Expected .confirmationRequired for mixed batch, got \(outcome)")
+        }
+        XCTAssertEqual(ruleIDs, ["hc-a", "hc-b"])
+        XCTAssertTrue(skipped.isEmpty)
+        XCTAssertEqual(targetID, london.identifier)
+        XCTAssertEqual(immediateRules.count, 1)
+        XCTAssertEqual(immediateRules[0].ruleID, "hc-a")
+        XCTAssertEqual(immediateRules[0].name, "Morning Hardcore")
+        XCTAssertEqual(immediateRules[0].endsAt, expectedEndA)
+        XCTAssertFalse(immediateRules.contains(where: { $0.ruleID == "hc-b" || $0.endsAt == futureEndB }))
+
+        let message = FlintTimeZonePresentation.immediateHardcoreDialogMessage(
+            rules: immediateRules,
+            targetTimeZoneID: london.identifier,
+            now: h.now,
+            locale: english
+        )
+        let spokenEndA = FlintEndTimeFormatting.atSpoken(expectedEndA, relativeTo: h.now, timeZone: london, locale: english)
+        let spokenEndB = FlintEndTimeFormatting.atSpoken(futureEndB, relativeTo: h.now, timeZone: london, locale: english)
+        XCTAssertTrue(message.contains("Morning Hardcore"), "Dialog must name immediate rule hc-a: \(message)")
+        XCTAssertTrue(message.contains(spokenEndA), "Dialog must name hc-a end time: \(message)")
+        XCTAssertFalse(message.contains("Afternoon Hardcore"), "Dialog must not include idle hc-b: \(message)")
+        XCTAssertFalse(message.contains(spokenEndB), "Dialog must not leak idle hc-b future end time: \(message)")
+        XCTAssertFalse(message.contains("2 Hardcore"), "Dialog must not count idle hc-b as immediate: \(message)")
     }
 
     // MARK: - B-P2-1 & B5-UX-03: Pending One-Time Skip Edit/Disable Refusal & Stale Skip Cleanup
@@ -676,6 +830,19 @@ final class FlintHardeningBatch5AntiBypassTests: XCTestCase {
             ),
             "Your Harder wait is finished. Replace the running session with a 45-minute Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass."
         )
+        let pomodoroPlan = try XCTUnwrap(FlintPomodoroPlan(focusMinutes: 25, restMinutes: 5, rounds: 3))
+        let pomodoroHardcoreAfterWait = StartFocusConfirmationCopy.message(
+            for: .hardcoreReplacingAfterHarderWait(runningName: "Deep Work"),
+            breakLevel: .hardcore,
+            committedMinutes: pomodoroPlan.totalMinutes,
+            pomodoroPlan: pomodoroPlan
+        )
+        XCTAssertTrue(pomodoroHardcoreAfterWait.contains("3 rounds of 25 minutes"))
+        XCTAssertTrue(pomodoroHardcoreAfterWait.contains("5-minute rests"))
+        XCTAssertTrue(pomodoroHardcoreAfterWait.contains("\(pomodoroPlan.totalMinutes) minutes total"))
+        XCTAssertFalse(pomodoroHardcoreAfterWait.contains("—"))
+        XCTAssertFalse(pomodoroHardcoreAfterWait.contains("·"))
+        XCTAssertFalse(pomodoroHardcoreAfterWait.contains("→"))
 
         // 3. End-to-end controller flow: matured Harder wait for .appUI throws .needsConfirmation(.replaceAfterHarderWait),
         //    never .replacementWaiting(remaining: 0), and confirming with replacementConfirmed: true replaces cleanly.
@@ -893,6 +1060,23 @@ final class FlintHardeningBatch5AntiBypassTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    @discardableResult
+    private func installSchedules(_ rules: [FlintScheduleRule], in h: RuleHarness) -> [FlintScheduleRule] {
+        XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
+        let prepared = rules.map { initial -> FlintScheduleRule in
+            var rule = initial
+            let occurrence = rule.templateOccurrence(at: h.now)
+            rule.protection?.occurrence = occurrence
+            FlintRuleOccurrenceClock.observe(&rule, clock: h.clock)
+            if rule.enabled {
+                h.center.held[.init(rule.activityName)] = rule.registration(clock: h.clock)
+            }
+            return rule
+        }
+        XCTAssertTrue(FlintDesiredRules.save(prepared, key: .schedules, to: h.defaults))
+        return prepared
+    }
 
     private func assertNoPrivacyLeakOrSymbols(
         _ message: String,

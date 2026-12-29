@@ -322,7 +322,7 @@ public struct FlintTimeZoneImmediateActivation: Equatable, Sendable {
     }
 }
 
-/// Outcome of `FlintSchedulesController.rebaseIdleTimeZone(ruleIDs:to:origin:confirmImmediateHardcore:)`.
+/// Outcome of `FlintSchedulesController.rebaseIdleTimeZone(ruleIDs:to:origin:confirmation:)`.
 public enum FlintTimeZoneRebaseOutcome: Equatable, Sendable {
     case updated(updatedIDs: [String], skipped: [FlintTimeZoneRebaseSkip], targetTimeZoneID: String)
     case queued(
@@ -335,6 +335,7 @@ public enum FlintTimeZoneRebaseOutcome: Equatable, Sendable {
     case confirmationRequired(
         ruleIDs: [String],
         immediateHardcoreRules: [FlintTimeZoneImmediateActivation],
+        confirmation: FlintRuleConfirmation,
         skipped: [FlintTimeZoneRebaseSkip],
         targetTimeZoneID: String
     )
@@ -354,7 +355,7 @@ public enum FlintTimeZoneRebaseOutcome: Equatable, Sendable {
         switch self {
         case let .updated(_, skipped, _),
              let .queued(_, skipped, _, _, _),
-             let .confirmationRequired(_, _, skipped, _),
+             let .confirmationRequired(_, _, _, skipped, _),
              let .noEligibleRules(skipped),
              let .failed(_, skipped):
             return skipped

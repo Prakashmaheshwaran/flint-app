@@ -114,14 +114,14 @@ final class SchedulesViewModel: RuleReadSource {
     func rebaseIdleTimeZone(
         ruleIDs: [String],
         to targetTimeZone: TimeZone = .current,
-        confirmImmediateHardcore: Bool = false
+        confirmation: FlintRuleConfirmation? = nil
     ) -> FlintTimeZoneRebaseOutcome {
         guard !readFailed else { return .unavailable }
         let outcome = controller.rebaseIdleTimeZone(
             ruleIDs: ruleIDs,
             to: targetTimeZone,
             origin: .interactive,
-            confirmImmediateHardcore: confirmImmediateHardcore
+            confirmation: confirmation
         )
         refresh()
         return outcome
@@ -266,11 +266,11 @@ struct RulesView: View {
                     TravelTimeZoneSheet(
                         mismatch: mismatch,
                         editDelayState: editDelayState,
-                        onRebase: { ids, target, confirmImmediateHardcore in
+                        onRebase: { ids, target, confirmation in
                             let outcome = vm.rebaseIdleTimeZone(
                                 ruleIDs: ids,
                                 to: target,
-                                confirmImmediateHardcore: confirmImmediateHardcore
+                                confirmation: confirmation
                             )
                             refresh()
                             return outcome
@@ -2144,9 +2144,6 @@ struct ScheduleEditor: View {
                                 dismiss()
                             }
                         )
-                        if case let .invalid(reason) = flow.result {
-                            UIAccessibility.post(notification: .announcement, argument: reason)
-                        }
                     }
 
                     Text("Cancel this skip above if you want to edit the schedule’s times or turn it off.")

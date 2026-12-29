@@ -346,8 +346,8 @@ final class FlintRuleArbiter {
                 }
                 decisions.append(decision)
                 guard let fingerprint = try? sourceFingerprint(mutation) else { return .unavailable }
-                let activation = occurrence == nil ? mutation.proposed?.previewWindow(at: now, clock: self.env.clock) : nil
-                scopes.append("\(cause.causeID):\(old?.revision ?? 0):\(occurrence?.end.timeIntervalSince1970 ?? 0):\(activation?.start.timeIntervalSince1970 ?? 0):\(activation?.end.timeIntervalSince1970 ?? 0):\(fingerprint)")
+                let activation = occurrence == nil ? (materializedImmediate ?? mutation.proposed?.previewWindow(at: now, clock: self.env.clock)) : nil
+                scopes.append("\(cause.causeID):\(old?.revision ?? 0):\(occurrence?.end.timeIntervalSince1970 ?? 0):\(activation?.start.timeIntervalSince1970 ?? 0):\(activation?.end.timeIntervalSince1970 ?? 0):\(immediateHardcoreStart ? 1 : 0):\(fingerprint)")
                 guard let before = try? source.fingerprint(action: "current", includeName: false) else { return .unavailable }
                 let after: String
                 if let proposed = mutation.proposed {

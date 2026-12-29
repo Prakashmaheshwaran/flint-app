@@ -55,6 +55,9 @@ enum StartFocusConfirmationCopy {
             }
             return "Your Harder wait is finished. Replace the running session with this \(committedMinutes)-minute block?"
         case .hardcoreReplacingAfterHarderWait:
+            if let plan = pomodoroPlan {
+                return "Your Harder wait is finished. Replace the running session with \(plan.rounds) rounds of \(plan.focusMinutes) minutes and planned \(plan.restMinutes)-minute rests (\(plan.totalMinutes) minutes total)? You can’t end a Hardcore block early or skip a rest. It ends on its own, or with your Emergency Pass."
+            }
             return "Your Harder wait is finished. Replace the running session with a \(committedMinutes)-minute Hardcore block? You can’t end a Hardcore block early. It ends on its own, or with your Emergency Pass."
         default:
             if breakLevel == .hardcore {
@@ -223,20 +226,26 @@ struct StartFocusSheet: View {
         }
         .confirmationDialog(
             StartFocusConfirmationCopy.title(for: vm.pendingStartConfirmation, breakLevel: vm.breakLevel),
-            isPresented: $vm.confirmingHardcore,
-            titleVisibility: .visible
-        ) {
-            Button(StartFocusConfirmationCopy.confirmButtonTitle(for: vm.pendingStartConfirmation, breakLevel: vm.breakLevel)) {
-                vm.confirmPendingStart()
+            isPresented: Binding(
+                get: { vm.confirmingHardcore },
+                set: { presented in
+                    if !presented { vm.cancelPendingStartConfirmation() }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: vm.pendingStartConfirmation
+        ) { reason in
+            Button(StartFocusConfirmationCopy.confirmButtonTitle(for: reason, breakLevel: vm.breakLevel)) {
+                vm.confirmPendingStart(reason: reason)
                 if vm.active != nil { onClose() }
             }
             Button("Cancel", role: .cancel) {
                 vm.cancelPendingStartConfirmation()
             }
-        } message: {
+        } message: { reason in
             Text(
                 StartFocusConfirmationCopy.message(
-                    for: vm.pendingStartConfirmation,
+                    for: reason,
                     breakLevel: vm.breakLevel,
                     committedMinutes: vm.committedMinutes,
                     pomodoroPlan: vm.pomodoroPlan

@@ -950,8 +950,8 @@ final class SessionViewModel: ObservableObject {
         pomodoroPlan.map(\.totalMinutes) ?? durationMinutes
     }
 
-    func confirmPendingStart() {
-        let reason = pendingStartConfirmation
+    func confirmPendingStart(reason explicitReason: FlintSessionConfirmationReason? = nil) {
+        let reason = explicitReason ?? pendingStartConfirmation
         pendingStartConfirmation = nil
         confirmingHardcore = false
         switch reason {
