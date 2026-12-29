@@ -251,12 +251,14 @@ enum FlintRuleOccurrenceClock {
                                     ?? targetMidnight.addingTimeInterval(86_400)
                             }
                             let hold = max(0, targetMidnight.timeIntervalSince(wall) - nextDay.duration)
-                            if hold <= 26 * 3600 {
+                            let bridgeStart = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: wall)
+                            if hold <= 26 * 3600, bridgeStart < targetMidnight {
                                 timeline = nextDay.start
                                 metadata.postRebootRealign = .init(
                                     holdRemaining: hold,
                                     bridgeEnd: nextDay.end,
-                                    targetMidnight: targetMidnight
+                                    targetMidnight: targetMidnight,
+                                    bridgeStart: bridgeStart
                                 )
                                 metadata.rebootedInPeriod = false
                             } else {

@@ -109,9 +109,11 @@ public enum FlintRuleDeletionGuard {
                     if let queue = meta.queuedChange, queue.window.end <= timeline { return false }
                     guard let window = rule.occurrence(at: now.wall, clock: clock) else { continue }
                     guard window.isValid, window.contains(timeline) else { return false }
+                    let remaining = window.end.timeIntervalSince(timeline)
+                        + FlintRuleOccurrenceClock.remainingPostRebootHold(for: rule, clock: clock)
                     blockers.append(.init(id: FlintRuleArbiter.causeID(rule, window: window), name: rule.name,
                         phase: rule.kind == .sleep ? "Sleep" : phase,
-                        endsAt: now.wall.addingTimeInterval(window.end.timeIntervalSince(timeline))))
+                        endsAt: now.wall.addingTimeInterval(remaining)))
                 }
                 return true
             }

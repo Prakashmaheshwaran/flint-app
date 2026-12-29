@@ -222,18 +222,12 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     /// the first callback after a missed evening is tomorrow's threshold.
     mutating func prepareWindows(_ now: Date, calendar: Calendar) {
         let old = windows ?? []
-        let effectiveNow: Date
-        if let first = old.first, now < first.day {
-            effectiveNow = first.day
-        } else {
-            effectiveNow = now
-        }
-        guard let period = Self.occurrence(effectiveNow, calendar: calendar) else { return }
+        guard let period = Self.occurrence(now, calendar: calendar) else { return }
         var next: [Window] = []
         for index in 0...3 {
             guard let day = calendar.date(byAdding: .day, value: index, to: period.start),
                   let end = calendar.date(bySettingHour: 22, minute: 30, second: 0, of: day),
-                  end > effectiveNow, end > (wake ?? effectiveNow) else { continue }
+                  end > now, end > (wake ?? now) else { continue }
             if let existing = old.first(where: { $0.day == day && $0.end == end }) {
                 next.append(existing)
             } else {
@@ -401,9 +395,10 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         if let end = disableEstimate(now), now.wall >= end { disable(); return }
         let measured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
         let elapsed = measured.elapsed
+        let sameBootDelta = max(0, elapsed - carried)
         let windowNow = measured.confirmedReboot
             ? now.wall
-            : anchor.wall.addingTimeInterval(elapsed)
+            : anchor.wall.addingTimeInterval(sameBootDelta)
         if cooling {
             prepareWindows(windowNow, calendar: calendar)
             let remaining = Self.cooldown - elapsed
@@ -448,7 +443,8 @@ struct InstagramCycle: Codable, Equatable, Sendable {
             let start = windows?.first?.start ?? windowNow
             let since = max(0, min(elapsed - Self.cooldown, windowNow.timeIntervalSince(start)))
             carried = max(0, since - now.monotonic)
-            anchor = .init(wall: now.wall.addingTimeInterval(-since),
+            let uncarriedSince = since - carried
+            anchor = .init(wall: windowNow.addingTimeInterval(-uncarriedSince),
                            monotonic: max(0, now.monotonic - since), bootID: now.bootID)
             generation = windows?.first?.generation ?? UUID()
         } else {

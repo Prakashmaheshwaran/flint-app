@@ -588,7 +588,10 @@ enum FlintRemovalGuardInventory {
             // different occurrence. Only the persisted accepted window contributes.
             guard let metadata = rule.protection, let window = metadata.occurrence else { continue }
             let timeline = FlintRuleOccurrenceClock.date(for: rule, clock: clock)
-            let end = deadline(max(0, window.end.timeIntervalSince(timeline)), clock: clock)
+            let remainingHold = window.end > timeline
+                ? FlintRuleOccurrenceClock.remainingPostRebootHold(for: rule, clock: clock)
+                : 0
+            let end = deadline(max(0, window.end.timeIntervalSince(timeline)) + remainingHold, clock: clock)
             let anchor = metadata.timeAnchor
             // A reboot fallback is bounded, but a positive remaining interval must first
             // be checkpointed by the owner layer. Re-reading an unpersisted wall fallback
@@ -608,7 +611,8 @@ enum FlintRemovalGuardInventory {
                 registration: activities.contains(rule.activityName) ? .observed : .notObserved,
                 removalGuard: metadata.removalGuard, logicalEnd: end, timeKnown: known,
                 passRecovered: recovering, allFiniteGuard: metadata.allFiniteGuard,
-                hardcoreGeneration: metadata.hardcoreGeneration))
+                hardcoreGeneration: metadata.hardcoreGeneration,
+                postRebootHoldRemaining: remainingHold))
         }
         return true
     }

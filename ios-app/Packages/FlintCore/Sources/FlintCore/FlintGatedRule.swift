@@ -200,9 +200,16 @@ extension FlintGatedRule {
         if let clock, FlintRuleOccurrenceClock.hasDiscontinuity(for: self, clock: clock) {
             carrier = (previewWindow(at: clock.now(), clock: clock) ?? absoluteWindow).map {
                 var displayed = FlintRuleOccurrenceClock.display($0, for: self, clock: clock)
-                if window == nil && absoluteWindow == nil && displayed.start > clock.now()
-                    && occurrence(at: clock.now(), clock: clock) != nil {
-                    displayed.start = clock.now()
+                if window == nil && absoluteWindow == nil && occurrence(at: clock.now(), clock: clock) != nil {
+                    if let realign = protection?.postRebootRealign, realign.isValid,
+                       FlintRuleOccurrenceClock.date(for: self, clock: clock) < realign.bridgeEnd,
+                       let bridgeStart = realign.bridgeStart,
+                       bridgeStart <= FlintSessionAutoClearPlan.wholeSecond(atOrAfter: clock.now()),
+                       bridgeStart < displayed.end {
+                        displayed.start = min(displayed.start, bridgeStart)
+                    } else if displayed.start > clock.now() {
+                        displayed.start = min(displayed.start, protection?.timeAnchor?.wall ?? clock.now())
+                    }
                 }
                 return displayed
             }

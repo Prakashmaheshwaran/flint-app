@@ -21,20 +21,20 @@ public enum FlintUsageClockMath {
               now.monotonic.isFinite, now.monotonic >= 0 else {
             return .init(elapsed: carried.isFinite ? max(0, carried) : 0, confirmedReboot: false)
         }
+        if let oldBoot = anchor.bootID, !FlintClock.isValidBootID(oldBoot) {
+            return .init(elapsed: carried, confirmedReboot: false)
+        }
+        if let newBoot = now.bootID, !FlintClock.isValidBootID(newBoot) {
+            return .init(elapsed: carried, confirmedReboot: false)
+        }
         if let sameBoot = anchor.elapsed(until: now) {
             return .init(elapsed: carried + max(0, sameBoot), confirmedReboot: false)
         }
         if now.monotonic < anchor.monotonic {
             // Same real kernel boot UUID with monotonic regression (corrupt future anchor)
-            // or malformed/empty boot IDs must fail conservatively rather than trusting wall time.
+            // must fail conservatively rather than trusting wall time.
             if let oldBoot = anchor.bootID, let newBoot = now.bootID,
                oldBoot == newBoot, !FlintClock.isFallbackBootID(oldBoot) {
-                return .init(elapsed: carried, confirmedReboot: false)
-            }
-            if let oldBoot = anchor.bootID, !FlintClock.isValidBootID(oldBoot) {
-                return .init(elapsed: carried, confirmedReboot: false)
-            }
-            if let newBoot = now.bootID, !FlintClock.isValidBootID(newBoot) {
                 return .init(elapsed: carried, confirmedReboot: false)
             }
             return .init(elapsed: carried + max(0, now.wall.timeIntervalSince(anchor.wall)), confirmedReboot: true)
@@ -496,13 +496,17 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
             // so real usage accumulated before a delayed callback is still credited.
             let eligibleSince: TimeInterval
             if let windowStart = meterWindowStart {
-                eligibleSince = max(0, min(overdue, now.wall.timeIntervalSince(windowStart)))
+                let trustedWall = (measured.confirmedReboot || !hasMonotonicContinuity)
+                    ? now.wall
+                    : anchor.wall.addingTimeInterval(max(0, measured.elapsed - carried))
+                eligibleSince = max(0, min(overdue, trustedWall.timeIntervalSince(windowStart)))
             } else {
                 eligibleSince = overdue
             }
             carried = max(0, eligibleSince - now.monotonic)
+            let uncarriedEligible = eligibleSince - carried
             anchor = FlintLedgerInstant(
-                wall: now.wall.addingTimeInterval(-eligibleSince),
+                wall: now.wall.addingTimeInterval(-uncarriedEligible),
                 monotonic: max(0, now.monotonic - eligibleSince),
                 bootID: now.bootID
             )

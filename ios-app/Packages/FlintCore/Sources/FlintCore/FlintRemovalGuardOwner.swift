@@ -35,9 +35,14 @@ public struct FlintRemovalGuardOwner: Equatable, Sendable {
     /// true only after durable pass recovery covers this owner; nil means unavailable
     /// pass state. Include rule occurrences starting inside the recovery window (§6).
     public let passRecovered: Bool?
+    /// Bounded monotonic hold remaining during an active `PostRebootRealign` midnight bridge
+    /// (`<= 26h`, CORE-P2-1). Zero for all ordinary occurrences so the 26h sanity cap stays strict.
+    public let postRebootHoldRemaining: TimeInterval
 
     public init(cause: FlintCauseState?, registration: Registration, removalGuard: Bool?,
-                logicalEnd: FlintLedgerInstant?, timeKnown: Bool, passRecovered: Bool?, allFiniteGuard: UUID? = nil, hardcoreGeneration: UUID? = nil) {
+                logicalEnd: FlintLedgerInstant?, timeKnown: Bool, passRecovered: Bool?,
+                allFiniteGuard: UUID? = nil, hardcoreGeneration: UUID? = nil,
+                postRebootHoldRemaining: TimeInterval = 0) {
         self.hardcoreGeneration = hardcoreGeneration
         self.allFiniteGuard = allFiniteGuard
         self.cause = cause
@@ -46,5 +51,6 @@ public struct FlintRemovalGuardOwner: Equatable, Sendable {
         self.logicalEnd = logicalEnd
         self.timeKnown = timeKnown
         self.passRecovered = passRecovered
+        self.postRebootHoldRemaining = postRebootHoldRemaining
     }
 }

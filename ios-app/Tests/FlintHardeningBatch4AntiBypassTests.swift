@@ -668,6 +668,33 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
             let r = FlintUsageClockMath.elapsed(from: corruptAnchor, carried: 45, to: badNow)
             XCTAssertFalse(r.confirmedReboot)
             XCTAssertEqual(r.elapsed, 45)
+
+            // B4-P2-1: Malformed/empty boot IDs must ALSO fail closed when now.monotonic >= anchor.monotonic
+            // (on now, on anchor, or when both carry the same malformed boot ID).
+            let validAnchor = FlintLedgerInstant(wall: t0, monotonic: 1_000, bootID: "real-uuid-A")
+            let forwardBadNow = FlintLedgerInstant(wall: t0.addingTimeInterval(4_000), monotonic: 5_000, bootID: badBoot)
+            let rNow = FlintUsageClockMath.elapsed(from: validAnchor, carried: 45, to: forwardBadNow)
+            XCTAssertFalse(rNow.confirmedReboot, "B4-P2-1: bad now.bootID=\(badBoot) must not confirm reboot")
+            XCTAssertEqual(rNow.elapsed, 45, "B4-P2-1: bad now.bootID=\(badBoot) must not leak monotonic delta")
+
+            let badAnchor = FlintLedgerInstant(wall: t0, monotonic: 1_000, bootID: badBoot)
+            let forwardValidNow = FlintLedgerInstant(wall: t0.addingTimeInterval(4_000), monotonic: 5_000, bootID: "real-uuid-A")
+            let rAnchor = FlintUsageClockMath.elapsed(from: badAnchor, carried: 45, to: forwardValidNow)
+            XCTAssertFalse(rAnchor.confirmedReboot, "B4-P2-1: bad anchor.bootID=\(badBoot) must not confirm reboot")
+            XCTAssertEqual(rAnchor.elapsed, 45, "B4-P2-1: bad anchor.bootID=\(badBoot) must not leak monotonic delta")
+
+            let rBoth = FlintUsageClockMath.elapsed(from: badAnchor, carried: 45, to: forwardBadNow)
+            XCTAssertFalse(rBoth.confirmedReboot, "B4-P2-1: matching bad bootID=\(badBoot) must not confirm reboot")
+            XCTAssertEqual(rBoth.elapsed, 45, "B4-P2-1: matching bad bootID=\(badBoot) must not leak monotonic delta")
+        }
+
+        // Missing boot identity (nil) still preserves monotonic delta when now.monotonic >= anchor.monotonic.
+        do {
+            let nilAnchor = FlintLedgerInstant(wall: t0, monotonic: 1_000, bootID: nil)
+            let nilNow = FlintLedgerInstant(wall: t0.addingTimeInterval(4_000), monotonic: 5_000, bootID: nil)
+            let rNil = FlintUsageClockMath.elapsed(from: nilAnchor, carried: 45, to: nilNow)
+            XCTAssertFalse(rNil.confirmedReboot)
+            XCTAssertEqual(rNil.elapsed, 4_045)
         }
 
         // Real reboot (different real boot UUIDs, or boottime: with monotonic reset) STILL confirms reboot.
@@ -752,5 +779,416 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
                 XCTAssertEqual(matured.breakLevel, .easy)
             }
         }
+    }
+
+    // MARK: - Batch 4 v2 Blocker Regressions (B4-P1-1..4, B4-P2-1..3)
+
+    /// B4-P1-1 + B4-P2-2: During `PostRebootRealign`, `bridgeStart` anchors `displayed.start`
+    /// immutably so `FlintLimitsController.reload()` performs 0 re-registrations (no usage wipe),
+    /// `FlintRemovalGuard` stays `.deny`, and both Removal Guard & Deletion Guard include
+    /// `remainingPostRebootHold` in `logicalEnd` / `endsAt`.
+    func testB4_P1_1_And_P2_2_PostRebootRealignStableScheduleRemovalGuardAndEndTimes() throws {
+        // 1. Backward-compatible PostRebootRealign JSON decode without `bridgeStart`, plus validation.
+        do {
+            let legacyRealignJSON = """
+            {
+              "holdRemaining": 57300,
+              "bridgeEnd": 820281600,
+              "targetMidnight": 820368000
+            }
+            """.data(using: .utf8)!
+            let decoded = try JSONDecoder().decode(FlintRuleProtection.PostRebootRealign.self, from: legacyRealignJSON)
+            XCTAssertNil(decoded.bridgeStart)
+            XCTAssertTrue(decoded.isValid)
+
+            let invalidStart = FlintRuleProtection.PostRebootRealign(
+                holdRemaining: 3_600,
+                bridgeEnd: ISO8601DateFormatter().date(from: "2026-12-30T00:00:00Z")!,
+                targetMidnight: ISO8601DateFormatter().date(from: "2026-12-31T00:00:00Z")!,
+                bridgeStart: ISO8601DateFormatter().date(from: "2026-12-31T00:00:00Z")!
+            )
+            XCTAssertFalse(invalidStart.isValid)
+        }
+
+        // 2. Full reload() + RemovalGuard + DeletionGuard verification across hold & bridge day.
+        let h = try RuleHarness(); defer { h.clean() }
+        let day1At10 = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00Z")!
+        h.now = day1At10
+        h.monotonic = 1_000
+        h.boot = "boot-1"
+
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [try fictionalRuleToken("b4-p1-1-limit")]
+
+        let hcConsentID = UUID()
+        let allFiniteConsentID = UUID()
+        var rule = FlintLimitRule(
+            id: "lim-b4-bridge", name: "Bridge Limit", thresholdMinutes: 15,
+            selection: selection, breakLevel: .hardcore,
+            protection: .init(timeZoneID: "UTC")
+        )
+        rule.protection?.removalGuard = true
+        rule.protection?.hardcoreGeneration = hcConsentID
+        rule.protection?.allFiniteGuard = allFiniteConsentID
+        let installed = h.install(rule)
+        h.center.held[.init(installed.activityName)] = installed.registration(clock: h.clock)
+
+        // 8h reboot: Dec 28 10:00Z -> Dec 28 18:00Z (boot-2, mono=10).
+        h.now = day1At10.addingTimeInterval(8 * 3600)
+        h.monotonic = 10
+        h.boot = "boot-2"
+        let afterReboot = try XCTUnwrap(h.environment.observedRules(FlintLimitRule.self)?.first)
+        h.center.held[.init(afterReboot.activityName)] = afterReboot.registration(clock: h.clock)
+
+        // 14h05m monotonic uptime on boot-2 -> Dec 29 08:05:00Z (Day 1 ends; PostRebootRealign starts).
+        h.advance(14 * 3600 + 300)
+        let bridgeT0 = h.now
+        let expectedMidnight = ISO8601DateFormatter().date(from: "2026-12-31T00:00:00Z")!
+
+        // Configure capture closures so Day 2 freeze retains both removalGuard and allFiniteGuard.
+        let hcPref = FlintRemovalGuardPreference.Store(defaults: h.defaults, key: FlintRemovalGuardPreference.key)
+        try hcPref.save(.init(enabled: true, disclosedAt: day1At10, disclosureVersion: 1, consentID: hcConsentID))
+        let allFinitePref = FlintRemovalGuardPreference.Store(defaults: h.defaults, key: FlintRemovalGuardPreference.allActiveBlocksKey)
+        try allFinitePref.save(.init(enabled: true, disclosedAt: day1At10, disclosureVersion: 1, consentID: allFiniteConsentID))
+
+        let controller = FlintLimitsController(environment: h.environment)
+        controller.reload()
+
+        let atBridgeStart = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        let realignT0 = try XCTUnwrap(atBridgeStart.protection?.postRebootRealign)
+        XCTAssertEqual(realignT0.bridgeStart, bridgeT0)
+        XCTAssertEqual(realignT0.targetMidnight, expectedMidnight)
+        let initialBridgeSchedule = try XCTUnwrap(h.center.held[.init(atBridgeStart.activityName)]?.schedule)
+        let startsAfterBridgeInit = h.center.starts.count
+
+        // Advance 14 minutes into PostRebootRealign hold (Dec 29 08:19:00Z):
+        // reload() MUST produce the exact same DeviceActivitySchedule (0 re-registrations!).
+        h.advance(14 * 60)
+        controller.reload()
+        XCTAssertEqual(h.center.starts.count, startsAfterBridgeInit,
+                       "B4-P1-1: FlintLimitsController.reload() 14m into PostRebootRealign must not re-register or wipe usage")
+        let scheduleAt14m = try XCTUnwrap(h.center.held[.init(atBridgeStart.activityName)]?.schedule)
+        XCTAssertTrue(FlintActivityDefinition.schedulesMatch(scheduleAt14m, initialBridgeSchedule),
+                      "B4-P1-1: bridge DeviceActivitySchedule must remain identical at T+14m")
+
+        // Advance 1 more second (08:19:01Z) and verify Removal Guard & Deletion Guard.
+        h.advance(1)
+        let reloaded14m = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        XCTAssertTrue(
+            FlintActivityDefinition.schedulesMatch(reloaded14m.registration(clock: h.clock).schedule, initialBridgeSchedule),
+            "B4-P1-1: schedule must not shift second-by-second during hold"
+        )
+
+        let sessionStore = FlintGroupStore(projectionDefaults: h.defaults)
+        let owners = try XCTUnwrap(FlintRemovalGuardInventory.load(
+            environment: h.environment,
+            store: sessionStore,
+            clock: h.clock
+        ))
+        XCTAssertEqual(owners.count, 1)
+        XCTAssertEqual(owners.first?.registration, .observed, "B4-P1-1: Removal Guard must stay .observed (not .pendingRepair)")
+        XCTAssertEqual(FlintRemovalGuard.decide(owners: owners, clock: h.clock), .deny,
+                       "B4-P1-1: FlintRemovalGuard.decide must stay .deny throughout hold")
+        if case let .deferUntil(deferredUntil) = FlintRemovalGuard.decidePreferenceChange(to: false, owners: owners, clock: h.clock) {
+            XCTAssertEqual(deferredUntil.timeIntervalSince(expectedMidnight), 0, accuracy: 1.0,
+                           "B4-P2-2: Removal Guard preference deferral must match true bridge end")
+        } else {
+            XCTFail("B4-P2-2: expected Removal Guard preference deferral until Dec 31 00:00Z")
+        }
+        XCTAssertEqual(
+            try XCTUnwrap(owners.first?.logicalEnd?.wall).timeIntervalSince(expectedMidnight),
+            0,
+            accuracy: 1.0,
+            "B4-P2-2: FlintRemovalGuard logicalEnd must include remainingPostRebootHold"
+        )
+
+        let deletionState = FlintRuleDeletionGuard.locked(h.environment)
+        guard case let .blocked(blockers, nextOpportunity, hasOpenEnded) = deletionState else {
+            return XCTFail("B4-P2-2: expected Deletion Guard .blocked during PostRebootRealign, got \(deletionState)")
+        }
+        XCTAssertFalse(hasOpenEnded)
+        XCTAssertEqual(blockers.count, 1)
+        XCTAssertEqual(try XCTUnwrap(blockers.first?.endsAt).timeIntervalSince(expectedMidnight), 0, accuracy: 1.0,
+                       "B4-P2-2: Deletion Guard blocker endsAt must include remainingPostRebootHold")
+        XCTAssertEqual(try XCTUnwrap(nextOpportunity).timeIntervalSince(expectedMidnight), 0, accuracy: 1.0,
+                       "B4-P2-2: Deletion Guard nextOpportunity must include remainingPostRebootHold")
+
+        // Also verify schedule stays identical AFTER holdRemaining reaches 0 during the bridge day (T0 + 20h = Dec 30 04:05:00Z).
+        h.advance(20 * 3600 - 14 * 60 - 1)
+        controller.reload()
+        XCTAssertEqual(h.center.starts.count, startsAfterBridgeInit,
+                       "B4-P1-1: bridge schedule must remain identical across hold-to-bridge-day transition")
+    }
+
+    /// B4-P1-2: `InstagramCycle.advance` must not double-count `carried` in `windowNow` after
+    /// a reboot or an iOS 27 `boottime:` 1s NTP tick during cooldown (evicting today's evening meter).
+    func testB4_P1_2_InstagramRebootAndNTPTickDoNotDoubleCountCarriedOrEvictEveningWindow() throws {
+        let cal = makeCalendar(.gregorian, tzID: "UTC")
+        let tokenData = try JSONEncoder().encode(try fictionalRuleToken("ig-b4-p1-2") as ApplicationToken)
+        let todayEnd = ISO8601DateFormatter().date(from: "2026-12-28T22:30:00Z")!
+
+        // Scenario C1: Confirmed reboot 24m into 25m cooldown (21:45Z -> reboot at 22:09Z with 1m left).
+        do {
+            let start = ISO8601DateFormatter().date(from: "2026-12-28T21:40:00Z")!
+            let t0 = FlintLedgerInstant(wall: start, monotonic: 1_000, bootID: "boot-1")
+            var cycle = InstagramCycle(token: tokenData, now: t0, calendar: cal)
+            cycle.installing = false
+
+            // 5m05s usage -> enters 25m cooldown at 21:45:05Z (wake = 22:10:05Z; evening meter [22:10:05Z, 22:30:00Z]).
+            let trig = FlintLedgerInstant(wall: start.addingTimeInterval(305), monotonic: 1_305, bootID: "boot-1")
+            cycle.advance(trig, calendar: cal, activity: cycle.meter, threshold: cycle.event)
+            XCTAssertTrue(cycle.cooling)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd)
+
+            // Reboot at 22:09:05Z (24m elapsed -> carried = 1440, 1m remaining).
+            let reboot = FlintLedgerInstant(wall: trig.wall.addingTimeInterval(24 * 60), monotonic: 50, bootID: "boot-2")
+            cycle.advance(reboot, calendar: cal)
+            XCTAssertTrue(cycle.cooling)
+            XCTAssertEqual(cycle.carried, 1_440, accuracy: 0.5)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd)
+
+            // 30s later on boot-2 (22:09:35Z, 30s left): MUST NOT double-count carried (1440s) and evict today!
+            let plus30 = FlintLedgerInstant(wall: reboot.wall.addingTimeInterval(30), monotonic: 80, bootID: "boot-2")
+            cycle.advance(plus30, calendar: cal)
+            XCTAssertTrue(cycle.cooling)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd,
+                           "B4-P1-2: C1 reboot during cooldown must not double-count carried and evict today's evening window")
+
+            // 30s later (22:10:05Z, cooldown finishes): today's [22:10:05Z, 22:30:00Z] window MUST remain active!
+            let cdDone = FlintLedgerInstant(wall: reboot.wall.addingTimeInterval(60), monotonic: 110, bootID: "boot-2")
+            cycle.advance(cdDone, calendar: cal)
+            XCTAssertFalse(cycle.cooling)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd,
+                           "B4-P1-2: C1 evening window must survive cooldown completion after reboot")
+
+            // 5m05s evening usage triggers next cooldown cleanly.
+            let eveningTrig = FlintLedgerInstant(wall: cdDone.wall.addingTimeInterval(305), monotonic: 415, bootID: "boot-2")
+            cycle.advance(eveningTrig, calendar: cal, activity: cycle.meter, threshold: cycle.event)
+            XCTAssertTrue(cycle.cooling)
+        }
+
+        // Scenario C2: iOS 27 1s NTP tick during cooldown (24m into cooldown -> 22:06Z with 24m daytime left).
+        do {
+            let start = ISO8601DateFormatter().date(from: "2026-12-28T21:36:00Z")!
+            let t0 = FlintLedgerInstant(wall: start, monotonic: 1_000, bootID: "boottime:1798490000")
+            var cycle = InstagramCycle(token: tokenData, now: t0, calendar: cal)
+            cycle.installing = false
+
+            let trig = FlintLedgerInstant(wall: start.addingTimeInterval(300), monotonic: 1_300, bootID: "boottime:1798490000")
+            cycle.advance(trig, calendar: cal, activity: cycle.meter, threshold: cycle.event)
+            XCTAssertTrue(cycle.cooling)
+
+            // 24m later with 1s boottime: NTP tick (22:05:00Z): re-anchors anchor = now, carried = 1440.
+            let ntpTick = FlintLedgerInstant(
+                wall: trig.wall.addingTimeInterval(24 * 60),
+                monotonic: 1_300 + 24 * 60,
+                bootID: "boottime:1798490001"
+            )
+            cycle.advance(ntpTick, calendar: cal)
+            XCTAssertTrue(cycle.cooling)
+            XCTAssertEqual(cycle.carried, 1_440, accuracy: 0.5)
+
+            // 1m later (22:06:00Z, 24m daytime still left until 22:30:00Z): cooldown finishes, today MUST NOT be evicted!
+            let afterCooldown = FlintLedgerInstant(
+                wall: ntpTick.wall.addingTimeInterval(60),
+                monotonic: ntpTick.monotonic + 60,
+                bootID: "boottime:1798490001"
+            )
+            cycle.advance(afterCooldown, calendar: cal)
+            XCTAssertFalse(cycle.cooling)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd,
+                           "B4-P1-2: C2 iOS 27 1s NTP tick during cooldown must not evict today's remaining 24m evening window")
+        }
+
+        // Scenario C3: Post-reboot cooldown end with `since > now.monotonic` (`carried > 0` after cooldown).
+        do {
+            let start = ISO8601DateFormatter().date(from: "2026-12-28T21:30:00Z")!
+            let t0 = FlintLedgerInstant(wall: start, monotonic: 5_000, bootID: "boot-1")
+            var cycle = InstagramCycle(token: tokenData, now: t0, calendar: cal)
+            cycle.installing = false
+
+            let trig = FlintLedgerInstant(wall: start.addingTimeInterval(300), monotonic: 5_300, bootID: "boot-1")
+            cycle.advance(trig, calendar: cal, activity: cycle.meter, threshold: cycle.event)
+            XCTAssertTrue(cycle.cooling)
+
+            // Reboot finishes cooldown 10m overdue (22:10:00Z) with small now.monotonic = 10 -> carried = 590.
+            let rebootOverdue = FlintLedgerInstant(
+                wall: trig.wall.addingTimeInterval(35 * 60),
+                monotonic: 10,
+                bootID: "boot-2"
+            )
+            cycle.advance(rebootOverdue, calendar: cal)
+            XCTAssertFalse(cycle.cooling)
+            XCTAssertEqual(cycle.carried, 590, accuracy: 0.5)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd)
+
+            // 60s later on boot-2 (22:11:00Z, 19m daytime left): MUST NOT double-count carried=590s!
+            let plus60 = FlintLedgerInstant(wall: rebootOverdue.wall.addingTimeInterval(60), monotonic: 70, bootID: "boot-2")
+            cycle.advance(plus60, calendar: cal)
+            XCTAssertEqual(cycle.windows?.first?.end, todayEnd,
+                           "B4-P1-2: C3 post-cooldown carried anchor must not double-count carried on next advance")
+        }
+    }
+
+    /// B4-P1-3: Eastbound timezone travel (NYC 01:00 EST -> Tokyo 15:01 JST) must NOT clamp
+    /// `effectiveNow` to NYC's future `old.first.day` and skip 7.5h of Tokyo daytime metering.
+    func testB4_P1_3_InstagramEastboundTravelNYCToTokyoPreservesAfternoonDaytimeMeter() throws {
+        let nycCal = makeCalendar(.gregorian, tzID: "America/New_York")
+        let tokyoCal = makeCalendar(.gregorian, tzID: "Asia/Tokyo")
+        let tokenData = try JSONEncoder().encode(try fictionalRuleToken("ig-b4-p1-3") as ApplicationToken)
+
+        // 2026-12-28 01:00:00 EST == 2026-12-28 06:00:00Z; old.first.day = Dec 28 11:00 EST (16:00:00Z).
+        let nycWall = ISO8601DateFormatter().date(from: "2026-12-28T06:00:00Z")!
+        let nycInstant = FlintLedgerInstant(wall: nycWall, monotonic: 2_000, bootID: "boot-1")
+        var cycle = InstagramCycle(token: tokenData, now: nycInstant, calendar: nycCal)
+        cycle.installing = false
+        XCTAssertEqual(cycle.windows?.first?.day, ISO8601DateFormatter().date(from: "2026-12-28T16:00:00Z")!)
+
+        // Arrive in Tokyo at 2026-12-28 06:01:00Z == 2026-12-28 15:01:00 JST (7h29m left until 22:30 JST = 13:30:00Z).
+        let tokyoInstant = FlintLedgerInstant(wall: nycWall.addingTimeInterval(60), monotonic: 2_060, bootID: "boot-1")
+        cycle.advance(tokyoInstant, calendar: tokyoCal)
+
+        let expectedTokyoStart = ISO8601DateFormatter().date(from: "2026-12-28T02:00:00Z")! // 11:00 JST
+        let expectedTokyoEnd = ISO8601DateFormatter().date(from: "2026-12-28T13:30:00Z")!   // 22:30 JST
+        XCTAssertEqual(cycle.windows?.first?.day, expectedTokyoStart,
+                       "B4-P1-3: eastbound travel must meter today's Tokyo daytime instead of jumping to tomorrow")
+        XCTAssertEqual(cycle.windows?.first?.end, expectedTokyoEnd,
+                       "B4-P1-3: eastbound travel must keep today's 22:30 JST daytime end")
+
+        // 5m05s of Tokyo afternoon usage triggers cooldown cleanly.
+        let tokyoTrig = FlintLedgerInstant(wall: tokyoInstant.wall.addingTimeInterval(305), monotonic: 2_365, bootID: "boot-1")
+        cycle.advance(tokyoTrig, calendar: tokyoCal, activity: cycle.meter, threshold: cycle.event)
+        XCTAssertTrue(cycle.cooling, "B4-P1-3: Tokyo afternoon 5m threshold must enter cooldown")
+    }
+
+    /// B4-P1-4: Post-cooldown backward wall jump (`-15m`) must NOT clip `eligibleSince` against
+    /// raw `now.wall` and bypass a direct successor threshold callback (`cooling == false`).
+    func testB4_P1_4_UsageCooldownPostCooldownBackwardWallJumpCannotBypassSuccessorThreshold() throws {
+        let cal = makeCalendar(.gregorian, tzID: "UTC")
+        let t0 = ISO8601DateFormatter().date(from: "2026-12-28T12:00:00Z")!
+        let selData = try makeSelection("cd-b4-p1-4")
+
+        // Case 1: Direct successor threshold after 30m cooldown + 11m monotonic usage with -15m wall jump.
+        do {
+            let startInstant = FlintLedgerInstant(wall: t0, monotonic: 1_000, bootID: "boot-1")
+            var rule = FlintUsageCooldownRule(
+                id: "cdb4p14", name: "Social", selectionData: selData,
+                usageMinutes: 10, cooldownMinutes: 30, enabled: true, now: startInstant
+            )
+            rule.cooling = true
+            rule.anchor = startInstant
+            rule.carried = 0
+            rule.cooldownEnd = t0.addingTimeInterval(30 * 60)
+            rule.meterWindowStart = t0.addingTimeInterval(30 * 60)
+            rule.meterWindowEnd = t0.addingTimeInterval(30 * 60 + FlintUsageCooldownRule.postCooldownWindowSpan)
+            rule.usageRegistered = true
+
+            // Total monotonic elapsed = 41m (30m cooldown + 11m post-cooldown usage),
+            // while wall jumped back -15m to 12:26:00Z (< meterWindowStart 12:30:00Z).
+            let jumpedBack = FlintLedgerInstant(
+                wall: t0.addingTimeInterval(41 * 60 - 15 * 60),
+                monotonic: 1_000 + 41 * 60,
+                bootID: "boot-1"
+            )
+            let changed = rule.advance(at: jumpedBack, calendar: cal, activity: rule.meterActivity, event: rule.thresholdEvent)
+            XCTAssertTrue(changed)
+            XCTAssertTrue(rule.cooling, "B4-P1-4: -15m backward wall jump must not bypass direct successor threshold callback")
+        }
+
+        // Case 2: Same -15m wall jump when `carried > 0` after an NTP tick during cooldown (no double-count).
+        do {
+            let ntpAnchor = FlintLedgerInstant(wall: t0.addingTimeInterval(20 * 60), monotonic: 2_200, bootID: "boottime:1798490001")
+            var rule = FlintUsageCooldownRule(
+                id: "cdb4p14c", name: "Social", selectionData: selData,
+                usageMinutes: 10, cooldownMinutes: 30, enabled: true, now: ntpAnchor
+            )
+            rule.cooling = true
+            rule.anchor = ntpAnchor
+            rule.carried = 20 * 60
+            rule.cooldownEnd = t0.addingTimeInterval(30 * 60)
+            rule.meterWindowStart = t0.addingTimeInterval(30 * 60)
+            rule.meterWindowEnd = t0.addingTimeInterval(30 * 60 + FlintUsageCooldownRule.postCooldownWindowSpan)
+            rule.usageRegistered = true
+
+            // 21m further monotonic elapsed (total 41m: 10m left of cooldown + 11m post-cooldown usage),
+            // wall jumped back -15m to 12:26:00Z.
+            let jumpedBack = FlintLedgerInstant(
+                wall: t0.addingTimeInterval(41 * 60 - 15 * 60),
+                monotonic: 2_200 + 21 * 60,
+                bootID: "boottime:1798489101"
+            )
+            let changed = rule.advance(at: jumpedBack, calendar: cal, activity: rule.meterActivity, event: rule.thresholdEvent)
+            XCTAssertTrue(changed)
+            XCTAssertTrue(rule.cooling, "B4-P1-4: -15m backward wall jump with carried > 0 must not bypass successor threshold")
+        }
+    }
+
+    /// B4-P2-3: `FlintRuleArbiter.applyQueued` must preserve `rebootedInPeriod` and
+    /// `postRebootRealign` alongside `timeAnchor` so maturing a queued edit never leaves a
+    /// daily limit permanently stuck on finite one-shot carriers.
+    func testB4_P2_3_ApplyQueuedPreservesPostRebootRealignmentState() throws {
+        let h = try RuleHarness(); defer { h.clean() }
+        let day1At10 = ISO8601DateFormatter().date(from: "2026-12-28T10:00:00Z")!
+        h.now = day1At10
+        h.monotonic = 1_000
+        h.boot = "boot-1"
+
+        var selection = FamilyActivitySelection()
+        selection.applicationTokens = [try fictionalRuleToken("b4-p2-3-limit")]
+        let installed = h.install(FlintLimitRule(
+            id: "lim-queued-reboot", name: "Daily Limit", thresholdMinutes: 15,
+            selection: selection, breakLevel: .hardcore,
+            protection: .init(timeZoneID: "UTC")
+        ))
+
+        // Queue a weakening edit (15m -> 30m) for Day 2 BEFORE reboot (snapshot has rebootedInPeriod == false).
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+        var weakened = installed
+        weakened.thresholdMinutes = 30
+        guard case let .deferRequired(ticket, _) = arbiter.upsert(weakened, confirmation: nil, origin: .interactive) else {
+            return XCTFail("Expected deferRequired when weakening active Hardcore daily limit")
+        }
+        guard case .queued = arbiter.upsert(weakened, confirmation: ticket, origin: .interactive) else {
+            return XCTFail("Expected confirmed weakening edit to queue for next occurrence")
+        }
+
+        // 8h reboot: Dec 28 10:00Z -> Dec 28 18:00Z (boot-2, mono=10).
+        h.now = day1At10.addingTimeInterval(8 * 3600)
+        h.monotonic = 10
+        h.boot = "boot-2"
+        let afterReboot = try XCTUnwrap(h.environment.observedRules(FlintLimitRule.self)?.first)
+        XCTAssertEqual(afterReboot.protection?.rebootedInPeriod, true)
+        XCTAssertNotNil(afterReboot.protection?.queuedChange)
+
+        // Advance 14h05m monotonically (wall = Dec 29 08:05Z, timeline = Dec 29 00:05Z >= queue.window.end).
+        h.advance(14 * 3600 + 300)
+        XCTAssertTrue(arbiter.applyQueued(FlintLimitRule.self))
+
+        let afterQueued = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        XCTAssertEqual(afterQueued.thresholdMinutes, 30, "Queued edit must apply cleanly")
+        XCTAssertNil(afterQueued.protection?.queuedChange)
+        XCTAssertEqual(afterQueued.protection?.rebootedInPeriod, true,
+                       "B4-P2-3: applyQueued must preserve rebootedInPeriod so post-reboot realignment still runs")
+
+        // Finish Day 2 monotonically (23h55m -> Dec 30 08:00Z): PostRebootRealign MUST start!
+        h.advance(23 * 3600 + 55 * 60)
+        let monitor = FlintRuleMonitor(environment: h.environment)
+        _ = monitor.handle(.end, activity: afterQueued.activityName)
+
+        let bridgeRule = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        let realign = try XCTUnwrap(bridgeRule.protection?.postRebootRealign,
+                                    "B4-P2-3: post-reboot realignment bridge must start after Day 2 completes")
+        let expectedMidnight = ISO8601DateFormatter().date(from: "2027-01-01T00:00:00Z")!
+        XCTAssertEqual(realign.targetMidnight, expectedMidnight)
+
+        // Complete the bridge (40h -> Jan 1 00:00Z): repeating 00:00->23:59:59 carrier MUST be restored!
+        h.advance(40 * 3600)
+        _ = monitor.handle(.end, activity: bridgeRule.activityName)
+
+        let restored = try XCTUnwrap(h.load(FlintLimitRule.self).first)
+        XCTAssertNil(restored.protection?.postRebootRealign)
+        XCTAssertFalse(restored.protection?.rebootedInPeriod ?? true)
+        XCTAssertTrue(restored.registration(clock: h.clock).schedule.repeats,
+                      "B4-P2-3: repeating 00:00->23:59:59 carrier must be restored after queued edit + bridge")
     }
 }

@@ -64,7 +64,10 @@ public enum FlintRemovalGuard {
     private static func isReadable(_ owner: FlintRemovalGuardOwner) -> Bool {
         guard let cause = owner.cause, !cause.causeID.isEmpty, !cause.occurrenceID.isEmpty,
               cause.revision >= 0, owner.registration != .unavailable,
-              owner.passRecovered != nil else { return false }
+              owner.passRecovered != nil,
+              owner.postRebootHoldRemaining.isFinite,
+              owner.postRebootHoldRemaining >= 0,
+              owner.postRebootHoldRemaining <= FlintProtectionConstants.maximumOccurrenceDuration else { return false }
         if let end = cause.end, !end.timeIntervalSince1970.isFinite { return false }
         if let end = owner.logicalEnd {
             guard end.wall.timeIntervalSince1970.isFinite, end.monotonic.isFinite,
@@ -84,7 +87,8 @@ public enum FlintRemovalGuard {
         guard let boot = now.bootID, !boot.isEmpty,
               Self.isSameBootDeadline(end, at: now, currentBoot: boot) else { return .uncertain }
         let seconds = max(0, end.monotonic - now.monotonic)
-        guard seconds <= FlintProtectionConstants.maximumOccurrenceDuration else { return .unavailable }
+        let maxRemaining = FlintProtectionConstants.maximumOccurrenceDuration + owner.postRebootHoldRemaining
+        guard seconds <= maxRemaining else { return .unavailable }
         return .known(seconds)
     }
 

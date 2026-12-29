@@ -46,17 +46,32 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
         public var holdRemaining: TimeInterval
         public var bridgeEnd: Date
         public var targetMidnight: Date
+        public var bridgeStart: Date?
 
-        public init(holdRemaining: TimeInterval, bridgeEnd: Date, targetMidnight: Date) {
+        public init(holdRemaining: TimeInterval, bridgeEnd: Date, targetMidnight: Date, bridgeStart: Date? = nil) {
             self.holdRemaining = holdRemaining
             self.bridgeEnd = bridgeEnd
             self.targetMidnight = targetMidnight
+            self.bridgeStart = bridgeStart
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case holdRemaining, bridgeEnd, targetMidnight, bridgeStart
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            holdRemaining = try values.decode(TimeInterval.self, forKey: .holdRemaining)
+            bridgeEnd = try values.decode(Date.self, forKey: .bridgeEnd)
+            targetMidnight = try values.decode(Date.self, forKey: .targetMidnight)
+            bridgeStart = try values.decodeIfPresent(Date.self, forKey: .bridgeStart)
         }
 
         var isValid: Bool {
             holdRemaining.isFinite && holdRemaining >= 0 && holdRemaining <= 26 * 3600
                 && bridgeEnd >= .distantPast && bridgeEnd <= .distantFuture
                 && targetMidnight >= bridgeEnd && targetMidnight <= .distantFuture
+                && (bridgeStart.map { $0 >= .distantPast && $0 < targetMidnight } ?? true)
         }
     }
 

@@ -868,6 +868,8 @@ final class FlintRuleArbiter {
                       next.protection?.queuedChange == nil,
                       (try? next.fingerprint(action: queue.action.rawValue)) == queue.fingerprint else { return failed() }
                 next.protection?.timeAnchor = old.protection?.timeAnchor
+                next.protection?.rebootedInPeriod = old.protection?.rebootedInPeriod ?? false
+                next.protection?.postRebootRealign = old.protection?.postRebootRealign
                 let timeline = FlintRuleOccurrenceClock.date(for: old, clock: self.env.clock)
                 if var nextSchedule = next as? FlintScheduleRule,
                    let oldSchedule = old as? FlintScheduleRule,
@@ -1057,6 +1059,8 @@ final class FlintRuleArbiter {
                 next.protection?.pendingEditDelay = nil
                 next.protection?.queuedChange = nil
                 next.protection?.timeAnchor = meta.timeAnchor
+                next.protection?.rebootedInPeriod = meta.rebootedInPeriod
+                next.protection?.postRebootRealign = meta.postRebootRealign
                 let nextOccurrence = next.templateOccurrence(at: FlintRuleOccurrenceClock.date(for: rule, clock: env.clock))
                 if let nextOccurrence {
                     let capture = next.breakLevel == .hardcore && env.captureRemovalGuard(env.defaults)
