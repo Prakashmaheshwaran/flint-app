@@ -1,8 +1,8 @@
 # Flint privacy policy
 
-Effective date: October 30, 2026
+Effective date: December 29, 2026
 
-This policy covers the local-only release version of Flint for iOS.
+This policy covers the local-only 1.0 release version of Flint for iPhone.
 Flint is a personal focus app maintained by the Flint project. Contact the
 maintainers through [Flint support](https://github.com/Prakashmaheshwaran/flint-app/issues).
 
@@ -10,20 +10,27 @@ maintainers through [Flint support](https://github.com/Prakashmaheshwaran/flint-
 
 Flint does not send your personal data to developer servers or analytics or
 advertising services. It has no accounts or cloud sync. Local system-display
-features and external support choices are described below. You can
-use the app without registering.
+features, user-initiated local exports and external support choices are
+described below. You can use the app without registering.
 Experimental developer builds and their local test services are outside
 this policy and are not included in the release app.
 
-Flint saves the rules, app groups, website choices, schedules, limits, protection
+Flint saves the rules, app groups, website choices, schedules, limits, usage
+cooldowns, delayed blocks, voluntary edit-delay preferences, protection
 preferences and session information needed for your focus features on your
-device. Local state can include usage/open counters, boot/elapsed-time checkpoints,
-saved reset zones, accepted-operation receipts, frozen commitment targets/revisions,
-queued changes, break or global recovery use and replayable lifecycle records, as well
-as focus history. This information is used to apply your choices and display local
-summaries. It is not sent to the developers.
+iPhone. Local state can include usage/open counters, boot/elapsed-time
+checkpoints, saved reset zones, accepted-operation receipts, frozen commitment
+targets/revisions, queued changes, break or global recovery use, replayable
+lifecycle records, optional dual app-deletion guard preferences (for Hardcore
+and strict rules, and separately for all finite timed blocks), a bounded
+30-entry local usage-cooldown diagnostic trace using a daily process-salted
+alias (excluding app selections, raw activity names, event names and arbitrary
+error text), a local dismissed travel time-zone notice identifier and focus
+history. Travel time-zone guidance reads only your iPhone system time zone and
+does not request Location permission. This information is used to apply your
+choices and display local summaries. It is not sent to the developers.
 
-## Local focus history and visible reminders
+## Local focus history, exports and visible reminders
 
 Flint keeps a local focus-session event history for Today, completion and Insights.
 It can contain session/operation identifiers, names you enter, protection level, start
@@ -35,21 +42,47 @@ This focus log does not store selected app/package identifiers, Screen Time toke
 website domains, raw browsing URLs or Apple's usage-report values. Screen usage and
 focus-session totals are separate; missing information is not a measured zero.
 
+Flint also stores an aggregate local daily count of times Flint stepped in on
+a shielded app (rolling 90-day retention, with no app names, domains, tokens,
+rule identifiers or timestamps) and an optional local daily focus target in
+minutes. Both stay on your iPhone.
+
+You can choose to export your local focus-session history as a CSV file using
+the iOS file export dialog, generated in memory without writing a temporary copy
+inside Flint's storage. The exported CSV contains only the 13 local session-summary
+and break columns and excludes custom session or rule names, internal identifiers,
+selected app identifiers, Screen Time tokens, website domains, shield-stepped-in
+counts and reminder notes. Flint dismisses the export dialog automatically if
+App Lock engages or Flint moves to the background. Once you save a file, the
+destination location or service handles it under its own policy.
+
 Focus history uses a rolling 400-day retention target with bounded local storage;
 size limits can remove older records sooner. Active session and bounded recovery records
 may be kept so interrupted writes or unreadable history can be handled safely.
-The in-app clear-history control clears the displayed historical session log while
-preserving an active session. It does not cancel protection, reset quota/pass use,
-or promise to erase every local recovery/diagnostic copy or notification bookkeeping record.
+The in-app clear-history control clears the displayed historical session log and
+aggregate shield-stepped-in counts while preserving an active session. It does
+not cancel protection, reset quota/pass use, or promise to erase every local
+recovery/diagnostic copy or notification bookkeeping record.
 Use the OS app-data/deletion controls below for the broader local-data removal route.
 
 If enabled, focus-end reminders use the planned end time; they do not prove a completed
-or uninterrupted focus session. Widgets, notifications and the opt-in iOS Live Activity
-may display names you choose, protection level, end/next-time estimates, observation time
-and local focus summaries. The launcher and operating system can retain these visible
-copies until refreshed or removed. The optional iOS app PIN does not promise to hide
-those OS surfaces; review notification and lock-screen settings and remove or disable
-displays you do not want. Planned-end reminders use generic text rather than session names.
+or uninterrupted focus session. You can also opt in to local heads-up alerts before
+a 5-minute break ends or a scheduled block starts. All local Flint notifications use
+generic text rather than custom session, rule or app names. You may also set an optional
+personal reminder note (up to 70 characters) to appear on Flint's blocked-app screen.
+That note is stored locally in Flint's App Group preferences and is kept off Lock Screen
+and StandBy widgets, Live Activities, Siri responses, notifications and CSV exports.
+
+Lock Screen widgets, StandBy widgets and locked Live Activities are redacted so
+session names, reminder notes, break countdowns and recovery status do not appear
+while your iPhone is locked. Flint's Siri and Shortcuts actions (checking status,
+starting sessions or blocks, and stopping sessions) require device unlock on a
+locked iPhone and use generic phrasing on locked paths. Unlocked Home Screen
+widgets and unlocked Live Activities may still display names you choose, protection
+level, end/next-time estimates, observation time and local focus summaries, and
+notifications may remain visible on OS surfaces until iOS refreshes or removes them.
+The optional app PIN does not hide those OS surfaces; review notification and widget
+settings and remove displays you do not want.
 No account or developer upload is added by these features.
 
 ## iOS Screen Time and local storage
@@ -79,7 +112,7 @@ them or remove the app's stored data. Counters, temporary access and history
 change or expire according to the feature that uses them. Flint has no server
 copy to restore if local data is lost and no cloud account to delete.
 
-On iOS, use Delete App, rather than Offload App, to remove Flint and its local
+On iPhone, use Delete App, rather than Offload App, to remove Flint and its local
 app data. Review Apple's Screen Time and backup settings separately for
 system-managed records or backups; deleting Flint does not delete those records
 from Apple's system services or an existing device backup.

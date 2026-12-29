@@ -1,12 +1,16 @@
 # Flint iOS App Store package — draft
 
-Prepared 2026-10-28 for lane D6; final documentation refresh 2026-10-30 against
-`integration/v1` at `6f1170ba9442cfc04c766892bd8e83ae775d2616`. Original D6 source baseline was
+Prepared 2026-10-28 for lane D6; refreshed 2026-12-29 against
+`ios/continuous-improvement` at `51d0625a4868723ededc6fff74c3d1297e5f8382` (iPhone-only
+1.0 launch-readiness freeze; Hardening Batches 5 v2 & 6 merged; `TARGETED_DEVICE_FAMILY: "1"`
+and final `1.0.0` version/build lock pending). Original D6 source baseline was
 `fa190e9df96f61c13ea651ee39cae6f68057f0c6`.
 This is preparation for human review, not a submitted listing or proof of release
 readiness. No Apple account, signing, upload, TestFlight, or publication action was
 performed. Companion: [review notes and physical-device script](review-notes.md).
-Current evidence: [capability ledger](../../acceptance/v1-capability-ledger.md).
+Current evidence: [capability ledger](../../acceptance/v1-capability-ledger.md),
+[physical-device acceptance plan](../../acceptance/device-acceptance-plan.md), and
+[iOS continuous-improvement hardware addendum](../../acceptance/ios-continuous-device-checklist.md).
 Human-owned signing, declarations, upload/review and publication steps are consolidated
 in the [store checklist](../README.md).
 
@@ -40,8 +44,9 @@ must prove killed-host 300 s expiry, midnight, re-registration and lock contenti
 use the one-line flag revert plus fallback copy on failure. R-26 calling/in-call/SOS
 under `.all(except:)` remains device-pending. #226 adds separate default-off captured deletion
 consent/derived-owner runtime; #230 closes the SystemBootTime declaration/verifier source gap.
-Open red-team variants, guard R08-08, signed-archive/device validation and the absent in-app
-policy route remain gates. Source integration and fixture views do not prove delivery.
+Open red-team variants, guard R08-08, and signed-archive/device validation remain
+gates (the offline in-app Privacy Policy route ships via `FlintLegalDocument.swift`).
+Source integration and fixture views do not prove delivery.
 
 ## Proposed en-US metadata
 
@@ -104,9 +109,11 @@ coverage. This copy intentionally omits Open Limit timing, Sleep automation,
 Shortcuts, Focus filters, session history, and usage statistics until their gates
 pass. Do not infer completed integrations from their presence in Settings.
 
-Policy wording was reconciled with ADR-012 at `76581c5` on 2026-10-28. Optional
-app-deletion restriction is a separate opt-in, captured for an eligible armed,
-finite Hardcore commitment; choosing Hardcore alone is not consent. No
+Policy wording was reconciled with ADR-012 at `76581c5` on 2026-10-28 and refreshed
+on 2026-12-29. Optional app-deletion restriction offers two separate default-off
+opt-ins: one for Hardcore & strict rules (`flint.removalGuard.preference`) and one for
+all finite timed blocks (`flint.removalGuard.allActiveBlocks.preference`, excluding
+open-ended Easy focus). Choosing Hardcore alone is never consent. No
 unbreakable or sole-exit claim is permitted. If Emergency Pass is later added
 to listing copy, use “seven days after you use it” and describe the confirmed
 60-minute global recovery scope, affected commitments and resumption. Do not
@@ -168,6 +175,21 @@ privacy-sensitive; a label does not mean the app has no local data.
   `group.app.flint.focus`. Captured removal consent and pending off use
   `flint.removalGuard.preference`; legacy guard migration uses
   `flint.removalGuard.sessionStoreMigration.v1`. Clearing focus history does not reset them.
+  Local state in `group.app.flint.focus` also includes Usage Cooldowns and a bounded
+  30-entry diagnostic trace (`flint.cooldown.trace.v2`, daily process-salted alias, zero
+  app/activity/error strings), Delayed Block, Voluntary Edit Delay
+  (`flint.editDelay.configured`), aggregate daily shield-shown counts
+  (`flint.shieldCounter.v1`, rolling 90 days, cleared with history), and an optional
+  70-char blocked-screen reminder note (`flint.shieldReminderNote.v1`, isolated from
+  Lock Screen/StandBy/Live Activities/Siri/notifications/CSV). Host-app
+  `UserDefaults.standard` (`CA92.1`) stores optional daily focus target minutes
+  (`flint.insights.dailyFocusTargetMinutes`), a local dismissed Travel Time-Zone notice
+  key (`flint.travelTimeZone.dismissedZoneID`, zero Location permission), harder typing
+  challenge (`flint.harderTypingChallenge.enabled`), appearance (`flint.appearance`),
+  ordinary-break notice acknowledgement (`flint.ordinaryBreak.acknowledgedNotice`), and
+  the default-off opt-in local heads-up notification toggles
+  (`flint.notifications.breakEndingWarningEnabled`,
+  `flint.notifications.preBlockScheduleWarningEnabled`).
 - **Durable focus history:**
   [FlintHistoryStore](../../../ios-app/Packages/FlintCore/Sources/FlintCore/FlintHistoryStore.swift)
   stores an App Group `FlintHistory` JSONL log, per-event extension inbox, metadata and
@@ -175,17 +197,29 @@ privacy-sensitive; a label does not mean the app has no local data.
   names, tier/origin/time/outcome, observed time, confidence/uncertainty and available event
   metrics; no app/package/token/domain
   identifiers or Apple report values. Retention targets 400 days subject to local caps.
-  You's clear-history control preserves the active session and does not promise immediate
-  deletion of every recovery copy. No release export, cloud backup or restore feature is
+  You's clear-history control clears displayed focus history and `flint.shieldCounter.v1`
+  while preserving the active session, and does not promise immediate deletion of every
+  recovery copy. You can export local focus-session summaries via SwiftUI's in-memory iOS
+  file export dialog (`.fileExporter`, zero temporary files written to Flint's storage;
+  **Export focus history (CSV)** exports 13 session-summary and break columns and excludes
+  custom session or rule names, internal identifiers, selected app identifiers, Screen Time
+  tokens, website domains, shield-stepped-in counts, and reminder notes; the export dialog
+  auto-dismisses on App Lock or backgrounding). No cloud backup or restore service is
   supplied. Missing terminal evidence stays Unconfirmed without completion/streak credit;
   uncertain non-focus gaps reduce a conservative bound. Stable replay IDs do not promise
   retroactive exactly-once history or complete typed iOS ordinary-break projection.
   See [history contract](../../architecture/focus-history.md).
 - **Reminders and OS displays:** optional planned-time-ended local notifications store
-  session/end/request bookkeeping; widget/Live Activity public status includes chosen
-  session names, tiers, end/next estimates, check time and local focused-today summaries.
-  WidgetKit/notification/ActivityKit copies can remain on OS surfaces until refreshed or
-  removed; the app PIN is not a promise to hide those surfaces. Live Activity defaults off.
+  session/end/request bookkeeping, and default-off opt-in local heads-up alerts warn 1
+  minute before a 5-minute break ends or 5 minutes before a scheduled block starts; all
+  three local notification families use generic text with zero custom session, rule, or
+  app names. Lock Screen and StandBy widgets and locked Live Activities are redacted
+  (`privacySensitive`) so chosen names, reminder notes, break countdowns, and recovery
+  states do not appear while locked; all five Siri/Shortcuts actions require device unlock
+  on a locked iPhone. Unlocked Home Screen widgets and unlocked Live Activities can still
+  display chosen names, protection level, end/next estimates, check time, and local
+  focused-today summaries, and notifications may remain on OS surfaces until refreshed or
+  removed by iOS; the app PIN does not hide those OS surfaces. Live Activity defaults off.
   Missing/stale authority stays unavailable; do not infer protection from the display.
 - **PIN:** [FlintPIN.set/verify](../../../ios-app/Packages/FlintCore/Sources/FlintCore/FlintPIN.swift)
   stores a salted hash through the shared defaults, not a plaintext PIN or a
@@ -303,27 +337,24 @@ private website lists, or unrelated people’s activity.
    bounded access and re-shield behavior are accepted.
 6. **You / privacy:** show actual local-only privacy/settings screen. Caption:
    “No Flint account. No analytics.” Gate: final archive and dependency/privacy
-   check. Current UI's “history” text must be reconciled with lane F before capture.
+   check.
 7. **Optional Insights / completion:** only after lane F and lane B link real
    local-event/report evidence. Caption must describe the data actually shown;
    use true empty/no-data state if no report is available. Never turn blank
    report output into “zero use” or “time saved”. Omit this shot if unverified.
 
-Repeat approved shots using actual iPad layout: the
-[device-family setting](../../../ios-app/project.yml)
-includes iPhone and iPad. Apple's
-[current screenshot specifications](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/)
-list required iPhone and 13-inch iPad display coverage and accepted pixel sizes.
-At preparation time, medium Dynamic Island iPhone portrait sizes include
-1179×2556 and 1206×2622, and 13-inch iPad portrait sizes include 2064×2752 and
-2048×2732. Choose the matching native capture; recheck the live spec/Connect
-slots rather than stretching an image or assuming one iPhone set covers iPad.
-No screenshots, preview video, or upload-ready asset set accompanies this draft.
+**iPhone-only 1.0 scope:** Once `ios-app/project.yml` sets `TARGETED_DEVICE_FAMILY: "1"`
+(iPhone only), no iPad screenshots are required. Capture native iPhone portrait sizes
+required by App Store Connect (for example, `1179×2556` or `1206×2622` on Dynamic Island
+iPhones) from the signed Release candidate with zero DEBUG fixtures. Recheck live Connect
+screenshot slots before upload. No screenshots, preview video, or upload-ready asset set
+accompanies this draft.
 
 ## Public privacy/support URL plan — lane E dependency
 
-The [canonical policy draft](../../privacy-policy.md) is bundled offline. Verify accessible
-in-app policy access before submission, in addition to publishing the metadata URL;
+The [canonical policy](../../privacy-policy.md) is bundled offline in the iOS app via
+`make ios-legal` (`You → Privacy policy`); verify the bundled copy matches the published
+HTTPS Privacy Policy URL before submission.
 [App Review 5.1.1](https://developer.apple.com/app-store/review/guidelines/#privacy)
 requires privacy information in the app and metadata. That engineering prerequisite
 is distinct from the human-owned publication step in the [central checklist](../README.md).

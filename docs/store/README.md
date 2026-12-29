@@ -7,11 +7,14 @@ records acceptance. No physical-device or store approval is claimed.
 
 ## Package map
 
-- **iOS:** [metadata/privacy/assets](ios/store-package.md), [review notes](ios/review-notes.md),
+- **iOS (1.0 iPhone-only once `ios-app/project.yml` switches `TARGETED_DEVICE_FAMILY` to `"1"`):**
+  [metadata/privacy/assets](ios/store-package.md), [review notes](ios/review-notes.md),
   [private signing/archive runbook](ios/signing-and-release.md),
-  [privacy API inventory](ios/privacy-api-inventory.md), [unsigned Release CI](ios/release-ci.md).
-- **Privacy:** [canonical privacy-policy draft](../privacy-policy.md). The iOS build
-  packages this policy offline; committing it does not publish an HTTPS page.
+  [privacy API inventory](ios/privacy-api-inventory.md), [unsigned Release CI](ios/release-ci.md),
+  [physical-device acceptance plan](../acceptance/device-acceptance-plan.md), and
+  [iOS continuous-improvement hardware addendum](../acceptance/ios-continuous-device-checklist.md).
+- **Privacy:** [canonical privacy policy](../privacy-policy.md). The iOS build
+  packages this policy offline via `make ios-legal`; committing it does not publish an HTTPS page.
 
 All package claims must match the **final selected artifact**, its merged source and
 the actual device results. Update drafts before submission if protection, storage,
@@ -24,9 +27,12 @@ Each line needs an owner/date/evidence link in the release record. Account acces
 credentials, signing, payments, uploads, review and publication require the owner's
 separate authorization; completing the repository work does not perform these actions.
 
-- [ ] Select exact integration commit, marketing version/build numbers and supported device/OS
-  scope; record final CI/artifact hashes. Resolve or explicitly exclude all required failed,
-  blocked and unrun acceptance cases. Do not label emulator/fixture data as hardware proof.
+- [ ] Select exact integration commit (current continuous baseline `51d0625a`, with
+  Hardening Batches 5 v2 & 6 merged; `TARGETED_DEVICE_FAMILY: "1"`, final `1.0.0`
+  marketing version/build lock, and `CHANGELOG.md` `## [1.0.0]` pending), marketing
+  version/build numbers and supported iPhone/OS scope; record final CI/artifact hashes.
+  Resolve or explicitly exclude all required failed, blocked and unrun acceptance cases.
+  Do not label emulator/fixture data as hardware proof.
   Global recovery, explicit credits, scoped breaks and live glance publishers are merged;
   their tested slices and open variants remain in the ledger. iOS Open credits are enabled
   but signed-device PC-28..38 is a hard gate (killed-host 300 s expiry, midnight,
@@ -53,7 +59,8 @@ separate authorization; completing the repository work does not perform these ac
   inventory against the final signed archive. Validate archive privacy
   requirements with current Apple tooling; unsigned simulator CI is insufficient.
 - [ ] Publish stable HTTPS privacy/support destinations with real developer contact. Confirm
-  the published policy matches bundled copy and final local history/permission/widget data.
+  the published policy matches the offline in-app `Privacy policy` and `Open-source licenses`
+  views bundled via `make ios-legal` and final local history/permission/widget data.
   No placeholder or uncreated URL is a submission-ready destination.
   Verify accessible in-app policy and licenses,
   clear-history/recovery-copy wording and a real private support route. Public GitHub
@@ -62,7 +69,8 @@ separate authorization; completing the repository work does not perform these ac
   App Store Connect forms. Include Screen Time access, local persistence/retention,
   user-initiated external links and OS/launcher/notification/Live Activity visibility.
   Local-only processing alone is not evidence that a form has been completed/approved.
-- [ ] Capture genuine final-device screenshots and permission review videos.
+- [ ] Capture genuine final-iPhone signed-device screenshots (no iPad shots once
+  `TARGETED_DEVICE_FAMILY: "1"` lands) and optional permission review videos.
   No DEBUG fixtures, synthetic Screen Time, seeded history or unimplemented feature claims.
   Explain no accounts/analytics, optional notifications, supported browser coverage and OS exits.
   Include clear-history while idle/running, reminder denial/channel-disabled/late delivery,

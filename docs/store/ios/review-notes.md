@@ -1,23 +1,27 @@
 # Flint iOS review notes and device review script — draft
 
-Prepared 2026-10-28; lane J final source refresh 2026-10-30 at `integration/v1`
-`6f1170ba9442cfc04c766892bd8e83ae775d2616`.
+Prepared 2026-10-28; refreshed 2026-12-29 against `ios/continuous-improvement`
+at `51d0625a4868723ededc6fff74c3d1297e5f8382` (iPhone-only 1.0 launch-readiness
+freeze; Hardening Batches 5 v2 & 6 merged; `TARGETED_DEVICE_FAMILY: "1"` and
+final `1.0.0` version/build lock pending).
 Original D6 baseline was `fa190e9df96f61c13ea651ee39cae6f68057f0c6`. Companion:
 [store metadata, privacy justification, age-rating rationale, and shot-list](store-package.md).
 No Apple account was accessed, no entitlement request was submitted, and no
-signed build, TestFlight upload, or physical-device behavior was verified by D6.
+signed build, TestFlight upload, or physical-device behavior was verified by this draft.
 All unchecked gates below remain open. Human-owned identity/contact information,
 credentials, certificates, profiles, and account evidence must stay out of git.
-Use the [central owner checklist](../README.md) and
-[single risk-ordered physical-device plan](../../acceptance/device-acceptance-plan.md).
+Use the [central owner checklist](../README.md),
+[single risk-ordered physical-device plan](../../acceptance/device-acceptance-plan.md) (`D01`–`D35`),
+and [iOS continuous-improvement hardware addendum](../../acceptance/ios-continuous-device-checklist.md) (`CI-A01..CI-C05`, `CI-B5-01..CI-B5-03`, `CI-B6-01..CI-B6-05`).
 The R-steps below are platform review detail, not a second set of completed results.
 
-**Not submission-ready:** global recovery, explicit timed credits, scoped breaks and live
-status publication are merged. R-12 Open acceptance is enabled but signed-device PC-28..38
+**Not submission-ready:** global recovery, explicit timed credits, scoped breaks, live
+status publication, offline bundled Privacy Policy (`FlintLegalDocument.swift`), and
+Hardening Batches 5 v2 & 6 are merged. R-12 Open acceptance is enabled but signed-device PC-28..38
 (killed-host 300 s expiry, midnight, re-registration, lock contention) is a hard pre-release
 gate, with a one-line flag revert plus fallback shield copy on failure. R-26 calling/
-in-call/SOS under `.all(except:)`, open wind-down red-team variants, corrupt/installing-owner
-guard retention R08-08 and the in-app policy route remain gates. #226 removal-consent runtime
+in-call/SOS under `.all(except:)`, open wind-down red-team variants, and corrupt/installing-owner
+guard retention R08-08 remain gates. #226 removal-consent runtime
 and #230 all-six SystemBootTime declarations/verifier are merged; signed validation remains. All R-steps below remain unrun; source/fixture results do not complete them.
 
 ## Before these notes can be submitted
@@ -36,10 +40,11 @@ and #230 all-six SystemBootTime declarations/verifier are merged; signed validat
 - [ ] A human Account Holder confirms approval/provisioning coverage for each of
   the six identifiers below, the intended signing team, and shared App Group;
   Family Controls approval is required for the host and four Screen Time extensions.
-- [ ] Owner-approved physical iPhone and iPad runs pass the script below on the
+- [ ] Owner-approved physical iPhone runs pass the script below on the
   exact candidate; attach private evidence references, not sensitive data.
-- [ ] Lane E's `docs/privacy-policy.md` is merged and reconciled with iOS; public
-  privacy/support URLs work without login and match the final app links.
+- [ ] `docs/privacy-policy.md` is synced into `ios-app/Flint/Resources/Legal/privacy-policy.md`
+  via `make ios-legal`, and public HTTPS privacy/support URLs work without login and
+  match the bundled policy and final app links.
 - [ ] The owner supplies App Review contact name/email/international phone in
   Connect, finalizes age-rating answers, verifies screenshots and privacy labels,
   selects the processed build, and authorizes submission/release separately.
@@ -56,17 +61,17 @@ the workflow below passed at this baseline. Edit screen labels/durations to the
 tested candidate and remeasure its UTF-8 byte length before owner submission.
 
 ```text
-Flint is a local-first focus utility for an individual's own iPhone or iPad. There is no Flint account, login, subscription, or purchase needed to use its protection levels. Sign-in required: No. Apple system authorization is separate from a Flint account.
+Flint is a local-first focus utility for an individual's own iPhone. There is no Flint account, login, subscription, or purchase needed to use its protection levels. Sign-in required: No. Apple system authorization is separate from a Flint account.
 
-Please review Screen Time behavior on a physical device. Launch Flint, tap Begin, then Allow Screen Time and approve Apple's individual authorization prompt. If access is denied, Flint offers Open Settings and Check access again. In iOS Settings, review Screen Time > Apps with Screen Time Access for Flint, then return. A simulator cannot demonstrate restrictions or real Screen Time reports.
+Please review Screen Time behavior on a physical iPhone. Launch Flint, tap Get started, then Allow Screen Time and approve Apple's individual authorization prompt. If access is denied, Flint offers Open Settings and Check access again. In iOS Settings, review Screen Time > Apps with Screen Time Access for Flint, then return. A simulator cannot demonstrate restrictions or real Screen Time reports.
 
 For a short review: open Today > Start focus, use Apple's picker to select one nonessential test app, choose 25 minutes, press minus twice for 15 minutes, choose Easy, then begin. Open the chosen app to see the system shield. Return to Flint and use End session; confirm that the test app opens again. Keep essential calling, Settings, and safety apps out of the selection.
 
-The host uses Family Controls and Managed Settings. Four Screen Time extensions monitor activity boundaries, configure the shield, respond to shield buttons, and render Device Activity reports. A separate WidgetKit extension supplies read-only widgets and the opt-in Live Activity. Selection tokens and settings are shared locally through group.app.flint.focus. Local focus events drive session history separately from report values, which stay in the report extension. New installs may have no report data; a missing report must not be read as zero activity.
+The host uses Family Controls and Managed Settings. Four Screen Time extensions monitor activity boundaries, configure the shield, respond to shield buttons, and render Device Activity reports. A separate WidgetKit extension supplies read-only widgets and the opt-in Live Activity, with Lock Screen and StandBy surfaces redacted while locked. All five Siri and Shortcuts actions (checking status, starting sessions, Pomodoro or delayed blocks, and stopping sessions) require device unlock on a locked iPhone. Selection tokens and settings are shared locally through group.app.flint.focus. Local focus events drive session history separately from report values, which stay in the report extension. New installs may have no report data; a missing report must not be read as zero activity.
 
 Use Easy for this short review. Screen Time permission remains revocable in iOS Settings. Review the final in-app tier, end-time and recovery disclosures before testing other protection levels. The app-open PIN is separate from Apple's Screen Time passcode; no preconfigured PIN is supplied. Optional focus reminders describe the planned end time, not proof of completion or uninterrupted protection. Widgets and Live Activity open Flint and do not change protection.
 
-The About link opens an external browser. Core focus behavior does not require a Flint server. Public support/privacy destinations and the App Review contact are supplied in their dedicated App Store Connect fields.
+The Privacy policy is bundled offline in You > Privacy policy, and the About link opens an external browser. Core focus behavior does not require a Flint server. Public support/privacy destinations and the App Review contact are supplied in their dedicated App Store Connect fields.
 ```
 
 Apple's [platform version reference](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information/)
@@ -76,7 +81,7 @@ Use the dedicated human-owned contact fields. No attachment or review video is
 claimed; if Apple requests one, the owner can capture the actual candidate and
 review its privacy before supplying it.
 
-Lane J measured the refreshed Notes block as **2,277 UTF-8 bytes**.
+Refreshed Notes block measured at **2,565 UTF-8 bytes**.
 Any edits require a fresh byte count; the block is ASCII.
 
 ## Real-device review and acceptance script — not executed
@@ -106,7 +111,7 @@ calling/Settings access available. Do not perform destructive reset for this tes
 
 ### R2 — Onboarding and permission recovery
 
-Launch → Begin. Observe the Screen Time explanation; first cancel/deny the system
+Launch → Get started. Observe the Screen Time explanation; first cancel/deny the system
 request and confirm Flint does not claim protection is active. Use its denied
 recovery guidance; iOS Settings → Screen Time → Apps with Screen Time Access
 may vary by OS. Return and choose Check access again. With explicit device-owner
@@ -233,10 +238,11 @@ settings through supported controls, and verify selected apps/sites and device
 app-removal availability actually recover. Leave the test device without an
 unexpected shield, PIN, schedule, or guard; if recovery fails, stop and escalate
 to lane B/owner with the exact state. Do not blindly repeat state-changing input.
-Record final permission state agreed with the owner. Repeat relevant steps on
-iPad and minimum/current supported iOS, plus compact/large layout, VoiceOver,
-and large text; source currently targets iOS 16+ and iPhone/iPad
-([project.yml](../../../ios-app/project.yml)). Capture only approved real
+Record final permission state agreed with the owner. Repeat relevant steps across
+supported iPhone sizes (375pt compact and current iPhone), VoiceOver, and Dynamic Type
+up to AX5; 1.0 targets iOS 16+ on iPhone only once
+[project.yml](../../../ios-app/project.yml) switches `TARGETED_DEVICE_FAMILY` from
+`"1,2"` to `"1"`. Capture only approved real
 screens from the companion shot-list. Human archive/export validation, upload,
 processed TestFlight installation and store submission remain separate gates.
 
@@ -297,7 +303,7 @@ only on the five App IDs that use it; the widget App ID gets the App Group only.
 ### Purpose text for the owner to adapt to each request
 
 ```text
-Flint is a native, local-first focus utility for people who choose to manage distractions on their own iPhone or iPad. We request Family Controls distribution access for the host app and each of its four Screen Time extensions. The authorization flow uses FamilyControlsMember.individual with the device owner's approval; this is not remote parental supervision or enterprise device management.
+Flint is a native, local-first focus utility for people who choose to manage distractions on their own iPhone. We request Family Controls distribution access for the host app and each of its four Screen Time extensions. The authorization flow uses FamilyControlsMember.individual with the device owner's approval; this is not remote parental supervision or enterprise device management.
 
 The host app (app.flint.focus) presents Apple's activity picker and lets the user configure focus sessions, schedules, and limits. The monitor (app.flint.focus.monitor) handles Device Activity callbacks for restriction lifecycle. The shield configuration extension (app.flint.focus.shield-config) provides the system shield's presentation. The shield action extension (app.flint.focus.shield-action) handles actions under the local protection rules. The report extension (app.flint.focus.report) renders Device Activity reports within its extension boundary.
 
