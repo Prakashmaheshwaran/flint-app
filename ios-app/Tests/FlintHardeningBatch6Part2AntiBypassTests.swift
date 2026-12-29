@@ -678,28 +678,85 @@ final class FlintHardeningBatch6Part2AntiBypassTests: XCTestCase {
 
             armEditDelay(.minutes15, in: h)
             let arbiter = FlintRuleArbiter(environment: h.environment)
+            let immediate = arbiter.delete(
+                FlintScheduleRule.self,
+                id: FlintSleepRulesController.nightID,
+                revision: prepared[0].revision,
+                confirmation: nil,
+                origin: .interactive
+            )
+            if case .deletionBlocked = immediate {
+                // Blocked up front by FlintRuleDeletionGuard before Edit Delay even issues a ticket.
+            } else {
+                XCTFail("Expected .deletionBlocked when active Hardcore rule already holds deletion guard, got \(immediate)")
+            }
+            XCTAssertTrue(
+                h.load(FlintScheduleRule.self).contains { $0.id == FlintSleepRulesController.nightID },
+                "Standalone legacy sleep.night must remain intact when blocked up front"
+            )
+        }
+
+        // 1b. Hardcore sibling activates AFTER Edit Delay delete is queued -> maturity must veto (.deleteVetoed).
+        do {
+            let h = try RuleHarness(); defer { h.clean() }
+            let legacyNight = FlintScheduleRule(
+                id: FlintSleepRulesController.nightID,
+                name: "Sleep Mode",
+                schedule: .init(startHour: 22, startMinute: 0, endHour: 7, endMinute: 0),
+                breakLevel: .easy,
+                allowListMode: false,
+                enabled: true,
+                protection: .init(timeZoneID: "UTC")
+            )
+            // Idle at 12:00 UTC; becomes active at 12:10 UTC before 15-minute Edit Delay matures at 12:15 UTC.
+            let laterBlocker = FlintScheduleRule(
+                id: "later-work",
+                name: "Deep Work",
+                schedule: .init(startHour: 12, startMinute: 10, endHour: 14, endMinute: 0),
+                breakLevel: .hardcore,
+                allowListMode: false,
+                enabled: true,
+                protection: .init(timeZoneID: "UTC")
+            )
+            XCTAssertTrue(FlintRuleStoreLock.prepareInitialization(environment: h.environment))
+            let prepared: [FlintScheduleRule] = [legacyNight, laterBlocker].map { item in
+                var copy = item
+                let occ = copy.templateOccurrence(at: h.now)
+                copy.protection?.occurrence = occ
+                FlintRuleOccurrenceClock.observe(&copy, clock: h.clock)
+                h.center.held[.init(copy.activityName)] = copy.registration(clock: h.clock)
+                return copy
+            }
+            XCTAssertTrue(FlintDesiredRules.save(prepared, key: .schedules, to: h.defaults))
+
+            armEditDelay(.minutes15, in: h)
+            let arbiter = FlintRuleArbiter(environment: h.environment)
             guard case let .editDelayRequired(ticket, 900, .delete) = arbiter.delete(
                 FlintScheduleRule.self,
                 id: FlintSleepRulesController.nightID,
                 revision: prepared[0].revision,
                 confirmation: nil,
                 origin: .interactive
-            ) else {
-                return XCTFail("Expected .editDelayRequired")
-            }
-            // Active Hardcore blocker vetoes at queue time OR at maturity.
-            let second = arbiter.delete(
+            ), case .queued = arbiter.delete(
                 FlintScheduleRule.self,
                 id: FlintSleepRulesController.nightID,
                 revision: prepared[0].revision,
                 confirmation: ticket,
                 origin: .interactive
-            )
-            if case .deletionBlocked = second {
-                // Already blocked up front by FlintRuleDeletionGuard.
-            } else {
-                XCTFail("Expected .deletionBlocked when active Hardcore rule holds deletion guard, got \(second)")
+            ) else {
+                return XCTFail("Expected standalone legacy delete to queue while Hardcore sibling is still idle")
             }
+
+            // Advance past Edit Delay maturity into laterBlocker's active Hardcore window (12:15:05 UTC).
+            h.advance(905)
+            XCTAssertTrue(arbiter.applyQueued(FlintScheduleRule.self, allowHostDeletes: true))
+            let afterMaturity = h.load(FlintScheduleRule.self)
+            let survivingNight = try XCTUnwrap(afterMaturity.first { $0.id == FlintSleepRulesController.nightID })
+            XCTAssertEqual(
+                survivingNight.protection?.pendingEditDelay?.status,
+                .deleteVetoed,
+                "Matured standalone legacy delete must veto when a Hardcore sibling holds deletion guard"
+            )
         }
 
         // 2. Missing flint.sleepConfig WITH .original.adr012 migration marker -> fail closed (.deleteVetoed).
