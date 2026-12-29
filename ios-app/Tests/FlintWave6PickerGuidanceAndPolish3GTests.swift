@@ -311,6 +311,149 @@ final class FlintWave6PickerGuidanceAndPolish3GTests: XCTestCase {
         ))
     }
 
+    func testRELB6F2GlanceSmallHeaderAndMediumHistoryDisplayPreserveVoiceOverAndPrivacy() throws {
+        // Dedicated full-width end-time row applies only to systemSmall; systemMedium keeps the single-row HStack.
+        XCTAssertTrue(FlintGlanceWidgetView.placesEndTextBelowHeader(for: .systemSmall))
+        XCTAssertFalse(FlintGlanceWidgetView.placesEndTextBelowHeader(for: .systemMedium))
+        XCTAssertFalse(FlintGlanceWidgetView.placesEndTextBelowHeader(for: .accessoryInline))
+        XCTAssertFalse(FlintGlanceWidgetView.placesEndTextBelowHeader(for: .accessoryCircular))
+        XCTAssertFalse(FlintGlanceWidgetView.placesEndTextBelowHeader(for: .accessoryRectangular))
+
+        // W63-N2 overnight + fall-back DST fixture with 12h 45m in-progress history.
+        let checkedAt = nyDate(year: 2026, month: 10, day: 31, hour: 23, minute: 30)
+        let plannedEnd = Date(timeIntervalSince1970: 1_793_512_920) // Sun Nov 1 01:02 AM EST
+        let nextStart = nyDate(year: 2026, month: 11, day: 1, hour: 20, minute: 30)
+        let inProgressInput = FlintGlanceInput(
+            protection: .enforcing,
+            checkedAt: checkedAt,
+            validUntil: checkedAt.addingTimeInterval(3600),
+            session: FlintGlanceInput.Session(
+                id: "sess-w63-n2",
+                cause: .manual,
+                tier: "Hardcore",
+                isArmed: true,
+                startedAt: checkedAt.addingTimeInterval(-600),
+                endsAt: plannedEnd,
+                name: "Night Wind-Down"
+            ),
+            protectionEndsAt: plannedEnd,
+            next: FlintGlanceInput.Occurrence(
+                startsAt: nextStart,
+                endsAt: nextStart.addingTimeInterval(3600),
+                name: "Night Wind-Down"
+            ),
+            history: .init(availability: .value, seconds: 12 * 3600 + 45 * 60, inProgress: true, readAt: checkedAt)
+        )
+        let inProgressModel = FlintGlancePresentation(inProgressInput, at: checkedAt, calendar: nyCalendar, locale: enUS)
+
+        // systemMedium omits the redundant " · in progress at update" suffix when historyNote already shows it.
+        XCTAssertEqual(inProgressModel.historyValue, "12h 45m · in progress at update")
+        XCTAssertEqual(inProgressModel.historyNote, "In progress · as of update")
+        XCTAssertEqual(FlintGlanceWidgetView.mediumHistoryDisplayValue(for: inProgressModel), "12h 45m")
+
+        // visualEndText, Home VoiceOver label, and privacy redaction remain completely unchanged.
+        let endText = normalizeSpaces(try XCTUnwrap(FlintGlanceWidgetView.visualEndText(
+            for: inProgressModel, now: checkedAt, calendar: nyCalendar, timeZone: nyZone, locale: enUS
+        )))
+        XCTAssertEqual(endText, "Ends Sun, 1:02 AM EST")
+        let homeLabel = FlintGlanceWidgetView.homeAccessibilityLabel(
+            for: inProgressModel, privacyRedacted: false, calendar: nyCalendar, timeZone: nyZone, locale: enUS
+        )
+        XCTAssertTrue(homeLabel.contains("Focused today: 12 hours 45 minutes, in progress at update."))
+        XCTAssertFalse(homeLabel.contains("·"))
+        XCTAssertEqual(
+            FlintGlanceWidgetView.homeAccessibilityLabel(
+                for: inProgressModel, privacyRedacted: true, calendar: nyCalendar, timeZone: nyZone, locale: enUS
+            ),
+            FlintGlanceWidgetView.redactedAccessibilityLabel
+        )
+
+        // Degraded + in-progress keeps full historyValue because historyNote is "Some history couldn't be read".
+        let degradedInProgress = FlintGlancePresentation(
+            inProgressInput.replacingHistory(.init(
+                availability: .degraded, seconds: 12 * 3600 + 45 * 60, inProgress: true, readAt: checkedAt
+            )),
+            at: checkedAt,
+            calendar: nyCalendar,
+            locale: enUS
+        )
+        XCTAssertEqual(degradedInProgress.historyNote, "Some history couldn't be read")
+        XCTAssertEqual(
+            FlintGlanceWidgetView.mediumHistoryDisplayValue(for: degradedInProgress),
+            "12h 45m · in progress at update"
+        )
+
+        // Stale + in-progress keeps "12h 45m · as of update" verbatim because historyNote is "Open Flint to refresh".
+        let staleInProgress = FlintGlancePresentation(
+            inProgressInput,
+            at: checkedAt.addingTimeInterval(3600),
+            calendar: nyCalendar,
+            locale: enUS
+        )
+        XCTAssertEqual(staleInProgress.historyNote, "Open Flint to refresh")
+        XCTAssertEqual(
+            FlintGlanceWidgetView.mediumHistoryDisplayValue(for: staleInProgress),
+            "12h 45m · as of update"
+        )
+
+        // Completed, empty, and unavailable values pass through unchanged.
+        let completed = FlintGlancePresentation(
+            inProgressInput.replacingHistory(.init(
+                availability: .value, seconds: 12 * 3600 + 45 * 60, inProgress: false, readAt: checkedAt
+            )),
+            at: checkedAt,
+            calendar: nyCalendar,
+            locale: enUS
+        )
+        XCTAssertNil(completed.historyNote)
+        XCTAssertEqual(FlintGlanceWidgetView.mediumHistoryDisplayValue(for: completed), "12h 45m")
+
+        let empty = FlintGlancePresentation(
+            inProgressInput.replacingHistory(.init(
+                availability: .empty, seconds: 0, inProgress: false, readAt: checkedAt
+            )),
+            at: checkedAt,
+            calendar: nyCalendar,
+            locale: enUS
+        )
+        XCTAssertEqual(FlintGlanceWidgetView.mediumHistoryDisplayValue(for: empty), "No sessions yet")
+
+        let unavailable = FlintGlancePresentation(
+            inProgressInput.replacingHistory(.init(
+                availability: .unavailable, seconds: nil, inProgress: false, readAt: checkedAt
+            )),
+            at: checkedAt,
+            calendar: nyCalendar,
+            locale: enUS
+        )
+        XCTAssertEqual(FlintGlanceWidgetView.mediumHistoryDisplayValue(for: unavailable), "Unavailable")
+
+        // Both systemSmall (158x158) and systemMedium (338x158) host cleanly in normal and privacy-redacted modes.
+        let entry = FlintGlanceEntry(date: checkedAt, input: inProgressInput)
+        for (family, size) in [
+            (WidgetFamily.systemSmall, CGSize(width: 158, height: 158)),
+            (WidgetFamily.systemMedium, CGSize(width: 338, height: 158)),
+        ] {
+            let normalHost = UIHostingController(rootView: FlintGlanceWidgetView(entry: entry, familyOverride: family))
+            normalHost.view.frame = CGRect(origin: .zero, size: size)
+            normalHost.view.setNeedsLayout()
+            normalHost.view.layoutIfNeeded()
+            let normalFit = normalHost.sizeThatFits(in: size)
+            XCTAssertGreaterThan(normalFit.width, 0)
+            XCTAssertGreaterThan(normalFit.height, 0)
+
+            let redactedHost = UIHostingController(
+                rootView: FlintGlanceWidgetView(entry: entry, familyOverride: family).redacted(reason: .privacy)
+            )
+            redactedHost.view.frame = CGRect(origin: .zero, size: size)
+            redactedHost.view.setNeedsLayout()
+            redactedHost.view.layoutIfNeeded()
+            let redactedFit = redactedHost.sizeThatFits(in: size)
+            XCTAssertGreaterThan(redactedFit.width, 0)
+            XCTAssertGreaterThan(redactedFit.height, 0)
+        }
+    }
+
     // MARK: - 3G-U03: Emergency Pass Confirmation Dialogs Strip Middle Dot & Preserve Redaction
 
     func test3GU03EmergencyPassConfirmationMessagesStripMiddleDotAndPreserveRedaction() {

@@ -73,6 +73,22 @@ struct FlintGlanceWidgetView: View {
         return "Ends \(formatted)"
     }
 
+    static func placesEndTextBelowHeader(for family: WidgetFamily) -> Bool {
+        family == .systemSmall
+    }
+
+    static func mediumHistoryDisplayValue(for model: FlintGlancePresentation) -> String {
+        let redundantSuffix = " · in progress at update"
+        if model.historyNote == "In progress · as of update",
+           model.historyValue.hasSuffix(redundantSuffix) {
+            let trimmed = String(model.historyValue.dropLast(redundantSuffix.count))
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return model.historyValue
+    }
+
     static func homeAccessibility(
         for model: FlintGlancePresentation,
         privacyRedacted: Bool
@@ -391,19 +407,37 @@ struct FlintGlanceWidgetView: View {
                         .lineLimit(1)
                 }
             } else {
-                VStack(alignment: .leading, spacing: family == .systemSmall ? 2 : 6) {
-                    HStack(spacing: 3) {
-                        Label("FLINT", systemImage: "flame.fill")
-                        Spacer(minLength: 0)
-                        if let endText = Self.visualEndText(for: model, now: entry.date) {
-                            Text(endText)
-                                .privacySensitive()
+                VStack(alignment: .leading, spacing: family == .systemSmall ? 1 : 6) {
+                    if Self.placesEndTextBelowHeader(for: family) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Label("FLINT", systemImage: "flame.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(FlintBrand.emberText)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            if let endText = Self.visualEndText(for: model, now: entry.date) {
+                                Text(endText)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(FlintBrand.emberText)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                    .privacySensitive()
+                            }
                         }
+                    } else {
+                        HStack(spacing: 3) {
+                            Label("FLINT", systemImage: "flame.fill")
+                            Spacer(minLength: 0)
+                            if let endText = Self.visualEndText(for: model, now: entry.date) {
+                                Text(endText)
+                                    .privacySensitive()
+                            }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(FlintBrand.emberText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(FlintBrand.emberText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
                     if family == .systemMedium {
                         HStack(alignment: .top, spacing: 14) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -418,10 +452,10 @@ struct FlintGlanceWidgetView: View {
                                 nextOccurrence.font(.caption2).lineLimit(2).privacySensitive()
                                 Spacer(minLength: 0)
                                 Text("Focused today").font(.caption2)
-                                Text(model.historyValue)
-                                    .font(.headline)
+                                Text(Self.mediumHistoryDisplayValue(for: model))
+                                    .font(model.historyNote == nil ? .headline : .subheadline.weight(.semibold))
                                     .lineLimit(2)
-                                    .minimumScaleFactor(0.8)
+                                    .minimumScaleFactor(0.75)
                                     .privacySensitive()
                                 if let note = model.historyNote {
                                     Text(note).font(.caption2).lineLimit(2).privacySensitive()
@@ -430,7 +464,12 @@ struct FlintGlanceWidgetView: View {
                         }
                     } else {
                         protection
-                        nextOccurrence.font(.caption2).foregroundStyle(FlintBrand.mist).lineLimit(1).privacySensitive()
+                        nextOccurrence
+                            .font(.caption2)
+                            .foregroundStyle(FlintBrand.mist)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .privacySensitive()
                         Spacer(minLength: 0)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Focused today")
@@ -454,7 +493,7 @@ struct FlintGlanceWidgetView: View {
     }
 
     private var protection: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: family == .systemSmall ? 1 : 2) {
             Text(model.title).font(family == .systemSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
                 .lineLimit(2).minimumScaleFactor(0.8)
                 .privacySensitive(Self.isTitlePrivacySensitive(for: model))
@@ -466,7 +505,7 @@ struct FlintGlanceWidgetView: View {
             }
             if let end = model.countdownEnd {
                 HStack(spacing: 4) {
-                    countdown(end).font(.headline)
+                    countdown(end).font(family == .systemSmall ? .subheadline.weight(.semibold) : .headline)
                     Text("to check").font(.caption2)
                 }
                 .lineLimit(1)
