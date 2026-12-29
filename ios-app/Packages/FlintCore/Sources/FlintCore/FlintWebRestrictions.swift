@@ -156,7 +156,9 @@ public struct FlintWebRestrictions: Codable, Equatable, Sendable {
         if let hash = s.firstIndex(of: "#") { s = String(s[..<hash]) }             // drop fragment
         if let at = s.lastIndex(of: "@") { s = String(s[s.index(after: at)...]) }  // drop userinfo
         if let colon = s.firstIndex(of: ":") { s = String(s[..<colon]) }           // drop port
-        if s.hasPrefix("www.") { s = String(s.dropFirst(4)) }
+        while s.hasPrefix("www.") && s.dropFirst(4).contains(".") {
+            s = String(s.dropFirst(4))
+        }
 
         return isValidHost(s) ? s : nil
     }

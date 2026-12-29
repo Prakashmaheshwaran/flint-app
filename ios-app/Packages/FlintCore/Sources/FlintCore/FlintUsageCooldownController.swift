@@ -2659,7 +2659,15 @@ public final class FlintDelayedBlockController {
             blockStart = until
             blockEnd = end
         case let .blocking(until):
-            blockStart = block.blockStart
+            // After a backward wall-clock jump, logical `until` can fall before the persisted
+            // pre-jump `block.blockStart`. Derive an ordered start so `blockEnd > blockStart`
+            // holds and callers like `FlintDelayedBlockRunner.effectivePhase` preserve the end time.
+            if until <= block.blockStart {
+                let derived = until.addingTimeInterval(-block.blockSeconds)
+                blockStart = derived < until ? derived : until.addingTimeInterval(-1)
+            } else {
+                blockStart = block.blockStart
+            }
             blockEnd = until
         case .finished:
             blockStart = block.blockStart

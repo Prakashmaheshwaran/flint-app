@@ -289,10 +289,17 @@ public final class FlintWebRestrictionEditor {
         return .unavailable
     }
 
+    static func domainsOverlap(_ a: String, _ b: String) -> Bool {
+        a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
+    }
+
     static func removesBlock(from old: FlintWebRestrictions, to new: FlintWebRestrictions) -> Bool {
         let blocked = Set(old.normalizedBlockedDomains)
         let exceptions = Set(new.normalizedAllowedDomains).subtracting(old.normalizedAllowedDomains)
-        if !blocked.isSubset(of: new.normalizedBlockedDomains) || !blocked.isDisjoint(with: exceptions) {
+        let hasOverlappingException = exceptions.contains { exception in
+            blocked.contains { Self.domainsOverlap(exception, $0) }
+        }
+        if !blocked.isSubset(of: new.normalizedBlockedDomains) || hasOverlappingException {
             return true
         }
         // In `.allowedOnly` mode every unlisted domain is blocked, so expanding allowedDomains

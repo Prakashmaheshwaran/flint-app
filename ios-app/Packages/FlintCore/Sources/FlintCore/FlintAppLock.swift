@@ -203,6 +203,11 @@ public final class FlintAppLock: ObservableObject {
     /// `flint.pin.lockout` storage finished elapsing in memory, preventing `refresh()`
     /// from re-arming an infinite 30m loop before the user can submit their valid PIN (L1).
     private var corruptLockoutServedAt: FlintLedgerInstant?
+    /// Records the same-boot instant when a real lockout wait finished elapsing in memory
+    /// (for example after a post-reboot re-anchor whose `savePINLockoutState` write failed),
+    /// preventing stale persisted lockout bytes from trapping a valid PIN in an infinite
+    /// re-lockout loop while continuing to retry persisting the cleared cooldown.
+    private var servedCooldownAnchor: (failedAttempts: Int, servedAt: FlintLedgerInstant)?
     /// Tracks an unpersisted lockout reset after a valid unlock or PIN rotation so
     /// `refresh()` retries clearing storage instead of resurrecting stale attempts (L3).
     private var pendingLockoutClear = false
@@ -223,13 +228,16 @@ public final class FlintAppLock: ObservableObject {
         case let .set(record):
             knownRecord = record
             var servedAt: FlintLedgerInstant? = nil
+            var servedCooldown: (failedAttempts: Int, servedAt: FlintLedgerInstant)? = nil
             let loaded = Self.loadAndReconcileLockout(
                 from: store,
                 current: .empty,
                 at: FlintLedgerInstant(clock: clock),
-                corruptLockoutServedAt: &servedAt
+                corruptLockoutServedAt: &servedAt,
+                servedCooldownAnchor: &servedCooldown
             )
             corruptLockoutServedAt = servedAt
+            servedCooldownAnchor = servedCooldown
             lockout = loaded
             state = State(
                 pinStatus: .set,
@@ -290,6 +298,7 @@ public final class FlintAppLock: ObservableObject {
             changeAuthorization = nil
             lockout = .empty
             corruptLockoutServedAt = nil
+            servedCooldownAnchor = nil
             pendingLockoutClear = false
             let next = State(pinStatus: .unavailable, isLocked: true, phase: state.phase)
             if next != state { state = next }
@@ -298,6 +307,7 @@ public final class FlintAppLock: ObservableObject {
             changeAuthorization = nil
             lockout = .empty
             corruptLockoutServedAt = nil
+            servedCooldownAnchor = nil
             pendingLockoutClear = false
             let next = State(pinStatus: .notSet, isLocked: false, phase: state.phase)
             if next != state { state = next }
@@ -306,6 +316,7 @@ public final class FlintAppLock: ObservableObject {
             let recordChanged = (record != knownRecord) || (state.pinStatus != .set)
             if recordChanged {
                 corruptLockoutServedAt = nil
+                servedCooldownAnchor = nil
                 pendingLockoutClear = false
             }
             let reconciled: FlintPINLockoutState
@@ -317,7 +328,8 @@ public final class FlintAppLock: ObservableObject {
                     from: store,
                     current: .empty,
                     at: now,
-                    corruptLockoutServedAt: &corruptLockoutServedAt
+                    corruptLockoutServedAt: &corruptLockoutServedAt,
+                    servedCooldownAnchor: &servedCooldownAnchor
                 )
             } else {
                 let baseLockout = recordChanged ? .empty : lockout
@@ -325,7 +337,8 @@ public final class FlintAppLock: ObservableObject {
                     from: store,
                     current: baseLockout,
                     at: now,
-                    corruptLockoutServedAt: &corruptLockoutServedAt
+                    corruptLockoutServedAt: &corruptLockoutServedAt,
+                    servedCooldownAnchor: &servedCooldownAnchor
                 )
             }
             lockout = reconciled
@@ -377,9 +390,14 @@ public final class FlintAppLock: ObservableObject {
         let wasConservativeCap = lockout.failedAttempts >= FlintPINLockoutPolicy.maxTierAttempt
             && lockout.cooldownSeconds >= FlintPINLockoutPolicy.maxTierCooldown
             && lockout.anchor?.elapsed(until: now) != nil
+        let hadActiveSameBootCooldown = lockout.cooldownSeconds > 0
+            && lockout.anchor?.elapsed(until: now) != nil
         let reconciled = Self.reconcile(lockout, at: now, store: store)
         if wasConservativeCap && reconciled.cooldownSeconds == 0 {
             corruptLockoutServedAt = now
+        }
+        if hadActiveSameBootCooldown && reconciled.cooldownSeconds == 0 {
+            servedCooldownAnchor = (failedAttempts: reconciled.failedAttempts, servedAt: now)
         }
         lockout = reconciled
         applyLockoutToState(reconciled)
@@ -514,6 +532,7 @@ public final class FlintAppLock: ObservableObject {
         if cleared {
             lockout = .empty
             corruptLockoutServedAt = nil
+            servedCooldownAnchor = nil
             pendingLockoutClear = false
         }
         refresh()
@@ -533,6 +552,7 @@ public final class FlintAppLock: ObservableObject {
     private func recordFailedAttempt(at now: FlintLedgerInstant) {
         changeAuthorization = nil
         corruptLockoutServedAt = nil
+        servedCooldownAnchor = nil
         pendingLockoutClear = false
         var next = lockout
         if next.failedAttempts < FlintPINLockoutState.maxFailedAttempts {
@@ -564,6 +584,7 @@ public final class FlintAppLock: ObservableObject {
     private func clearLockoutState() {
         lockout = .empty
         corruptLockoutServedAt = nil
+        servedCooldownAnchor = nil
         pendingLockoutClear = !persistClearedLockout()
     }
 
@@ -580,23 +601,42 @@ public final class FlintAppLock: ObservableObject {
         from store: FlintGroupStore?,
         current: FlintPINLockoutState,
         at now: FlintLedgerInstant,
-        corruptLockoutServedAt: inout FlintLedgerInstant?
+        corruptLockoutServedAt: inout FlintLedgerInstant?,
+        servedCooldownAnchor: inout (failedAttempts: Int, servedAt: FlintLedgerInstant)?
     ) -> FlintPINLockoutState {
         let candidate: FlintPINLockoutState
         switch store?.pinLockoutStorageState() ?? .unavailable {
         case .absent:
             corruptLockoutServedAt = nil
+            servedCooldownAnchor = nil
             candidate = current
         case let .loaded(stored):
             corruptLockoutServedAt = nil
             // Never allow a stale or unpersisted store read to weaken a stricter in-memory lockout,
             // or a failed reboot re-anchor write to reset an active same-boot wait on every refresh.
             if stored.failedAttempts > current.failedAttempts {
+                servedCooldownAnchor = nil
                 candidate = stored
             } else if current.failedAttempts > stored.failedAttempts {
                 candidate = current
             } else if stored.cooldownSeconds > current.cooldownSeconds {
-                candidate = stored
+                let servedMatchesCurrent = current.cooldownSeconds == 0
+                    && servedCooldownAnchor.map {
+                        $0.failedAttempts == current.failedAttempts
+                            && $0.servedAt.elapsed(until: now) != nil
+                    } == true
+                let storedIsNewerOnSameBoot = servedCooldownAnchor.flatMap { served in
+                    stored.anchor.flatMap { served.servedAt.elapsed(until: $0) }
+                }.map { $0 > 0 } ?? false
+                if servedMatchesCurrent && !storedIsNewerOnSameBoot {
+                    // Wait already elapsed on this boot while persisting the cleared cooldown failed;
+                    // retry saving `current` instead of re-arming stale persisted cooldown bytes.
+                    _ = store?.savePINLockoutState(current)
+                    candidate = current
+                } else {
+                    servedCooldownAnchor = nil
+                    candidate = stored
+                }
             } else if current.cooldownSeconds > stored.cooldownSeconds {
                 candidate = current
             } else if current.cooldownSeconds > 0,
@@ -609,9 +649,13 @@ public final class FlintAppLock: ObservableObject {
                     candidate = current
                 }
             } else {
+                if stored.cooldownSeconds == 0 && current.cooldownSeconds == 0 {
+                    servedCooldownAnchor = nil
+                }
                 candidate = stored.cooldownSeconds > 0 ? stored : current
             }
         case .unavailable:
+            servedCooldownAnchor = nil
             // Corrupt lockout state fails conservatively to the maximum cap tier rather than resetting.
             // Preserve an existing same-boot conservative cap anchor (and once elapsed, its served
             // clearance) if overwriting storage failed so repeated refreshes or countdown ticks never
@@ -642,7 +686,13 @@ public final class FlintAppLock: ObservableObject {
             _ = store?.savePINLockoutState(conservative)
             return conservative
         }
-        return reconcile(candidate, at: now, store: store)
+        let hadActiveSameBootCooldown = candidate.cooldownSeconds > 0
+            && candidate.anchor?.elapsed(until: now) != nil
+        let reconciled = reconcile(candidate, at: now, store: store)
+        if hadActiveSameBootCooldown && reconciled.cooldownSeconds == 0 {
+            servedCooldownAnchor = (failedAttempts: reconciled.failedAttempts, servedAt: now)
+        }
+        return reconciled
     }
 
     private static func reconcile(

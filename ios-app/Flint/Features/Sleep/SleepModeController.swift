@@ -68,7 +68,7 @@ struct SleepModeController {
         let wake = config.schedule.endMinuteOfDay
         let end = (wake + minutes) % FlintSchedule.minutesPerDay
         return FlintSchedule(
-            daysOfWeek: morningDays(for: config.schedule),
+            daysOfWeek: config.sleepAssist == .off ? config.schedule.daysOfWeek : morningDays(for: config.schedule),
             startHour: wake / 60,
             startMinute: wake % 60,
             endHour: end / 60,
@@ -89,29 +89,14 @@ struct SleepModeController {
         return Set(nightSchedule.daysOfWeek.map { $0 % 7 + 1 })
     }
 
-    /// Whether `schedule`'s window contains `date`, honoring the same day-of-week gate the
-    /// monitor applies (the day the window started). Display-only — enforcement itself happens in
-    /// the monitor extension on a real device.
+    /// Whether `schedule`'s window contains `date`, honoring the shared `FlintScheduleWindow`
+    /// start-weekday and DST `.last` repeated-hour policy. Display-only — enforcement itself
+    /// happens in the monitor extension on a real device.
     static func isWindowActive(
         _ schedule: FlintSchedule,
         at date: Date = Date(),
         calendar: Calendar = .current
     ) -> Bool {
-        let start = schedule.startMinuteOfDay
-        let end = schedule.endMinuteOfDay
-        guard start != end else { return false }
-        let now = calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
-        let weekday = calendar.component(.weekday, from: date)
-        if start < end {
-            return now >= start && now < end && applies(schedule, onWeekday: weekday)
-        }
-        // Crosses midnight: after bedtime (started today) or before wake (started yesterday).
-        if now >= start { return applies(schedule, onWeekday: weekday) }
-        if now < end { return applies(schedule, onWeekday: weekday == 1 ? 7 : weekday - 1) }
-        return false
-    }
-
-    private static func applies(_ schedule: FlintSchedule, onWeekday weekday: Int) -> Bool {
-        schedule.daysOfWeek.isEmpty || schedule.daysOfWeek.contains(weekday)
+        schedule.isWindowActive(at: date, calendar: calendar)
     }
 }

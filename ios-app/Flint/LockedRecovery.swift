@@ -23,12 +23,23 @@ struct LockedRecoveryState: Equatable, Sendable {
     static func make(active: FlintActiveSession?, hasRecord: Bool, pass: FlintPassStatus?,
                      nextPass: Date? = nil, recoveryUntil: Date? = nil,
                      timeUncertain: Bool = false, needsApplication: Bool = false,
+                     authority: FlintSessionAuthority? = nil, authorityVersion: Int? = nil,
                      now: Date, clock: FlintClock? = nil) -> Self {
+        let resolvedClock = clock ?? .system
+        let installing = authority.map { !$0.provesIdle && $0.latest?.phase == .installing } ?? false
+        let recordUnavailable = installing || FlintSessionAuthority.recordIsUnavailable(
+            active,
+            recordPresent: hasRecord,
+            authority: authority,
+            authorityVersion: authorityVersion,
+            clock: resolvedClock
+        )
+        let projected = FlintSessionAuthority.observedProjection(active, authority: authority, clock: resolvedClock)
         let running: Running
-        if let active, active.isEnforcing(at: now, clock: clock) {
-            running = .session(tier: active.breakLevel, until: clock.flatMap(active.stableLogicalEnd) ?? active.endsAt)
-        } else if active == nil, hasRecord {
+        if recordUnavailable {
             running = .unreadable
+        } else if let projected, projected.naturalEndObservedAt == nil, projected.isEnforcing(at: now, clock: clock) {
+            running = .session(tier: projected.breakLevel, until: clock.flatMap(projected.stableLogicalEnd) ?? projected.endsAt)
         } else {
             running = .none
         }
@@ -37,13 +48,29 @@ struct LockedRecoveryState: Equatable, Sendable {
     }
 
     static func current(now: Date = Date()) -> Self {
-        let controller = FlintSessionController()
         let store = FlintGroupStore()
         let status = try? FlintEmergencyPassController().status().get()
-        return make(active: controller.activeSession, hasRecord: store?.hasActiveSessionRecord() ?? true,
+        let ledgerRead = FlintProtectionLedger.appGroup()?.peek()
+        let ledgerState: FlintLedgerState?
+        let authorityUnavailable: Bool
+        switch ledgerRead {
+        case let .success(state):
+            ledgerState = state
+            authorityUnavailable = state.version >= 3 && state.sessionAuthority == nil
+        case .failure, .none:
+            ledgerState = nil
+            authorityUnavailable = true
+        }
+        let rawSession = store?.loadActiveSession()
+        let recordPresent = store?.hasActiveSessionRecord() ?? true
+        return make(active: rawSession,
+                    hasRecord: recordPresent || (rawSession == nil && authorityUnavailable),
                     pass: status?.pass, nextPass: status?.nextAvailableAt,
                     recoveryUntil: status?.recoveryUntil, timeUncertain: status?.timeUncertain ?? false,
-                    needsApplication: status?.needsApplication ?? false, now: now, clock: .system)
+                    needsApplication: status?.needsApplication ?? false,
+                    authority: ledgerState?.sessionAuthority,
+                    authorityVersion: ledgerState?.sessionAuthorityVersion,
+                    now: now, clock: .system)
     }
 
     var canUsePass: Bool {

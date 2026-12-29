@@ -259,13 +259,12 @@ final class FlintHardeningBatch3CCoreTests: XCTestCase {
                 calendar: { deviceCalendar }
             )
             let reg = rule.registration(clock: testClock)
+            let gmt = TimeZone(secondsFromGMT: 0)!
             XCTAssertFalse(reg.schedule.repeats)
-            XCTAssertEqual(reg.schedule.intervalStart.calendar, rule.ruleCalendar)
-            XCTAssertEqual(reg.schedule.intervalEnd.calendar, rule.ruleCalendar)
             XCTAssertEqual(reg.schedule.intervalStart.calendar?.identifier, .gregorian)
             XCTAssertEqual(reg.schedule.intervalEnd.calendar?.identifier, .gregorian)
-            XCTAssertEqual(reg.schedule.intervalStart.timeZone, rule.zone)
-            XCTAssertEqual(reg.schedule.intervalEnd.timeZone, rule.zone)
+            XCTAssertEqual(reg.schedule.intervalStart.timeZone, gmt)
+            XCTAssertEqual(reg.schedule.intervalEnd.timeZone, gmt)
 
             let startDate = try XCTUnwrap(reg.schedule.intervalStart.date)
             let endDate = try XCTUnwrap(reg.schedule.intervalEnd.date)

@@ -99,7 +99,8 @@ public final class FlintSleepRulesController {
             func add(_ id: String, _ old: FlintScheduleRule?, _ window: FlintSchedule?, _ tier: BreakLevel, _ name: String) {
                 if let window {
                     let rule = FlintScheduleRule(id: id, name: name, schedule: window, breakLevel: tier,
-                        selection: selection, allowListMode: true, protection: old?.protection ?? .init())
+                        selection: selection, allowListMode: true,
+                        protection: old?.protection ?? FlintRuleProtection(timeZoneID: env.clock.calendar().timeZone.identifier))
                     mutations.append(.init(id: id, proposed: rule, action: .edit, expectedRevision: old?.revision ?? 1))
                 } else if let old { mutations.append(.init(id: id, proposed: nil, action: .delete, expectedRevision: old.revision)) }
             }
@@ -226,7 +227,7 @@ public final class FlintSleepRulesController {
         let wake = config.schedule.endMinuteOfDay
         let end = (wake + min(max(config.morningAssistMinutes, FlintSchedule.minimumWindowMinutes), 720)) % FlintSchedule.minutesPerDay
         let days = config.schedule.daysOfWeek
-        let shifted = config.schedule.endMinuteOfDay <= config.schedule.startMinuteOfDay
+        let shifted = config.sleepAssist != .off && config.schedule.endMinuteOfDay <= config.schedule.startMinuteOfDay
         return .init(daysOfWeek: shifted ? Set(days.map { $0 % 7 + 1 }) : days,
             startHour: wake / 60, startMinute: wake % 60, endHour: end / 60, endMinute: end % 60)
     }

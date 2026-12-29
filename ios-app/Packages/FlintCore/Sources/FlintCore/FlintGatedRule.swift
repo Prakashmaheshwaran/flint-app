@@ -223,16 +223,37 @@ extension FlintGatedRule {
                 }
                 return displayed
             }
+        } else if let clock, absoluteWindow == nil, let window,
+                  let active = occurrence(at: clock.now(), clock: clock),
+                  let firstEnd = FlintScheduleWindow.endpoint(
+                      hour: window.endHour,
+                      minute: window.endMinute,
+                      day: active.end,
+                      calendar: ruleCalendar,
+                      repeated: .first
+                  ),
+                  firstEnd < active.end,
+                  FlintRuleOccurrenceClock.date(for: self, clock: clock) >= firstEnd {
+            // During a DST fall-back repeated-hour end (`firstEnd < active.end`), iOS fires
+            // `intervalDidEnd` on the first local end (`prematureEnd`). Switch to a finite
+            // Gregorian UTC tail carrier for the active occurrence so background release runs
+            // at the real `.last` end and `FlintRemovalGuardInventory.verify` stays aligned.
+            carrier = FlintRuleOccurrenceClock.display(active, for: self, clock: clock)
         } else { carrier = absoluteWindow }
         if let absoluteWindow = carrier {
             // Native components have whole-second precision. Round forward so a corrected
             // carrier cannot fire before the logical start/end due to truncation.
-            var start = ruleCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second],
+            // Use explicit Gregorian UTC so finite one-shot and discontinuity carriers never
+            // collapse (`nextInterval == nil`) or end 1h early across DST fall-back repeated hours.
+            var utcGregorian = Calendar(identifier: .gregorian)
+            let gmt = TimeZone(secondsFromGMT: 0)!
+            utcGregorian.timeZone = gmt
+            var start = utcGregorian.dateComponents([.year, .month, .day, .hour, .minute, .second],
                 from: FlintSessionAutoClearPlan.wholeSecond(atOrAfter: absoluteWindow.start))
-            var end = ruleCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second],
+            var end = utcGregorian.dateComponents([.year, .month, .day, .hour, .minute, .second],
                 from: FlintSessionAutoClearPlan.wholeSecond(atOrAfter: absoluteWindow.end))
-            start.calendar = ruleCalendar; end.calendar = ruleCalendar
-            start.timeZone = zone; end.timeZone = zone
+            start.calendar = utcGregorian; end.calendar = utcGregorian
+            start.timeZone = gmt; end.timeZone = gmt
             schedule = .init(intervalStart: start, intervalEnd: end, repeats: false)
         } else if let window {
             schedule = .init(intervalStart: .init(timeZone: zone, hour: window.startHour, minute: window.startMinute),

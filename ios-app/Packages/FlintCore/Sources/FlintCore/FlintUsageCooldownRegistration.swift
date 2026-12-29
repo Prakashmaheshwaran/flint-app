@@ -24,14 +24,26 @@ public enum FlintUsageCooldownRegistration {
         public let selectionData: Data?
         /// Event name → threshold minutes. Empty for wake-only/heartbeat monitors.
         public let eventMinutes: [String: Int]
+        /// Optional exact `warningTime` (`minute` and/or `second`) for short `<15m` padded
+        /// `.datedOneShot` schedules so sub-minute re-anchored spans don't truncate to `nil`.
+        public let warningTime: DateComponents?
 
         public init(name: String, schedule: ScheduleKind, ruleID: String? = nil,
-                    selectionData: Data? = nil, eventMinutes: [String: Int] = [:]) {
+                    selectionData: Data? = nil, eventMinutes: [String: Int] = [:],
+                    warningTime: DateComponents? = nil) {
             self.name = name
             self.schedule = schedule
             self.ruleID = ruleID
             self.selectionData = selectionData
             self.eventMinutes = eventMinutes
+            if let warningTime {
+                self.warningTime = warningTime
+            } else if case let .datedOneShot(_, _, warningMinutes) = schedule,
+                      let warningMinutes, warningMinutes > 0 {
+                self.warningTime = DateComponents(minute: warningMinutes)
+            } else {
+                self.warningTime = nil
+            }
         }
     }
 
@@ -98,9 +110,30 @@ public enum FlintUsageCooldownRegistration {
                                schedule: .datedOneShot(start: start, end: end, warningMinutes: nil))
         }
         let paddedEnd = start.addingTimeInterval(FlintSessionAutoClearPlan.minimumInterval)
-        let lead = Int((FlintSessionAutoClearPlan.minimumInterval - max(0, span)) / 60)
-        return MonitorSpec(name: block.activityName,
-                           schedule: .datedOneShot(start: start, end: paddedEnd, warningMinutes: lead > 0 ? lead : nil))
+        // Round down to whole seconds so the warning never arrives before logical `block.blockEnd`,
+        // while avoiding up to 59.9s of release delay on non-whole-minute re-anchored spans.
+        let rawLead = paddedEnd.timeIntervalSince(max(start, block.blockEnd))
+        let maxLeadSeconds = Int(FlintSessionAutoClearPlan.minimumInterval) - 1
+        let leadSeconds = rawLead.isFinite ? min(maxLeadSeconds, max(0, Int(floor(rawLead)))) : 0
+        let warningMinutes = leadSeconds / 60
+        let warningRemainderSeconds = leadSeconds % 60
+        let warningComponents: DateComponents?
+        if leadSeconds > 0 {
+            if warningRemainderSeconds == 0 {
+                warningComponents = DateComponents(minute: warningMinutes)
+            } else if warningMinutes == 0 {
+                warningComponents = DateComponents(second: warningRemainderSeconds)
+            } else {
+                warningComponents = DateComponents(minute: warningMinutes, second: warningRemainderSeconds)
+            }
+        } else {
+            warningComponents = nil
+        }
+        return MonitorSpec(
+            name: block.activityName,
+            schedule: .datedOneShot(start: start, end: paddedEnd, warningMinutes: warningMinutes > 0 ? warningMinutes : nil),
+            warningTime: warningComponents
+        )
     }
 
     /// Compute capacity impact across cooldown rules + delayed block against live OS inventory.
@@ -192,15 +225,16 @@ public enum FlintUsageCooldownRegistration {
             )
         case let .datedOneShot(start, end, warningMinutes):
             let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-            let warning = warningMinutes.map { DateComponents(minute: $0) }
-            var gregorian = Calendar(identifier: .gregorian)
-            gregorian.timeZone = calendar.timeZone
-            var startComponents = gregorian.dateComponents(fields, from: start)
-            var endComponents = gregorian.dateComponents(fields, from: end)
-            startComponents.calendar = gregorian
-            endComponents.calendar = gregorian
-            startComponents.timeZone = gregorian.timeZone
-            endComponents.timeZone = gregorian.timeZone
+            let warning = spec.warningTime ?? warningMinutes.flatMap { $0 > 0 ? DateComponents(minute: $0) : nil }
+            var utcGregorian = Calendar(identifier: .gregorian)
+            let gmt = TimeZone(secondsFromGMT: 0)!
+            utcGregorian.timeZone = gmt
+            var startComponents = utcGregorian.dateComponents(fields, from: start)
+            var endComponents = utcGregorian.dateComponents(fields, from: end)
+            startComponents.calendar = utcGregorian
+            endComponents.calendar = utcGregorian
+            startComponents.timeZone = gmt
+            endComponents.timeZone = gmt
             return DeviceActivitySchedule(
                 intervalStart: startComponents,
                 intervalEnd: endComponents,

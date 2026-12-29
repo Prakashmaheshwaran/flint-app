@@ -78,12 +78,13 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
         for calID in Self.sixCalendarIDs {
             let cal = makeCalendar(calID)
 
-            // 1. Usage Cooldown & Delayed Block schedule builder
+            // 1. Usage Cooldown & Delayed Block schedule builder (Gregorian UTC for DST safety)
+            let gmt = TimeZone(secondsFromGMT: 0)!
             let cdSchedule = FlintUsageCooldownRegistration.deviceActivitySchedule(for: cooldownSpec, calendar: cal)
             XCTAssertEqual(cdSchedule.intervalStart.calendar?.identifier, .gregorian, "Calendar \(calID) must normalize to Gregorian")
             XCTAssertEqual(cdSchedule.intervalEnd.calendar?.identifier, .gregorian, "Calendar \(calID) must normalize to Gregorian")
-            XCTAssertEqual(cdSchedule.intervalStart.timeZone?.identifier, cal.timeZone.identifier)
-            XCTAssertEqual(cdSchedule.intervalEnd.timeZone?.identifier, cal.timeZone.identifier)
+            XCTAssertEqual(cdSchedule.intervalStart.timeZone?.identifier, gmt.identifier)
+            XCTAssertEqual(cdSchedule.intervalEnd.timeZone?.identifier, gmt.identifier)
             XCTAssertEqual(cdSchedule.intervalStart.year, expectedStart.year, "Calendar \(calID) year")
             XCTAssertEqual(cdSchedule.intervalStart.month, expectedStart.month, "Calendar \(calID) month")
             XCTAssertEqual(cdSchedule.intervalStart.day, expectedStart.day, "Calendar \(calID) day")
