@@ -520,7 +520,29 @@ final class FlintUsageCooldownPolicyTests: XCTestCase {
         checkRejected(rule, after: full - 5)
         checkRejected(rule, after: full + 15, event: rule.repairEvent)
         checkRejected(rule, after: full - 5, wallShift: 3_600)
-        checkRejected(rule, after: full, wallShift: -120)
+        // B4-P1-4: On the same boot with full monotonic cooldown + usage elapsed, a backward wall-clock
+        // shift must NOT defeat the successor cooldown; only a post-reboot backward wall shift without
+        // monotonic continuity rejects premature eligibility.
+        var sameBootBackward = rule
+        let sameBootBackwardAt = FlintLedgerInstant(
+            wall: original.wall.addingTimeInterval(full - 120),
+            monotonic: original.monotonic + full,
+            bootID: original.bootID
+        )
+        sameBootBackward.advance(at: sameBootBackwardAt, calendar: calendar,
+                                 activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertTrue(sameBootBackward.cooling,
+                      "Same-boot backward wall shift must not bypass successor threshold once monotonic usage elapsed")
+        var rebootedBackward = rule
+        let rebootedBackwardAt = FlintLedgerInstant(
+            wall: original.wall.addingTimeInterval(full - 120),
+            monotonic: 120,
+            bootID: "rebooted-boot"
+        )
+        rebootedBackward.advance(at: rebootedBackwardAt, calendar: calendar,
+                                 activity: rule.meterActivity, event: rule.thresholdEvent)
+        XCTAssertFalse(rebootedBackward.cooling,
+                       "Post-reboot backward wall shift without monotonic continuity must still reject premature eligibility")
         checkRejected(rule, after: full + FlintUsageCooldownRule.postCooldownWindowSpan)
         var missing = rule
         missing.usageRegistered = false

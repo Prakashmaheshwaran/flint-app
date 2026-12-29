@@ -165,6 +165,7 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
                 calendar: { cal }
             )
             var cdState = FlintLedgerState(initializedAt: nowDate)
+            cdState.importLegacyPass(.absent, at: nowInstant)
             cdState.usageCooldowns = FlintUsageCooldownState(rules: [cdRule])
             let cdSpec = try XCTUnwrap(FlintUsageCooldownRegistration.cooldownSpecs(for: cdState.usageCooldowns!).first { $0.name == cdRule.meterActivity })
             let cdNative = simulateOSReadback(
@@ -192,6 +193,7 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
             db.removalGuard = true
             db.hardcoreGeneration = hcGen
             var dbState = FlintLedgerState(initializedAt: nowDate)
+            dbState.importLegacyPass(.absent, at: nowInstant)
             dbState.delayedBlock = db
             let dbSpec = try XCTUnwrap(FlintUsageCooldownRegistration.delayedBlockSpec(for: db, at: nowInstant))
             let dbNative = simulateOSReadback(
@@ -222,6 +224,7 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
             ig.cooldownRemovalGuard = true
             ig.cooldownHardcoreGeneration = hcGen
             var igState = FlintLedgerState(initializedAt: nowDate)
+            igState.importLegacyPass(.absent, at: nowInstant)
             igState.instagram = ig
             let igPlan = InstagramRegistration(ig, calendar: cal, now: afterUsage.wall)
             let igBackup = try XCTUnwrap(igPlan.backup)
@@ -1210,7 +1213,8 @@ final class FlintHardeningBatch4AntiBypassTests: XCTestCase {
             directory: h.directory.appendingPathComponent(ledgerDirName),
             clock: h.clock,
             initializedMarker: { h.defaults.object(forKey: FlintProtectionLedger.initializedMarkerKey) as? Date },
-            setInitializedMarker: { h.defaults.set($0, forKey: FlintProtectionLedger.initializedMarkerKey) }
+            setInitializedMarker: { h.defaults.set($0, forKey: FlintProtectionLedger.initializedMarkerKey) },
+            migrate: { state, now in state.importLegacyPass(.absent, at: now) }
         )
         _ = try ledger.read().get()
         var env = h.environment

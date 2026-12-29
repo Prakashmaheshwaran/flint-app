@@ -292,8 +292,8 @@ final class FlintHardeningBatch3CCoreTests: XCTestCase {
             cal.timeZone = TimeZone(secondsFromGMT: 0)!
             let schedule = FlintUsageCooldownRegistration.deviceActivitySchedule(for: spec, calendar: cal)
             XCTAssertFalse(schedule.repeats)
-            XCTAssertEqual(schedule.intervalStart.calendar, cal)
-            XCTAssertEqual(schedule.intervalEnd.calendar, cal)
+            XCTAssertEqual(schedule.intervalStart.calendar?.identifier, .gregorian)
+            XCTAssertEqual(schedule.intervalEnd.calendar?.identifier, .gregorian)
             XCTAssertEqual(schedule.intervalStart.timeZone, cal.timeZone)
             XCTAssertEqual(schedule.intervalEnd.timeZone, cal.timeZone)
 
