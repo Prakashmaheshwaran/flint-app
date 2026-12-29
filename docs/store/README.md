@@ -7,7 +7,7 @@ records acceptance. No physical-device or store approval is claimed.
 
 ## Package map
 
-- **iOS (1.0 iPhone-only once `ios-app/project.yml` switches `TARGETED_DEVICE_FAMILY` to `"1"`):**
+- **iOS (1.0 iPhone-only; `ios-app/project.yml` sets `TARGETED_DEVICE_FAMILY: "1"`, `MARKETING_VERSION: "1.0.0"`, `CURRENT_PROJECT_VERSION: "11"`):**
   [metadata/privacy/assets](ios/store-package.md), [review notes](ios/review-notes.md),
   [private signing/archive runbook](ios/signing-and-release.md),
   [privacy API inventory](ios/privacy-api-inventory.md), [unsigned Release CI](ios/release-ci.md),
@@ -27,10 +27,11 @@ Each line needs an owner/date/evidence link in the release record. Account acces
 credentials, signing, payments, uploads, review and publication require the owner's
 separate authorization; completing the repository work does not perform these actions.
 
-- [ ] Select exact integration commit (current continuous baseline `51d0625a`, with
-  Hardening Batches 5 v2 & 6 merged; `TARGETED_DEVICE_FAMILY: "1"`, final `1.0.0`
-  marketing version/build lock, and `CHANGELOG.md` `## [1.0.0]` pending), marketing
-  version/build numbers and supported iPhone/OS scope; record final CI/artifact hashes.
+- [ ] Select exact integration commit on `ios/continuous-improvement` (Hardening
+  Batches 5 v2 & 6 merged; `ios-app/project.yml` sets `TARGETED_DEVICE_FAMILY: "1"`,
+  `MARKETING_VERSION: "1.0.0"`, `CURRENT_PROJECT_VERSION: "11"`, and `CHANGELOG.md`
+  includes `## [1.0.0]`), confirm prior build-number availability in App Store Connect
+  before any upload, confirm supported iPhone/OS scope, and record final CI/artifact hashes.
   Resolve or explicitly exclude all required failed, blocked and unrun acceptance cases.
   Do not label emulator/fixture data as hardware proof.
   Global recovery, explicit credits, scoped breaks and live glance publishers are merged;
@@ -69,8 +70,8 @@ separate authorization; completing the repository work does not perform these ac
   App Store Connect forms. Include Screen Time access, local persistence/retention,
   user-initiated external links and OS/launcher/notification/Live Activity visibility.
   Local-only processing alone is not evidence that a form has been completed/approved.
-- [ ] Capture genuine final-iPhone signed-device screenshots (no iPad shots once
-  `TARGETED_DEVICE_FAMILY: "1"` lands) and optional permission review videos.
+- [ ] Capture genuine final-iPhone signed-device screenshots (no iPad shots;
+  `TARGETED_DEVICE_FAMILY` is `"1"`) and optional permission review videos.
   No DEBUG fixtures, synthetic Screen Time, seeded history or unimplemented feature claims.
   Explain no accounts/analytics, optional notifications, supported browser coverage and OS exits.
   Include clear-history while idle/running, reminder denial/channel-disabled/late delivery,

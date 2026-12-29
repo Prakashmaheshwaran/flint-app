@@ -1,9 +1,10 @@
 # Flint iOS review notes and device review script — draft
 
 Prepared 2026-10-28; refreshed 2026-12-29 against `ios/continuous-improvement`
-at `51d0625a4868723ededc6fff74c3d1297e5f8382` (iPhone-only 1.0 launch-readiness
-freeze; Hardening Batches 5 v2 & 6 merged; `TARGETED_DEVICE_FAMILY: "1"` and
-final `1.0.0` version/build lock pending).
+(iPhone-only 1.0 launch-readiness freeze; Hardening Batches 5 v2 & 6 merged;
+`ios-app/project.yml` set to `TARGETED_DEVICE_FAMILY: "1"`, `MARKETING_VERSION: "1.0.0"`,
+`CURRENT_PROJECT_VERSION: "11"` with prior build-number availability still requiring
+confirmation in App Store Connect before upload).
 Original D6 baseline was `fa190e9df96f61c13ea651ee39cae6f68057f0c6`. Companion:
 [store metadata, privacy justification, age-rating rationale, and shot-list](store-package.md).
 No Apple account was accessed, no entitlement request was submitted, and no
@@ -240,9 +241,9 @@ unexpected shield, PIN, schedule, or guard; if recovery fails, stop and escalate
 to lane B/owner with the exact state. Do not blindly repeat state-changing input.
 Record final permission state agreed with the owner. Repeat relevant steps across
 supported iPhone sizes (375pt compact and current iPhone), VoiceOver, and Dynamic Type
-up to AX5; 1.0 targets iOS 16+ on iPhone only once
-[project.yml](../../../ios-app/project.yml) switches `TARGETED_DEVICE_FAMILY` from
-`"1,2"` to `"1"`. Capture only approved real
+up to AX5; 1.0 targets iOS 16+ on iPhone only
+([project.yml](../../../ios-app/project.yml) sets `TARGETED_DEVICE_FAMILY: "1"`).
+Capture only approved real
 screens from the companion shot-list. Human archive/export validation, upload,
 processed TestFlight installation and store submission remain separate gates.
 

@@ -36,8 +36,11 @@ reuse an uploaded build number or override it on one target. The existing
 version-check script does not enforce iOS build-number monotonicity: the owner
 must compare against App Store Connect and the last uploaded build, then inspect
 the archived `CFBundleVersion` and `CFBundleShortVersionString` in all six
-bundles. The baseline `0.1.0` / `1` remains unchanged by this scaffold; it is not
-an approved v1 upload version. No tag or release is created here.
+bundles. `ios-app/project.yml` sets `MARKETING_VERSION: "1.0.0"`,
+`CURRENT_PROJECT_VERSION: "11"`, and `TARGETED_DEVICE_FAMILY: "1"` (iPhone only);
+confirm prior build-number availability against App Store Connect before any upload,
+and increment `CURRENT_PROJECT_VERSION` before each subsequent upload. No tag, signed
+archive, or release is created here.
 
 Before a coordinated repository release, run `make release-check TAG=vX.Y.Z`
 with the reviewed actual tag/version. A passing script is a consistency check,
@@ -59,7 +62,8 @@ not upload authorization or proof of capability/signing.
    and Xcode account configuration. Do not grant CI access to the Apple account.
 3. Record the reviewed integration commit, green iOS Debug/Release CI,
    independent privacy review, final version/build and lane B/F acceptance.
-   Complete signed physical iPhone/iPad testing; simulator CI does not prove
+   Complete signed physical iPhone testing (1.0 targets iPhone only via
+   `TARGETED_DEVICE_FAMILY: "1"`); simulator CI does not prove
    Screen Time, extension callbacks, expiry, permission recovery or safe exit.
 
 ## Archive locally after the prerequisites

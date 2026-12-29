@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+- Flint 1.0 iPhone launch-readiness feature freeze is active; post-1.0 enhancements remain deferred and Android stays archived outside the iPhone 1.0 launch candidate.
+
 ### Android application ID re-key (2026-11-11)
 
 - **Breaking for existing installs:** the Android applicationId changed from
@@ -18,6 +20,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 - **Android:** opening Flint's own MainActivity is now recognised by its class name rather
   than `packageName + ".MainActivity"`, which the re-key would have broken; the editor's
   safety floor names the new package through one shared `FlintIdentity` constant.
+
+## [1.0.0] — Unreleased (iPhone Launch Candidate)
+
+> iPhone-only 1.0 launch-candidate configuration (`MARKETING_VERSION` `1.0.0`,
+> `CURRENT_PROJECT_VERSION` `11`, `TARGETED_DEVICE_FAMILY` `"1"`) on `ios/continuous-improvement`.
+> This is **not** a published App Store release or proof of physical-device enforcement.
+> Confirm prior build-number availability in App Store Connect before any upload. Signed
+> physical-iPhone acceptance, 6-bundle distribution signing/archiving, hosted HTTPS
+> Privacy/Support URLs, and App Store Connect submission remain separate owner-gated steps.
+
+### iPhone 1.0 launch candidate highlights (verified on iOS Simulator; hardware gates separate)
+
+- **Target & versioning (`REL-B5`):** switched `ios-app/project.yml` to iPhone only
+  (`TARGETED_DEVICE_FAMILY: "1"`), `MARKETING_VERSION: "1.0.0"`, and shared
+  `CURRENT_PROJECT_VERSION: "11"` inherited across the host app and all five extensions.
+- **Anti-bypass, protection & recovery hardening (Batches 1–6):** fail-closed protection
+  across sessions, recurring schedules, Sleep Mode, Time Limits, Open Limits, Usage Cooldowns,
+  Delayed Block, Voluntary Edit Delay, and Web Restrictions; Gregorian UTC one-shot DST
+  fall-back protection; same-boot wall-clock jump guards and post-reboot fail-closed recovery;
+  live SHA-256 confirmation tickets before idle edits or travel time-zone rebases immediately
+  activate Hardcore protection; atomic Sleep `cancelQueued`/`applyQueued` reconciliation;
+  default-off opt-in app-deletion restrictions (`denyAppRemoval`) with derived active-owner
+  reconciliation; and Emergency Pass 60-minute global recovery with 7-day cooldown and
+  pre-lock expiry slack.
+- **Privacy & OS surfaces:** local-first, no-account, no-analytics operation with all six
+  shipping bundle `PrivacyInfo.xcprivacy` manifests (`CA92.1`/`1C8F.1`, `C617.1`, `35F9.1`);
+  unconditional Lock Screen, StandBy, and Live Activity privacy redaction; device-unlock
+  authentication on all five Siri/Shortcuts intents (`StartSessionIntent`,
+  `StartPomodoroIntent`, `StartDelayedBlockIntent`, `GetFocusStatusIntent`,
+  `StopSessionIntent`); generic local notification copy; isolated blocked-screen reminder
+  note; local aggregate shield counter; in-memory `.fileExporter` CSV summary export excluding
+  custom names, identifiers, domains, and Screen Time tokens; and reconciled offline bundled
+  Privacy Policy (`make ios-legal`).
+- **Accessibility & everyday controls:** Dynamic Type AX5 adaptive layouts, natural spoken
+  VoiceOver copy and mutation announcements, WCAG Light/Dark contrast tokens, non-swipe
+  Web Restrictions removal, direct custom minute entry, Allow List essentials guidance, and
+  `FamilyActivityPicker` search-freeze guidance.
 
 ### v1 — integration/v1 (refreshed 2026-10-30)
 

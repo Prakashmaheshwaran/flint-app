@@ -1,10 +1,11 @@
 # Flint iOS App Store package — draft
 
 Prepared 2026-10-28 for lane D6; refreshed 2026-12-29 against
-`ios/continuous-improvement` at `51d0625a4868723ededc6fff74c3d1297e5f8382` (iPhone-only
-1.0 launch-readiness freeze; Hardening Batches 5 v2 & 6 merged; `TARGETED_DEVICE_FAMILY: "1"`
-and final `1.0.0` version/build lock pending). Original D6 source baseline was
-`fa190e9df96f61c13ea651ee39cae6f68057f0c6`.
+`ios/continuous-improvement` (iPhone-only 1.0 launch-readiness freeze; Hardening
+Batches 5 v2 & 6 merged; `ios-app/project.yml` set to `TARGETED_DEVICE_FAMILY: "1"`,
+`MARKETING_VERSION: "1.0.0"`, `CURRENT_PROJECT_VERSION: "11"` with prior build-number
+availability still requiring confirmation in App Store Connect before upload). Original
+D6 source baseline was `fa190e9df96f61c13ea651ee39cae6f68057f0c6`.
 This is preparation for human review, not a submitted listing or proof of release
 readiness. No Apple account, signing, upload, TestFlight, or publication action was
 performed. Companion: [review notes and physical-device script](review-notes.md).
@@ -55,8 +56,9 @@ The name remains subject to availability and the owner's App Store record.
 Proposed primary category: Productivity. Do not select the Kids category.
 Store price, territories, copyright holder, and release version are human-owned
 decisions; the product requirement is that all protection levels remain free.
-The baseline's `0.1.0` / build `1` is not an approved v1 release number
-([project settings](../../../ios-app/project.yml)).
+`ios-app/project.yml` sets `MARKETING_VERSION: "1.0.0"`, `CURRENT_PROJECT_VERSION: "11"`,
+and `TARGETED_DEVICE_FAMILY: "1"` (iPhone only); confirm prior build-number availability
+in App Store Connect before any upload ([project settings](../../../ios-app/project.yml)).
 
 ### Name
 
@@ -343,8 +345,8 @@ private website lists, or unrelated people’s activity.
    use true empty/no-data state if no report is available. Never turn blank
    report output into “zero use” or “time saved”. Omit this shot if unverified.
 
-**iPhone-only 1.0 scope:** Once `ios-app/project.yml` sets `TARGETED_DEVICE_FAMILY: "1"`
-(iPhone only), no iPad screenshots are required. Capture native iPhone portrait sizes
+**iPhone-only 1.0 scope:** `ios-app/project.yml` sets `TARGETED_DEVICE_FAMILY: "1"`
+(iPhone only), so no iPad screenshots are required. Capture native iPhone portrait sizes
 required by App Store Connect (for example, `1179×2556` or `1206×2622` on Dynamic Island
 iPhones) from the signed Release candidate with zero DEBUG fixtures. Recheck live Connect
 screenshot slots before upload. No screenshots, preview video, or upload-ready asset set
