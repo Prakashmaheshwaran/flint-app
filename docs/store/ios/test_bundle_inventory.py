@@ -1,10 +1,20 @@
 import copy
+import importlib.util
 import plistlib
 import tempfile
 import unittest
 from pathlib import Path
 
 from bundle_inventory import built_bundles, shipping_targets
+
+
+def load_verify_release_binaries():
+    path = Path(__file__).resolve().with_name("verify-release-binaries.py")
+    spec = importlib.util.spec_from_file_location("verify_release_binaries", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
 
 
 class BundleInventoryTests(unittest.TestCase):
@@ -94,6 +104,63 @@ class BundleInventoryTests(unittest.TestCase):
             self.write_bundle(app, "app.flint.focus.widgets")
             with self.assertRaisesRegex(ValueError, "wrong host/extension location"):
                 built_bundles(app, shipping_targets(self.spec()))
+
+
+class ReleaseBinaryScannerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.scanner = load_verify_release_binaries()
+
+    def test_report_preview_sample_exact_line_is_flagged(self):
+        strings = "\n".join([
+            "FlintBrand",
+            "Instagram",
+            "TotalActivityView",
+        ])
+        self.assertTrue(self.scanner.has_report_preview_sample(strings))
+        self.assertEqual(
+            self.scanner.scan_bundle_text("app.flint.focus.report", "", strings),
+            ["report preview sample: Instagram"],
+        )
+
+    def test_report_production_flintcore_instagram_substrings_are_not_flagged(self):
+        strings = "\n".join([
+            "FlintInstagram",
+            "FlintInstagramRemovalResult",
+            "InstagramCycle",
+            "InstagramAccess",
+            "InstagramRegistration",
+            "Instagram preset",
+            "This covers Hardcore focus sessions, plus Instagram Preset, Delayed Blocks, and Usage Cooldowns.",
+            "flint.instagram.night.",
+        ])
+        self.assertFalse(self.scanner.has_report_preview_sample(strings))
+        self.assertEqual(
+            self.scanner.scan_bundle_text("app.flint.focus.report", "T _$s9FlintCore14InstagramCycleV", strings),
+            [],
+        )
+
+    def test_non_report_bundles_and_fixture_regex_remain_strict(self):
+        self.assertEqual(
+            self.scanner.scan_bundle_text("app.flint.focus", "", "Instagram\nFlintCore"),
+            [],
+        )
+        self.assertEqual(
+            self.scanner.scan_bundle_text(
+                "app.flint.focus",
+                "s _$s5Flint18EmergencyPassSheetV9__preview33_ABC",
+                "AuthorizationPreview\nFlintUIPreviewSession",
+            ),
+            ["AuthorizationPreview", "FlintUIPreview", "__preview"],
+        )
+        self.assertEqual(
+            self.scanner.scan_bundle_text(
+                "app.flint.focus.report",
+                "PreviewRegistry",
+                "__preview\nInstagram",
+            ),
+            ["PreviewRegistry", "__preview", "report preview sample: Instagram"],
+        )
 
 
 if __name__ == "__main__":

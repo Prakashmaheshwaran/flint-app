@@ -13,6 +13,18 @@ FIXTURES = re.compile(
 )
 
 
+def has_report_preview_sample(strings: str) -> bool:
+    return "Instagram" in strings.splitlines()
+
+
+def scan_bundle_text(identifier: str, symbols: str, strings: str) -> list[str]:
+    matches = sorted(set(FIXTURES.findall(symbols + "\n" + strings)))
+    # Known report preview sample; its exact display name must not ship either.
+    if identifier.endswith(".report") and has_report_preview_sample(strings):
+        matches.append("report preview sample: Instagram")
+    return matches
+
+
 def verify(app: Path, expect_fixtures: bool = False) -> None:
     root = Path(__file__).resolve().parents[3]
     for bundle, info, _ in built_bundles(app, load_shipping_targets(root)):
@@ -45,16 +57,13 @@ def verify(app: Path, expect_fixtures: bool = False) -> None:
                                       check=True, capture_output=True, text=True).stdout
             strings += subprocess.run(["/usr/bin/strings", "-a", str(binary)],
                                       check=True, capture_output=True, text=True).stdout
-        matches = sorted(set(FIXTURES.findall(symbols + "\n" + strings)))
-        # Known report preview sample; its display name must not ship either.
-        if identifier.endswith(".report") and "Instagram" in strings:
-            matches.append("report preview sample: Instagram")
+        matches = scan_bundle_text(identifier, symbols, strings)
         if not expect_fixtures and matches:
             raise SystemExit(f"DEBUG fixtures in {identifier}: {matches}")
         if expect_fixtures and identifier == "app.flint.focus":
             if "FlintUIPreviewSession" not in strings or "AuthorizationPreview" not in symbols + strings:
                 raise SystemExit("Debug control did not find authorization/session fixtures")
-        if expect_fixtures and identifier.endswith(".report") and "Instagram" not in strings:
+        if expect_fixtures and identifier.endswith(".report") and not has_report_preview_sample(strings):
             raise SystemExit("Debug control did not find report preview sample")
         print(f"Scanned {identifier}: {matches if expect_fixtures else 'no known DEBUG fixtures'}")
 
