@@ -218,3 +218,34 @@ struct InstagramRegistration {
         }
     }
 }
+
+#if canImport(DeviceActivity)
+import DeviceActivity
+
+extension InstagramRegistration {
+    /// Builds a Gregorian-normalized `DeviceActivitySchedule` preserving `calendar.timeZone`
+    /// so non-Gregorian system calendars never mismatch `FlintActivityDefinition` or drop
+    /// `FlintRemovalGuard` ownership (CORE-P1-1).
+    static func deviceActivitySchedule(for monitor: Monitor,
+                                       calendar: Calendar = .current) -> DeviceActivitySchedule {
+        if let interval = monitor.interval {
+            let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = calendar.timeZone
+            var startComponents = gregorian.dateComponents(fields, from: interval.start)
+            var endComponents = gregorian.dateComponents(fields, from: interval.end)
+            startComponents.calendar = gregorian
+            endComponents.calendar = gregorian
+            startComponents.timeZone = gregorian.timeZone
+            endComponents.timeZone = gregorian.timeZone
+            return .init(intervalStart: startComponents, intervalEnd: endComponents, repeats: false)
+        } else if monitor.daytime {
+            return .init(intervalStart: .init(hour: 11, minute: 0),
+                         intervalEnd: .init(hour: 22, minute: 30), repeats: true)
+        } else {
+            return .init(intervalStart: .init(hour: 22, minute: 30),
+                         intervalEnd: .init(hour: 11, minute: 0), repeats: true)
+        }
+    }
+}
+#endif

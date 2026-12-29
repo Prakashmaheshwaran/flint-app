@@ -349,6 +349,8 @@ struct FlintRuleReloadEnvironment {
             if let note = FlintRuleOccurrenceClock.observe(&rules[index], clock: clock) {
                 notes.append(.init(activityName: rules[index].activityName, reason: note))
             } else if let anchor, anchor.isValid, let next = rules[index].protection?.timeAnchor,
+                      rules[index].protection?.rebootedInPeriod == before[index].protection?.rebootedInPeriod,
+                      rules[index].protection?.postRebootRealign == before[index].protection?.postRebootRealign,
                       abs(next.timeline.timeIntervalSince(anchor.timeline)) < 1 {
                 // A read-only UI refresh need not rewrite every opaque selection. Every
                 // decision still projects the full monotonic delta from the durable anchor.

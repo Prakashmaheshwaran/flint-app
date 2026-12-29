@@ -193,12 +193,14 @@ public enum FlintUsageCooldownRegistration {
         case let .datedOneShot(start, end, warningMinutes):
             let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
             let warning = warningMinutes.map { DateComponents(minute: $0) }
-            var startComponents = calendar.dateComponents(fields, from: start)
-            var endComponents = calendar.dateComponents(fields, from: end)
-            startComponents.calendar = calendar
-            endComponents.calendar = calendar
-            startComponents.timeZone = calendar.timeZone
-            endComponents.timeZone = calendar.timeZone
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = calendar.timeZone
+            var startComponents = gregorian.dateComponents(fields, from: start)
+            var endComponents = gregorian.dateComponents(fields, from: end)
+            startComponents.calendar = gregorian
+            endComponents.calendar = gregorian
+            startComponents.timeZone = gregorian.timeZone
+            endComponents.timeZone = gregorian.timeZone
             return DeviceActivitySchedule(
                 intervalStart: startComponents,
                 intervalEnd: endComponents,

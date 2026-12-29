@@ -512,12 +512,7 @@ enum FlintRemovalGuardInventory {
                         guard let actual = schedules[monitor.name], !actual.repeats, actual.warningTime == nil,
                               let interval = monitor.interval,
                               abs(interval.start.timeIntervalSince(roundedExpectedEnd)) <= 1 else { return false }
-                        let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-                        let expected = DeviceActivitySchedule(
-                            intervalStart: calendar.dateComponents(fields, from: interval.start),
-                            intervalEnd: calendar.dateComponents(fields, from: interval.end),
-                            repeats: false
-                        )
+                        let expected = InstagramRegistration.deviceActivitySchedule(for: monitor, calendar: calendar)
                         return FlintActivityDefinition.schedulesMatch(actual, expected)
                     }
                     let hasPresentWake = wakes.contains { schedules[$0.name] != nil }

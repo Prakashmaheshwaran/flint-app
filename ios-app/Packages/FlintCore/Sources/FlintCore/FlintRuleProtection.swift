@@ -40,9 +40,34 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
     public var removalGuard: Bool?
     public var hardcoreGeneration: UUID?
     public var allFiniteGuard: UUID?
+    /// Active monotonic hold-to-midnight bridge started after a post-reboot daily rollover
+    /// completes, keeping the bridge day >= 1 full calendar day before snapping onto midnight.
+    public struct PostRebootRealign: Codable, Equatable, Sendable {
+        public var holdRemaining: TimeInterval
+        public var bridgeEnd: Date
+        public var targetMidnight: Date
+
+        public init(holdRemaining: TimeInterval, bridgeEnd: Date, targetMidnight: Date) {
+            self.holdRemaining = holdRemaining
+            self.bridgeEnd = bridgeEnd
+            self.targetMidnight = targetMidnight
+        }
+
+        var isValid: Bool {
+            holdRemaining.isFinite && holdRemaining >= 0 && holdRemaining <= 26 * 3600
+                && bridgeEnd >= .distantPast && bridgeEnd <= .distantFuture
+                && targetMidnight >= bridgeEnd && targetMidnight <= .distantFuture
+        }
+    }
+
     /// Optional for pre-clock records. The first serialized observation establishes it.
     public var timeAnchor: FlintRuleTimeAnchor?
     public var carrierRepair: FlintRuleCarrierRepair?
+    /// Persisted post-reboot marker for daily `.limits`/`.openLimits` rules so once the
+    /// conservative post-reboot day finishes monotonically, the next rollover realigns back
+    /// onto a saved-zone midnight boundary without shortening any day (CORE-P2-1).
+    public var rebootedInPeriod: Bool = false
+    public var postRebootRealign: PostRebootRealign? = nil
     public var queuedChange: FlintQueuedRuleChange?
     /// Dedicated Voluntary Edit Delay payload for strictly inactive rules, isolated from
     /// `queuedChange` so active-occurrence logic, `isValid`, and `FlintRuleDeletionGuard` stay untouched.
@@ -63,7 +88,7 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case incarnation, revision, contractVersion, activityRevision, timeZoneID, legacyRightsUntil
-        case usesLegacyActivityName, requiresTierReview, occurrence, removalGuard, allFiniteGuard, hardcoreGeneration, timeAnchor, carrierRepair, queuedChange, pendingEditDelay
+        case usesLegacyActivityName, requiresTierReview, occurrence, removalGuard, allFiniteGuard, hardcoreGeneration, timeAnchor, carrierRepair, rebootedInPeriod, postRebootRealign, queuedChange, pendingEditDelay
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,6 +126,37 @@ public struct FlintRuleProtection: Codable, Equatable, Sendable {
         catch { timeAnchor = .unavailable }
         do { carrierRepair = try values.decodeIfPresent(FlintRuleCarrierRepair.self, forKey: .carrierRepair) }
         catch { carrierRepair = .unavailable }
+        rebootedInPeriod = (try? values.decodeIfPresent(Bool.self, forKey: .rebootedInPeriod)) ?? false
+        if let decoded = try? values.decodeIfPresent(PostRebootRealign.self, forKey: .postRebootRealign),
+           decoded.isValid {
+            postRebootRealign = decoded
+        } else {
+            postRebootRealign = nil
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(incarnation, forKey: .incarnation)
+        try c.encode(revision, forKey: .revision)
+        try c.encode(contractVersion, forKey: .contractVersion)
+        try c.encode(activityRevision, forKey: .activityRevision)
+        try c.encode(timeZoneID, forKey: .timeZoneID)
+        try c.encodeIfPresent(legacyRightsUntil, forKey: .legacyRightsUntil)
+        try c.encode(usesLegacyActivityName, forKey: .usesLegacyActivityName)
+        try c.encode(requiresTierReview, forKey: .requiresTierReview)
+        try c.encodeIfPresent(occurrence, forKey: .occurrence)
+        try c.encodeIfPresent(removalGuard, forKey: .removalGuard)
+        try c.encodeIfPresent(hardcoreGeneration, forKey: .hardcoreGeneration)
+        try c.encodeIfPresent(allFiniteGuard, forKey: .allFiniteGuard)
+        try c.encodeIfPresent(timeAnchor, forKey: .timeAnchor)
+        try c.encodeIfPresent(carrierRepair, forKey: .carrierRepair)
+        if rebootedInPeriod {
+            try c.encode(true, forKey: .rebootedInPeriod)
+        }
+        try c.encodeIfPresent(postRebootRealign, forKey: .postRebootRealign)
+        try c.encodeIfPresent(queuedChange, forKey: .queuedChange)
+        try c.encodeIfPresent(pendingEditDelay, forKey: .pendingEditDelay)
     }
 
     var isValid: Bool {

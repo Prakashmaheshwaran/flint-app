@@ -16,15 +16,33 @@ public enum FlintUsageClockMath {
 
     public static func elapsed(from anchor: FlintLedgerInstant, carried: TimeInterval,
                                to now: FlintLedgerInstant) -> ElapsedResult {
+        guard carried.isFinite, carried >= 0,
+              anchor.monotonic.isFinite, anchor.monotonic >= 0,
+              now.monotonic.isFinite, now.monotonic >= 0 else {
+            return .init(elapsed: carried.isFinite ? max(0, carried) : 0, confirmedReboot: false)
+        }
         if let sameBoot = anchor.elapsed(until: now) {
             return .init(elapsed: carried + max(0, sameBoot), confirmedReboot: false)
         }
         if now.monotonic < anchor.monotonic {
+            // Same real kernel boot UUID with monotonic regression (corrupt future anchor)
+            // or malformed/empty boot IDs must fail conservatively rather than trusting wall time.
+            if let oldBoot = anchor.bootID, let newBoot = now.bootID,
+               oldBoot == newBoot, !FlintClock.isFallbackBootID(oldBoot) {
+                return .init(elapsed: carried, confirmedReboot: false)
+            }
+            if let oldBoot = anchor.bootID, !FlintClock.isValidBootID(oldBoot) {
+                return .init(elapsed: carried, confirmedReboot: false)
+            }
+            if let newBoot = now.bootID, !FlintClock.isValidBootID(newBoot) {
+                return .init(elapsed: carried, confirmedReboot: false)
+            }
             return .init(elapsed: carried + max(0, now.wall.timeIntervalSince(anchor.wall)), confirmedReboot: true)
         }
         if let oldBoot = anchor.bootID, let newBoot = now.bootID,
-           !oldBoot.hasPrefix(FlintClock.fallbackIDPrefix),
-           !newBoot.hasPrefix(FlintClock.fallbackIDPrefix),
+           FlintClock.isValidBootID(oldBoot), FlintClock.isValidBootID(newBoot),
+           !FlintClock.isFallbackBootID(oldBoot),
+           !FlintClock.isFallbackBootID(newBoot),
            oldBoot != newBoot {
             return .init(elapsed: carried + max(0, now.wall.timeIntervalSince(anchor.wall)), confirmedReboot: true)
         }
@@ -407,6 +425,9 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         }
 
         let measured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
+        let hasMonotonicContinuity = !measured.confirmedReboot
+            && anchor.monotonic.isFinite && anchor.monotonic >= 0
+            && now.monotonic.isFinite && now.monotonic >= anchor.monotonic
         var eligibleElapsed = measured.elapsed
         if cooling {
             let remaining = cooldownDuration - measured.elapsed
@@ -455,9 +476,12 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
                 removeAfterCooldown = false
             }
 
-            // If the post-cooldown dated window also already passed (e.g., phone off > 24h),
-            // roll over cleanly to a fresh dated meter window.
-            if let windowEnd = meterWindowEnd, now.wall >= windowEnd {
+            // If the post-cooldown dated window also already passed (monotonically on the same
+            // boot, or by wall time after a confirmed reboot), roll over cleanly to a fresh window.
+            let overdue = max(0, measured.elapsed - cooldownDuration)
+            let postCooldownWindowElapsed = overdue >= Self.postCooldownWindowSpan
+                || (measured.confirmedReboot && (meterWindowEnd.map { now.wall >= $0 } ?? false))
+            if meterWindowEnd != nil, postCooldownWindowElapsed {
                 generation = UUID()
                 let window = Self.makeFreshMeterWindow(at: now)
                 meterWindowStart = window.start
@@ -470,7 +494,6 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
 
             // Preserve the successor's true eligibility start (not callback delivery time)
             // so real usage accumulated before a delayed callback is still credited.
-            let overdue = max(0, measured.elapsed - cooldownDuration)
             let eligibleSince: TimeInterval
             if let windowStart = meterWindowStart {
                 eligibleSince = max(0, min(overdue, now.wall.timeIntervalSince(windowStart)))
@@ -492,25 +515,59 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
         }
 
         // Metering phase (not cooling).
-        // Roll over a dated metering window once its end arrives so metering stays continuous.
-        if let windowEnd = meterWindowEnd,
-           now.wall >= windowEnd || (activity == meterActivity && event == nil && now.wall >= windowEnd.addingTimeInterval(-1)) {
+        // Handle threshold or +1m repair threshold callback BEFORE dated window rollover so
+        // same-boot forward (+24h) or backward (-5m) wall-clock jumps cannot defeat a firing
+        // OS threshold callback or reset accrued usage (CORE-P1-2).
+        if activity == meterActivity, let event,
+           event == thresholdEvent || event == repairEvent {
+            if let windowStart = meterWindowStart,
+               (measured.confirmedReboot || !hasMonotonicContinuity),
+               now.wall < windowStart.addingTimeInterval(-1) {
+                resetMeter(at: now)
+                return true
+            }
+
+            // The repair event is registered one minute after the primary threshold.
+            // Because the OS threshold event is one-shot per interval, rotate the meter identity so
+            // the next legitimate usage cycle is still observed.
+            let threshold = usageDuration + (event == repairEvent ? 60 : 0)
+            guard eligibleElapsed >= max(0, threshold - FlintTimeIntegrity.endSlack) else {
+                resetMeter(at: now)
+                return true
+            }
+
+            // Valid threshold reached: enter finite Pro cooldown with no ordinary early exit.
+            cooling = true
             generation = UUID()
-            let window = Self.makeFreshMeterWindow(at: now)
-            meterWindowStart = window.start
-            meterWindowEnd = window.end
-            usageRegistered = false
-            carried = 0
             anchor = now
+            carried = 0
+            usageRegistered = false
+            wakeUnavailable = false
+            let end = now.wall.addingTimeInterval(cooldownDuration)
+            cooldownEnd = end
+            cooldownOffset = calendar.timeZone.secondsFromGMT(for: end)
+            let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
+            meterWindowStart = start
+            meterWindowEnd = start.addingTimeInterval(Self.postCooldownWindowSpan)
             return true
         }
 
-        // Handle threshold or +1m repair threshold callback for the exact active generation.
-        guard activity == meterActivity, let event,
-              event == thresholdEvent || event == repairEvent else {
-            // Migrate legacy daily-repeating rules (no dated window) onto a fresh dated window
-            // so iOS monitors cumulative usage in a clean interval instead of a mid-day repeating window.
-            if meterWindowStart == nil || meterWindowEnd == nil {
+        // Roll over a dated metering window only once its span actually elapsed monotonically on
+        // the same boot (or by wall time after a confirmed reboot) so same-boot +24h wall jumps
+        // cannot wipe accrued metering (CORE-P1-2).
+        if let windowEnd = meterWindowEnd {
+            let isWindowEndCallback = activity == meterActivity && event == nil
+            let monotonicSpan = isWindowEndCallback ? Self.postCooldownWindowSpan - 1 : Self.postCooldownWindowSpan
+            let shouldRollover: Bool
+            if measured.confirmedReboot {
+                shouldRollover = now.wall >= windowEnd
+                    || (isWindowEndCallback && now.wall >= windowEnd.addingTimeInterval(-1))
+            } else if hasMonotonicContinuity {
+                shouldRollover = measured.elapsed >= monotonicSpan
+            } else {
+                shouldRollover = false
+            }
+            if shouldRollover {
                 generation = UUID()
                 let window = Self.makeFreshMeterWindow(at: now)
                 meterWindowStart = window.start
@@ -520,37 +577,19 @@ public struct FlintUsageCooldownRule: Codable, Equatable, Identifiable, Sendable
                 anchor = now
                 return true
             }
-            return self != before
-        }
-
-        if let windowStart = meterWindowStart, now.wall < windowStart.addingTimeInterval(-1) {
-            resetMeter(at: now)
+        } else {
+            // Migrate legacy daily-repeating rules (no dated window) onto a fresh dated window
+            // so iOS monitors cumulative usage in a clean interval instead of a mid-day repeating window.
+            generation = UUID()
+            let window = Self.makeFreshMeterWindow(at: now)
+            meterWindowStart = window.start
+            meterWindowEnd = window.end
+            usageRegistered = false
+            carried = 0
+            anchor = now
             return true
         }
-
-        // The repair event is registered one minute after the primary threshold.
-        // Because the OS threshold event is one-shot per interval, rotate the meter identity so
-        // the next legitimate usage cycle is still observed.
-        let threshold = usageDuration + (event == repairEvent ? 60 : 0)
-        guard eligibleElapsed >= max(0, threshold - FlintTimeIntegrity.endSlack) else {
-            resetMeter(at: now)
-            return true
-        }
-
-        // Valid threshold reached: enter finite Pro cooldown with no ordinary early exit.
-        cooling = true
-        generation = UUID()
-        anchor = now
-        carried = 0
-        usageRegistered = false
-        wakeUnavailable = false
-        let end = now.wall.addingTimeInterval(cooldownDuration)
-        cooldownEnd = end
-        cooldownOffset = calendar.timeZone.secondsFromGMT(for: end)
-        let start = FlintSessionAutoClearPlan.wholeSecond(atOrAfter: end)
-        meterWindowStart = start
-        meterWindowEnd = start.addingTimeInterval(Self.postCooldownWindowSpan)
-        return true
+        return self != before
     }
 
     public mutating func resetMeter(at now: FlintLedgerInstant) {

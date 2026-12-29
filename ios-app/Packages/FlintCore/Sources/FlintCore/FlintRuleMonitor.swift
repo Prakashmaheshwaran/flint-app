@@ -474,7 +474,7 @@ public final class FlintRuleMonitor {
             let hasFiniteCarrier = effective.absoluteWindow == nil
                 && env.center.schedule(for: .init(effective.activityName))?.repeats != true
             if hasFiniteCarrier
-                || abs(now.timeIntervalSince(FlintRuleOccurrenceClock.date(for: effective, clock: env.clock))) > FlintTimeIntegrity.discontinuityThreshold {
+                || FlintRuleOccurrenceClock.hasDiscontinuity(for: effective, clock: env.clock) {
                 repairCarrier(effective, reason: "trustedBoundary")
             }
         case let .threshold(event):

@@ -197,9 +197,14 @@ extension FlintGatedRule {
     func registration(clock: FlintClock? = nil) -> FlintActivityRegistration {
         let schedule: DeviceActivitySchedule
         let carrier: FlintRuleWindow?
-        if let clock, abs(clock.now().timeIntervalSince(FlintRuleOccurrenceClock.date(for: self, clock: clock))) > FlintTimeIntegrity.discontinuityThreshold {
+        if let clock, FlintRuleOccurrenceClock.hasDiscontinuity(for: self, clock: clock) {
             carrier = (previewWindow(at: clock.now(), clock: clock) ?? absoluteWindow).map {
-                FlintRuleOccurrenceClock.display($0, for: self, clock: clock)
+                var displayed = FlintRuleOccurrenceClock.display($0, for: self, clock: clock)
+                if window == nil && absoluteWindow == nil && displayed.start > clock.now()
+                    && occurrence(at: clock.now(), clock: clock) != nil {
+                    displayed.start = clock.now()
+                }
+                return displayed
             }
         } else { carrier = absoluteWindow }
         if let absoluteWindow = carrier {

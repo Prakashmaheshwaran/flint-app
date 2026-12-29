@@ -1032,7 +1032,10 @@ final class FlintRuleArbiter {
 
             switch pending.action {
             case .edit, .turnOff:
-                guard let data = pending.snapshot,
+                // CORE-P3-1 / F4 parity: never mature `.edit`/`.turnOff` weakening when the
+                // recovery gate is `.unavailable` (matching FlintUsageCooldownController).
+                guard env.recoveryGate() != .unavailable,
+                      let data = pending.snapshot,
                       var next = try? JSONDecoder().decode(Rule.self, from: data),
                       next.id == rule.id,
                       next.protection?.incarnation == meta.incarnation,

@@ -715,21 +715,9 @@ public enum FlintInstagram {
 
     private static func ensure(_ monitor: InstagramRegistration.Monitor, token: ApplicationToken,
                                center: DeviceActivityCenter) -> Bool {
-        let schedule: DeviceActivitySchedule
+        let schedule = InstagramRegistration.deviceActivitySchedule(for: monitor, calendar: .current)
         let name = DeviceActivityName(monitor.name)
         var events: [DeviceActivityEvent.Name: DeviceActivityEvent] = [:]
-        if let interval = monitor.interval {
-            let fields: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-            let calendar = Calendar.current
-            schedule = .init(intervalStart: calendar.dateComponents(fields, from: interval.start),
-                             intervalEnd: calendar.dateComponents(fields, from: interval.end), repeats: false)
-        } else if monitor.daytime {
-            schedule = .init(intervalStart: .init(hour: 11, minute: 0),
-                             intervalEnd: .init(hour: 22, minute: 30), repeats: true)
-        } else {
-            schedule = .init(intervalStart: .init(hour: 22, minute: 30),
-                             intervalEnd: .init(hour: 11, minute: 0), repeats: true)
-        }
         for (event, minutes) in monitor.eventMinutes {
             events[.init(event)] = DeviceActivityEvent(applications: [token],
                 threshold: DateComponents(minute: minutes), includesPastActivity: false)

@@ -221,13 +221,19 @@ struct InstagramCycle: Codable, Equatable, Sendable {
     /// Keep two mornings ahead. Promotion preserves the exact OS event even if
     /// the first callback after a missed evening is tomorrow's threshold.
     mutating func prepareWindows(_ now: Date, calendar: Calendar) {
-        guard let period = Self.occurrence(now, calendar: calendar) else { return }
         let old = windows ?? []
+        let effectiveNow: Date
+        if let first = old.first, now < first.day {
+            effectiveNow = first.day
+        } else {
+            effectiveNow = now
+        }
+        guard let period = Self.occurrence(effectiveNow, calendar: calendar) else { return }
         var next: [Window] = []
         for index in 0...3 {
             guard let day = calendar.date(byAdding: .day, value: index, to: period.start),
                   let end = calendar.date(bySettingHour: 22, minute: 30, second: 0, of: day),
-                  end > now, end > (wake ?? now) else { continue }
+                  end > effectiveNow, end > (wake ?? effectiveNow) else { continue }
             if let existing = old.first(where: { $0.day == day && $0.end == end }) {
                 next.append(existing)
             } else {
@@ -250,12 +256,27 @@ struct InstagramCycle: Codable, Equatable, Sendable {
         static let clear = Shields(night: false, cooldown: false)
     }
 
+    /// True when the Hardcore Night shield `[22:30, 11:00)` is active either by wall time or on
+    /// the monotonic trusted instant derived from `guardAnchor`/`guardWindow` on the same boot,
+    /// preventing same-boot forward wall jumps from dropping an active Night shield (CORE-P1-3).
+    func trustedNightActive(at now: FlintLedgerInstant, calendar: Calendar) -> Bool {
+        if Self.isNight(now.wall, calendar: calendar) {
+            return true
+        }
+        guard let guardWindow, let guardAnchor else { return false }
+        let measured = FlintUsageClockMath.elapsed(from: guardAnchor, carried: 0, to: now)
+        guard !measured.confirmedReboot else { return false }
+        let trustedInstant = guardAnchor.wall.addingTimeInterval(measured.elapsed)
+        let nightStart = guardWindow.start.addingTimeInterval(11 * 3600 + 30 * 60)
+        return trustedInstant >= nightStart && trustedInstant < guardWindow.end
+    }
+
     /// Called with a fresh committed read, including after a competing retirement.
     /// A nightly boundary cannot safely substitute for a missing 25-minute wake.
     static func shields(owner: Self?, enforcing: Bool, at now: FlintLedgerInstant,
                         calendar: Calendar, nightReady: Bool, meterReady: Bool) -> Shields {
         guard enforcing, let owner, !owner.installing, !owner.retired, owner.disabled != true else { return .clear }
-        return Shields(night: (nightReady || meterReady) && isNight(now.wall, calendar: calendar),
+        return Shields(night: (nightReady || meterReady) && owner.trustedNightActive(at: now, calendar: calendar),
                        cooldown: meterReady && owner.cooling && owner.elapsed(at: now) < cooldown)
     }
 
@@ -378,10 +399,13 @@ struct InstagramCycle: Codable, Equatable, Sendable {
             }
         }
         if let end = disableEstimate(now), now.wall >= end { disable(); return }
-        prepareWindows(now.wall, calendar: calendar)
         let measured = FlintUsageClockMath.elapsed(from: anchor, carried: carried, to: now)
         let elapsed = measured.elapsed
+        let windowNow = measured.confirmedReboot
+            ? now.wall
+            : anchor.wall.addingTimeInterval(elapsed)
         if cooling {
+            prepareWindows(windowNow, calendar: calendar)
             let remaining = Self.cooldown - elapsed
             if remaining > 0 {
                 if wakeUnavailable,
@@ -419,17 +443,46 @@ struct InstagramCycle: Codable, Equatable, Sendable {
             offset = nil
             wakeUnavailable = false
             carried = 0
+            prepareWindows(windowNow, calendar: calendar)
             // Preserve the successor's original start, not the delivery time.
-            let start = windows?.first?.start ?? now.wall
-            let since = max(0, min(elapsed - Self.cooldown, now.wall.timeIntervalSince(start)))
+            let start = windows?.first?.start ?? windowNow
+            let since = max(0, min(elapsed - Self.cooldown, windowNow.timeIntervalSince(start)))
             carried = max(0, since - now.monotonic)
             anchor = .init(wall: now.wall.addingTimeInterval(-since),
                            monotonic: max(0, now.monotonic - since), bootID: now.bootID)
             generation = windows?.first?.generation ?? UUID()
+        } else {
+            // Evaluate an active daytime threshold callback before window eviction when the
+            // active window is still open on trusted monotonic time (CORE-P1-3), then refresh
+            // future windows on `windowNow` so same-boot forward wall jumps cannot wipe metering.
+            if let window = windows?.first, activity == meter, threshold == event,
+               windowNow >= window.start, windowNow < window.end {
+                let thresholdElapsedOK = measured.confirmedReboot
+                    ? (now.wall >= window.start && now.wall < window.end && now.wall.timeIntervalSince(window.start) >= 300)
+                    : (windowNow.timeIntervalSince(window.start) >= 300)
+                guard self.elapsed(at: now) >= 300, thresholdElapsedOK else {
+                    resetMeter(now)
+                    return
+                }
+                cooling = true
+                retryAnchor = nil
+                generation = UUID()
+                anchor = now
+                carried = 0
+                usageRegistered = false
+                wake = now.wall.addingTimeInterval(Self.cooldown)
+                offset = calendar.timeZone.secondsFromGMT(for: now.wall.addingTimeInterval(Self.cooldown))
+                scheduleSuccessor()
+                return
+            }
+            prepareWindows(windowNow, calendar: calendar)
         }
         guard let window = windows?.first, activity == meter, threshold == event,
-              now.wall >= window.start, now.wall < window.end else { return }
-        guard self.elapsed(at: now) >= 300, now.wall.timeIntervalSince(window.start) >= 300 else {
+              windowNow >= window.start, windowNow < window.end else { return }
+        let windowElapsedOK = measured.confirmedReboot
+            ? (now.wall >= window.start && now.wall < window.end && now.wall.timeIntervalSince(window.start) >= 300)
+            : (windowNow.timeIntervalSince(window.start) >= 300)
+        guard self.elapsed(at: now) >= 300, windowElapsedOK else {
             // An impossible one-shot event may have consumed the OS threshold.
             // Replace only that exact pair; duplicates cannot reset the new meter.
             resetMeter(now)
