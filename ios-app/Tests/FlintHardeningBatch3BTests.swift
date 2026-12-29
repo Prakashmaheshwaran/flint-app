@@ -221,11 +221,21 @@ final class FlintHardeningBatch3BTests: XCTestCase {
             FlintRuleArbiter.allRuleDomainsRawAnchorsValidOnCurrentBoot(environment: h.environment),
             "3B-B1: clean never-initialized ledger with no legacy markers must pass current-boot anchor validation"
         )
-        let result = FlintRuleArbiter(environment: h.environment).delete(
+        let arbiter = FlintRuleArbiter(environment: h.environment)
+        let first = arbiter.delete(
             FlintScheduleRule.self,
             id: sched.id,
             revision: sched.revision,
             confirmation: nil
+        )
+        guard case let .confirmationRequired(token, raisesTier: false) = first else {
+            return XCTFail("3B-B1: clean fresh-install delete must request confirmation (not .unavailable), got \(first)")
+        }
+        let result = arbiter.delete(
+            FlintScheduleRule.self,
+            id: sched.id,
+            revision: sched.revision,
+            confirmation: token
         )
         XCTAssertEqual(result, .applied, "3B-B1: clean fresh-install rule deletion must succeed before first publish()")
         XCTAssertTrue(h.load(FlintScheduleRule.self).isEmpty)

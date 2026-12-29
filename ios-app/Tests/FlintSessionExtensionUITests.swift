@@ -434,7 +434,7 @@ final class FlintSessionExtensionUITests: XCTestCase {
     // MARK: - 3B-4: ExtendSessionSheet .recoverySuspended lifecycle sync & stub fallback
 
     func test3B4_02_RecoverySuspendedSyncsLifecycleViewModelAndDismissesExtendSheetWithSingleAnnouncement() throws {
-        let now = Date(timeIntervalSince1970: 1_793_206_800)
+        let now = Date()
         let clock = makeClock(now: now)
         let session = makeSession(id: "ext-recovery-1", now: now, remainingMinutes: 30, level: .hardcore)
         let frozen = try selection(apps: ["AppA"])

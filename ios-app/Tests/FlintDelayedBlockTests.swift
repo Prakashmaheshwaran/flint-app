@@ -6500,14 +6500,31 @@ extension FlintDelayedBlockTests {
         // 4. Emergency Pass recovery suspended must NEVER retry and must fail closed with .recoverySuspended.
         try ledger().transaction { state in
             state.delayedBlock = nil
-            let scope = FlintPassScope(revision: "rev-db", sessions: [], rules: [], stores: [])
+            let at = instant()
+            let commitment = FlintPassCommitment(
+                id: FlintDelayedBlock.commitmentID,
+                name: "Social",
+                kind: .delayedBlock,
+                naturalStart: at.wall,
+                naturalEnd: at.wall.addingTimeInterval(15 * 60),
+                storeName: FlintDelayedBlock.storeName,
+                activityName: FlintDelayedBlock.activityPrefix + secondStatus.id.uuidString,
+                wasEnforcing: true,
+                tier: .hardcore
+            )
+            let scope = FlintPassScope(
+                revision: "rev-db",
+                sessions: [],
+                rules: [commitment],
+                stores: [FlintDelayedBlock.storeName]
+            )
             let recovery = FlintPassRecovery(
                 operationID: "op-db-pass",
-                at: instant(),
+                at: at,
                 scope: scope,
                 carrierName: FlintEmergencyPassController.carrierPrefix + "db"
             )
-            _ = try state.consumePass(operationID: recovery.operationID, hasActiveCommitment: true, at: instant()).get()
+            _ = try state.consumePass(operationID: recovery.operationID, hasActiveCommitment: true, at: at).get()
             state.emergencyRecovery = recovery
             state.passLimitThresholds = [:]
             state.passSuppressedFocusOwners = []
