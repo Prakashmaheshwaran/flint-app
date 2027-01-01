@@ -1162,4 +1162,148 @@ final class FlintAppLockSecurityTests: XCTestCase {
             XCTAssertEqual(store.pinLockoutStorageState(), .absent)
         }
     }
+
+    #if DEBUG
+    private final class UnflushedIndexedPINDefaults: UserDefaults, FlintRuleIndexFixture {
+        let pairDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlintPINIndex.\(UUID().uuidString)", isDirectory: true)
+        var blockRemoveKeys: Set<String> = []
+
+        func permits(_ step: FlintSleepPair.Step) -> Bool { true }
+
+        override func synchronize() -> Bool { false }
+
+        override func removeObject(forKey defaultName: String) {
+            if blockRemoveKeys.contains(defaultName) { return }
+            super.removeObject(forKey: defaultName)
+        }
+    }
+
+    private func makeIndexedPINFixture() throws -> (defaults: UnflushedIndexedPINDefaults, store: FlintGroupStore) {
+        let suite = "FlintAppLockSecurityTests.Indexed.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UnflushedIndexedPINDefaults(suiteName: suite))
+        try FileManager.default.createDirectory(at: defaults.pairDirectory, withIntermediateDirectories: false)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: defaults.pairDirectory)
+        }
+        let store = FlintGroupStore(fixture: defaults)
+        return (defaults, store)
+    }
+
+    @MainActor
+    func testIndexedAppGroupPINRoundTripSucceedsEvenWhenSynchronizeReturnsFalse() throws {
+        let (defaults, store) = try makeIndexedPINFixture()
+        let clock = MutableLockClock()
+
+        // Fresh install: synchronize() returns false (iOS 27.2.1 behavior), yet no PIN is set.
+        XCTAssertEqual(store.pinStorageState(), .notSet)
+        XCTAssertEqual(store.pinLockoutStorageState(), .absent)
+
+        let lock = FlintAppLock(store: store, clock: clock.clock)
+        XCTAssertEqual(lock.state.pinStatus, .notSet)
+        XCTAssertFalse(lock.isLocked)
+        XCTAssertFalse(lock.state.isProtected)
+
+        // Set PIN, lock, trigger lockout, wait, unlock, and remove PIN — all without synchronize().
+        lock.transition(to: .active)
+        XCTAssertTrue(lock.savePIN("2468"))
+        XCTAssertEqual(lock.state.pinStatus, .set)
+        guard case let .set(saved) = store.pinStorageState() else {
+            return XCTFail("expected persisted PIN in FlintRuleIndex")
+        }
+        XCTAssertEqual(saved.version, 2)
+
+        lock.transition(to: .background)
+        lock.transition(to: .active)
+        XCTAssertTrue(lock.isLocked)
+
+        for _ in 1...5 { XCTAssertFalse(lock.unlock(with: "0000")) }
+        XCTAssertGreaterThan(lock.remainingLockout(), 0)
+        guard case let .loaded(lockoutState) = store.pinLockoutStorageState() else {
+            return XCTFail("expected persisted lockout state in FlintRuleIndex")
+        }
+        XCTAssertEqual(lockoutState.failedAttempts, 5)
+
+        clock.advance(seconds: 30)
+        XCTAssertEqual(lock.unlockResult(with: "2468"), .succeeded)
+        XCTAssertEqual(store.pinLockoutStorageState(), .absent)
+
+        XCTAssertTrue(lock.removePIN(currentPIN: "2468"))
+        XCTAssertEqual(store.pinStorageState(), .notSet)
+        XCTAssertEqual(store.pinLockoutStorageState(), .absent)
+        XCTAssertNil(defaults.ruleObject("flint.pin.record"))
+    }
+
+    @MainActor
+    func testIndexedAppGroupPINInheritsLegacyKeysAndTombstonesClearEvenIfUserDefaultsRemoveFails() throws {
+        let (defaults, store) = try makeIndexedPINFixture()
+        let clock = MutableLockClock()
+
+        // Seed pre-upgrade legacy v1 PIN in UserDefaults.
+        let salt = "legacy-salt-2026"
+        let hash = FlintPIN.hash("2468", salt: salt)
+        defaults.set(hash, forKey: "flint.pin.hash")
+        defaults.set(salt, forKey: "flint.pin.salt")
+
+        guard case let .set(legacy) = store.pinStorageState() else {
+            return XCTFail("expected indexed store to inherit legacy UserDefaults PIN")
+        }
+        XCTAssertEqual(legacy.version, 1)
+
+        // Block UserDefaults removal so only the SHA-256 FlintRuleIndex tombstone can shadow legacy keys.
+        defaults.blockRemoveKeys = ["flint.pin.record", "flint.pin.hash", "flint.pin.salt", "flint.pin.lockout"]
+
+        let lock = FlintAppLock(store: store, clock: clock.clock)
+        lock.transition(to: .active)
+        XCTAssertEqual(lock.unlockResult(with: "2468"), .succeeded)
+
+        // Upgrade/rotate PIN: legacy keys remain in raw UserDefaults, yet indexed record wins.
+        XCTAssertTrue(lock.authorizePINChange(currentPIN: "2468"))
+        XCTAssertTrue(lock.savePIN("1357"))
+        XCTAssertNotNil(defaults.string(forKey: "flint.pin.hash"))
+        guard case let .set(upgraded) = store.pinStorageState() else {
+            return XCTFail("expected upgraded PIN record")
+        }
+        XCTAssertTrue(FlintPIN.verify("1357", against: upgraded))
+        XCTAssertFalse(FlintPIN.verify("2468", against: upgraded))
+
+        // Remove PIN: indexed tombstones must prevent stale legacy keys from resurrecting.
+        XCTAssertTrue(lock.removePIN(currentPIN: "1357"))
+        XCTAssertEqual(store.pinStorageState(), .notSet)
+        let freshLock = FlintAppLock(store: store, clock: clock.clock)
+        XCTAssertEqual(freshLock.state.pinStatus, .notSet)
+        XCTAssertFalse(freshLock.isLocked)
+    }
+
+    @MainActor
+    func testIndexedAppGroupPINFailsClosedOnCorruptIndexOrSpoofedLegacyClearedMarker() throws {
+        // 1. Spoofed "cleared-v1" written into raw UserDefaults (outside SHA-256 FlintRuleIndex) fails closed.
+        do {
+            let (defaults, store) = try makeIndexedPINFixture()
+            defaults.set(UserDefaults.clearedRuleMarker, forKey: "flint.pin.record")
+            XCTAssertEqual(store.pinStorageState(), .unavailable)
+            let lock = FlintAppLock(store: store, clock: MutableLockClock().clock)
+            XCTAssertEqual(lock.state.pinStatus, .unavailable)
+            XCTAssertTrue(lock.state.isProtected)
+        }
+
+        // 2. Corrupt FlintRuleIndex file fails closed for both PIN and lockout reads and refuses writes.
+        do {
+            let (defaults, store) = try makeIndexedPINFixture()
+            XCTAssertTrue(FlintPIN.set("2468", store))
+            let indexFile = defaults.pairDirectory.appendingPathComponent(FlintRuleIndex.File.rules.rawValue)
+            try Data("corrupted-index-bytes".utf8).write(to: indexFile)
+
+            XCTAssertEqual(store.pinStorageState(), .unavailable)
+            XCTAssertEqual(store.pinLockoutStorageState(), .unavailable)
+            XCTAssertFalse(store.clearPINRecord())
+            XCTAssertFalse(store.clearPINLockoutState())
+            let lock = FlintAppLock(store: store, clock: MutableLockClock().clock)
+            XCTAssertEqual(lock.state.pinStatus, .unavailable)
+            XCTAssertTrue(lock.isLocked)
+            XCTAssertTrue(lock.state.isProtected)
+        }
+    }
+    #endif
 }

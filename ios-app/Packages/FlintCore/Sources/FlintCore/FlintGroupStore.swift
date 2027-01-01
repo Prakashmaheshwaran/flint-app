@@ -108,11 +108,35 @@ public final class FlintGroupStore {
 
     // MARK: App PIN
 
+    private func indexedRuleValue(_ key: String, in values: [String: Any]) -> Any? {
+        if values[key] as? String == UserDefaults.clearedRuleMarker { return nil }
+        return values[key] ?? defaults.object(forKey: key)
+    }
+
     /// Distinguishes an absent PIN from a valid saved PIN and from unreadable, partial, or
     /// corrupt storage so `FlintAppLock` fails closed instead of silently unlocking (P1-1).
+    /// On the canonical App Group suite, reads atomically from the SHA-256-verified
+    /// `FlintRuleIndex` (inheriting pre-upgrade legacy keys when absent) so physical iOS 27+
+    /// `synchronize()` / `CFPreferencesAppSynchronize` false negatives cannot lock users out.
     public func pinStorageState() -> FlintPINStorageState {
-        guard defaults.flintSynchronize() else { return .unavailable }
-        if let rawRecord = defaults.object(forKey: Key.pinRecord) {
+        let rawRecord: Any?
+        let rawHash: Any?
+        let rawSalt: Any?
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults),
+                  let values = FlintRuleIndex.access(in: directory) else {
+                return .unavailable
+            }
+            rawRecord = indexedRuleValue(Key.pinRecord, in: values)
+            rawHash = indexedRuleValue(Key.pinHash, in: values)
+            rawSalt = indexedRuleValue(Key.pinSalt, in: values)
+        } else {
+            guard defaults.flintSynchronize() else { return .unavailable }
+            rawRecord = defaults.object(forKey: Key.pinRecord)
+            rawHash = defaults.object(forKey: Key.pinHash)
+            rawSalt = defaults.object(forKey: Key.pinSalt)
+        }
+        if let rawRecord {
             guard let data = rawRecord as? Data,
                   let record = try? JSONDecoder().decode(FlintPINRecord.self, from: data),
                   record.isValid else {
@@ -120,8 +144,6 @@ public final class FlintGroupStore {
             }
             return .set(record)
         }
-        let rawHash = defaults.object(forKey: Key.pinHash)
-        let rawSalt = defaults.object(forKey: Key.pinSalt)
         if rawHash == nil && rawSalt == nil {
             return .notSet
         }
@@ -144,6 +166,21 @@ public final class FlintGroupStore {
     @discardableResult
     public func savePINRecord(_ record: FlintPINRecord) -> Bool {
         guard record.isValid, let data = try? JSONEncoder().encode(record) else { return false }
+        if defaults.usesRuleIndex {
+            guard defaults.commitRuleValues([
+                Key.pinRecord: data,
+                Key.pinHash: UserDefaults.clearedRuleMarker,
+                Key.pinSalt: UserDefaults.clearedRuleMarker
+            ]) else {
+                return false
+            }
+            guard case let .set(decoded) = pinStorageState(), decoded == record else {
+                return false
+            }
+            defaults.removeObject(forKey: Key.pinHash)
+            defaults.removeObject(forKey: Key.pinSalt)
+            return true
+        }
         let previous = defaults.object(forKey: Key.pinRecord)
         defaults.set(data, forKey: Key.pinRecord)
         guard defaults.flintSynchronize(),
@@ -183,6 +220,21 @@ public final class FlintGroupStore {
 
     @discardableResult
     public func clearPINRecord() -> Bool {
+        if defaults.usesRuleIndex {
+            guard defaults.commitRuleValues([
+                Key.pinRecord: UserDefaults.clearedRuleMarker,
+                Key.pinHash: UserDefaults.clearedRuleMarker,
+                Key.pinSalt: UserDefaults.clearedRuleMarker,
+                Key.pinLockout: UserDefaults.clearedRuleMarker
+            ]) else {
+                return false
+            }
+            defaults.removeObject(forKey: Key.pinRecord)
+            defaults.removeObject(forKey: Key.pinHash)
+            defaults.removeObject(forKey: Key.pinSalt)
+            defaults.removeObject(forKey: Key.pinLockout)
+            return pinStorageState() == .notSet && pinLockoutStorageState() == .absent
+        }
         defaults.removeObject(forKey: Key.pinRecord)
         defaults.removeObject(forKey: Key.pinHash)
         defaults.removeObject(forKey: Key.pinSalt)
@@ -195,8 +247,18 @@ public final class FlintGroupStore {
     }
 
     public func pinLockoutStorageState() -> FlintPINLockoutStorageState {
-        guard defaults.flintSynchronize() else { return .unavailable }
-        guard let raw = defaults.object(forKey: Key.pinLockout) else { return .absent }
+        let raw: Any?
+        if defaults.usesRuleIndex {
+            guard let directory = FlintSleepPair.directory(defaults),
+                  let values = FlintRuleIndex.access(in: directory) else {
+                return .unavailable
+            }
+            raw = indexedRuleValue(Key.pinLockout, in: values)
+        } else {
+            guard defaults.flintSynchronize() else { return .unavailable }
+            raw = defaults.object(forKey: Key.pinLockout)
+        }
+        guard let raw else { return .absent }
         guard let data = raw as? Data,
               let state = try? JSONDecoder().decode(FlintPINLockoutState.self, from: data),
               state.isValid else {
@@ -208,6 +270,13 @@ public final class FlintGroupStore {
     @discardableResult
     public func savePINLockoutState(_ state: FlintPINLockoutState) -> Bool {
         guard state.isValid, let data = try? JSONEncoder().encode(state) else { return false }
+        if defaults.usesRuleIndex {
+            guard defaults.commitRuleValues([Key.pinLockout: data]) else { return false }
+            guard case let .loaded(stored) = pinLockoutStorageState(), stored == state else {
+                return false
+            }
+            return true
+        }
         defaults.set(data, forKey: Key.pinLockout)
         guard defaults.flintSynchronize(),
               let stored = defaults.data(forKey: Key.pinLockout),
@@ -219,6 +288,13 @@ public final class FlintGroupStore {
 
     @discardableResult
     public func clearPINLockoutState() -> Bool {
+        if defaults.usesRuleIndex {
+            guard defaults.commitRuleValues([Key.pinLockout: UserDefaults.clearedRuleMarker]) else {
+                return false
+            }
+            defaults.removeObject(forKey: Key.pinLockout)
+            return pinLockoutStorageState() == .absent
+        }
         defaults.removeObject(forKey: Key.pinLockout)
         guard defaults.flintSynchronize() else { return false }
         return defaults.object(forKey: Key.pinLockout) == nil

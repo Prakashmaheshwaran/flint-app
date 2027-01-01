@@ -276,21 +276,31 @@ extension UserDefaults {
     }
     var ruleReadReady: Bool { usesRuleIndex ? FlintSleepPair.directory(self) != nil : flintSynchronize() }
 
+    static let clearedRuleMarker = "cleared-v1"
+    private static let clearableIndexedKeys: Set<String> = [
+        "flint.activeSession",
+        "flint.activeSession.selection",
+        "flint.pin.record",
+        "flint.pin.hash",
+        "flint.pin.salt",
+        "flint.pin.lockout"
+    ]
+
     func ruleObject(_ key: String) -> Any? {
         guard usesRuleIndex else { return object(forKey: key) }
         guard let directory = FlintSleepPair.directory(self), let values = FlintRuleIndex.access(in: directory) else {
             return NSNull() // present but invalid, never "unused"
         }
-        // An explicit session clear must shadow its pre-upgrade projection.
-        // Only the indexed marker has this meaning; malformed legacy data stays visible.
-        if (key == "flint.activeSession" || key == "flint.activeSession.selection"),
-           values[key] as? String == "cleared-v1" { return nil }
+        // An explicit clear must shadow its pre-upgrade preference.
+        // Only the SHA-256-verified indexed marker has this meaning; malformed legacy data stays visible.
+        if Self.clearableIndexedKeys.contains(key),
+           values[key] as? String == Self.clearedRuleMarker { return nil }
         return values[key] ?? object(forKey: key)
     }
 
     func storeSessionProjection(_ data: Data?, key: String) {
         if usesRuleIndex {
-            let value: Any = data.map { $0 as Any } ?? "cleared-v1"
+            let value: Any = data.map { $0 as Any } ?? Self.clearedRuleMarker
             if !commitRuleValues([key: value]) { FlintStorageDiagnostics.note("Session projection unavailable") }
         } else if let data {
             set(data, forKey: key)
